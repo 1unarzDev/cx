@@ -18,8 +18,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table, TableState,
-        Wrap,
+        Block, BorderType, Borders, Cell, Clear, List, ListItem, Padding, Paragraph, Row, Table,
+        TableState, Wrap,
     },
     Frame, Terminal,
 };
@@ -314,7 +314,10 @@ const ACTIONS: &[(Action, &str)] = &[
     (Action::Work, "Sessions"),
     (Action::Refresh, "Refresh"),
     (Action::Help, "Keyboard help"),
-    (Action::Update, "Update cx · check verified releases"),
+    (
+        Action::Update,
+        concat!("Update cx v", env!("CARGO_PKG_VERSION"), ": check releases"),
+    ),
     (Action::Quit, "Quit workspace"),
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -332,6 +335,8 @@ enum Dialog {
     Delete(usize, Vec<Entry>),
     StopShell(usize, Session),
     PendingExit(usize),
+    Neighbor(usize, Value),
+    Peer(usize),
 }
 
 struct App {
@@ -370,7 +375,23 @@ struct App {
     providers: HashMap<usize, (Vec<String>, u64)>,
     provider_loading: std::collections::HashSet<usize>,
     network: HashMap<usize, Value>,
+    peer_checks: VecDeque<usize>,
+    peer_inflight: BTreeSet<usize>,
+    peer_evidence: HashMap<usize, (u64, bool)>,
     network_loading: bool,
+    network_inflight: BTreeSet<usize>,
+    network_selected: usize,
+    network_expanded: BTreeSet<String>,
+    network_detail_scroll: u16,
+    network_jump_routes: HashMap<usize, Option<Vec<String>>>,
+    network_candidates_inflight: BTreeSet<usize>,
+    network_refresh_queue: VecDeque<usize>,
+    neighbor_probes: BTreeSet<(usize, String, Option<String>)>,
+    neighbor_queue: VecDeque<(usize, Value)>,
+    neighbor_evidence: HashMap<(usize, String, Option<String>), Value>,
+    neighbor_budget: usize,
+    network_add_target: Option<(usize, String)>,
+    pending_add_via: Option<Device>,
     clipboard: Option<Clipboard>,
     rename_target: Option<(usize, Entry)>,
     rename_cursor: usize,
@@ -416,7 +437,7 @@ impl App {
             pending_g: false,
             help: false,
             help_scroll: 0,
-            notice: "Ctrl+P actions · ? help".into(),
+            notice: String::new(),
             browser: None,
             other_browser: None,
             destination_active: false,
@@ -436,7 +457,23 @@ impl App {
             providers: HashMap::new(),
             provider_loading: std::collections::HashSet::new(),
             network: HashMap::new(),
+            peer_checks: VecDeque::new(),
+            peer_inflight: BTreeSet::new(),
+            peer_evidence: HashMap::new(),
             network_loading: false,
+            network_inflight: BTreeSet::new(),
+            network_selected: 0,
+            network_expanded: BTreeSet::new(),
+            network_detail_scroll: 0,
+            network_jump_routes: HashMap::new(),
+            network_candidates_inflight: BTreeSet::new(),
+            network_refresh_queue: VecDeque::new(),
+            neighbor_probes: BTreeSet::new(),
+            neighbor_queue: VecDeque::new(),
+            neighbor_evidence: HashMap::new(),
+            neighbor_budget: 32,
+            network_add_target: None,
+            pending_add_via: None,
             clipboard: None,
             rename_target: None,
             rename_cursor: 0,
@@ -475,6 +512,8 @@ impl App {
                 Dialog::Delete(..) => "Delete",
                 Dialog::StopShell(..) => "Stop shell",
                 Dialog::PendingExit(_) => "Pending actions",
+                Dialog::Neighbor(..) => "Neighbor actions",
+                Dialog::Peer(_) => "Device actions",
             };
         }
         if let Some(input) = self.input {
@@ -655,6 +694,9 @@ impl App {
         }
     }
     fn command_context(&self) -> Option<(usize, String)> {
+        if self.view == View::Network {
+            return self.network_action_device().map(|d| (d, "~".into()));
+        }
         if self.view == View::Files {
             return self.browser.as_ref().map(|b| (b.device, b.path.clone()));
         }
@@ -811,18 +853,502 @@ impl App {
             }
         }
     }
-    fn refresh(&mut self) {
+    // Network browser owns candidate selection and captures scope before actions.
+    fn network_device(&self) -> Option<usize> {
+        if self.device > 0 {
+            Some(self.device - 1)
+        } else {
+            self.network_rows()
+                .get(self.network_selected)
+                .and_then(|c| c["_device"].as_u64())
+                .map(|d| d as usize)
+                .or_else(|| self.devices.iter().position(|d| d.target.is_none()))
+        }
+    }
+    fn network_candidates(&self) -> Vec<Value> {
+        let mut rows = Vec::new();
         for d in 0..self.devices.len() {
-            self.providers.remove(&d);
-            self.check_providers(d);
+            if self.device > 0 && self.device != d + 1 {
+                continue;
+            }
+            if let Some(candidates) = self
+                .network
+                .get(&d)
+                .and_then(|v| v["candidates"].as_array())
+            {
+                for candidate in candidates
+                    .iter()
+                    .filter(|c| c["address"].as_str().is_some())
+                {
+                    let mut candidate = candidate.clone();
+                    candidate["_device"] = serde_json::json!(d);
+                    candidate["_snapshot"] = self.network[&d]["candidates_observed_at"].clone();
+                    rows.push(candidate);
+                }
+            }
+        }
+        rows.sort_by_key(|c| {
+            (
+                c["_device"].as_u64().unwrap_or(0),
+                c["interface"].as_str().unwrap_or("").to_string(),
+                c["source"].as_str().unwrap_or("").to_string(),
+                c["address"]
+                    .as_str()
+                    .and_then(|s| s.parse::<std::net::IpAddr>().ok()),
+            )
+        });
+        rows
+    }
+    fn network_key(parts: Value) -> String {
+        parts.to_string()
+    }
+    fn peer_key(&self, d: usize) -> String {
+        Self::network_key(serde_json::json!(["peer", self.devices[d].id]))
+    }
+    fn known_neighbor(&self, candidate: &Value) -> Option<usize> {
+        let mac = normalized_mac(candidate["lladdr"].as_str()?)?;
+        let ip: std::net::IpAddr = candidate["address"].as_str()?.parse().ok()?;
+        if candidate["_snapshot"]
+            .as_u64()
+            .is_none_or(|time| transport::now().saturating_sub(time) > 90)
+        {
+            return None;
+        }
+        let matches: Vec<_> = self
+            .devices
+            .iter()
+            .enumerate()
+            .filter_map(|(d, _)| {
+                let value = self.network.get(&d)?;
+                let checked = value["_authenticated_at"].as_u64()?;
+                if transport::now().saturating_sub(checked) > 90 {
+                    return None;
+                }
+                let interfaces = value["interfaces"]
+                    .as_array()
+                    .or_else(|| value["interfaces"]["data"].as_array())?;
+                interfaces
+                    .iter()
+                    .any(|interface| {
+                        normalized_mac(interface["address"].as_str().unwrap_or(""))
+                            == Some(mac.clone())
+                            && interface["addr_info"].as_array().is_some_and(|addresses| {
+                                addresses.iter().any(|address| {
+                                    address["local"]
+                                        .as_str()
+                                        .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+                                        == Some(ip)
+                                })
+                            })
+                    })
+                    .then_some(d)
+            })
+            .collect();
+        (matches.len() == 1).then(|| matches[0])
+    }
+    // Every passive observation remains a separate route beneath its enrolled observer.
+    fn network_rows(&self) -> Vec<Value> {
+        let candidates = self.network_candidates();
+        let mut rows = Vec::new();
+        for (d, device) in self.devices.iter().enumerate() {
+            let key = self.peer_key(d);
+            let owned: Vec<_> = candidates
+                .iter()
+                .filter(|c| c["_device"] == d)
+                .cloned()
+                .collect();
+            let in_scope = self.device == 0 || self.device == d + 1;
+            let label = if owned.is_empty() {
+                device.name.clone()
+            } else {
+                format!("{} · {} LAN", device.name, owned.len())
+            };
+            rows.push(serde_json::json!({"_peer":d,"_device":d,"_key":key,"_depth":0,"_label":label,"_branch":in_scope && !owned.is_empty(),"_count":owned.len()}));
+            if in_scope && self.network_expanded.contains(&key) {
+                for candidate in owned {
+                    rows.push(self.network_route(candidate, &key, 1));
+                }
+            }
+        }
+        rows
+    }
+    fn network_route(&self, mut candidate: Value, parent: &str, depth: usize) -> Value {
+        let d = candidate["_device"].as_u64().unwrap_or(0) as usize;
+        candidate["_key"] = serde_json::json!(Self::network_key(serde_json::json!([
+            "route",
+            self.devices[d].id,
+            candidate["interface"],
+            candidate["address"]
+        ])));
+        candidate["_parent"] = serde_json::json!(parent);
+        candidate["_depth"] = serde_json::json!(depth);
+        if let Some(peer) = self.known_neighbor(&candidate) {
+            candidate["_known_peer"] = serde_json::json!(peer);
+        }
+        candidate
+    }
+    fn network_selection(&self) -> Option<(Value, Value, usize)> {
+        self.network_rows().get(self.network_selected).map(|row| {
+            (
+                row["_key"].clone(),
+                row["_parent"].clone(),
+                row["_device"].as_u64().unwrap_or(0) as usize,
+            )
+        })
+    }
+    fn restore_network_selection(&mut self, selection: Option<(Value, Value, usize)>) {
+        let rows = self.network_rows();
+        self.network_selected = selection
+            .and_then(|(key, parent, owner)| {
+                rows.iter()
+                    .position(|r| r["_key"] == key)
+                    .or_else(|| rows.iter().position(|r| r["_key"] == parent))
+                    .or_else(|| rows.iter().position(|r| r["_key"] == self.peer_key(owner)))
+            })
+            .unwrap_or_else(|| self.network_selected.min(rows.len().saturating_sub(1)));
+    }
+    fn network_tree_motion(&mut self, expand: bool) {
+        self.network_detail_scroll = 0;
+        let rows = self.network_rows();
+        let Some(row) = rows.get(self.network_selected) else {
+            return;
+        };
+        let key = row["_key"].as_str().unwrap_or("").to_owned();
+        if expand {
+            if row["_branch"] == true {
+                if !self.network_expanded.insert(key.clone()) {
+                    if let Some(child) =
+                        self.network_rows().iter().position(|r| r["_parent"] == key)
+                    {
+                        self.network_selected = child;
+                    }
+                }
+            }
+        } else if !self.network_expanded.remove(&key) {
+            if let Some(parent) = rows.iter().position(|r| r["_key"] == row["_parent"]) {
+                self.network_selected = parent;
+            }
+        }
+    }
+    fn network_detail(&self, row: &Value) -> String {
+        let d = row["_device"].as_u64().unwrap_or(0) as usize;
+        let observer = &self.devices[d];
+        let arrow = if ascii() { " -> " } else { " → " };
+        let hops = match self.network_jump_routes.get(&d) {
+            Some(Some(hops)) if hops.is_empty() => "none saved".into(),
+            Some(Some(hops)) => hops
+                .iter()
+                .map(|h| safe_label(h))
+                .collect::<Vec<_>>()
+                .join(arrow),
+            _ => "not read".into(),
+        };
+        if row["_peer"].is_u64() {
+            return format!("{} · {}\nRoute found: viewer{arrow}{}\n{} · helper evidence from viewer\nSSH jumps (saved): {hops}\nVia another observer: unknown", safe_label(&observer.name), identity(observer), safe_label(&observer.name), self.peer_status(d));
+        }
+        let name = row["_known_peer"]
+            .as_u64()
+            .and_then(|d| self.devices.get(d as usize))
+            .map(|d| {
+                format!(
+                    "{} · matching fresh authenticated MAC + IP\n",
+                    safe_label(&d.name)
+                )
+            })
+            .unwrap_or_default();
+        let observed = row["_snapshot"].as_u64().unwrap_or(0);
+        let age = if observed == 0 {
+            "age unknown".into()
+        } else {
+            format!(
+                "{}s ago{}",
+                transport::now().saturating_sub(observed),
+                if transport::now().saturating_sub(observed) > 90 {
+                    " · stale"
+                } else {
+                    ""
+                }
+            )
+        };
+        format!("{name}Discovery: {} · {} · {age}\nRoute found: viewer{arrow}{}{arrow}{} / {}\nSSH jumps to observer (saved): {hops}\nSSH {} · authentication unknown\nInternet unknown · source {} · link {}", safe_label(&observer.name), safe_label(row["source"].as_str().unwrap_or("unknown")), safe_label(&observer.name), safe_label(row["address"].as_str().unwrap_or("unknown")), safe_label(row["interface"].as_str().unwrap_or("unknown")), neighbor_ssh(row), safe_label(row["source"].as_str().unwrap_or("unknown")), safe_label(row["link_state"].as_str().unwrap_or("unknown")))
+    }
+    fn network_action_device(&self) -> Option<usize> {
+        self.network_rows()
+            .get(self.network_selected)
+            .and_then(|r| r["_peer"].as_u64().or_else(|| r["_device"].as_u64()))
+            .map(|d| d as usize)
+            .or_else(|| self.network_device())
+    }
+    fn peer_status(&self, d: usize) -> String {
+        if self.peer_inflight.contains(&d) {
+            return "checking helper".into();
+        }
+        if let Some((checked, success)) = self.peer_evidence.get(&d) {
+            let age = transport::now().saturating_sub(*checked);
+            return if *success && age <= 90 {
+                format!("helper reached · {age}s ago")
+            } else if *success {
+                format!("cached helper · {age}s ago")
+            } else {
+                format!("helper unavailable · {age}s ago")
+            };
+        }
+        let checked = self.providers.get(&d).map(|(_, time)| *time).or_else(|| {
+            self.work
+                .get(d)
+                .filter(|w| w.error.is_none() && w.fetched > 0)
+                .map(|w| w.fetched)
+        });
+        checked
+            .map(|time| {
+                format!(
+                    "cached helper · {}s ago",
+                    transport::now().saturating_sub(time)
+                )
+            })
+            .unwrap_or_else(|| "helper not checked".into())
+    }
+    fn pump_peer_checks(&mut self) {
+        while self.peer_inflight.len()
+            + self.neighbor_probes.len()
+            + self
+                .network_inflight
+                .union(&self.network_candidates_inflight)
+                .count()
+            < 4
+        {
+            let Some(d) = self.peer_checks.pop_front() else {
+                break;
+            };
+            if self.provider_loading.contains(&d) {
+                continue;
+            }
+            if !self.send(d, Operation::Info) {
+                self.peer_checks.push_front(d);
+                break;
+            }
+            self.provider_loading.insert(d);
+            self.peer_inflight.insert(d);
+        }
+    }
+    fn open_neighbor(&mut self) {
+        if let Some(row) = self.network_rows().get(self.network_selected).cloned() {
+            self.dialog_selected = 0;
+            if let Some(d) = row["_peer"].as_u64() {
+                self.dialog = Some(Dialog::Peer(d as usize));
+            } else if let Some(d) = row["_device"].as_u64() {
+                self.connect_neighbor(d as usize, row);
+            }
+        } else {
+            self.notice = "No devices or observed LAN neighbors".into();
+        }
+    }
+    fn pump_network_refresh(&mut self) {
+        // Four enrolled helpers at once; each host has one observation and one passive snapshot.
+        while self.peer_inflight.len()
+            + self.neighbor_probes.len()
+            + self
+                .network_inflight
+                .union(&self.network_candidates_inflight)
+                .count()
+            < 4
+        {
+            let Some(d) = self.network_refresh_queue.pop_front() else {
+                break;
+            };
+            let observation =
+                self.network_inflight.contains(&d) || self.send(d, Operation::Network);
+            if observation {
+                self.network_inflight.insert(d);
+            }
+            let candidates = self.network_candidates_inflight.contains(&d)
+                || self.send(d, Operation::NetworkCandidates);
+            if candidates {
+                self.network_candidates_inflight.insert(d);
+            }
+            if !observation || !candidates {
+                self.network_refresh_queue.push_front(d);
+                break;
+            }
+        }
+        self.pump_peer_checks();
+        self.pump_neighbor_checks();
+        self.network_loading = !self.network_inflight.is_empty()
+            || !self.network_candidates_inflight.is_empty()
+            || !self.network_refresh_queue.is_empty();
+    }
+    fn connect_neighbor(&mut self, d: usize, candidate: Value) {
+        if !neighbor_connectable(&candidate) {
+            self.notice =
+                "Link-local SSH enrollment needs an interface scope · unavailable here".into();
+        } else if let Some(address) = candidate["address"].as_str() {
+            self.network_add_target = Some((d, address.into()));
+            self.input = Some(Input::Add);
+            self.text.clear();
+            self.notice =
+                "Enter SSH account · enrollment checks authentication and helper access".into();
+        }
+    }
+    fn queue_neighbor_checks(&mut self) {
+        if self.view != View::Network {
+            self.neighbor_queue.clear();
+            return;
+        }
+        let current = self.network_candidates();
+        self.neighbor_queue.retain(|(d, c)| {
+            current.iter().any(|row| {
+                row["_device"] == *d
+                    && row["address"] == c["address"]
+                    && row["interface"] == c["interface"]
+                    && row["_snapshot"] == c["_snapshot"]
+            })
+        });
+        self.neighbor_evidence.retain(|_, evidence| {
+            transport::now().saturating_sub(evidence["observed_at"].as_u64().unwrap_or(0)) <= 90
+        });
+        for candidate in self.network_candidates() {
+            let Some(d) = candidate["_device"].as_u64().map(|d| d as usize) else {
+                continue;
+            };
+            let Some(address) = candidate["address"].as_str() else {
+                continue;
+            };
+            let Some(interface) = candidate["interface"].as_str() else {
+                continue;
+            };
+            let observed = candidate["_snapshot"].as_u64().unwrap_or(0);
+            if observed == 0
+                || transport::now().saturating_sub(observed) > 90
+                || address.parse::<std::net::IpAddr>().is_err()
+                || interface.is_empty()
+                || interface.len() >= libc::IFNAMSIZ
+                || !interface
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-:".contains(&b))
+            {
+                continue;
+            }
+            let key = (d, address.to_owned(), Some(interface.to_owned()));
+            if self.neighbor_probes.contains(&key)
+                || self.neighbor_evidence.get(&key).is_some_and(|v| {
+                    transport::now().saturating_sub(v["observed_at"].as_u64().unwrap_or(0)) <= 90
+                })
+                || self.neighbor_queue.iter().any(|(owner, c)| {
+                    *owner == d
+                        && c["address"] == candidate["address"]
+                        && c["interface"] == candidate["interface"]
+                })
+                || self.neighbor_budget == 0
+            {
+                continue;
+            }
+            self.neighbor_budget -= 1;
+            self.neighbor_queue.push_back((d, candidate));
+        }
+    }
+    fn pump_neighbor_checks(&mut self) {
+        if self.view != View::Network {
+            self.neighbor_queue.clear();
+            return;
+        }
+        while self.neighbor_probes.len()
+            + self.peer_inflight.len()
+            + self
+                .network_inflight
+                .union(&self.network_candidates_inflight)
+                .count()
+            < 4
+        {
+            let Some((d, candidate)) = self.neighbor_queue.pop_front() else {
+                break;
+            };
+            if self.device > 0 && self.device != d + 1 {
+                continue;
+            }
+            let observed = candidate["_snapshot"].as_u64().unwrap_or(0);
+            if observed == 0 || transport::now().saturating_sub(observed) > 90 {
+                continue;
+            }
+            if !self.network_candidates().iter().any(|c| {
+                c["_device"] == d
+                    && c["address"] == candidate["address"]
+                    && c["interface"] == candidate["interface"]
+                    && c["_snapshot"] == candidate["_snapshot"]
+            }) {
+                continue;
+            }
+            if !self.probe_neighbor(d, &candidate) {
+                self.neighbor_queue.push_front((d, candidate));
+                break;
+            }
+        }
+    }
+    fn probe_neighbor(&mut self, d: usize, candidate: &Value) -> bool {
+        let Some(address) = candidate["address"].as_str() else {
+            return true;
+        };
+        let interface = candidate["interface"].as_str().map(str::to_string);
+        let key = (d, address.to_string(), interface.clone());
+        if self.neighbor_probes.contains(&key) {
+            return true;
+        }
+        if self.send(
+            d,
+            Operation::ProbeCandidate {
+                address: address.into(),
+                interface,
+            },
+        ) {
+            self.neighbor_probes.insert(key);
+            true
+        } else {
+            false
+        }
+    }
+    fn refresh(&mut self) {
+        if self.view != View::Network {
+            for d in 0..self.devices.len() {
+                self.providers.remove(&d);
+                self.check_providers(d);
+            }
         }
         match self.view {
             View::Work => self.refresh_work(),
             View::Files => self.refresh_browser(),
             View::Network => {
-                if let Some(d) = self.actual_device().filter(|_| !self.network_loading) {
-                    self.network_loading = self.send(d, Operation::Network);
+                for (d, device) in self.devices.iter().enumerate() {
+                    self.network_jump_routes.insert(
+                        d,
+                        device
+                            .target
+                            .as_deref()
+                            .map(|target| store::route(target).ok())
+                            .unwrap_or_else(|| Some(Vec::new())),
+                    );
                 }
+                self.neighbor_budget = 32;
+                self.neighbor_queue.clear();
+                for d in 0..self.devices.len() {
+                    if !self.peer_inflight.contains(&d)
+                        && !self.peer_checks.contains(&d)
+                        && self
+                            .providers
+                            .get(&d)
+                            .is_none_or(|(_, t)| transport::now().saturating_sub(*t) >= 60)
+                    {
+                        self.peer_checks.push_back(d);
+                    }
+                }
+                for d in 0..self.devices.len() {
+                    if (self.device == 0 || self.device == d + 1)
+                        && !self.network_inflight.contains(&d)
+                        && !self.network_candidates_inflight.contains(&d)
+                        && !self.network_refresh_queue.contains(&d)
+                    {
+                        self.network_refresh_queue.push_back(d);
+                    }
+                }
+                self.pump_network_refresh();
             }
         }
     }
@@ -833,6 +1359,8 @@ impl App {
             Action::Update => self.force_update = true,
             Action::Quit => self.request_quit(),
             Action::Add => {
+                self.network_add_target = None;
+                self.pending_add_via = None;
                 self.input = Some(Input::Add);
                 self.text.clear();
             }
@@ -881,6 +1409,14 @@ impl App {
                 if self.creating {
                     return;
                 }
+                if self.view == View::Network {
+                    if let Some(d) = self.network_action_device() {
+                        self.check_providers(d);
+                        self.dialog = Some(Dialog::Provider(d, None));
+                        self.dialog_selected = 0;
+                        return;
+                    }
+                }
                 if self.view == View::Files {
                     if let Some(browser) = &self.browser {
                         let (device, path) = (browser.device, browser.path.clone());
@@ -910,6 +1446,12 @@ impl App {
                 self.choose_device(ChooseDevice::New);
             }
             Action::Files => {
+                if self.view == View::Network {
+                    if let Some(d) = self.network_action_device() {
+                        self.open_browser(d, "~".into());
+                        return;
+                    }
+                }
                 self.launch_provider = None;
                 self.other_browser = None;
                 self.destination_active = false;
@@ -1296,6 +1838,8 @@ impl App {
             Dialog::Jobs => self.job_rows().len(),
             Dialog::Delete(..) | Dialog::StopShell(..) => 2,
             Dialog::PendingExit(_) => 2,
+            Dialog::Neighbor(..) => 1,
+            Dialog::Peer(_) => 4,
         };
         if let Dialog::Provider(device, _) = dialog {
             if key.code == KeyCode::Enter && self.dialog_selected >= count {
@@ -1382,6 +1926,28 @@ impl App {
                         self.notice = "Stopping confirmed shell…".into();
                     }
                 }
+                Dialog::Peer(d) => {
+                    self.dialog = None;
+                    match self.dialog_selected {
+                        0 => {
+                            self.device = d + 1;
+                            self.view = View::Work;
+                            self.selected = 0;
+                            self.refresh_work();
+                        }
+                        1 => self.open_browser(d, "~".into()),
+                        2 => self.start_at(d, "~".into(), "shell".into()),
+                        _ => {
+                            self.check_providers(d);
+                            self.dialog = Some(Dialog::Provider(d, None));
+                            self.dialog_selected = 0;
+                        }
+                    }
+                }
+                Dialog::Neighbor(d, candidate) => {
+                    self.dialog = None;
+                    self.connect_neighbor(d, candidate);
+                }
                 Dialog::PendingExit(_) => {
                     if self.dialog_selected == 1 {
                         self.quit = true;
@@ -1442,9 +2008,36 @@ impl App {
         };
         if matches!(reply.op, Operation::Info) {
             self.provider_loading.remove(&reply.device);
+            if self.peer_inflight.remove(&reply.device) {
+                self.peer_evidence
+                    .insert(reply.device, (transport::now(), reply.result.is_ok()));
+                self.pump_network_refresh();
+            }
         }
         if matches!(reply.op, Operation::Network) {
-            self.network_loading = false;
+            self.network_inflight.remove(&reply.device);
+            self.network_loading = self
+                .network_device()
+                .is_some_and(|d| self.network_inflight.contains(&d));
+        }
+        if matches!(reply.op, Operation::NetworkCandidates) {
+            self.network_candidates_inflight.remove(&reply.device);
+        }
+        if matches!(reply.op, Operation::Network | Operation::NetworkCandidates) {
+            self.pump_network_refresh();
+        }
+        if let Operation::ProbeCandidate { address, interface } = &reply.op {
+            self.neighbor_probes
+                .remove(&(reply.device, address.clone(), interface.clone()));
+            let evidence = match &reply.result {
+                Ok(v) => v.clone(),
+                Err(_) => {
+                    serde_json::json!({"observed_at":transport::now(), "ssh":{"state":"unknown"}})
+                }
+            };
+            self.neighbor_evidence
+                .insert((reply.device, address.clone(), interface.clone()), evidence);
+            self.pump_network_refresh();
         }
         let is_sessions = matches!(reply.op, Operation::Sessions);
         if is_sessions {
@@ -1456,8 +2049,38 @@ impl App {
         let value = match reply.result {
             Ok(v) => v,
             Err(e) => {
+                if let Operation::ProbeCandidate { address, interface } = &reply.op {
+                    if let Some(candidates) = self
+                        .network
+                        .get_mut(&reply.device)
+                        .and_then(|v| v["candidates"].as_array_mut())
+                    {
+                        if let Some(candidate) = candidates.iter_mut().find(|c| {
+                            c["address"].as_str() == Some(address.as_str())
+                                && c["interface"].as_str() == interface.as_deref()
+                        }) {
+                            candidate["ssh"]["state"] = serde_json::json!("unknown");
+                        }
+                    }
+                }
+                if matches!(reply.op, Operation::ProbeCandidate { .. }) {
+                    return;
+                }
                 let message =
                     safe_text(&format!("{}: {e:#}", identity(&self.devices[reply.device])));
+                if matches!(reply.op, Operation::Network | Operation::NetworkCandidates) {
+                    if let Some(v) = self.network.get_mut(&reply.device) {
+                        v["_authenticated_at"] = Value::Null;
+                        v["candidates_observed_at"] = Value::Null;
+                        v["internet"]["state"] = serde_json::json!("unknown");
+                        v["internet"]["stale"] = serde_json::json!(true);
+                        if let Some(candidates) = v["candidates"].as_array_mut() {
+                            for candidate in candidates {
+                                candidate["ssh"]["state"] = serde_json::json!("unknown");
+                            }
+                        }
+                    }
+                }
                 if matches!(reply.op, Operation::Info) {
                     self.providers.remove(&reply.device);
                 }
@@ -1751,9 +2374,68 @@ impl App {
                 );
                 self.send(reply.device, Operation::Jobs);
             }
-            Operation::Network if reply.generation == self.generation => {
+            Operation::Network => {
+                let selection = self.network_selection();
+                let mut value = value;
+                value["_authenticated_at"] = serde_json::json!(transport::now());
+                let candidates = self
+                    .network
+                    .get(&reply.device)
+                    .map(|v| (v["candidates"].clone(), v["candidates_observed_at"].clone()));
                 self.network.insert(reply.device, value);
-                self.network_loading = false;
+                if let Some((candidates, observed)) = candidates {
+                    self.network.get_mut(&reply.device).unwrap()["candidates"] = candidates;
+                    self.network.get_mut(&reply.device).unwrap()["candidates_observed_at"] =
+                        observed;
+                }
+                self.restore_network_selection(selection);
+            }
+            Operation::NetworkCandidates => {
+                let selected = self.network_selection();
+                self.network
+                    .entry(reply.device)
+                    .or_insert_with(|| serde_json::json!({}))["candidates"] =
+                    value["candidates"].clone();
+                self.network.get_mut(&reply.device).unwrap()["candidates_observed_at"] =
+                    value["observed_at"].clone();
+                if let Some(candidates) = self
+                    .network
+                    .get_mut(&reply.device)
+                    .and_then(|v| v["candidates"].as_array_mut())
+                {
+                    for candidate in candidates {
+                        let key = (
+                            reply.device,
+                            candidate["address"].as_str().unwrap_or("").to_owned(),
+                            candidate["interface"].as_str().map(str::to_owned),
+                        );
+                        if let Some(evidence) = self.neighbor_evidence.get(&key).filter(|v| {
+                            transport::now().saturating_sub(v["observed_at"].as_u64().unwrap_or(0))
+                                <= 90
+                        }) {
+                            candidate["ssh"] = evidence["ssh"].clone();
+                            candidate["observed_at"] = evidence["observed_at"].clone();
+                        }
+                    }
+                }
+                self.queue_neighbor_checks();
+                self.pump_neighbor_checks();
+                self.restore_network_selection(selected);
+            }
+            Operation::ProbeCandidate { address, interface } => {
+                if let Some(candidates) = self
+                    .network
+                    .get_mut(&reply.device)
+                    .and_then(|v| v["candidates"].as_array_mut())
+                {
+                    if let Some(candidate) = candidates.iter_mut().find(|c| {
+                        c["address"].as_str() == Some(&address)
+                            && c["interface"].as_str() == interface.as_deref()
+                    }) {
+                        candidate["ssh"] = value["ssh"].clone();
+                        candidate["observed_at"] = value["observed_at"].clone();
+                    }
+                }
             }
             Operation::List { .. } | Operation::ListPage { .. }
                 if reply.generation == self.generation =>
@@ -1995,6 +2677,7 @@ impl App {
                     self.text.clear();
                     self.rename_target = None;
                     self.command_target = None;
+                    self.network_add_target = None;
                 }
                 KeyCode::Backspace => {
                     if matches!(mode, Input::Rename | Input::Command) {
@@ -2133,8 +2816,17 @@ impl App {
                         }
                     }
                     Input::Add => {
-                        if transport::valid_target(&self.text) {
-                            self.pending_add = Some(self.text.clone());
+                        let target = if let Some((_, address)) = &self.network_add_target {
+                            format!("{}@{}", self.text, address)
+                        } else {
+                            self.text.clone()
+                        };
+                        if transport::valid_target(&target) {
+                            self.pending_add_via = self
+                                .network_add_target
+                                .take()
+                                .map(|(d, _)| self.devices[d].clone());
+                            self.pending_add = Some(target);
                             self.input = None;
                         } else {
                             self.notice = "Use an SSH alias or user@host".into();
@@ -2312,7 +3004,19 @@ impl App {
             }
         }
         match key.code {
+            KeyCode::Char('J') | KeyCode::Char('K')
+                if self.view == View::Network && self.focus == Focus::Workspace =>
+            {
+                self.network_detail_scroll = if key.code == KeyCode::Char('J') {
+                    self.network_detail_scroll.saturating_add(1).min(256)
+                } else {
+                    self.network_detail_scroll.saturating_sub(1)
+                };
+            }
             KeyCode::Char('n') => self.execute(Action::New),
+            KeyCode::Char('a') if self.view == View::Work && local_only(self) => {
+                self.execute(Action::Add)
+            }
             KeyCode::Char(':') => self.execute(Action::Command),
             KeyCode::Char('?') | KeyCode::F(1) => self.help = true,
             KeyCode::Char('T') => self.execute(Action::Jobs),
@@ -2335,14 +3039,18 @@ impl App {
                 );
             }
             KeyCode::Left | KeyCode::Char('h') => {
-                if self.view == View::Files && self.focus == Focus::Workspace {
+                if self.view == View::Network && self.focus == Focus::Workspace {
+                    self.network_tree_motion(false);
+                } else if self.view == View::Files && self.focus == Focus::Workspace {
                     self.parent_directory();
                 } else {
                     self.focus = Focus::Devices;
                 }
             }
             KeyCode::Right | KeyCode::Char('l') => {
-                if self.view == View::Files && self.focus == Focus::Workspace {
+                if self.view == View::Network && self.focus == Focus::Workspace {
+                    self.network_tree_motion(true);
+                } else if self.view == View::Files && self.focus == Focus::Workspace {
                     if let Some(b) = &self.browser {
                         if let Some(e) = self.visible_entries().get(b.selected).cloned() {
                             if e.kind == "directory" {
@@ -2379,10 +3087,26 @@ impl App {
                     self.focus = Focus::Workspace;
                 } else {
                     match self.view {
-                    View::Work => { if let Some((d,s)) = self.selected_session() { self.pending_attach = Some((d,s,false)); } },
-                    View::Files => { if let Some(b) = &self.browser { if let Some(e) = self.visible_entries().get(b.selected).cloned() { if e.kind == "directory" { self.open_browser(b.device,e.path); } else { self.open_preview(b.device, e.path); } } } },
-                    View::Network => self.notice = "Ctrl+P · shell / files are available through Sessions and the device selector".into(),
-                }
+                        View::Work => {
+                            if let Some((d, s)) = self.selected_session() {
+                                self.pending_attach = Some((d, s, false));
+                            } else if empty_work_can_create(self) {
+                                self.execute(Action::New);
+                            }
+                        }
+                        View::Files => {
+                            if let Some(b) = &self.browser {
+                                if let Some(e) = self.visible_entries().get(b.selected).cloned() {
+                                    if e.kind == "directory" {
+                                        self.open_browser(b.device, e.path);
+                                    } else {
+                                        self.open_preview(b.device, e.path);
+                                    }
+                                }
+                            }
+                        }
+                        View::Network => self.open_neighbor(),
+                    }
                 }
             }
             KeyCode::Esc => {
@@ -2627,6 +3351,9 @@ impl App {
         true
     }
     fn move_selection(&mut self, delta: isize) {
+        if self.view == View::Network {
+            self.network_detail_scroll = 0;
+        }
         if self.view == View::Files && self.focus == Focus::Workspace {
             if let Some(b) = &mut self.browser {
                 if b.preview.is_some() {
@@ -2655,12 +3382,20 @@ impl App {
         if self.focus == Focus::Actions {
             self.side_selected = shift(self.side_selected, delta, sidebar_actions(self).len());
         } else if self.focus == Focus::Devices {
+            let network_selection = if self.view == View::Network {
+                self.network_selection()
+            } else {
+                None
+            };
             self.device = shift(self.device, delta, self.devices.len() + 1);
             self.selected = 0;
             if self.view == View::Files {
                 self.select_file_device();
             } else {
                 self.refresh();
+                if self.view == View::Network {
+                    self.restore_network_selection(network_selection);
+                }
             }
         } else if self.view == View::Files {
             let len = self.visible_entries().len();
@@ -2679,6 +3414,8 @@ impl App {
                     }
                 }
             }
+        } else if self.view == View::Network {
+            self.network_selected = shift(self.network_selected, delta, self.network_rows().len());
         } else {
             self.selected = shift(self.selected, delta, self.session_rows().len());
         }
@@ -2810,7 +3547,7 @@ fn block(title: String, focused: bool) -> Block<'static> {
         })
 }
 fn selected_style() -> Style {
-    accent().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    accent().add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
 }
 fn accent() -> Style {
     if std::env::var_os("NO_COLOR").is_some() {
@@ -2843,6 +3580,22 @@ fn workspace_action(action: Action) -> bool {
             | Action::Paste
             | Action::Mkdir
     )
+}
+
+fn local_only(app: &App) -> bool {
+    !app.devices.is_empty() && app.devices.iter().all(|d| d.target.is_none())
+}
+fn empty_work_can_create(app: &App) -> bool {
+    app.view == View::Work
+        && app.search.is_empty()
+        && app.session_rows().is_empty()
+        && !app.creating
+        && !app
+            .work
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| app.device == 0 || app.device == i + 1)
+            .any(|(_, w)| w.loading || w.error.is_some())
 }
 
 fn sidebar_actions(app: &App) -> Vec<(Action, &'static str)> {
@@ -2952,7 +3705,6 @@ fn render_with_native(
         .split(vertical[1]);
     let mut device_items = vec![ListItem::new("All devices")];
     for (i, d) in app.devices.iter().enumerate() {
-        let count = app.work[i].sessions.len();
         let status = if app.work[i].loading {
             "checking"
         } else if app.work[i].error.is_some() {
@@ -2995,16 +3747,12 @@ fn render_with_native(
                 "ready" => Color::Green,
                 "checking" => Color::Cyan,
                 "unavailable" => Color::Yellow,
-                _ => Color::DarkGray,
+                _ => Color::Reset,
             })
         };
         device_items.push(ListItem::new(Line::from(vec![
             Span::styled(format!("{indicator} "), dot_style),
-            Span::raw(format!(
-                "{:<width$} {count:>2}",
-                fit_label(&d.name, sidebar_width.saturating_sub(9) as usize),
-                width = sidebar_width.saturating_sub(9) as usize
-            )),
+            Span::raw(fit_label(&d.name, sidebar_width.saturating_sub(8) as usize)),
         ])));
     }
     let sidebar = Layout::default()
@@ -3033,7 +3781,10 @@ fn render_with_native(
     let mut state = ratatui::widgets::ListState::default().with_selected(Some(app.device));
     frame.render_stateful_widget(
         List::new(device_items)
-            .block(block("Devices".into(), app.focus == Focus::Devices))
+            .block(
+                block("Devices".into(), app.focus == Focus::Devices)
+                    .padding(Padding::horizontal(1)),
+            )
             .highlight_style(if app.focus == Focus::Devices {
                 selected_style()
             } else {
@@ -3046,7 +3797,7 @@ fn render_with_native(
     let actions = sidebar_actions(app);
     let items = actions
         .iter()
-        .map(|(_, label)| ListItem::new(format!(" {label}")))
+        .map(|(_, label)| ListItem::new(*label))
         .collect::<Vec<_>>();
     let mut state =
         ratatui::widgets::ListState::default().with_selected(if app.focus == Focus::Actions {
@@ -3056,71 +3807,98 @@ fn render_with_native(
         });
     frame.render_stateful_widget(
         List::new(items)
-            .block(block("Actions".into(), app.focus == Focus::Actions))
+            .block(
+                block("Actions".into(), app.focus == Focus::Actions)
+                    .padding(Padding::horizontal(1)),
+            )
             .highlight_style(selected_style()),
         sidebar[1],
         &mut state,
     );
-    let details = if let Some(b) = app.browser.as_ref().filter(|_| app.view == View::Files) {
-        let entry = browser_entries(b).get(b.selected).cloned();
-        format!(
-            "{}\n\n{}\n{}\n\n{} selected{}",
-            identity(&app.devices[b.device]),
-            entry
-                .as_ref()
-                .map(|e| safe_label(&e.name))
-                .unwrap_or_else(|| "No file".into()),
-            entry
-                .as_ref()
-                .map(|e| format!("{} · {}", e.kind, human_size(e.size)))
-                .unwrap_or_default(),
-            b.marked.len(),
-            if b.marked
-                .iter()
-                .any(|p| !browser_entries(b).iter().any(|e| &e.path == p))
-            {
-                " (includes hidden/filtered)"
+    let details = if app.view == View::Network {
+        app.network_rows()
+            .get(app.network_selected)
+            .map(|row| {
+                let owner = row["_device"].as_u64().unwrap_or(0) as usize;
+                let observer = safe_label(&app.devices[owner].name);
+                let arrow = if ascii() { "->" } else { "→" };
+                let mut lines = vec!["Route".to_owned(), format!("viewer {arrow} {observer}")];
+                if !row["_peer"].is_u64() {
+                    lines.push(format!(
+                        "{arrow} {}",
+                        safe_label(row["address"].as_str().unwrap_or("unknown"))
+                    ));
+                    lines.push(format!(
+                        "Link {}",
+                        safe_label(row["interface"].as_str().unwrap_or("unknown"))
+                    ));
+                }
+                if let Some(Some(hops)) = app.network_jump_routes.get(&owner) {
+                    if !hops.is_empty() {
+                        lines.push("SSH hops (saved)".into());
+                        lines.extend(hops.iter().map(|hop| safe_label(hop)));
+                    }
+                }
+                lines.join("\n")
+            })
+            .unwrap_or_else(|| "No devices or LAN observations".into())
+    } else if let Some(b) = app.browser.as_ref().filter(|_| app.view == View::Files) {
+        let mut lines = vec![
+            format!("Host {}", identity(&app.devices[b.device])),
+            format!("Folder {}", safe_label(&b.display_path)),
+            format!("{} marked · t send", b.marked.len()),
+        ];
+        if let Some(entry) = app.visible_entries().get(b.selected) {
+            lines.insert(2, format!("File {}", safe_label(&entry.name)));
+        }
+        if let Some(other) = &app.other_browser {
+            let (destination, label) = if app.destination_active {
+                (b, "To")
             } else {
-                ""
-            }
-        )
+                (other, "To")
+            };
+            lines.push(format!(
+                "{label} {}",
+                identity(&app.devices[destination.device])
+            ));
+            lines.push(safe_label(&destination.display_path));
+        }
+        lines.join("\n")
     } else if let Some((i, s)) = app.selected_session() {
         format!(
-            "{}\n{}\n\n{}\n\n{}",
-            safe_label(&s.name),
-            safe_label(&s.provider),
+            "Host {}\nFolder {}\nEnter open · n new",
             identity(&app.devices[i]),
-            safe_label(&s.directory)
-        )
-    } else if let Some(b) = &app.browser {
-        format!(
-            "{}\n\n{}",
-            identity(&app.devices[b.device]),
-            safe_label(&b.display_path)
+            safe_label(&s.directory),
         )
     } else if let Some(i) = app.actual_device() {
         format!(
-            "{}\n{}\n\n{} sessions",
-            safe_label(&app.devices[i].name),
+            "Host {}\n{} sessions\nn new · Ctrl+P actions",
             identity(&app.devices[i]),
             app.work[i].sessions.len()
         )
     } else {
-        "Select work to see\nits execution context".into()
+        "Choose a device\nn new · Ctrl+P actions".into()
     };
     if sidebar[2].height > 3 {
+        let details = if app.view == View::Network {
+            details
+        } else {
+            details
+                .lines()
+                .map(|line| fit_label(line, sidebar_width.saturating_sub(2) as usize))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         frame.render_widget(
-            Paragraph::new(details)
-                .style(muted())
-                .wrap(Wrap { trim: false })
-                .block(
-                    Block::default()
-                        .title(Line::from(Span::styled(
-                            " Selected ",
-                            accent().add_modifier(Modifier::BOLD),
-                        )))
-                        .borders(Borders::TOP),
-                ),
+            Paragraph::new(details).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .padding(Padding::horizontal(1))
+                    .title(Line::from(Span::styled(
+                        " Selected ",
+                        accent().add_modifier(Modifier::BOLD),
+                    )))
+                    .borders(Borders::TOP),
+            ),
             sidebar[2],
         );
     }
@@ -3142,7 +3920,12 @@ fn render_with_native(
         View::Work => {
             let rows = app.session_rows();
             if rows.is_empty() {
-                let checking = app.work.iter().any(|w| w.loading);
+                let checking = app
+                    .work
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| app.device == 0 || app.device == i + 1)
+                    .any(|(_, w)| w.loading);
                 let errors: Vec<_> = app
                     .work
                     .iter()
@@ -3150,34 +3933,102 @@ fn render_with_native(
                     .filter(|(i, _)| app.device == 0 || app.device == i + 1)
                     .filter_map(|(_, w)| w.error.as_deref())
                     .collect();
-                let text = if checking {
-                    "Checking sessions…".into()
+                let mut lines = vec![Line::from("")];
+                if checking {
+                    lines.push(Line::from(Span::styled("Checking sessions…", accent())));
+                    lines.push(Line::from("Waiting for device evidence"));
                 } else if !errors.is_empty() {
-                    errors.join("\n")
+                    lines.push(Line::from(Span::styled(
+                        "Device unavailable",
+                        tint(Color::Yellow),
+                    )));
+                    for error in errors {
+                        lines.push(Line::from(safe_text(error)));
+                    }
+                    lines.push(Line::from("Ctrl+P → Refresh"));
+                } else if !app.search.is_empty() {
+                    lines.push(Line::from("No matching sessions"));
+                    lines.push(Line::from("Esc clears search"));
+                    lines.push(Line::from("n starts a new session"));
                 } else {
-                    "No live sessions in this view.\nCtrl+P → New session → choose provider and folder".into()
-                };
+                    lines.push(Line::from(Span::styled(
+                        "No live sessions",
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )));
+                    lines.push(Line::from("Choose a provider and folder."));
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled(
+                        if app.creating {
+                            "Creating session…"
+                        } else {
+                            "[ Enter / n  New session ]"
+                        },
+                        if app.focus == Focus::Workspace && !app.creating {
+                            selected_style()
+                        } else {
+                            accent().add_modifier(Modifier::BOLD)
+                        },
+                    )));
+                    if local_only(app) {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from("Use this computer now."));
+                        lines.push(Line::from(Span::styled(
+                            "a  Add device",
+                            accent().add_modifier(Modifier::BOLD),
+                        )));
+                        lines.push(Line::from("Connect an existing SSH target."));
+                    }
+                }
                 frame.render_widget(
-                    Paragraph::new(text)
-                        .wrap(Wrap { trim: false })
-                        .block(block("Sessions".into(), app.focus == Focus::Workspace)),
+                    Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                        block("Sessions".into(), app.focus == Focus::Workspace)
+                            .padding(Padding::horizontal(1)),
+                    ),
                     workspace,
                 );
             } else {
+                let selected_error = rows
+                    .get(app.selected)
+                    .and_then(|(device, _)| app.work[*device].error.as_deref());
+                let table_area = if let Some(error) = selected_error {
+                    let areas = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(3), Constraint::Length(2)])
+                        .split(workspace);
+                    frame.render_widget(
+                        Paragraph::new(format!(
+                            "{}\nCtrl+P → Refresh · state unconfirmed",
+                            fit_label(&safe_text(error), usize::from(areas[1].width))
+                        ))
+                        .style(muted()),
+                        areas[1],
+                    );
+                    areas[0]
+                } else {
+                    workspace
+                };
+                let compact = workspace.width < 50;
                 let mut display_rows = Vec::new();
                 let mut selected_row = 0;
                 let mut last_project = None;
                 for (index, (i, s)) in rows.iter().enumerate() {
                     if last_project != Some(s.directory.as_str()) {
+                        if last_project.is_some() {
+                            display_rows.push(Row::new(vec![Cell::from("")]).height(1));
+                        }
                         display_rows.push(
-                            Row::new([
-                                Cell::from(""),
-                                Cell::from(safe_label(&s.directory)),
-                                Cell::from(""),
-                                Cell::from(""),
-                            ])
-                            .style(muted())
-                            .height(2),
+                            Row::new(if compact {
+                                vec![Cell::from(safe_label(&s.directory)), Cell::from("")]
+                            } else {
+                                vec![
+                                    Cell::from(""),
+                                    Cell::from(safe_label(&s.directory)),
+                                    Cell::from(""),
+                                    Cell::from(""),
+                                ]
+                            })
+                            .style(muted().add_modifier(Modifier::BOLD))
+                            .height(1),
                         );
                         last_project = Some(s.directory.as_str());
                     }
@@ -3188,7 +4039,7 @@ fn render_with_native(
                         && transport::now().saturating_sub(app.work[*i].fetched) <= 60
                         && app.work[*i].error.is_none();
                     let badge = format!("[{}]", safe_label(&s.provider));
-                    display_rows.push(Row::new([
+                    let cells = vec![
                         Cell::from(badge).style(if std::env::var_os("NO_COLOR").is_some() {
                             Style::default()
                         } else {
@@ -3216,31 +4067,44 @@ fn render_with_native(
                             }
                         })
                         .style(if !fresh { muted() } else { accent() }),
-                    ]));
+                    ];
+                    display_rows.push(Row::new(if compact {
+                        vec![cells[1].clone(), cells[3].clone()]
+                    } else {
+                        cells
+                    }));
                 }
                 let mut state = TableState::default().with_selected(Some(selected_row));
                 let table = Table::new(
                     display_rows,
-                    [
-                        Constraint::Length(9),
-                        Constraint::Min(10),
-                        Constraint::Length(if workspace.width > 65 { 24 } else { 18 }),
-                        Constraint::Length(8),
-                    ],
+                    if compact {
+                        vec![Constraint::Min(10), Constraint::Length(8)]
+                    } else {
+                        vec![
+                            Constraint::Length(9),
+                            Constraint::Min(10),
+                            Constraint::Length(if workspace.width > 65 { 24 } else { 18 }),
+                            Constraint::Length(8),
+                        ]
+                    },
                 )
                 .header(
-                    Row::new(["AGENT", "SESSION", "EXECUTION", "STATE"])
-                        .style(muted())
-                        .bottom_margin(1),
+                    Row::new(if compact {
+                        vec!["SESSION", "STATE"]
+                    } else {
+                        vec!["AGENT", "SESSION", "EXECUTION", "STATE"]
+                    })
+                    .style(muted())
+                    .bottom_margin(1),
                 )
-                .column_spacing(2)
+                .column_spacing(if compact { 1 } else { 2 })
                 .block(block(
                     format!("Sessions · {} sessions", rows.len()),
                     app.focus == Focus::Workspace,
                 ))
                 .row_highlight_style(selected_style())
                 .highlight_symbol(if ascii() { "> " } else { "› " });
-                frame.render_stateful_widget(table, workspace, &mut state);
+                frame.render_stateful_widget(table, table_area, &mut state);
             }
         }
         View::Files => {
@@ -3332,33 +4196,7 @@ fn render_with_native(
                 }
             }
         }
-        View::Network => {
-            let d = app.actual_device();
-            let title = d
-                .map(|d| format!("Network · {}", identity(&app.devices[d])))
-                .unwrap_or_else(|| "Network · select a device".into());
-            let text = if let Some(value) = d.and_then(|d| app.network.get(&d)) {
-                format!(
-                    "{}{}",
-                    network_summary(value),
-                    if app.network_loading {
-                        "\nRefreshing…"
-                    } else {
-                        ""
-                    }
-                )
-            } else if app.network_loading {
-                "Checking interface and route observations…".into()
-            } else {
-                "No recent network observation.\nCtrl+P → Refresh".into()
-            };
-            frame.render_widget(
-                Paragraph::new(text)
-                    .wrap(Wrap { trim: false })
-                    .block(block(title, app.focus == Focus::Workspace)),
-                workspace,
-            );
-        }
+        View::Network => render_network(frame, app, workspace),
     }
     if split_workspace[1].height > 0 {
         let rows = app.job_rows();
@@ -3482,12 +4320,16 @@ fn render_with_native(
         })
         .count();
     let errors = app.work.iter().filter(|w| w.error.is_some()).count();
-    let shown = if app.view == View::Files {
+    let shown = if app.view == View::Network {
+        app.network_rows().len()
+    } else if app.view == View::Files {
         app.visible_entries().len()
     } else {
         app.session_rows().len()
     };
-    let total = if app.view == View::Files {
+    let total = if app.view == View::Network {
+        shown
+    } else if app.view == View::Files {
         app.browser.as_ref().map(|b| b.entries.len()).unwrap_or(0)
     } else {
         app.work
@@ -3526,7 +4368,10 @@ fn render_with_native(
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled(
             if errors > 0 {
-                format!(" ◆ {errors} unavailable  ")
+                format!(
+                    " {} {errors} unavailable  ",
+                    if ascii() { "!" } else { "◆" }
+                )
             } else {
                 format!(
                     " {} {ready}/{} devices  ",
@@ -3534,7 +4379,13 @@ fn render_with_native(
                     app.devices.len()
                 )
             },
-            if errors > 0 { warning } else { healthy },
+            if errors > 0 {
+                warning
+            } else if ready == 0 {
+                muted()
+            } else {
+                healthy
+            },
         )])),
         status_sections[0],
     );
@@ -3618,14 +4469,28 @@ fn render_with_native(
         }
     } else {
         frame.render_widget(
-            Paragraph::new(safe_text(&app.notice)).style(muted()),
-            footer[2],
+            Paragraph::new(
+                if app.view == View::Network && app.notice == "Ctrl+P actions · ? help" {
+                    String::new()
+                } else {
+                    safe_text(&app.notice)
+                },
+            )
+            .style(muted()),
+            notice_area(footer[2]),
         );
     }
     if show_search {
         frame.render_widget(
-            Paragraph::new(safe_text(&app.notice)).style(muted()),
-            footer[3],
+            Paragraph::new(
+                if app.view == View::Network && app.notice == "Ctrl+P actions · ? help" {
+                    String::new()
+                } else {
+                    safe_text(&app.notice)
+                },
+            )
+            .style(muted()),
+            notice_area(footer[3]),
         );
     }
     let mut hints = if app.help {
@@ -3680,9 +4545,11 @@ fn render_with_native(
         } else {
             vec![("↑↓", "Choose"), ("Enter", "Confirm"), ("Esc", "Cancel")]
         }
+    } else if app.input == Some(Input::Add) {
+        vec![("Ctrl U", "Clear")]
     } else if matches!(
         app.input,
-        Some(Input::Rename | Input::Mkdir | Input::Add | Input::Palette | Input::Command)
+        Some(Input::Rename | Input::Mkdir | Input::Palette | Input::Command)
     ) {
         vec![
             (
@@ -3727,6 +4594,16 @@ fn render_with_native(
             ("Esc", "Back"),
             ("?", "Help"),
         ]
+    } else if app.view == View::Network && app.focus == Focus::Workspace {
+        vec![
+            ("j/k", "Devices / LAN"),
+            ("Enter", "Open / connect"),
+            ("h / l", "Fold / expand"),
+            ("J / K", "Scroll details"),
+            ("Ctrl P", "Actions"),
+            ("?", "Help"),
+            ("Ctrl C", "Quit"),
+        ]
     } else if app.view == View::Files && app.focus == Focus::Workspace {
         vec![
             ("Space", "Select"),
@@ -3735,6 +4612,22 @@ fn render_with_native(
             ("n / :", "Session / command"),
             ("r / d", "Rename / delete"),
             ("?", "All keys"),
+        ]
+    } else if empty_work_can_create(app) && app.focus == Focus::Workspace {
+        vec![
+            ("Enter/n", "New session"),
+            (
+                if local_only(app) { "a" } else { "/" },
+                if local_only(app) {
+                    "Add device"
+                } else {
+                    "Search"
+                },
+            ),
+            ("Tab", "Focus"),
+            ("Ctrl P", "Actions"),
+            ("Ctrl C", "Quit"),
+            ("?", "Help"),
         ]
     } else {
         vec![
@@ -3770,7 +4663,7 @@ fn render_with_native(
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(footer[key_row]);
-    for (i, (key, label)) in hints.into_iter().enumerate() {
+    for (i, (key, label)) in hints.into_iter().take(columns * 2).enumerate() {
         let key = if ascii() && key == "↑↓" {
             "j/k"
         } else {
@@ -3787,7 +4680,7 @@ fn render_with_native(
         };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(format!("  {key:<6}  "), key_style),
+                Span::styled(format!(" {key} "), key_style),
                 Span::raw(label),
             ])),
             cells[i % columns],
@@ -3799,10 +4692,10 @@ fn render_with_native(
     {
         let rect = popup(
             area,
-            76,
+            if input == Input::Add { 64 } else { 76 },
             if input == Input::Palette {
                 16
-            } else if matches!(input, Input::Rename | Input::Command) {
+            } else if matches!(input, Input::Rename | Input::Command | Input::Add) {
                 3
             } else {
                 5
@@ -3834,19 +4727,27 @@ fn render_with_native(
                 &mut state,
             );
         } else {
-            let editing = matches!(input, Input::Rename | Input::Command);
+            let editing = matches!(input, Input::Rename | Input::Command | Input::Add);
             let cursor_width = if editing {
-                Span::raw(safe_label(&app.text[..app.rename_cursor])).width() as u16 + 2
+                Span::raw(safe_label(if input == Input::Add {
+                    &app.text
+                } else {
+                    &app.text[..app.rename_cursor]
+                }))
+                .width() as u16
+                    + 2
             } else {
                 0
             };
             let scroll = cursor_width.saturating_sub(rect.width.saturating_sub(3));
             frame.render_widget(
-                Paragraph::new(if matches!(input, Input::Rename | Input::Command) {
-                    format!("> {}", safe_label(&app.text))
-                } else {
-                    format!("> {}\nEnter confirm · Escape cancel", safe_label(&app.text))
-                })
+                Paragraph::new(
+                    if matches!(input, Input::Rename | Input::Command | Input::Add) {
+                        format!("> {}", safe_label(&app.text))
+                    } else {
+                        format!("> {}\nEnter confirm · Escape cancel", safe_label(&app.text))
+                    },
+                )
                 .scroll((0, scroll))
                 .block(block(
                     if input == Input::Command {
@@ -3866,6 +4767,13 @@ fn render_with_native(
                                 )
                             })
                             .unwrap_or_else(|| "Run command".into())
+                    } else if input == Input::Add && app.network_add_target.is_some() {
+                        let (d, address) = app.network_add_target.as_ref().unwrap();
+                        format!(
+                            "SSH account · {} via {}",
+                            safe_label(address),
+                            safe_label(&app.devices[*d].name)
+                        )
                     } else {
                         match input {
                             Input::Search => "Search",
@@ -3969,6 +4877,16 @@ fn render_with_native(
                     "Create another session".into(),
                 ],
                 safe_label(path),
+            ),
+            Dialog::Peer(d) => (
+                format!("Device · {}", safe_label(&app.devices[*d].name)),
+                vec!["Open sessions".into(), "Browse files".into(), "New shell".into(), "New session".into()],
+                format!("{}\n{}\nFrom viewer · helper evidence\nVia selected device: unknown", identity(&app.devices[*d]), app.peer_status(*d)),
+            ),
+            Dialog::Neighbor(d, candidate) => (
+                format!("Neighbor · {}", safe_label(candidate["address"].as_str().unwrap_or("unknown"))),
+                vec![if neighbor_connectable(candidate) { "Connect via this device".into() } else { "Connect unavailable · link-local scope".into() }],
+                format!("Via {}\n{}\nEnter chooses · Escape cancels", identity(&app.devices[*d]), neighbor_detail(candidate)),
             ),
             Dialog::Jobs => {
                 let jobs = app.job_rows();
@@ -4777,7 +5695,8 @@ fn render_browser(
         } else {
             let table_rows = rows
                 .iter()
-                .map(|e| {
+                .enumerate()
+                .map(|(index, e)| {
                     let clip = clipboard.filter(|c| {
                         c.device == b.device && c.entries.iter().any(|x| x.path == e.path)
                     });
@@ -4791,6 +5710,25 @@ fn render_browser(
                     } else {
                         (" ", Style::default())
                     };
+                    let selected = index == b.selected;
+                    let name_style = if selected && focused {
+                        accent().add_modifier(Modifier::BOLD)
+                    } else if selected {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else if e.kind == "directory" {
+                        tint(Color::Blue).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    let cursor = if selected {
+                        if ascii() {
+                            "> "
+                        } else {
+                            "▸ "
+                        }
+                    } else {
+                        "  "
+                    };
                     Row::new(vec![
                         Cell::from(marker).style(style.add_modifier(Modifier::BOLD)),
                         Cell::from(match e.kind.as_str() {
@@ -4799,21 +5737,28 @@ fn render_browser(
                             _ => " ",
                         })
                         .style(accent()),
-                        Cell::from(compact_path(
-                            &e.name,
-                            area.width.saturating_sub(17) as usize,
-                        ))
-                        .style(if e.kind == "directory" {
-                            tint(Color::Blue).add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default()
-                        }),
+                        // Keep the cursor attached to its filename instead of a remote rail.
+                        // ANSI foreground only: preserve light/dark defaults and transparency.
+                        Cell::from(Line::from(vec![
+                            Span::styled(cursor, if focused { name_style } else { muted() }),
+                            Span::styled(
+                                format!(
+                                    "{} ",
+                                    compact_path(&e.name, area.width.saturating_sub(18) as usize)
+                                ),
+                                name_style,
+                            ),
+                        ])),
                         Cell::from(if e.kind == "file" {
                             human_size(e.size)
                         } else {
                             String::new()
                         })
-                        .style(muted()),
+                        .style(if selected && focused {
+                            Style::default()
+                        } else {
+                            muted()
+                        }),
                     ])
                 })
                 .collect::<Vec<_>>();
@@ -4830,8 +5775,7 @@ fn render_browser(
                 )
                 .column_spacing(1)
                 .block(block(format!("{} items", rows.len()), focused))
-                .row_highlight_style(selected_style())
-                .highlight_symbol(if ascii() { "> " } else { "› " }),
+                .row_highlight_style(Style::default()),
                 parts[1],
                 &mut state,
             );
@@ -4922,6 +5866,188 @@ fn popup(area: Rect, width: u16, height: u16) -> Rect {
         w,
         h,
     )
+}
+// Network browser rendering: evidence remains scoped to the selected enrolled device.
+fn normalized_mac(value: &str) -> Option<String> {
+    let bytes: Vec<_> = value.split(':').collect();
+    if bytes.len() != 6
+        || bytes
+            .iter()
+            .any(|b| b.len() != 2 || !b.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let normalized = value.to_ascii_lowercase();
+    if normalized == "00:00:00:00:00:00" || normalized == "ff:ff:ff:ff:ff:ff" {
+        return None;
+    }
+    Some(normalized)
+}
+fn neighbor_connectable(candidate: &Value) -> bool {
+    !matches!(candidate["address"].as_str().and_then(|s| s.parse::<std::net::IpAddr>().ok()), Some(std::net::IpAddr::V6(ip)) if ip.is_unicast_link_local())
+}
+fn neighbor_ssh(candidate: &Value) -> &'static str {
+    let observed = candidate["observed_at"].as_u64().unwrap_or(0);
+    if observed == 0 || transport::now().saturating_sub(observed) > 90 {
+        return "unknown";
+    }
+    match candidate["ssh"]["state"].as_str() {
+        Some("open" | "tcp_reachable") => "port open",
+        Some("closed") => "port closed",
+        _ => "unknown",
+    }
+}
+fn neighbor_detail(candidate: &Value) -> String {
+    format!(
+        "Host {} · link {}\nSSH {} · authentication unknown\nInternet unknown · source {}",
+        safe_label(candidate["hostname"].as_str().unwrap_or("unknown")),
+        safe_label(candidate["link_state"].as_str().unwrap_or("unknown")),
+        neighbor_ssh(candidate),
+        safe_label(candidate["source"].as_str().unwrap_or("unknown"))
+    )
+}
+fn render_network(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let d = app.network_device();
+    let title = d
+        .map(|d| format!("Network · {}", identity(&app.devices[d])))
+        .unwrap_or_else(|| "Network · select a device".into());
+    let title = if app.device == 0 {
+        "Network · All devices".to_string()
+    } else {
+        title
+    };
+    let outer = block(title, app.focus == Focus::Workspace);
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+    let candidates = app.network_rows();
+    let detail = candidates
+        .get(app.network_selected)
+        .map(|row| app.network_detail(row))
+        .unwrap_or_default();
+    // Use the installed Ratatui wrapper's count so word wrapping and Unicode match scrolling.
+    let detail_lines = Paragraph::new(detail.as_str())
+        .wrap(Wrap { trim: false })
+        .line_count(inner.width);
+    let detail_height = (detail_lines as u16)
+        .max(7)
+        .min(inner.height.saturating_sub(7));
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(3),
+            Constraint::Length(detail_height),
+        ])
+        .split(inner);
+    let value = d.and_then(|d| app.network.get(&d));
+    let summary = value.map(|v| {
+        let observed = v["internet"]["observed_at"].as_u64().unwrap_or(0);
+        let age = transport::now().saturating_sub(observed);
+        let stale = v["internet"]["stale"].as_bool().unwrap_or(true) || age > 90;
+        let internet = if v["internet"]["state"] == "reachable" && !stale { "reachable (ICMP)" } else { "unknown" };
+        let freshness = if d.is_some_and(|d| app.network_inflight.contains(&d)) { "refreshing".into() }
+            else if observed == 0 { "observation age unknown".into() }
+            else { format!("{age}s ago{}", if stale { " · stale" } else { "" }) };
+        let interfaces = v["interfaces"].as_array().or_else(|| v["interfaces"]["data"].as_array())
+            .map(|rows| rows.iter().take(8).map(|i| format!("{} {}", safe_label(i["ifname"].as_str().or_else(|| i["name"].as_str()).unwrap_or("?")), safe_label(i["operstate"].as_str().or_else(|| i["state"].as_str()).unwrap_or("unknown")))).collect::<Vec<_>>().join(" · ")).unwrap_or_else(|| "unknown".into());
+        format!("{} · Internet {internet}\nInterfaces: {interfaces}\n{freshness} · automatic SSH-port checks", d.map(|d| identity(&app.devices[d])).unwrap_or_else(|| "unknown".into()))
+    }).unwrap_or_else(|| if app.network_loading { "Reading network evidence…".into() } else { "No network observation · select device and refresh".into() });
+    frame.render_widget(
+        Paragraph::new(summary).wrap(Wrap { trim: false }),
+        sections[0],
+    );
+    if candidates.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No enrolled devices or observed LAN neighbors"),
+            sections[1],
+        );
+        return;
+    }
+    let compact = sections[1].width < 45;
+    let rows = candidates.iter().map(|row| {
+        let depth = row["_depth"].as_u64().unwrap_or(0) as usize;
+        let branch = row["_branch"] == true;
+        let expanded = app
+            .network_expanded
+            .contains(row["_key"].as_str().unwrap_or(""));
+        let marker = if branch {
+            if expanded {
+                "v"
+            } else {
+                ">"
+            }
+        } else {
+            " "
+        };
+        let state = if let Some(d) = row["_peer"].as_u64() {
+            let status = app.peer_status(d as usize);
+            if status.contains("checking") {
+                "~"
+            } else if status.contains("reached") {
+                "+"
+            } else if status.contains("unavailable") {
+                "!"
+            } else {
+                "?"
+            }
+        } else {
+            match neighbor_ssh(row) {
+                "port open" => "+",
+                "port closed" => "!",
+                _ => "?",
+            }
+        };
+        let label = if row["_peer"].is_u64() {
+            safe_label(row["_label"].as_str().unwrap_or("unknown"))
+        } else if let Some(d) = row["_known_peer"].as_u64() {
+            format!(
+                "{} · {}",
+                safe_label(&app.devices[d as usize].name),
+                safe_label(row["address"].as_str().unwrap_or("unknown"))
+            )
+        } else {
+            safe_label(row["address"].as_str().unwrap_or("unknown"))
+        };
+        let label = format!("{}{marker} {state} {label}", "  ".repeat(depth));
+        if compact {
+            return Row::new(vec![Cell::from(label)]);
+        }
+        let route = if let Some(d) = row["_peer"].as_u64() {
+            identity(&app.devices[d as usize])
+        } else {
+            safe_label(row["interface"].as_str().unwrap_or(""))
+        };
+        Row::new(vec![Cell::from(label), Cell::from(route)])
+    });
+    let table = Table::new(
+        rows,
+        if compact {
+            vec![Constraint::Min(1)]
+        } else {
+            vec![Constraint::Percentage(70), Constraint::Percentage(30)]
+        },
+    )
+    .header(
+        Row::new(if compact {
+            vec!["Device / LAN neighbor"]
+        } else {
+            vec!["Device / LAN neighbor", "Execution / link"]
+        })
+        .style(muted()),
+    )
+    .row_highlight_style(selected_style());
+    let mut state = TableState::default().with_selected(Some(app.network_selected));
+    frame.render_stateful_widget(table, sections[1], &mut state);
+    if !detail.is_empty() {
+        frame.render_widget(
+            Paragraph::new(detail).wrap(Wrap { trim: false }).scroll((
+                app.network_detail_scroll
+                    .min((detail_lines as u16).saturating_sub(detail_height)),
+                0,
+            )),
+            sections[2],
+        );
+    }
 }
 fn network_summary(value: &Value) -> String {
     let internet = &value["internet"];
@@ -5041,6 +6167,149 @@ fn save_cache(app: &App) {
                 }
                 let _ = std::fs::remove_file(temp);
             }
+        }
+    }
+}
+
+// Secrets have their own short-lived editor; they never enter App/cache/snapshots.
+struct SecretInput(String);
+impl Drop for SecretInput {
+    fn drop(&mut self) {
+        unsafe {
+            for b in self.0.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+    }
+}
+fn authentication_modal(
+    screen: &mut Screen,
+    prompt: crate::auth::Prompt,
+) -> Result<crate::auth::Answer> {
+    use crate::auth::{Answer, PromptKind};
+    let trust = prompt.kind == PromptKind::HostKey;
+    let title = match prompt.kind {
+        PromptKind::HostKey => "Verify host key",
+        PromptKind::Password => "SSH password",
+        PromptKind::KeyPassphrase => "Unlock SSH key",
+        PromptKind::Verification => "SSH verification",
+    };
+    let mut secret = SecretInput(String::with_capacity(8192));
+    let started = Instant::now();
+    let mut scroll = 0u16;
+    let mut reviewed = false;
+    loop {
+        if started.elapsed() > Duration::from_secs(240) {
+            return Ok(Answer::Cancel);
+        }
+        screen.terminal.draw(|f| {
+            let area = popup(f.area(), 76, if trust { 13 } else { 7 });
+            f.render_widget(Clear, area);
+            let panel = block(title.into(), true).padding(Padding::horizontal(1));
+            let inner = panel.inner(area);
+            f.render_widget(panel, area);
+            if trust {
+                let content = Rect {
+                    height: inner.height.saturating_sub(2),
+                    ..inner
+                };
+                let mut lines = Vec::new();
+                for original in prompt.text.lines() {
+                    let mut line = String::new();
+                    let mut width = 0usize;
+                    for c in safe_label(original).chars() {
+                        let cells = if c.is_ascii() { 1 } else { 2 };
+                        if width + cells > content.width as usize && !line.is_empty() {
+                            lines.push(Line::from(std::mem::take(&mut line)));
+                            width = 0;
+                        }
+                        line.push(c);
+                        width += cells;
+                    }
+                    lines.push(Line::from(line));
+                }
+                let last = lines
+                    .len()
+                    .saturating_sub(content.height as usize)
+                    .min(u16::MAX as usize) as u16;
+                scroll = scroll.min(last);
+                reviewed |= content.height > 0 && scroll >= last;
+                f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), content);
+                let footer = Rect {
+                    y: inner.y + inner.height.saturating_sub(1),
+                    height: 1,
+                    ..inner
+                };
+                f.render_widget(
+                    Paragraph::new(if reviewed {
+                        "y Trust fingerprint   n Cancel"
+                    } else {
+                        "↓ Review fingerprint   n Cancel"
+                    })
+                    .style(Style::default().fg(Color::Yellow)),
+                    footer,
+                );
+            } else {
+                let mut lines: Vec<Line> = prompt
+                    .text
+                    .lines()
+                    .take(2)
+                    .map(|line| Line::from(safe_label(line)))
+                    .collect();
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "*".repeat(secret.0.chars().count().min(inner.width as usize)),
+                    Style::default().fg(Color::Cyan),
+                )));
+                f.render_widget(Paragraph::new(lines), inner);
+            }
+        })?;
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        match event::read()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if key.code == KeyCode::Esc
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL))
+                {
+                    return Ok(Answer::Cancel);
+                }
+                if trust {
+                    match key.code {
+                        KeyCode::Char('y') if reviewed => return Ok(Answer::Submit("yes".into())),
+                        KeyCode::Char('n') => return Ok(Answer::Cancel),
+                        KeyCode::Down | KeyCode::PageDown => scroll = scroll.saturating_add(1),
+                        KeyCode::Up | KeyCode::PageUp => scroll = scroll.saturating_sub(1),
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Enter => return Ok(Answer::Submit(std::mem::take(&mut secret.0))),
+                        KeyCode::Backspace => {
+                            if let Some((index, _)) = secret.0.char_indices().last() {
+                                unsafe {
+                                    for b in &mut secret.0.as_bytes_mut()[index..] {
+                                        std::ptr::write_volatile(b, 0);
+                                    }
+                                }
+                                secret.0.truncate(index);
+                            }
+                        }
+                        KeyCode::Char(c)
+                            if !c.is_control()
+                                && !key
+                                    .modifiers
+                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                                && secret.0.len() + c.len_utf8() < 8192 =>
+                        {
+                            secret.0.push(c)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -5289,6 +6558,8 @@ fn can_restart(app: &App) -> bool {
         && app.pending_attach.is_none()
         && app.pending_command.is_none()
         && app.pending_add.is_none()
+        && app.network_add_target.is_none()
+        && app.pending_add_via.is_none()
         && app.pending_requests.get() == 0
         && !app.file_busy
         && app.file_queue.is_empty()
@@ -5298,6 +6569,33 @@ fn can_restart(app: &App) -> bool {
 fn restart_ready(app: &App, idle: Duration, pending_input: bool) -> bool {
     !pending_input && idle >= Duration::from_secs(3) && can_restart(app)
 }
+// Align notices with the padded footer keys and sidebar text, including narrow
+// layouts. The notice remains on the terminal's default background.
+fn notice_area(area: Rect) -> Rect {
+    area.inner(ratatui::layout::Margin::new(2, 0))
+}
+fn version_notice(message: &str) -> String {
+    format!(
+        "cx v{} {} {}",
+        env!("CARGO_PKG_VERSION"),
+        if ascii() { "|" } else { "·" },
+        safe_text(message)
+    )
+}
+fn update_check_notice(result: &Result<crate::update::CheckOutcome>) -> String {
+    use crate::update::CheckOutcome;
+    version_notice(&match result {
+        Ok(CheckOutcome::Offline) => "update unreachable; retry".into(),
+        Ok(CheckOutcome::Unavailable(message)) => safe_text(message),
+        Ok(CheckOutcome::Skipped) => "update check already running".into(),
+        Ok(CheckOutcome::Current) => "up to date".into(),
+        Ok(CheckOutcome::Ready(plan)) => {
+            format!("v{} ready; waiting for idle", safe_label(&plan.version))
+        }
+        Err(_) => "update unavailable; version kept".into(),
+    })
+}
+
 enum UpdatePhase {
     Idle,
     Checking,
@@ -5557,11 +6855,11 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                 start_update_check(&update_tx, true);
                 update_phase = UpdatePhase::Checking;
                 last_update_check = Instant::now();
-                app.notice = "Checking verified cx releases…".into();
+                app.notice = version_notice("checking verified releases...");
                 dirty = true;
             } else if matches!(update_phase, UpdatePhase::Checking) {
                 update_report_requested = true;
-                app.notice = "Checking verified cx releases…".into();
+                app.notice = version_notice("checking verified releases...");
                 dirty = true;
             }
         }
@@ -5571,31 +6869,16 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                     let force = force || std::mem::take(&mut update_report_requested);
                     update_phase = match result {
                         Ok(crate::update::CheckOutcome::Ready(plan)) => {
-                            app.notice = format!(
-                                "cx {} ready · updating when workspace is idle",
+                            app.notice = version_notice(&format!(
+                                "v{} ready; waiting for idle",
                                 safe_label(&plan.version)
-                            );
+                            ));
                             dirty = true;
                             UpdatePhase::Ready(plan)
                         }
                         other => {
                             if force {
-                                app.notice = match other {
-                                    Ok(crate::update::CheckOutcome::Offline) => {
-                                        "Update service unreachable · current cx kept".into()
-                                    }
-                                    Ok(crate::update::CheckOutcome::Unavailable(message)) => {
-                                        safe_text(&message)
-                                    }
-                                    Ok(crate::update::CheckOutcome::Skipped) => {
-                                        "Another update check is running".into()
-                                    }
-                                    Ok(crate::update::CheckOutcome::Current) => {
-                                        "cx is current".into()
-                                    }
-                                    Err(_) => "Update unavailable · current cx kept".into(),
-                                    _ => unreachable!(),
-                                };
+                                app.notice = update_check_notice(&other);
                                 dirty = true;
                             }
                             UpdatePhase::Idle
@@ -5606,7 +6889,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                     update_phase = match result {
                         Ok(path) => UpdatePhase::Installed(path),
                         Err(_) => {
-                            app.notice = "Update could not install · current cx kept".into();
+                            app.notice = version_notice("update could not install; version kept");
                             dirty = true;
                             UpdatePhase::Idle
                         }
@@ -5630,7 +6913,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                     thread::spawn(move || {
                         let _ = tx.send(UpdateEvent::Installed(crate::update::install(&plan)));
                     });
-                    app.notice = "Installing verified cx update…".into();
+                    app.notice = version_notice("installing verified update...");
                     dirty = true;
                 }
             } else if let UpdatePhase::Installed(path) = &update_phase {
@@ -5675,9 +6958,16 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         }
         if let Some(target) = app.pending_add.take() {
             cleanup_native_preview(&mut screen, &mut native_preview)?;
-            screen.suspend()?;
-            let result = crate::add(&target);
-            screen.resume()?;
+            let via = app.pending_add_via.take();
+            let owned_target = target.clone();
+            app.notice = format!("Connecting to {}", safe_label(&target));
+            screen
+                .terminal
+                .draw(|frame| render_with_native(frame, &app, None))?;
+            let result = crate::auth::with_broker(
+                move || crate::add_via(&owned_target, via.as_ref()),
+                |prompt| authentication_modal(&mut screen, prompt),
+            );
             match result {
                 Ok(()) => {
                     let updated = store::devices()?;
@@ -5896,6 +7186,687 @@ mod tests {
     }
     fn press(a: &mut App, c: char) {
         a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    fn expand_network_observers(a: &mut App) {
+        for d in 0..a.devices.len() {
+            a.network_expanded.insert(a.peer_key(d));
+            a.network_expanded
+                .insert(App::network_key(serde_json::json!([
+                    "lan",
+                    a.devices[d].id
+                ])));
+        }
+    }
+    fn select_network_route(a: &mut App, d: usize, address: &str) {
+        expand_network_observers(a);
+        a.network_selected = a
+            .network_rows()
+            .iter()
+            .position(|r| r["_device"] == d && r["address"] == address)
+            .expect("visible route");
+    }
+    fn select_network_peer(a: &mut App, d: usize) {
+        a.network_selected = a
+            .network_rows()
+            .iter()
+            .position(|r| r["_peer"] == d)
+            .expect("visible peer");
+    }
+    fn network_fixture(a: &mut App) {
+        a.view = View::Network;
+        a.focus = Focus::Workspace;
+        a.network.insert(0, serde_json::json!({"internet":{"state":"unknown"}, "candidates":[
+            {"address":"192.0.2.2","interface":"eth0","source":"neighbor","link_state":"STALE","ssh":{"state":"unknown"}},
+            {"address":"192.0.2.1","interface":"eth0","source":"neighbor","link_state":"REACHABLE","observed_at":transport::now(),"ssh":{"state":"open"}}
+        ]}));
+        select_network_route(a, 0, "192.0.2.1");
+    }
+    fn observer_network_fixture(a: &mut App) {
+        a.view = View::Network;
+        a.focus = Focus::Workspace;
+        let mut candidates = vec![
+            serde_json::json!({"address":"192.0.2.20","interface":"eth0","lladdr":"02:11:22:33:44:55","link_state":"REACHABLE","source":"neighbor"}),
+            serde_json::json!({"address":"2001:db8::20","interface":"eth0","lladdr":"02:11:22:33:44:55","link_state":"STALE","source":"neighbor"}),
+            serde_json::json!({"address":"192.0.2.21","interface":"eth1","lladdr":"02:11:22:33:44:55","link_state":"STALE","source":"neighbor"}),
+            serde_json::json!({"address":"2001:db8::21","interface":"eth1","lladdr":"02:11:22:33:44:55","link_state":"STALE","source":"neighbor"}),
+            serde_json::json!({"address":"192.0.2.30","interface":"eth0","link_state":"STALE","source":"neighbor"}),
+            serde_json::json!({"address":"192.0.2.31","interface":"eth0","link_state":"STALE","source":"neighbor"}),
+        ];
+        candidates.extend((100..111).map(|i| serde_json::json!({"address":format!("192.0.2.{i}"),"interface":"eth0","link_state":"FAILED","source":"neighbor"})));
+        a.network.insert(0,serde_json::json!({"candidates_observed_at":transport::now(),"candidates":candidates,"internet":{"state":"unknown"}}));
+        a.network.insert(1,serde_json::json!({"candidates_observed_at":transport::now(),"candidates":[
+            {"address":"192.0.2.20","interface":"eth0","lladdr":"02:11:22:33:44:55","link_state":"STALE","source":"neighbor"},
+            {"address":"192.0.2.22","interface":"eth0","lladdr":"02:11:22:33:44:55","link_state":"STALE","source":"neighbor"}
+        ],"internet":{"state":"unknown"}}));
+    }
+    #[test]
+    fn network_observer_tree_preserves_every_distinct_route_without_merging() {
+        let (mut a, _rx) = queued_app();
+        observer_network_fixture(&mut a);
+        assert_eq!(a.network_rows().len(), 2, "observers start collapsed");
+        let before = a.network_candidates();
+        expand_network_observers(&mut a);
+        let rows = a.network_rows();
+        let routes: Vec<_> = rows.iter().filter(|r| r["address"].is_string()).collect();
+        assert_eq!(routes.len(), before.len());
+        assert_eq!(
+            routes
+                .iter()
+                .map(|r| r["_key"].to_string())
+                .collect::<BTreeSet<_>>()
+                .len(),
+            before.len()
+        );
+        assert_eq!(
+            routes
+                .iter()
+                .filter(|r| r["link_state"] == "FAILED")
+                .count(),
+            11
+        );
+        assert_eq!(
+            routes
+                .iter()
+                .filter(|r| r["address"] == "192.0.2.20")
+                .count(),
+            2,
+            "same address from separate observers stays separate"
+        );
+        assert!(routes.iter().all(|r| !r["_group"].is_string()));
+        assert_eq!(a.network_candidates(), before);
+        a.device = 2;
+        assert!(a
+            .network_rows()
+            .iter()
+            .filter(|r| !r["_peer"].is_u64())
+            .all(|r| r["_device"] == 1));
+    }
+    #[test]
+    fn network_friendly_names_require_unique_fresh_authenticated_mac_and_ip() {
+        let (mut a, _rx) = queued_app();
+        observer_network_fixture(&mut a);
+        let authenticated = serde_json::json!({"interfaces":{"data":[{"address":"02:11:22:33:44:55","addr_info":[{"local":"192.0.2.20"},{"local":"2001:db8::20"}]}]},"internet":{"state":"unknown"}});
+        a.apply(Reply {
+            device: 1,
+            generation: a.generation,
+            op: Operation::Network,
+            result: Ok(authenticated.clone()),
+            preview: None,
+        });
+        let c = a
+            .network_candidates()
+            .into_iter()
+            .find(|c| c["_device"] == 0 && c["address"] == "192.0.2.20")
+            .unwrap();
+        assert_eq!(a.known_neighbor(&c), Some(1));
+        let mut wrong_mac = c.clone();
+        wrong_mac["lladdr"] = serde_json::json!("02:aa:bb:cc:dd:ee");
+        assert_eq!(a.known_neighbor(&wrong_mac), None);
+        let mut absent_mac = c.clone();
+        absent_mac["lladdr"] = Value::Null;
+        assert_eq!(a.known_neighbor(&absent_mac), None);
+        expand_network_observers(&mut a);
+        assert!(a.network_rows().iter().any(|r| r["_known_peer"] == 1));
+        a.apply(Reply {
+            device: 0,
+            generation: a.generation,
+            op: Operation::Network,
+            result: Ok(authenticated),
+            preview: None,
+        });
+        assert_eq!(
+            a.known_neighbor(&c),
+            None,
+            "shared authenticated MAC+IP is ambiguous"
+        );
+        a.network.get_mut(&0).unwrap()["_authenticated_at"] = Value::Null;
+        a.network.get_mut(&1).unwrap()["_authenticated_at"] =
+            serde_json::json!(transport::now().saturating_sub(91));
+        assert_eq!(a.known_neighbor(&c), None);
+        a.network.get_mut(&1).unwrap()["_authenticated_at"] = serde_json::json!(transport::now());
+        let mut stale = c;
+        stale["_snapshot"] = serde_json::json!(transport::now().saturating_sub(91));
+        assert_eq!(a.known_neighbor(&stale), None);
+    }
+    #[test]
+    fn network_tree_keys_expand_collapse_and_capture_exact_child_route() {
+        let (mut a, rx) = queued_app();
+        observer_network_fixture(&mut a);
+        select_network_peer(&mut a, 1);
+        press(&mut a, 'l');
+        assert!(a.network_expanded.contains(&a.peer_key(1)));
+        press(&mut a, 'l');
+        assert_eq!(
+            a.network_rows()[a.network_selected]["address"],
+            "192.0.2.20"
+        );
+        press(&mut a, 'j');
+        assert_eq!(
+            a.network_rows()[a.network_selected]["address"],
+            "192.0.2.22"
+        );
+        let selected = a.network_selection();
+        press(&mut a, 'h');
+        assert_eq!(a.network_rows()[a.network_selected]["_peer"], 1);
+        press(&mut a, 'h');
+        assert!(!a.network_expanded.contains(&a.peer_key(1)));
+        a.restore_network_selection(selected);
+        assert_eq!(a.network_rows()[a.network_selected]["_peer"], 1);
+        press(&mut a, 'l');
+        select_network_route(&mut a, 1, "192.0.2.22");
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(a.network_add_target, Some((1, "192.0.2.22".into())));
+        a.device = 1;
+        for c in "alice".chars() {
+            press(&mut a, c);
+        }
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(a.pending_add.as_deref(), Some("alice@192.0.2.22"));
+        assert_eq!(a.pending_add_via.as_ref().unwrap().id, "remote");
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn network_refresh_preserves_observer_expansion_and_selection_identity() {
+        let (mut a, _rx) = queued_app();
+        observer_network_fixture(&mut a);
+        expand_network_observers(&mut a);
+        select_network_route(&mut a, 0, "2001:db8::20");
+        let mut candidates = a.network[&0]["candidates"].as_array().unwrap().clone();
+        candidates.reverse();
+        a.apply(Reply {
+            device: 0,
+            generation: a.generation,
+            op: Operation::NetworkCandidates,
+            result: Ok(serde_json::json!({"observed_at":transport::now(),"candidates":candidates})),
+            preview: None,
+        });
+        assert_eq!(
+            a.network_rows()[a.network_selected]["address"],
+            "2001:db8::20"
+        );
+        assert!(a.network_expanded.contains(&a.peer_key(0)));
+        a.view = View::Work;
+        a.view = View::Network;
+        assert!(a.network_expanded.contains(&a.peer_key(0)));
+        assert_eq!(
+            a.network_rows()[a.network_selected]["address"],
+            "2001:db8::20"
+        );
+        a.focus = Focus::Devices;
+        a.device = 1;
+        a.move_selection(1);
+        assert_eq!(
+            a.network_rows()[a.network_selected]["_peer"],
+            0,
+            "scope hides a child and returns to its observer node"
+        );
+    }
+    #[test]
+    fn network_route_details_separate_discovery_from_saved_jump_hops() {
+        let (mut a, _rx) = queued_app();
+        observer_network_fixture(&mut a);
+        expand_network_observers(&mut a);
+        select_network_route(&mut a, 1, "192.0.2.22");
+        a.network_jump_routes
+            .insert(1, Some(vec!["saved-bastion".into()]));
+        let row = a.network_rows()[a.network_selected].clone();
+        let detail = a.network_detail(&row);
+        assert!(detail.contains("Route found: viewer"));
+        assert!(detail.contains("laptop"));
+        assert!(detail.contains("192.0.2.22 / eth0"));
+        assert!(detail.contains("SSH jumps to observer (saved): saved-bastion"));
+        assert!(detail.contains("authentication unknown"));
+        assert!(!detail.contains("authenticated transit"));
+        a.network_jump_routes.insert(
+            1,
+            Some((0..8).map(|i| format!("long-saved-gateway-{i}")).collect()),
+        );
+        let before = capture_app(&a, 48);
+        assert!(before.contains("Route"));
+        for _ in 0..30 {
+            press(&mut a, 'J');
+        }
+        let after = capture_app(&a, 48);
+        assert!(after.contains("authentication"));
+        assert!(after.contains("Internet unknown"));
+        press(&mut a, 'j');
+        assert_eq!(a.network_detail_scroll, 0);
+    }
+    #[test]
+    fn network_observer_capture_matrix_has_no_evidence_column() {
+        for width in [48, 80, 120] {
+            for height in [24, 40] {
+                for state in ["collapsed", "expanded", "route", "unresolved"] {
+                    let (mut a, _rx) = queued_app();
+                    observer_network_fixture(&mut a);
+                    if state != "collapsed" {
+                        expand_network_observers(&mut a);
+                    }
+                    if state == "route" {
+                        select_network_route(&mut a, 1, "192.0.2.22");
+                    }
+                    if state == "unresolved" {
+                        select_network_route(&mut a, 0, "192.0.2.100");
+                    }
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    terminal.draw(|f| render(f, &a)).unwrap();
+                    let text = terminal
+                        .backend()
+                        .buffer()
+                        .content
+                        .chunks(width as usize)
+                        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(!text.contains("Evidence"));
+                    assert!(text.contains("Network"));
+                    if let Some(directory) = std::env::var_os("CX_NETWORK_CAPTURE_DIR") {
+                        let directory = std::path::PathBuf::from(directory);
+                        std::fs::create_dir_all(&directory).unwrap();
+                        std::fs::write(
+                            directory.join(format!("tree-{width}x{height}-{state}.txt")),
+                            text,
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn network_enrolled_peers_exist_without_lan_and_capture_execution_identity() {
+        let (mut a, rx) = queued_app();
+        a.view = View::Network;
+        a.device = 1;
+        assert!(a.network_candidates().is_empty());
+        let rows = a.network_rows();
+        assert_eq!(rows.len(), a.devices.len());
+        assert_eq!(rows[1]["_peer"], 1);
+        a.network_selected = 1;
+        a.open_neighbor();
+        assert!(matches!(a.dialog, Some(Dialog::Peer(1))));
+        a.device = 2; // Action identity was captured before scope changed.
+        a.dialog_selected = 1;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(a.browser.as_ref().unwrap().device, 1);
+        assert!(rx
+            .try_iter()
+            .any(|t| t.device == 1 && matches!(t.op, Operation::List { .. })));
+        assert!(a.pending_add.is_none());
+    }
+    #[test]
+    fn network_peer_checks_bounded_cached_offline_and_no_redraw_requests() {
+        let (mut a, rx) = queued_app();
+        a.view = View::Network;
+        a.device = 1;
+        a.providers.clear();
+        for index in 2..7 {
+            let mut d = a.devices[1].clone();
+            d.id = format!("peer-{index}");
+            a.devices.push(d);
+            a.work.push(Cached {
+                sessions: vec![],
+                loading: false,
+                error: None,
+                fetched: 0,
+            });
+        }
+        a.refresh();
+        let tasks: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            tasks
+                .iter()
+                .filter(|t| matches!(t.op, Operation::Info))
+                .count(),
+            3
+        );
+        assert!(tasks
+            .iter()
+            .filter(|t| matches!(t.op, Operation::Network | Operation::NetworkCandidates))
+            .all(|t| t.device == 0));
+        assert_eq!(a.peer_inflight.len(), 3);
+        a.apply(Reply {
+            device: 1,
+            generation: a.generation,
+            op: Operation::Info,
+            result: Err(anyhow::anyhow!("offline")),
+            preview: None,
+        });
+        assert_eq!(a.peer_inflight.len(), 3);
+        assert!(a.peer_status(1).contains("unavailable"));
+        let next: Vec<_> = rx.try_iter().collect();
+        assert!(next
+            .iter()
+            .any(|t| t.device == 3 && matches!(t.op, Operation::Info)));
+        a.peer_evidence
+            .insert(1, (transport::now().saturating_sub(100), true));
+        assert!(a.peer_status(1).contains("cached helper"));
+        a.network_selected = 1;
+        let text = capture_app(&a, 120);
+        assert!(text.contains("laptop"));
+        assert!(text.contains("helper evidence from viewer"));
+        assert!(text.contains("Via another observer: unknown"));
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn network_peer_selection_survives_lan_reordering_and_actions_target_peer() {
+        let (mut a, rx) = queued_app();
+        network_fixture(&mut a);
+        select_network_peer(&mut a, 1);
+        a.apply(Reply {
+            device: 0,
+            generation: a.generation,
+            op: Operation::NetworkCandidates,
+            result: Ok(
+                serde_json::json!({"candidates":[{"address":"192.0.2.0","interface":"eth0"}]}),
+            ),
+            preview: None,
+        });
+        assert_eq!(a.network_rows()[a.network_selected]["_peer"], 1);
+        assert_eq!(a.command_context(), Some((1, "~".into())));
+        a.execute(Action::New);
+        assert!(matches!(a.dialog, Some(Dialog::Provider(1, _))));
+        a.dialog = None;
+        a.execute(Action::Files);
+        assert_eq!(a.browser.as_ref().unwrap().device, 1);
+        assert!(rx
+            .try_iter()
+            .any(|t| t.device == 1 && matches!(t.op, Operation::List { .. })));
+    }
+    #[test]
+    fn add_device_modal_is_compact_and_keeps_contextual_keys() {
+        let (mut a, _rx) = queued_app();
+        a.execute(Action::Add);
+        let text = capture_app(&a, 100);
+        assert!(text.contains("Add device"));
+        assert!(!text.contains("Enter confirm"));
+        assert!(!text.contains("Escape cancel"));
+        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(a.input.is_none());
+        assert!(a.pending_add.is_none());
+    }
+    #[test]
+    fn network_numeric_order_stale_port_and_linklocal_enrollment() {
+        let (mut a, _rx) = queued_app();
+        network_fixture(&mut a);
+        let stale = serde_json::json!({"address":"fe80::1","interface":"eth0","observed_at":transport::now().saturating_sub(100),"ssh":{"state":"tcp_reachable"}});
+        assert_eq!(neighbor_ssh(&stale), "unknown");
+        assert!(!neighbor_connectable(&stale));
+        a.dialog = Some(Dialog::Neighbor(0, stale));
+        a.dialog_selected = 1;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(a.input.is_none());
+        assert!(a.pending_add.is_none());
+        a.network.insert(0, serde_json::json!({"candidates":[{"address":"192.0.2.100","interface":"eth0"},{"address":"192.0.2.2","interface":"eth0"}]}));
+        assert_eq!(a.network_candidates()[0]["address"], "192.0.2.2");
+    }
+    #[test]
+    fn network_browser_capture_matrix() {
+        for width in [48, 80, 120] {
+            for height in [24, 40] {
+                for state in ["all", "unknown", "menu", "account"] {
+                    let (mut a, _rx) = queued_app();
+                    network_fixture(&mut a);
+                    a.network.insert(1, serde_json::json!({"internet":{"state":"unknown"},"candidates":[{"address":"192.0.2.20","interface":"wlan0","source":"neighbor","link_state":"STALE","ssh":{"state":"unknown"}}]}));
+                    if state == "unknown" {
+                        a.device = 2;
+                    }
+                    if state == "menu" || state == "account" {
+                        select_network_route(&mut a, 1, "192.0.2.20");
+                        a.open_neighbor();
+                    }
+                    if state == "account" {
+                        press(&mut a, 'u');
+                    }
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    terminal.draw(|f| render(f, &a)).unwrap();
+                    let text = terminal
+                        .backend()
+                        .buffer()
+                        .content
+                        .chunks(width as usize)
+                        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(text.contains("Network"));
+                    if let Some(directory) = std::env::var_os("CX_NETWORK_CAPTURE_DIR") {
+                        let directory = std::path::PathBuf::from(directory);
+                        std::fs::create_dir_all(&directory).unwrap();
+                        std::fs::write(
+                            directory.join(format!("{width}x{height}-{state}.txt")),
+                            text,
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn network_all_scope_batches_every_host_and_captures_neighbor_owner() {
+        let (mut a, rx) = queued_app();
+        network_fixture(&mut a);
+        let template = a.devices[1].clone();
+        for i in 2..7 {
+            let mut d = template.clone();
+            d.id = format!("remote-{i}");
+            a.devices.push(d);
+        }
+        a.refresh();
+        let tasks: Vec<_> = rx.try_iter().collect();
+        assert_eq!(tasks.len(), 8);
+        assert_eq!(a.network_inflight.len(), 4);
+        assert_eq!(a.network_refresh_queue.len(), 3);
+        for op in [Operation::Network, Operation::NetworkCandidates] {
+            a.apply(Reply {
+                device: 0,
+                generation: a.generation,
+                op,
+                result: Err(anyhow::anyhow!("offline")),
+                preview: None,
+            });
+        }
+        let next: Vec<_> = rx.try_iter().collect();
+        assert_eq!(next.len(), 2);
+        assert!(next.iter().all(|t| t.device == 4));
+        assert_eq!(a.network_inflight.len(), 4);
+        a.network.insert(1, serde_json::json!({"candidates":[{"address":"192.0.2.1","interface":"eth0","source":"neighbor","ssh":{"state":"unknown"}}]}));
+        select_network_route(&mut a, 1, "192.0.2.1");
+        a.open_neighbor();
+        assert_eq!(a.network_add_target, Some((1, "192.0.2.1".into())));
+        a.device = 1;
+        press(&mut a, 'u');
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(a.pending_add.as_deref(), Some("u@192.0.2.1"));
+        assert_eq!(a.pending_add_via.as_ref().unwrap().id, "remote");
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn network_fleet_reply_preserves_selected_owner_at_duplicate_address() {
+        let (mut a, _rx) = queued_app();
+        network_fixture(&mut a);
+        a.network.insert(1, serde_json::json!({"candidates":[{"address":"192.0.2.1","interface":"eth0","source":"neighbor"}]}));
+        select_network_route(&mut a, 1, "192.0.2.1");
+        a.apply(Reply {device:0, generation:a.generation, op:Operation::NetworkCandidates, result:Ok(serde_json::json!({"candidates":[{"address":"192.0.2.0","interface":"eth0","source":"neighbor"}]})), preview:None});
+        assert_eq!(a.network_rows()[a.network_selected]["address"], "192.0.2.1");
+        assert_eq!(a.network_device(), Some(1));
+    }
+    #[test]
+    fn network_neighbors_sorted_and_unknown_is_honest() {
+        let mut a = app();
+        network_fixture(&mut a);
+        assert_eq!(a.network_candidates()[0]["address"], "192.0.2.1");
+        let text = capture_app(&a, 100);
+        assert!(text.contains("Internet unknown"));
+        assert!(text.contains("port open"));
+        assert!(text.contains("authentication unknown"));
+        assert!(text.contains("Internet unknown · source neighbor"));
+    }
+    #[test]
+    fn network_neighbor_enter_starts_account_without_manual_check() {
+        let (mut a, rx) = queued_app();
+        network_fixture(&mut a);
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(rx.try_recv().is_err());
+        assert!(a.input == Some(Input::Add));
+        assert!(a.dialog.is_none());
+        assert_eq!(a.network_add_target, Some((0, "192.0.2.1".into())));
+        assert!(!capture_app(&a, 100).contains("Check SSH"));
+        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(a.pending_add.is_none());
+    }
+    #[test]
+    fn network_auto_ssh_is_bounded_cached_and_scoped_without_redraw_work() {
+        let (mut a, rx) = queued_app();
+        a.view = View::Network;
+        a.device = 1;
+        let candidates: Vec<_> = (1..=50).map(|i| serde_json::json!({"address":format!("192.0.2.{i}"), "interface":"eth0", "ssh":{"state":"unknown"}})).collect();
+        let snapshot = serde_json::json!({"observed_at":transport::now(), "candidates":candidates});
+        a.apply(Reply {
+            device: 0,
+            generation: a.generation,
+            op: Operation::NetworkCandidates,
+            result: Ok(snapshot.clone()),
+            preview: None,
+        });
+        let tasks: Vec<_> = rx.try_iter().collect();
+        assert_eq!(tasks.len(), 4);
+        assert!(tasks
+            .iter()
+            .all(|t| t.device == 0 && matches!(t.op, Operation::ProbeCandidate { .. })));
+        assert_eq!(a.neighbor_queue.len(), 28);
+        assert_eq!(a.neighbor_budget, 0);
+        a.queue_neighbor_checks();
+        a.pump_neighbor_checks();
+        capture_app(&a, 120);
+        assert!(rx.try_recv().is_err());
+        let task = &tasks[0];
+        let Operation::ProbeCandidate { address, interface } = &task.op else {
+            panic!("probe");
+        };
+        let evidence = serde_json::json!({"address":address, "interface":interface, "observed_at":transport::now(), "ssh":{"state":"tcp_reachable"}});
+        a.apply(Reply {
+            device: 0,
+            generation: a.generation,
+            op: task.op.clone(),
+            result: Ok(evidence),
+            preview: None,
+        });
+        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(a.neighbor_probes.len(), 4);
+        a.device = 2;
+        a.apply(Reply {
+            device: 0,
+            generation: a.generation + 1,
+            op: tasks[1].op.clone(),
+            result: Err(anyhow::anyhow!("offline")),
+            preview: None,
+        });
+        assert!(rx.try_recv().is_err());
+        assert!(a.input.is_none());
+        assert!(a.dialog.is_none());
+        assert!(a.neighbor_queue.is_empty());
+        a.device = 1;
+        a.neighbor_budget = 32;
+        a.apply(Reply {
+            device: 0,
+            generation: a.generation,
+            op: Operation::NetworkCandidates,
+            result: Ok(snapshot),
+            preview: None,
+        });
+        assert!(a
+            .network_candidates()
+            .iter()
+            .any(|c| c["address"] == *address && neighbor_ssh(c) == "port open"));
+        assert!(!rx.try_iter().any(
+            |t| matches!(t.op, Operation::ProbeCandidate {address:ref ip,..} if ip == address)
+        ));
+    }
+    #[test]
+    fn network_auto_ssh_ignores_stale_unnumeric_and_missing_interface() {
+        let (mut a, rx) = queued_app();
+        a.view = View::Network;
+        a.apply(Reply {device:0, generation:a.generation, op:Operation::NetworkCandidates, result:Ok(serde_json::json!({"observed_at":transport::now().saturating_sub(91),"candidates":[{"address":"192.0.2.1","interface":"eth0"}]})), preview:None});
+        a.apply(Reply {device:0, generation:a.generation, op:Operation::NetworkCandidates, result:Ok(serde_json::json!({"observed_at":transport::now(),"candidates":[{"address":"example.test","interface":"eth0"},{"address":"192.0.2.2"},{"address":"192.0.2.3","interface":"bad iface"}]})), preview:None});
+        assert!(rx.try_recv().is_err());
+        assert!(a.neighbor_probes.is_empty());
+    }
+    #[test]
+    fn queued_neighbor_check_does_not_outlive_snapshot() {
+        let (mut a, rx) = queued_app();
+        a.view = View::Network;
+        a.network.insert(0, serde_json::json!({"candidates_observed_at":transport::now().saturating_sub(91),"candidates":[{"address":"192.0.2.1","interface":"eth0"}]}));
+        let candidate = a.network_candidates()[0].clone();
+        a.neighbor_queue.push_back((0, candidate));
+        a.pump_neighbor_checks();
+        assert!(rx.try_recv().is_err());
+        assert!(a.neighbor_queue.is_empty());
+    }
+    #[test]
+    fn network_connect_account_input_owns_keys_and_scope() {
+        let (mut a, _rx) = queued_app();
+        network_fixture(&mut a);
+        a.open_neighbor();
+        for c in "root".chars() {
+            press(&mut a, c);
+        }
+        assert_eq!(a.text, "root");
+        assert!(a.dialog.is_none());
+        a.device = 2;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(a.pending_add.as_deref(), Some("root@192.0.2.1"));
+        assert_eq!(a.pending_add_via.as_ref().unwrap().id, "local");
+    }
+    #[test]
+    fn network_offline_invalidates_previous_evidence_and_scope_does_not_block() {
+        let (mut a, rx) = queued_app();
+        network_fixture(&mut a);
+        a.refresh();
+        a.device = 2;
+        a.refresh();
+        let tasks: Vec<_> = rx.try_iter().collect();
+        assert!(tasks
+            .iter()
+            .any(|t| t.device == 0 && matches!(t.op, Operation::Network)));
+        assert!(tasks
+            .iter()
+            .any(|t| t.device == 1 && matches!(t.op, Operation::Network)));
+        a.apply(Reply {
+            device: 0,
+            generation: a.generation + 1,
+            op: Operation::Network,
+            result: Err(anyhow::anyhow!("offline")),
+            preview: None,
+        });
+        assert_eq!(a.network[&0]["internet"]["state"], "unknown");
+        assert_eq!(a.network[&0]["candidates"][1]["ssh"]["state"], "unknown");
+        assert!(!a.network_inflight.contains(&0));
+        assert!(a.network_inflight.contains(&1));
+    }
+    #[test]
+    fn failed_cached_session_keeps_refresh_visible_at_small_widths() {
+        let (mut a, _) = queued_app();
+        a.view = View::Work;
+        a.device = 1;
+        a.focus = Focus::Workspace;
+        a.work[0].sessions.push(disposable_shell());
+        a.work[0].error = Some("account@execution-device: Device unreachable over SSH · check its connection, then Refresh: helper closed before response".into());
+        for width in [48, 80, 120] {
+            let text = capture_app(&a, width);
+            assert!(text.contains("Ctrl+P → Refresh"), "{width}: {text}");
+            if width >= 80 {
+                assert!(text.contains("cached"), "{width}: {text}");
+            }
+        }
+        a.apply(Reply {
+            device: 0,
+            op: Operation::Sessions,
+            generation: a.generation,
+            result: Ok(serde_json::json!([])),
+            preview: None,
+        });
+        assert!(a.work[0].sessions.is_empty() && a.work[0].error.is_none());
     }
     #[test]
     fn shell_stop_requires_confirmation_and_rejects_external_and_agent_rows() {
@@ -6261,6 +8232,89 @@ mod tests {
             .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+    #[test]
+    fn update_menu_and_notices_identify_the_running_binary() {
+        let label = ACTIONS
+            .iter()
+            .find(|(action, _)| *action == Action::Update)
+            .unwrap()
+            .1;
+        assert!(label.contains(concat!("cx v", env!("CARGO_PKG_VERSION"))));
+        for width in [48, 80, 120] {
+            let (mut a, _rx) = file_app();
+            a.input = Some(Input::Palette);
+            a.text = "update".into();
+            let rendered = capture_app(&a, width);
+            assert!(
+                rendered.contains(concat!("Update cx v", env!("CARGO_PKG_VERSION"))),
+                "{rendered}"
+            );
+        }
+        for result in [
+            Ok(crate::update::CheckOutcome::Current),
+            Ok(crate::update::CheckOutcome::Offline),
+            Ok(crate::update::CheckOutcome::Skipped),
+            Err(anyhow::anyhow!(
+                "synthetic failure; no raw detail displayed"
+            )),
+        ] {
+            let text = update_check_notice(&result);
+            assert!(text.starts_with(concat!("cx v", env!("CARGO_PKG_VERSION"), " ")));
+            assert!(!text.contains("synthetic failure"));
+        }
+        assert!(update_check_notice(&Ok(crate::update::CheckOutcome::Offline)).contains("retry"));
+        assert!(
+            update_check_notice(&Ok(crate::update::CheckOutcome::Current)).contains("up to date")
+        );
+        assert_eq!(notice_area(Rect::new(0, 0, 2, 1)).width, 0);
+    }
+    #[test]
+    fn update_notice_capture_matrix_aligns_and_preserves_default_background() {
+        for width in [48, 80, 120] {
+            for search in [false, true] {
+                for (state, result) in [
+                    ("current", Ok(crate::update::CheckOutcome::Current)),
+                    ("offline", Ok(crate::update::CheckOutcome::Offline)),
+                ] {
+                    let (mut a, _rx) = file_app();
+                    a.view = View::Work;
+                    a.browser = None;
+                    a.search = if search {
+                        "no-match".into()
+                    } else {
+                        String::new()
+                    };
+                    a.notice = update_check_notice(&result);
+                    let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+                    terminal.draw(|frame| render(frame, &a)).unwrap();
+                    let buffer = terminal.backend().buffer();
+                    let row = (0..width)
+                        .map(|x| buffer.cell((x, 23)).unwrap().symbol())
+                        .collect::<String>();
+                    assert!(
+                        row.starts_with(&format!("  {}", a.notice)),
+                        "{width} {state}: {row}"
+                    );
+                    assert!(buffer.content.iter().all(|cell| cell.bg == Color::Reset));
+                    if let Some(directory) = std::env::var_os("CX_UPDATE_CAPTURE_DIR") {
+                        let directory = std::path::PathBuf::from(directory);
+                        std::fs::create_dir_all(&directory).unwrap();
+                        let text = buffer
+                            .content
+                            .chunks(width as usize)
+                            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        std::fs::write(
+                            directory.join(format!("{width}-{state}-search-{search}.txt")),
+                            text,
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn long_failed_transfer_details_scroll_and_modal_keys_own_footer() {
@@ -7038,6 +9092,192 @@ mod tests {
             result: Ok(serde_json::json!({"path":"/old","entries":[]})),
         });
         assert_eq!(a.browser.unwrap().path, "/new");
+    }
+    #[test]
+    fn empty_session_action_respects_loading_errors_search_and_focus() {
+        let (mut a, _rx) = queued_app();
+        a.devices.truncate(1);
+        a.work.truncate(1);
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(a.dialog, Some(Dialog::Device(ChooseDevice::New))));
+        for state in ["loading", "error", "search", "creating"] {
+            let mut a = app();
+            match state {
+                "loading" => a.work[0].loading = true,
+                "error" => a.work[0].error = Some("offline".into()),
+                "search" => a.search = "missing".into(),
+                "creating" => a.creating = true,
+                _ => unreachable!(),
+            }
+            a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(a.dialog.is_none(), "{state}");
+        }
+        let mut a = app();
+        press(&mut a, 'a');
+        assert!(a.input == Some(Input::Add));
+        a.text.clear();
+        press(&mut a, 'a');
+        assert_eq!(a.text, "a");
+        let (mut a, _rx) = queued_app();
+        press(&mut a, 'a');
+        assert!(a.input.is_none());
+    }
+    #[test]
+    fn selected_file_context_follows_focused_pane_and_keeps_destination() {
+        let (mut a, _rx) = file_app();
+        a.other_browser = Some(Browser::new(1, "/output".into()));
+        for (switch, host) in [(false, "tester"), (true, "peace")] {
+            if switch {
+                a.switch_pane();
+            }
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal.draw(|f| render(f, &a)).unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(120)
+                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains(&format!("Host {host}@")), "{text}");
+            assert!(text.contains("To peace@"), "{text}");
+        }
+    }
+    #[test]
+    fn project_headers_render_immediately_above_sessions_with_space_before_later_group() {
+        let (mut a, _rx) = queued_app();
+        a.device = 1;
+        for (id, name, directory) in [
+            ("a", "alpha-session", "/alpha"),
+            ("b", "beta-session", "/beta"),
+        ] {
+            let mut session = disposable_shell();
+            session.id = id.into();
+            session.name = name.into();
+            session.directory = directory.into();
+            a.work[0].sessions.push(session);
+        }
+        a.work[0].fetched = transport::now();
+        for width in [80, 120] {
+            let rendered = capture_app(&a, width);
+            let lines: Vec<_> = rendered.lines().collect();
+            let first = lines
+                .iter()
+                .position(|line| line.contains("alpha-session"))
+                .expect("first session");
+            let second = lines
+                .iter()
+                .position(|line| line.contains("beta-session"))
+                .expect("second session");
+            assert!(lines[first - 1].contains("/alpha"), "{rendered}");
+            assert!(lines[second - 1].contains("/beta"), "{rendered}");
+            // Ignore the sidebar; the workspace column must be blank before its later header.
+            let workspace_start = lines[second - 1][..lines[second - 1].find("/beta").unwrap()]
+                .chars()
+                .count();
+            assert!(
+                lines[second - 2]
+                    .chars()
+                    .skip(workspace_start)
+                    .all(|c| c.is_whitespace() || matches!(c, '│' | '┃' | '|')),
+                "{rendered}"
+            );
+        }
+    }
+    #[test]
+    fn workspace_polish_capture_matrix() {
+        for width in [48, 80, 120] {
+            for height in [24, 40] {
+                for state in [
+                    "first-run",
+                    "checking",
+                    "unavailable",
+                    "search",
+                    "sessions",
+                    "destination",
+                    "files",
+                    "files-inactive",
+                    "files-marked",
+                ] {
+                    let (mut a, _rx) = file_app();
+                    if !matches!(
+                        state,
+                        "destination" | "files" | "files-inactive" | "files-marked"
+                    ) {
+                        a.view = View::Work;
+                        a.browser = None;
+                        a.devices.truncate(1);
+                        a.work.truncate(1);
+                    }
+                    match state {
+                        "checking" => a.work[0].loading = true,
+                        "unavailable" => {
+                            a.work[0].error = Some("Device unreachable over SSH".into())
+                        }
+                        "search" => a.search = "no-match".into(),
+                        "sessions" => {
+                            a.work[0].sessions.push(disposable_shell());
+                            a.work[0].fetched = transport::now();
+                        }
+                        "destination" => a.other_browser = Some(Browser::new(1, "/output".into())),
+                        "files" | "files-inactive" | "files-marked" => {
+                            let b = a.browser.as_mut().unwrap();
+                            b.entries[0].name = "recordings".into();
+                            b.entries[0].kind = "directory".into();
+                            b.selected = 1;
+                            if state == "files-inactive" {
+                                a.focus = Focus::Devices;
+                            }
+                            if state == "files-marked" {
+                                b.marked.insert(b.entries[1].path.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    terminal.draw(|f| render(f, &a)).unwrap();
+                    let buffer = terminal.backend().buffer();
+                    let text = buffer
+                        .content
+                        .chunks(width as usize)
+                        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        buffer.content.iter().all(|c| c.bg == Color::Reset),
+                        "{state} {width}x{height}: opaque background"
+                    );
+                    if state == "sessions" {
+                        assert!(text.contains("STATE"), "{width}x{height}: {text}");
+                        assert!(text.contains("live"), "{width}x{height}: {text}");
+                    }
+                    if state == "first-run" {
+                        assert!(text.contains("New session"), "{width}x{height}: {text}");
+                        assert!(text.contains("Add device"), "{width}x{height}: {text}");
+                    }
+                    if let Some(directory) = std::env::var_os("CX_WORKSPACE_CAPTURE_DIR") {
+                        let directory = std::path::PathBuf::from(directory);
+                        std::fs::create_dir_all(&directory).unwrap();
+                        let file = format!("{width}x{height}-{state}");
+                        std::fs::write(directory.join(format!("{file}.txt")), text).unwrap();
+                        let cells = buffer.content.iter().map(|c| serde_json::json!({
+                            "text": c.symbol(), "fg": format!("{:?}", c.fg),
+                            "bg": format!("{:?}", c.bg), "modifier": format!("{:?}", c.modifier)
+                        })).collect::<Vec<_>>();
+                        std::fs::write(
+                            directory.join(format!("{file}.json")),
+                            serde_json::to_vec(&serde_json::json!({
+                                "width":width, "height":height, "cells":cells,
+                                "backend":"Ratatui TestBackend fixture; not a physical terminal"
+                            }))
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn terminal_sizes_render_without_panic() {

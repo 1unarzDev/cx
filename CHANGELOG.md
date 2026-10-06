@@ -6,6 +6,72 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 No changes queued.
 
+## v0.1.18
+
+### Fixes
+- Join the file cursor to its filename with a compact chevron and restrained ANSI accent. Remove the detached rail and reversed white highlight, preserving the terminal’s default background.
+- Keep inactive pane cursors dim, selection/copy/cut marks separate, and selected file sizes readable. The slimmer gutter gives long filenames more room.
+
+## v0.1.17
+
+### Features
+- Organize Network beneath collapsible observing devices. Every LAN address remains a distinct entry; Right/l expands and Left/h folds or returns to its observer. Expansion is remembered within cx.
+- Show the selected neighbor’s discovery path, observing interface and saved SSH jumps in selected-item details; J/K scroll longer paths. Known names require fresh, unique authenticated address/link metadata.
+- Show the running cx version in the Update menu and update status messages.
+
+### Fixes
+- Remove Network’s Evidence column and distinguish an observer’s neighbors from its own addresses.
+- Align notices with the footer and shorten update messages for narrow terminals, preserving transparent backgrounds and ASCII output.
+
+## v0.1.16
+
+### Features
+- Automatically check SSH ports for current LAN neighbors in the background, with bounded concurrency and 90-second evidence reuse. No scans or authentication prompts run during observation.
+- Open account entry directly when selecting a LAN neighbor, preserving its address and gateway for enrollment.
+
+### Fixes
+- Remove the manual Check SSH action and avoid per-neighbor checking notifications.
+- Preserve port evidence across network refreshes and discard queued checks when their scope changes.
+
+## v0.1.15
+
+### Features
+- Network keeps enrolled devices visible alongside separately scoped LAN neighbors, with recent viewer-authenticated access evidence and direct session/files actions.
+- Enroll discovered neighbors through their observing device using compact account entry and masked OpenSSH password, key-unlock or verification prompts. New host keys require explicit review of a complete, scrollable fingerprint.
+- Reuse a private authenticated SSH connection for ten idle minutes without saving passwords; background checks never open credential dialogs.
+
+### Fixes
+- Keep project directory headings directly above their sessions, with spacing before the next group.
+- Slim the Add device panel and remove redundant confirmation/cancellation instructions.
+- Show a refused neighbor SSH connection as port closed rather than unknown.
+- Bound enrollment I/O and cancellation; keep passwords outside application caches, logs, process arguments and environment.
+
+## v0.1.14
+
+### Features
+- Replace the file browser's row-wide underline with a solid cursor rail and padded filename highlight. The highlight follows the terminal's default color pair for light/dark contrast; inactive panes retain a quieter cursor, and file marks/copy/cut indicators keep their own colors.
+
+### Fixes
+- Recognize an existing user-installed tmux when a noninteractive SSH login omits its directory from PATH.
+
+## v0.1.13
+
+### Features
+- Browse neighbors observed across enrolled devices in Network, with device/interface context, explicit SSH-port checks and honest unknown authentication/internet states.
+- Connect through an enrolled device using OpenSSH jump routes, including sessions, commands, browsing and transfers. ARM64 enrollment obtains the matching signed helper on the viewer, so an offline robot does not need to download it.
+- Give panels consistent padding and focus treatment, aligned colored footer keys, selected session/file context, and useful New session/Add device empty states.
+
+### Fixes
+- Keep the selected-file sidebar tied to the focused pane and show the transfer destination separately.
+- Prevent background jump-host authentication prompts and reject enrollment that would silently retarget a device on an overlapping network.
+- Preserve numeric address ordering and age stale SSH-port observations to unknown.
+
+## v0.1.12
+
+### Fixes
+- Reconnect once after an unexpectedly closed session-metadata channel when listing sessions or checking a device. Mutations are never replayed.
+- Distinguish SSH connectivity, authentication, host-key and missing-helper failures without displaying raw shell output. Cached sessions show the failure and a Refresh remedy; connectivity loss does not imply a stopped terminal.
+
 ## v0.1.11
 
 ### Features

@@ -1,3 +1,4 @@
+mod auth;
 mod files;
 mod model;
 mod network;
@@ -43,6 +44,11 @@ enum Cmd {
     },
     Add {
         target: String,
+        #[arg(
+            long,
+            help = "Connect through an enrolled device using OpenSSH ProxyJump"
+        )]
+        via: Option<String>,
     },
     Devices,
     LaunchShell {
@@ -142,6 +148,7 @@ fn info() -> Result<serde_json::Value> {
     caps.push("stop-session-v1");
     caps.push("stable-update-v1");
     caps.push("pdf-pages-v1");
+    caps.push("network-candidates-v1");
     Ok(
         serde_json::json!({"host":d.host,"account":d.account,"machine_id":machine.trim(),"capabilities":caps,"protocol":1,"persistent_channel":true,"version":env!("CARGO_PKG_VERSION")}),
     )
@@ -166,6 +173,10 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
             ref boot_id,
         } => sessions::stop_shell(id, pid, started, boot_id),
         Operation::Network => network::observe(),
+        Operation::NetworkCandidates => network::candidates(),
+        Operation::ProbeCandidate { address, interface } => {
+            network::probe_candidate(&address, interface.as_deref())
+        }
         Operation::Copy {
             source,
             destination,
@@ -228,34 +239,139 @@ fn device(name: Option<String>) -> Result<Device> {
     }
 }
 fn add(target: &str) -> Result<()> {
+    add_via(target, None)
+}
+fn add_via(target: &str, via: Option<&Device>) -> Result<()> {
     if !transport::valid_target(target) {
         bail!("invalid SSH target")
     };
     let _maintenance = update::maintenance_lock()?;
+    let previous = store::route(target)?;
+    let next = if let Some(via) = via {
+        store::route_via(target, via)?
+    } else {
+        previous.clone()
+    };
+    anyhow::ensure!(
+        previous == next || !store::devices()?.iter().any(|d| d.target.as_deref() == Some(target)),
+        "This target is already enrolled through another route. Use distinct SSH aliases for devices on overlapping networks; the existing device was not changed."
+    );
+    store::set_route(target, &next)?;
+    let result = enroll_target(target);
+    if result.is_err() {
+        store::set_route(target, &previous)?;
+    }
+    result
+}
+// Bound enrollment I/O even if a remote host stops consuming the binary.
+fn enrollment_command(
+    mut command: Command,
+    bytes: Option<Vec<u8>>,
+) -> Result<std::process::Output> {
+    use std::{
+        io::Read,
+        os::unix::process::CommandExt,
+        thread,
+        time::{Duration, Instant},
+    };
+    if bytes.is_none() {
+        command.stdin(Stdio::null());
+    }
+    command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    let mut stdout = child.stdout.take().context("enrollment output")?;
+    let reader = thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = stdout.by_ref().take(65536).read_to_end(&mut output);
+        output
+    });
+    let writer = bytes.map(|bytes| {
+        let mut input = child.stdin.take().expect("installer input");
+        thread::spawn(move || input.write_all(&bytes))
+    });
+    let started = Instant::now();
+    let status = loop {
+        if auth::cancelled() || started.elapsed() > Duration::from_secs(300) {
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Enrollment cancelled or timed out; host keys are only accepted with explicit approval");
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    // Descendants must release stdin/stdout before joining either I/O thread.
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    if let Some(writer) = writer {
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("installer input failed"))??;
+    }
+    let stdout = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("enrollment output failed"))?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
+fn enroll_target(target: &str) -> Result<()> {
     let mut c = transport::ssh(target, true)?;
     c.arg("uname -sm; id -un");
-    let out = c.output()?;
+    let out = enrollment_command(c, None)?;
     if !out.status.success() {
         bail!("SSH access failed; verify or unlock this host with ssh {target}")
     };
     let facts = String::from_utf8(out.stdout)?;
     let lines: Vec<_> = facts.lines().collect();
-    let platform = format!("Linux {}", std::env::consts::ARCH);
-    if !lines.iter().any(|s| *s == platform) {
-        bail!("enrollment requires the same Linux architecture as this viewer; install cx on the host separately for a different architecture")
+    let remote_arch = lines
+        .iter()
+        .find_map(|line| match *line {
+            "Linux x86_64" => Some("x86_64"),
+            "Linux aarch64" => Some("aarch64"),
+            _ => None,
+        })
+        .context("Execution hosts currently require Linux x86_64 or ARM64")?;
+    // Foreign executables are verified against the release key, never run here.
+    // Keep the stage handle alive until the remote installer finishes.
+    let enrollment = if remote_arch != std::env::consts::ARCH {
+        Some(update::obtain_enrollment_binary(remote_arch)?)
+    } else {
+        None
     };
-    let binary = std::env::current_exe()?;
+    let binary = if let Some(artifact) = &enrollment {
+        artifact.path()
+    } else {
+        std::env::current_exe()?
+    };
     let bytes = std::fs::read(binary)?;
     let mut c = transport::ssh(target, true)?;
     let script = include_str!("../scripts/enroll-helper.sh").replace('\'', "'\"'\"'");
     c.arg(format!("sh -c '{script}'")).stdin(Stdio::piped());
-    let mut child = c.spawn()?;
-    child
-        .stdin
-        .take()
-        .context("installer stdin")?
-        .write_all(&bytes)?;
-    if !child.wait()?.success() {
+    if auth::active() {
+        c.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    if !enrollment_command(c, Some(bytes))?.status.success() {
         bail!("helper installation failed")
     };
     let mut d = Device {
@@ -287,10 +403,12 @@ fn add(target: &str) -> Result<()> {
         ds.push(d.clone())
     };
     store::save_devices(&ds)?;
-    println!(
-        "Added {} · {}@{} · {}",
-        d.name, d.account, d.host, value["capabilities"]
-    );
+    if !auth::active() {
+        println!(
+            "Added {} · {}@{} · {}",
+            d.name, d.account, d.host, value["capabilities"]
+        );
+    }
     Ok(())
 }
 fn run() -> Result<()> {
@@ -422,7 +540,10 @@ fn run() -> Result<()> {
             };
             Ok(())
         }
-        Some(Cmd::Add { target }) => add(&target),
+        Some(Cmd::Add { target, via }) => {
+            let gateway = via.map(|name| device(Some(name))).transpose()?;
+            add_via(&target, gateway.as_ref())
+        }
         Some(Cmd::LaunchShell { shell, device: d }) => {
             println!(
                 "{}",
@@ -488,8 +609,28 @@ fn run() -> Result<()> {
     }
 }
 fn main() {
+    if auth::is_askpass_client() {
+        std::process::exit(if auth::askpass_client().is_ok() { 0 } else { 1 });
+    }
     if let Err(e) = run() {
         eprintln!("cx: {e:#}");
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+    #[test]
+    fn exited_installer_cannot_leave_writer_or_reader_blocked() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 30 & exit 0"])
+            .stdin(Stdio::piped());
+        let started = std::time::Instant::now();
+        // Exceeds a pipe buffer; an inherited descendant never consumes it.
+        let result = enrollment_command(command, Some(vec![0u8; 1024 * 1024]));
+        assert!(result.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
 }

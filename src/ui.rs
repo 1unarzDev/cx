@@ -74,6 +74,76 @@ struct Clipboard {
     #[serde(default)]
     source_label: String,
 }
+#[derive(Clone)]
+struct RichPreview {
+    kind: String,
+    title: String,
+    raster: Option<(usize, usize, Vec<u8>)>,
+    styled: Option<Vec<Line<'static>>>,
+}
+impl RichPreview {
+    fn from_value(value: &Value) -> Self {
+        use base64::Engine;
+        let raster = (|| {
+            let image = value.get("image")?;
+            let w = usize::try_from(image["width"].as_u64()?).ok()?;
+            let h = usize::try_from(image["height"].as_u64()?).ok()?;
+            if let Some(encoded) = image["png"].as_str() {
+                if w == 0 || h == 0 || w > 1280 || h > 960 || encoded.len() > 800_000 {
+                    return None;
+                }
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .ok()?;
+                if png.len() > 600_000 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    return None;
+                }
+                let mut reader = image::ImageReader::with_format(
+                    std::io::Cursor::new(png),
+                    image::ImageFormat::Png,
+                );
+                let mut limits = image::Limits::default();
+                limits.max_image_width = Some(1280);
+                limits.max_image_height = Some(960);
+                limits.max_alloc = Some(8 * 1024 * 1024);
+                reader.limits(limits);
+                let decoded = reader.decode().ok()?.to_rgba8();
+                if decoded.width() as usize != w || decoded.height() as usize != h {
+                    return None;
+                }
+                return Some((w, h, decoded.into_raw()));
+            }
+            if w == 0 || h == 0 || w > 160 || h > 100 {
+                return None;
+            }
+            let encoded = image["rgba"].as_str()?;
+            if encoded.len() > 86_000 {
+                return None;
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()?;
+            (bytes.len() == w * h * 4).then_some((w, h, bytes))
+        })();
+        Self {
+            kind: value["kind"].as_str().unwrap_or("text").to_owned(),
+            title: safe_label(value["title"].as_str().unwrap_or("Preview")),
+            raster,
+            styled: match value["kind"].as_str() {
+                Some("code") => Some(crate::syntax_preview::highlight(
+                    &safe_text(value["text"].as_str().unwrap_or("")),
+                    value["path"].as_str().unwrap_or(""),
+                )),
+                Some("markdown") => Some(preview_lines(
+                    value["text"].as_str().unwrap_or(""),
+                    "markdown",
+                )),
+                _ => None,
+            },
+        }
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Browser {
     device: usize,
@@ -97,6 +167,10 @@ struct Browser {
     loading: bool,
     #[serde(skip)]
     preview: Option<String>,
+    #[serde(skip)]
+    preview_rich: Option<RichPreview>,
+    #[serde(skip)]
+    preview_revision: u64,
     preview_scroll: u16,
     #[serde(default)]
     restore_selection: Option<String>,
@@ -118,6 +192,8 @@ impl Browser {
             visual_base: BTreeSet::new(),
             loading: false,
             preview: None,
+            preview_rich: None,
+            preview_revision: 0,
             preview_scroll: 0,
             restore_selection: None,
         }
@@ -136,6 +212,7 @@ struct Task {
     generation: u64,
 }
 struct Reply {
+    preview: Option<RichPreview>,
     device: usize,
     op: Operation,
     generation: u64,
@@ -230,6 +307,7 @@ enum Dialog {
     Matching(usize, String, String, Session),
     Jobs,
     Delete(usize, Vec<Entry>),
+    StopShell(usize, Session),
     PendingExit(usize),
 }
 
@@ -371,7 +449,8 @@ impl App {
                         "Transfers"
                     }
                 }
-                Dialog::Delete(..) => "Confirm delete",
+                Dialog::Delete(..) => "Delete",
+                Dialog::StopShell(..) => "Stop shell",
                 Dialog::PendingExit(_) => "Pending actions",
             };
         }
@@ -645,7 +724,9 @@ impl App {
             .is_some_and(|b| b.show_hidden);
         self.finish_visual();
         self.generation += 1;
-        if let Some(old) = self.browser.take() {
+        if let Some(mut old) = self.browser.take() {
+            old.preview = None;
+            old.preview_rich = None;
             self.file_locations.insert(old.device, old.path.clone());
             if self.browser_cache.len() >= 8 {
                 if let Some(key) = self.browser_cache.keys().next().cloned() {
@@ -696,6 +777,7 @@ impl App {
             }
             b.loading = true;
             b.preview = None;
+            b.preview_rich = None;
             let device = b.device;
             let path = b.path.clone();
             if !self.send(device, Operation::List { path }) {
@@ -1110,7 +1192,7 @@ impl App {
         rows
     }
     fn dialog_key(&mut self, key: KeyEvent, dialog: Dialog) {
-        if matches!(dialog, Dialog::Delete(..))
+        if matches!(dialog, Dialog::Delete(..) | Dialog::StopShell(..))
             && !key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -1140,7 +1222,10 @@ impl App {
                 _ => {}
             }
         }
-        if matches!(dialog, Dialog::Jobs | Dialog::Delete(..)) {
+        if matches!(
+            dialog,
+            Dialog::Jobs | Dialog::Delete(..) | Dialog::StopShell(..)
+        ) {
             match key.code {
                 KeyCode::Tab | KeyCode::BackTab => {
                     self.dialog_detail_focus = !self.dialog_detail_focus;
@@ -1167,7 +1252,8 @@ impl App {
                     return;
                 }
                 KeyCode::Esc
-                    if self.dialog_detail_focus && matches!(dialog, Dialog::Delete(..)) =>
+                    if self.dialog_detail_focus
+                        && matches!(dialog, Dialog::Delete(..) | Dialog::StopShell(..)) =>
                 {
                     self.dialog_detail_focus = false;
                     self.dialog = None;
@@ -1185,7 +1271,7 @@ impl App {
             Dialog::Provider(d, _) => self.provider_choices(*d).len(),
             Dialog::Matching(..) => 2,
             Dialog::Jobs => self.job_rows().len(),
-            Dialog::Delete(..) => 2,
+            Dialog::Delete(..) | Dialog::StopShell(..) => 2,
             Dialog::PendingExit(_) => 2,
         };
         if let Dialog::Provider(device, _) = dialog {
@@ -1256,6 +1342,21 @@ impl App {
                                 .collect(),
                         );
                         self.notice = "Deleting confirmed items permanently…".into();
+                    }
+                }
+                Dialog::StopShell(d, session) => {
+                    self.dialog = None;
+                    if self.dialog_selected == 1 {
+                        self.send(
+                            d,
+                            Operation::StopSession {
+                                id: session.id,
+                                pid: session.pid,
+                                started: session.started,
+                                boot_id: session.boot_id,
+                            },
+                        );
+                        self.notice = "Stopping confirmed shell…".into();
                     }
                 }
                 Dialog::PendingExit(_) => {
@@ -1412,7 +1513,10 @@ impl App {
                     .map(|caps| {
                         caps.iter()
                             .filter_map(Value::as_str)
-                            .filter(|p| ["claude", "codex", "native-command-v1"].contains(p))
+                            .filter(|p| {
+                                ["claude", "codex", "native-command-v1", "stop-session-v1"]
+                                    .contains(p)
+                            })
                             .map(str::to_owned)
                             .collect()
                     })
@@ -1706,8 +1810,21 @@ impl App {
                     }
                 }
             }
-            Operation::Preview { .. } if reply.generation == self.generation => {
+            Operation::Preview { .. }
+                if reply.generation == self.generation
+                    && self
+                        .browser
+                        .as_ref()
+                        .is_some_and(|b| b.device == reply.device) =>
+            {
                 if let Some(b) = &mut self.browser {
+                    b.preview_scroll = 0;
+                    b.preview_revision = b.preview_revision.wrapping_add(1);
+                    b.preview_rich = Some(
+                        reply
+                            .preview
+                            .unwrap_or_else(|| RichPreview::from_value(&value)),
+                    );
                     b.preview = Some(safe_text(
                         value
                             .get("text")
@@ -1715,6 +1832,10 @@ impl App {
                             .unwrap_or("Preview unavailable"),
                     ));
                 }
+            }
+            Operation::StopSession { .. } => {
+                self.notice = format!("Shell stopped · {}", identity(&self.devices[reply.device]));
+                self.work[reply.device].loading = self.send(reply.device, Operation::Sessions);
             }
             Operation::Mkdir { .. } if reply.generation == self.generation => {
                 self.refresh_browser()
@@ -2043,6 +2164,31 @@ impl App {
             }
             return;
         }
+        if self.view == View::Work
+            && self.focus == Focus::Workspace
+            && key.code == KeyCode::Char('d')
+            && key.modifiers.is_empty()
+        {
+            if let Some((device, session)) = self.selected_session() {
+                if session.external || session.provider != "shell" {
+                    self.notice = "Only cx-managed shell sessions can be stopped here".into();
+                } else if self.devices[device].target.is_some()
+                    && !self.providers.get(&device).is_some_and(|(caps, checked)| {
+                        transport::now().saturating_sub(*checked) < 60
+                            && caps.iter().any(|c| c == "stop-session-v1")
+                    })
+                {
+                    self.check_providers(device);
+                    self.notice = "Checking shell-stop support · press d again when ready".into();
+                } else {
+                    self.dialog_selected = 0;
+                    self.dialog_scroll = 0;
+                    self.dialog_detail_focus = false;
+                    self.dialog = Some(Dialog::StopShell(device, session));
+                }
+            }
+            return;
+        }
         if self.view == View::Files
             && self.focus == Focus::Workspace
             && self.browser.as_ref().is_some_and(|b| b.preview.is_none())
@@ -2155,6 +2301,7 @@ impl App {
             KeyCode::Esc => {
                 if self.view == View::Files {
                     if let Some(b) = &mut self.browser {
+                        b.preview_rich = None;
                         if b.preview.take().is_none() {
                             if b.visual_anchor.take().is_some() {
                                 b.visual_base.clear();
@@ -2261,7 +2408,9 @@ impl App {
         if self.view == View::Files && self.focus == Focus::Workspace {
             if let Some(b) = &mut self.browser {
                 if b.preview.is_some() {
-                    b.preview_scroll = b.preview_scroll.saturating_add_signed(delta as i16);
+                    b.preview_scroll = b.preview_scroll.saturating_add_signed(
+                        delta.clamp(i16::MIN as isize, i16::MAX as isize) as i16,
+                    );
                     return;
                 }
             }
@@ -2377,7 +2526,9 @@ fn fit_label(text: &str, width: usize) -> String {
 fn safe_text(text: &str) -> String {
     text.chars()
         .map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' {
+            if (c.is_control() && c != '\n' && c != '\t')
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
                 '�'
             } else {
                 c
@@ -2440,7 +2591,8 @@ fn ascii() -> bool {
 fn workspace_action(action: Action) -> bool {
     !matches!(
         action,
-        Action::Destination
+        Action::Command
+            | Action::Destination
             | Action::TransferTo
             | Action::Conflict
             | Action::Copy
@@ -2474,7 +2626,15 @@ fn sidebar_actions(app: &App) -> Vec<(Action, &'static str)> {
     actions
 }
 
+#[cfg(test)]
 fn render(frame: &mut Frame<'_>, app: &App) {
+    render_with_native(frame, app, None)
+}
+fn render_with_native(
+    frame: &mut Frame<'_>,
+    app: &App,
+    native: Option<&mut crate::terminal_preview::NativePreview>,
+) {
     let area = frame.area();
     if area.width < 36 || area.height < 10 {
         frame.render_widget(
@@ -2848,7 +3008,40 @@ fn render(frame: &mut Frame<'_>, app: &App) {
         }
         View::Files => {
             if let Some(b) = &app.browser {
-                if let Some(other) = &app.other_browser {
+                if b.preview.is_some()
+                    && b.preview_rich
+                        .as_ref()
+                        .is_some_and(|p| matches!(p.kind.as_str(), "image" | "pdf"))
+                {
+                    let rows = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Length(1), Constraint::Min(1)])
+                        .split(workspace);
+                    frame.render_widget(
+                        Paragraph::new(Line::from(vec![
+                            Span::styled(
+                                format!(" {} ", identity(&app.devices[b.device])),
+                                accent().add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                fit_label(
+                                    &b.display_path,
+                                    usize::from(rows[0].width.saturating_sub(24)),
+                                ),
+                                muted(),
+                            ),
+                        ])),
+                        rows[0],
+                    );
+                    render_preview_with_native(
+                        frame,
+                        rows[1],
+                        b,
+                        b.preview.as_deref().unwrap_or(""),
+                        app.focus == Focus::Workspace,
+                        native,
+                    );
+                } else if let Some(other) = &app.other_browser {
                     let panes = Layout::default()
                         .direction(if workspace.width >= 52 {
                             Direction::Horizontal
@@ -3217,7 +3410,7 @@ fn render(frame: &mut Frame<'_>, app: &App) {
                     },
                 ),
             ]
-        } else if matches!(dialog, Dialog::Delete(..)) {
+        } else if matches!(dialog, Dialog::Delete(..) | Dialog::StopShell(..)) {
             vec![
                 (
                     "↑↓",
@@ -3235,7 +3428,14 @@ fn render(frame: &mut Frame<'_>, app: &App) {
                         "Confirm"
                     },
                 ),
-                ("y / n", "Delete / cancel"),
+                (
+                    "y / n",
+                    if matches!(dialog, Dialog::StopShell(..)) {
+                        "Stop / keep"
+                    } else {
+                        "Delete / cancel"
+                    },
+                ),
                 ("Tab", "Details"),
                 ("PgUpDn", "Scroll"),
                 ("Home", "Top"),
@@ -3273,6 +3473,16 @@ fn render(frame: &mut Frame<'_>, app: &App) {
             ("Esc", "Done"),
             ("Tab", "Focus"),
         ]
+    } else if app.view == View::Files
+        && app.focus == Focus::Workspace
+        && app.browser.as_ref().is_some_and(|b| b.preview.is_some())
+    {
+        vec![
+            ("j/k", "Scroll"),
+            ("PgUpDn", "Page"),
+            ("Esc", "Back"),
+            ("?", "Help"),
+        ]
     } else if app.view == View::Files && app.focus == Focus::Workspace {
         vec![
             ("Space", "Select"),
@@ -3303,7 +3513,12 @@ fn render(frame: &mut Frame<'_>, app: &App) {
     if columns == 2 && !matches!(app.input, Some(Input::Search | Input::Filter)) {
         hints.retain(|(_, label)| !matches!(*label, "Search" | "Focus"));
         hints.truncate(4);
-        if app.dialog.is_none() && app.input.is_none() && !app.help && app.view == View::Files {
+        if app.dialog.is_none()
+            && app.input.is_none()
+            && !app.help
+            && app.view == View::Files
+            && app.browser.as_ref().is_some_and(|b| b.preview.is_none())
+        {
             hints[3] = ("t / T", "Send / jobs");
         }
     }
@@ -3487,11 +3702,15 @@ fn render(frame: &mut Frame<'_>, app: &App) {
                     "Enter choose · next: browse folder, then n to start".into()
                 },
             ),
+            Dialog::StopShell(d, session) => (
+                "Stop shell?".into(), vec!["Keep shell".into(), "Stop shell".into()],
+                format!("Running commands in this shell will end.\n{}\n{}\n{}", identity(&app.devices[*d]), safe_label(&session.name), safe_label(&session.directory)),
+            ),
             Dialog::Delete(d, entries) => (
-                format!("Delete {} items permanently?", entries.len()),
+                format!("Delete {} {}?", entries.len(), if entries.len() == 1 { "item" } else { "items" }),
                 vec!["Cancel · keep files".into(), "Delete permanently".into()],
-                format!("No undo. {} folders include all contents.\nHost: {}\n{}",
-                    entries.iter().filter(|e| e.kind == "directory").count(), identity(&app.devices[*d]),
+                format!("{}\n{}\n{}",
+                    if entries.iter().any(|e| e.kind == "directory") { "No undo · folders include their contents." } else { "Deletion cannot be undone." }, identity(&app.devices[*d]),
                     entries.iter().map(|e| format!("{} {}", if ascii() { "-" } else { "•" }, safe_label(&e.name))).collect::<Vec<_>>().join("\n")),
             ),
             Dialog::PendingExit(count) => (
@@ -3542,13 +3761,23 @@ fn render(frame: &mut Frame<'_>, app: &App) {
                 )
             }
         };
-        if matches!(dialog, Dialog::Delete(..)) {
-            let rect = popup(area, 76, 10);
+        if matches!(dialog, Dialog::Delete(..) | Dialog::StopShell(..)) {
+            let stop = matches!(dialog, Dialog::StopShell(..));
+            let rect = confirmation_popup(area, &detail);
             frame.render_widget(Clear, rect);
             frame.render_widget(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(Span::styled(title, accent().add_modifier(Modifier::BOLD))),
+                    .border_type(if ascii() {
+                        ratatui::widgets::BorderType::Plain
+                    } else {
+                        ratatui::widgets::BorderType::Rounded
+                    })
+                    .border_style(tint(Color::Red))
+                    .title(Line::from(Span::styled(
+                        format!(" {title} "),
+                        tint(Color::Red).add_modifier(Modifier::BOLD),
+                    ))),
                 rect,
             );
             let inner = Rect::new(
@@ -3560,9 +3789,10 @@ fn render(frame: &mut Frame<'_>, app: &App) {
             let rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Min(3),
+                    Constraint::Min(2),
                     Constraint::Length(1),
-                    Constraint::Length(2),
+                    Constraint::Length(3),
+                    Constraint::Length(1),
                 ])
                 .split(inner);
             frame.render_widget(
@@ -3571,26 +3801,14 @@ fn render(frame: &mut Frame<'_>, app: &App) {
                     .scroll((app.dialog_scroll, 0)),
                 rows[0],
             );
-            let choices = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(rows[2]);
-            for (i, label) in ["n  Cancel", "y  Delete"].iter().enumerate() {
-                frame.render_widget(
-                    Paragraph::new(*label)
-                        .alignment(ratatui::layout::Alignment::Center)
-                        .style(if app.dialog_selected == i && !app.dialog_detail_focus {
-                            selected_style()
-                        } else {
-                            if i == 1 {
-                                tint(Color::Red)
-                            } else {
-                                accent()
-                            }
-                        }),
-                    choices[i],
-                );
-            }
+            confirmation_buttons(
+                frame,
+                rows[2],
+                stop,
+                app.dialog_selected,
+                app.dialog_detail_focus,
+                ConfirmationLayout::Separate,
+            );
         } else {
             let mut rect = popup(
                 area,
@@ -3727,6 +3945,9 @@ fn render(frame: &mut Frame<'_>, app: &App) {
             key_row(":", "Run command in current folder"),
             key_row("Ctrl+C", "Quit cx; work keeps running"),
         ];
+        if app.view == View::Work {
+            help.push(key_row("d", "Stop selected cx-managed shell · confirm"));
+        }
         if app.view == View::Files {
             help.push(Line::from(Span::styled("Files", key_style)));
             for (keys, description) in [
@@ -3758,6 +3979,16 @@ fn render(frame: &mut Frame<'_>, app: &App) {
             ]);
         }
         help.push(Line::default());
+        if app.view == View::Work
+            && app
+                .selected_session()
+                .is_some_and(|(_, s)| !s.external && s.provider == "shell")
+        {
+            help.push(key_row(
+                "d",
+                "Stop selected cx-managed shell · confirmation",
+            ));
+        }
         help.push(Line::raw("Native terminals own their input."));
         help.push(key_row("Ctrl+]", "Return from a managed session"));
         help.push(Line::raw("External sessions keep their tmux bindings."));
@@ -3816,6 +4047,352 @@ fn render(frame: &mut Frame<'_>, app: &App) {
         );
     }
 }
+fn preview_inline(text: &str) -> Vec<Span<'static>> {
+    // A deliberately small prose renderer: no HTML execution, links or image fetches.
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let found = rest.char_indices().find(|(_, c)| *c == '`' || *c == '*');
+        let Some((at, marker)) = found else {
+            spans.push(Span::raw(rest.to_owned()));
+            break;
+        };
+        if at > 0 {
+            spans.push(Span::raw(rest[..at].to_owned()));
+        }
+        let token = if marker == '*' && rest[at..].starts_with("**") {
+            "**"
+        } else if marker == '*' {
+            "*"
+        } else {
+            "`"
+        };
+        let after = &rest[at + token.len()..];
+        if let Some(end) = after.find(token) {
+            let style = match token {
+                "`" => tint(Color::Yellow),
+                "**" => Style::default().add_modifier(Modifier::BOLD),
+                _ => Style::default().add_modifier(Modifier::ITALIC),
+            };
+            spans.push(Span::styled(after[..end].to_owned(), style));
+            rest = &after[end + token.len()..];
+        } else {
+            spans.push(Span::raw(rest[at..].to_owned()));
+            break;
+        }
+    }
+    spans
+}
+fn preview_lines(text: &str, kind: &str) -> Vec<Line<'static>> {
+    let safe = safe_text(text);
+    let code = if kind == "markdown" {
+        crate::syntax_preview::fenced_lines(&safe)
+    } else {
+        Vec::new()
+    };
+    let mut fenced = false;
+    safe.lines()
+        .enumerate()
+        .map(|(index, line)| {
+            if kind == "markdown" {
+                if let Some(Some(highlighted)) = code.get(index) {
+                    return highlighted.clone();
+                }
+                if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+                    fenced = !fenced;
+                    return Line::from(Span::styled(line.to_owned(), muted()));
+                }
+                if fenced {
+                    return Line::from(Span::styled(line.to_owned(), tint(Color::Yellow)));
+                }
+                let hashes = line.chars().take_while(|c| *c == '#').count();
+                if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
+                    return Line::from(Span::styled(
+                        line[hashes + 1..].to_owned(),
+                        accent().add_modifier(Modifier::BOLD),
+                    ));
+                }
+                if line.trim_start().starts_with("- ") || line.trim_start().starts_with("* ") {
+                    let prefix = line.len() - line.trim_start().len();
+                    let mut spans = vec![Span::styled(
+                        format!("{}{} ", " ".repeat(prefix), if ascii() { "-" } else { "•" }),
+                        accent(),
+                    )];
+                    spans.extend(preview_inline(&line.trim_start()[2..]));
+                    return Line::from(spans);
+                }
+                return Line::from(preview_inline(line));
+            }
+            if kind == "code" {
+                let trimmed = line.trim_start();
+                let style = if trimmed.starts_with("//") || trimmed.starts_with('#') {
+                    muted()
+                } else if [
+                    "fn ",
+                    "pub ",
+                    "let ",
+                    "use ",
+                    "def ",
+                    "class ",
+                    "import ",
+                    "const ",
+                    "function ",
+                ]
+                .iter()
+                .any(|word| trimmed.starts_with(word))
+                {
+                    accent()
+                } else {
+                    Style::default()
+                };
+                return Line::from(Span::styled(line.to_owned(), style));
+            }
+            Line::raw(line.to_owned())
+        })
+        .collect()
+}
+fn raster_lines(w: usize, h: usize, bytes: &[u8], area: Rect) -> Vec<Line<'static>> {
+    let available_w = usize::from(area.width);
+    let available_h = usize::from(area.height) * 2;
+    if available_w == 0 || available_h == 0 {
+        return vec![];
+    }
+    let scale = (available_w as f64 / w as f64).min(available_h as f64 / h as f64);
+    let width = ((w as f64 * scale).floor() as usize).max(1);
+    let height = ((h as f64 * scale).floor() as usize).max(1);
+    let pixel = |x: usize, y: usize| -> Option<Color> {
+        if y >= height {
+            return None;
+        }
+        let at = ((y * h / height) * w + x * w / width) * 4;
+        (bytes[at + 3] >= 128).then_some(Color::Rgb(bytes[at], bytes[at + 1], bytes[at + 2]))
+    };
+    (0..height.div_ceil(2))
+        .map(|row| {
+            Line::from(
+                (0..width)
+                    .map(|x| match (pixel(x, row * 2), pixel(x, row * 2 + 1)) {
+                        (Some(top), Some(bottom)) => {
+                            Span::styled("▀", Style::default().fg(top).bg(bottom))
+                        }
+                        (Some(top), None) => Span::styled("▀", Style::default().fg(top)),
+                        (None, Some(bottom)) => Span::styled("▄", Style::default().fg(bottom)),
+                        (None, None) => Span::raw(" "),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+fn confirmation_popup(area: Rect, detail: &str) -> Rect {
+    let width = popup(area, 68, 12).width.saturating_sub(4).max(1);
+    let lines = detail
+        .lines()
+        .map(|line| Line::raw(line).width().max(1).div_ceil(usize::from(width)))
+        .sum::<usize>()
+        .clamp(2, 6);
+    popup(area, 68, lines as u16 + 7)
+}
+
+#[derive(Clone, Copy)]
+enum ConfirmationLayout {
+    Separate,
+    #[cfg(test)]
+    Joined,
+    #[cfg(test)]
+    Compact,
+}
+fn confirmation_buttons(
+    frame: &mut Frame,
+    area: Rect,
+    stop: bool,
+    selected: usize,
+    detail_focus: bool,
+    layout: ConfirmationLayout,
+) {
+    frame.render_widget(Clear, area);
+    let labels = if stop {
+        if area.width < 38 {
+            ["Keep", "Stop"]
+        } else {
+            ["Keep shell", "Stop shell"]
+        }
+    } else {
+        ["Cancel", "Delete"]
+    };
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+    #[cfg(test)]
+    if matches!(layout, ConfirmationLayout::Joined) {
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(if ascii() {
+                    BorderType::Plain
+                } else {
+                    BorderType::Rounded
+                })
+                .border_style(muted()),
+            area,
+        );
+    }
+    for (i, label) in labels.into_iter().enumerate() {
+        let active = selected == i && !detail_focus;
+        let color = if i == 1 { Color::Red } else { Color::Cyan };
+        let emphasis = if active {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        };
+        let style = tint(color).add_modifier(emphasis);
+        let line = Line::from(vec![
+            Span::styled(
+                if active {
+                    if ascii() {
+                        "> "
+                    } else {
+                        "› "
+                    }
+                } else {
+                    "  "
+                },
+                style,
+            ),
+            Span::styled(
+                format!("{} ", if i == 0 { "n" } else { "y" }),
+                tint(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(label, style),
+        ]);
+        match layout {
+            ConfirmationLayout::Separate => {
+                let button = Rect::new(
+                    columns[i].x + u16::from(i == 1),
+                    columns[i].y,
+                    columns[i].width.saturating_sub(1),
+                    columns[i].height,
+                );
+                frame.render_widget(
+                    Paragraph::new(line)
+                        .alignment(ratatui::layout::Alignment::Center)
+                        .block(
+                            Block::default()
+                                .borders(Borders::ALL)
+                                .border_type(if ascii() {
+                                    BorderType::Plain
+                                } else {
+                                    BorderType::Rounded
+                                })
+                                .border_style(if active { style } else { muted() }),
+                        ),
+                    button,
+                );
+            }
+            #[cfg(test)]
+            ConfirmationLayout::Joined => {
+                let button = Rect::new(
+                    columns[i].x + 1,
+                    columns[i].y + 1,
+                    columns[i].width.saturating_sub(2),
+                    1,
+                );
+                frame.render_widget(
+                    Paragraph::new(line).alignment(ratatui::layout::Alignment::Center),
+                    button,
+                );
+                if i == 1 {
+                    frame.render_widget(
+                        Paragraph::new(if ascii() { "|" } else { "│" }).style(muted()),
+                        Rect::new(columns[i].x, columns[i].y + 1, 1, 1),
+                    );
+                }
+            }
+            #[cfg(test)]
+            ConfirmationLayout::Compact => {
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled("[ ", style),
+                        Span::styled(
+                            format!(
+                                "{}{} {label}",
+                                if active { "> " } else { "  " },
+                                if i == 0 { "n" } else { "y" }
+                            ),
+                            style,
+                        ),
+                        Span::styled(" ]", style),
+                    ]))
+                    .alignment(ratatui::layout::Alignment::Center),
+                    Rect::new(columns[i].x, columns[i].y + 1, columns[i].width, 1),
+                );
+            }
+        }
+    }
+}
+
+fn render_preview(frame: &mut Frame, area: Rect, browser: &Browser, text: &str, focused: bool) {
+    render_preview_with_native(frame, area, browser, text, focused, None)
+}
+fn render_preview_with_native(
+    frame: &mut Frame,
+    area: Rect,
+    browser: &Browser,
+    text: &str,
+    focused: bool,
+    native: Option<&mut crate::terminal_preview::NativePreview>,
+) {
+    let rich = browser.preview_rich.as_ref();
+    let title = rich
+        .map(|p| p.title.as_str())
+        .filter(|t| !t.is_empty())
+        .unwrap_or("Preview");
+    let border = block(
+        format!(
+            "{} · Escape back",
+            fit_label(title, usize::from(area.width.saturating_sub(22)))
+        ),
+        focused,
+    );
+    let inner = border.inner(area);
+    frame.render_widget(border, area);
+    if native.is_some_and(|native| native.render(frame, inner)) {
+        return;
+    }
+    if !ascii() && std::env::var_os("NO_COLOR").is_none() {
+        if let Some((w, h, bytes)) = rich.and_then(|p| p.raster.as_ref()) {
+            frame.render_widget(Paragraph::new(raster_lines(*w, *h, bytes, inner)), inner);
+            return;
+        }
+    }
+    let fallback;
+    let text = if rich.is_some_and(|p| p.raster.is_some()) {
+        fallback = format!(
+            "{}\n{}\nColor thumbnail unavailable in ASCII/monochrome mode.",
+            title, text
+        );
+        fallback.as_str()
+    } else {
+        text
+    };
+    frame.render_widget(
+        Paragraph::new(if !ascii() && std::env::var_os("NO_COLOR").is_none() {
+            rich.and_then(|p| p.styled.clone()).unwrap_or_else(|| {
+                preview_lines(text, rich.map(|p| p.kind.as_str()).unwrap_or("text"))
+            })
+        } else {
+            safe_text(text)
+                .lines()
+                .map(|line| Line::raw(line.to_owned()))
+                .collect()
+        })
+        .wrap(Wrap { trim: false })
+        .scroll((browser.preview_scroll, 0)),
+        inner,
+    );
+}
+
 fn browser_entries(b: &Browser) -> Vec<Entry> {
     let mut rows = b
         .entries
@@ -3925,13 +4502,7 @@ fn render_browser(
         parts[0],
     );
     if let Some(preview) = &b.preview {
-        frame.render_widget(
-            Paragraph::new(preview.as_str())
-                .wrap(Wrap { trim: false })
-                .scroll((b.preview_scroll, 0))
-                .block(block("Preview · Escape back".into(), focused)),
-            parts[1],
-        );
+        render_preview(frame, parts[1], b, preview, focused);
     } else {
         let rows = browser_entries(b);
         if rows.is_empty() {
@@ -4010,7 +4581,9 @@ fn render_browser(
             );
         }
     }
-    let bottom = if let Some(c) = clipboard {
+    let bottom = if b.preview.is_some() {
+        " Preview · j/k scroll · Escape back".into()
+    } else if let Some(c) = clipboard {
         format!(
             " {} {} · {}{}",
             if c.cut { "CUT" } else { "COPY" },
@@ -4538,8 +5111,14 @@ fn start_task_workers(rx: mpsc::Receiver<Task>, replies: mpsc::Sender<Reply>) {
                     }
                 };
                 let result = transport::request(&task.execution, task.op.clone());
+                let preview = if matches!(task.op, Operation::Preview { .. }) {
+                    result.as_ref().ok().map(RichPreview::from_value)
+                } else {
+                    None
+                };
                 let delivered = replies
                     .send(Reply {
+                        preview,
                         device: task.device,
                         op: task.op,
                         generation: task.generation,
@@ -4554,6 +5133,95 @@ fn start_task_workers(rx: mpsc::Receiver<Task>, replies: mpsc::Sender<Reply>) {
             }
         });
     }
+}
+
+/// Geometry mirrors the existing workspace layout; no preview owns another location.
+fn native_preview_area(app: &App, area: Rect) -> Option<Rect> {
+    if area.width < 36
+        || area.height < 10
+        || app.view != View::Files
+        || app.help
+        || app.dialog.is_some()
+        || app.input.is_some()
+    {
+        return None;
+    }
+    let browser = app.browser.as_ref()?;
+    browser.preview.as_ref()?;
+    let rich = browser.preview_rich.as_ref()?;
+    if !matches!(rich.kind.as_str(), "image" | "pdf") || rich.raster.is_none() {
+        return None;
+    }
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(5),
+            Constraint::Length(if browser.search.is_empty() { 4 } else { 7 }),
+        ])
+        .split(area);
+    let sidebar_width = if area.width < 60 && app.focus == Focus::Workspace {
+        14
+    } else if area.width < 70 {
+        17
+    } else {
+        21
+    };
+    let content = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(sidebar_width), Constraint::Min(15)])
+        .split(vertical[1]);
+    let workspace = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(5),
+            Constraint::Length(if app.transfer_drawer && content[1].height >= 12 {
+                4
+            } else {
+                0
+            }),
+        ])
+        .split(content[1]);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(workspace[0]);
+    let inner = Block::default().borders(Borders::ALL).inner(rows[1]);
+    (inner.width > 0 && inner.height > 0).then_some(inner)
+}
+fn prepare_native_preview(
+    app: &App,
+    area: Rect,
+    native: &mut crate::terminal_preview::NativePreview,
+) {
+    if let Some(area) = native_preview_area(app, area) {
+        let browser = app.browser.as_ref().unwrap();
+        let (width, height, rgba) = browser
+            .preview_rich
+            .as_ref()
+            .unwrap()
+            .raster
+            .as_ref()
+            .unwrap();
+        // Revision changes on every accepted response, even if title/path/dimensions match.
+        let key = format!(
+            "{}:{}:{}",
+            app.generation, browser.device, browser.preview_revision
+        );
+        native.prepare(&key, *width as u32, *height as u32, rgba, area);
+    } else {
+        native.hide();
+    }
+}
+fn cleanup_native_preview(
+    screen: &mut Screen,
+    native: &mut crate::terminal_preview::NativePreview,
+) -> Result<()> {
+    native.hide();
+    if native.cleanup(&mut io::stdout())? {
+        screen.terminal.clear()?;
+    }
+    Ok(())
 }
 
 pub fn run() -> Result<()> {
@@ -4589,6 +5257,8 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         app.send(d, Operation::TransferJobs);
     }
     let mut screen = Screen::new().context("open terminal workspace")?;
+    // Drop ordering cleans owned bitmaps before Screen restores the original terminal.
+    let mut native_preview = crate::terminal_preview::NativePreview::detect();
     let mut dirty = true;
     let (update_tx, update_rx) = mpsc::channel::<UpdateEvent>();
     start_update_check(&update_tx, false);
@@ -4692,6 +5362,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                             continue;
                         }
                         use std::os::unix::process::CommandExt;
+                        cleanup_native_preview(&mut screen, &mut native_preview)?;
                         screen.suspend()?;
                         let error = std::process::Command::new(path)
                             .arg("restart")
@@ -4722,6 +5393,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             save_cache(&app);
         }
         if let Some(target) = app.pending_add.take() {
+            cleanup_native_preview(&mut screen, &mut native_preview)?;
             screen.suspend()?;
             let result = crate::add(&target);
             screen.resume()?;
@@ -4761,6 +5433,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             dirty = true;
         }
         if let Some((device, command)) = app.pending_command.take() {
+            cleanup_native_preview(&mut screen, &mut native_preview)?;
             screen.suspend()?;
             let result = sessions::run_command(&device, &command);
             screen.resume()?;
@@ -4775,6 +5448,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             dirty = true;
         }
         if let Some((d, session, observe)) = app.pending_attach.take() {
+            cleanup_native_preview(&mut screen, &mut native_preview)?;
             screen.suspend()?;
             let result = sessions::attach(&app.devices[d], &session, observe);
             screen.resume()?;
@@ -4789,8 +5463,27 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             app.refresh_work();
             dirty = true;
         }
+        let was_encoding = native_preview.pending();
+        let size = screen.terminal.size()?;
+        prepare_native_preview(
+            &app,
+            Rect::new(0, 0, size.width, size.height),
+            &mut native_preview,
+        );
+        if was_encoding && !native_preview.pending() {
+            // The fitted native image may occupy fewer cells than the fallback.
+            // Reset the terminal cache so old half-block rows cannot survive.
+            screen.terminal.clear()?;
+            dirty = true;
+        }
+        if native_preview.cleanup(&mut io::stdout())? {
+            screen.terminal.clear()?;
+            dirty = true;
+        }
         if dirty {
-            screen.terminal.draw(|frame| render(frame, &app))?;
+            screen
+                .terminal
+                .draw(|frame| render_with_native(frame, &app, Some(&mut native_preview)))?;
             dirty = false;
         }
         if event::poll(Duration::from_millis(100))? {
@@ -4799,7 +5492,9 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                     last_interaction = Instant::now();
                     app.key(k);
                 }
-                Event::Resize(_, _) => {}
+                Event::Resize(_, _) => {
+                    native_preview.hide();
+                }
                 _ => {}
             }
             dirty = true;
@@ -4851,6 +5546,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             last_refresh = Instant::now();
         }
     }
+    cleanup_native_preview(&mut screen, &mut native_preview)?;
     Ok(())
 }
 
@@ -4912,6 +5608,38 @@ mod tests {
     fn press(a: &mut App, c: char) {
         a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
+    #[test]
+    fn shell_stop_requires_confirmation_and_rejects_external_and_agent_rows() {
+        let (mut a, rx) = queued_app();
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "id":"cx-fixture","name":"shell · fixture","directory":"/fixture","provider":"shell",
+            "account":"tester","host":"workstation","pid":123,"started":"start","boot_id":"boot","external":false
+        })).unwrap();
+        a.work[0].sessions.push(session);
+        a.view = View::Work;
+        a.focus = Focus::Workspace;
+        press(&mut a, 'd');
+        assert!(matches!(a.dialog, Some(Dialog::StopShell(..))));
+        assert!(rx.try_recv().is_err());
+        press(&mut a, 'n');
+        assert!(a.dialog.is_none());
+        press(&mut a, 'd');
+        press(&mut a, 'y');
+        assert!(matches!(
+            rx.try_recv().unwrap().op,
+            Operation::StopSession { pid: 123, .. }
+        ));
+        a.work[0].sessions[0].external = true;
+        press(&mut a, 'd');
+        assert!(a.dialog.is_none());
+        assert!(rx.try_recv().is_err());
+        a.work[0].sessions[0].external = false;
+        a.work[0].sessions[0].provider = "codex".into();
+        press(&mut a, 'd');
+        assert!(a.dialog.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn file_device_selection_retargets_only_the_focused_location() {
         let (mut a, rx) = file_app();
@@ -4986,7 +5714,7 @@ mod tests {
         b.marked.insert("/files/alpha.txt".into());
         let generation = a.generation;
         a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        a.apply(Reply { device: 0, op: Operation::List { path: "/files".into() }, generation,
+        a.apply(Reply { preview:None, device: 0, op: Operation::List { path: "/files".into() }, generation,
             result: Ok(serde_json::json!({"path":"/files", "entries":[{"name":"fresh.txt","path":"/files/fresh.txt","kind":"file","size":1}]})) });
         assert!(!a.browser.as_ref().unwrap().loading);
         assert_eq!(a.visible_entries()[0].name, "fresh.txt");
@@ -5129,6 +5857,7 @@ mod tests {
         assert_eq!(a.file_queue.len(), 1);
         assert!(a.transfer_drawer && a.dialog.is_none());
         a.apply(Reply {
+            preview: None,
             device: 0,
             op: first.op,
             generation: a.generation,
@@ -5204,6 +5933,7 @@ mod tests {
         let task = rx.try_recv().unwrap();
         a.generation += 1;
         a.apply(Reply {
+            preview: None,
             device: 0,
             op: task.op,
             generation: task.generation,
@@ -5219,6 +5949,7 @@ mod tests {
         let old = a.generation;
         a.generation += 1;
         a.apply(Reply {
+            preview: None,
             device: 0,
             op: Operation::Rename {
                 path: "/files/alpha.txt".into(),
@@ -5280,7 +6011,11 @@ mod tests {
             .extend(["/files/alpha.txt".into(), "/files/beta.txt".into()]);
         press(&mut a, 'd');
         let text = capture_app(&a, 48);
-        assert!(text.contains("No undo.") && text.contains("1 folders") && text.contains("Cancel"));
+        assert!(
+            text.contains("No undo")
+                && text.contains("folders include their contents.")
+                && text.contains("Cancel")
+        );
         assert!(!text
             .lines()
             .skip(21)
@@ -5343,6 +6078,7 @@ mod tests {
         for (offset, end, next) in [(0, 1000, Some(1000)), (1000, 1200, None)] {
             let entries=(offset..end).map(|i|serde_json::json!({"name":format!("f{i:04}"),"path":format!("/recordings/f{i:04}"),"kind":"file","size":1})).collect::<Vec<_>>();
             restored.apply(Reply {
+                preview: None,
                 device: 0,
                 op: Operation::ListPage {
                     path: "/recordings".into(),
@@ -5395,7 +6131,7 @@ mod tests {
         a.browser = Some(browser);
         a.view = View::Files;
         for (offset, name, next) in [(0, "z", Some(1)), (1, "a", None)] {
-            a.apply(Reply{device:0,op:Operation::ListPage{path:"/files".into(),offset,limit:1},generation:0,result:Ok(serde_json::json!({"path":"/files","entries":[{"name":name,"path":format!("/files/{name}"),"kind":"file","size":1}],"next_offset":next}))});
+            a.apply(Reply{preview:None,device:0,op:Operation::ListPage{path:"/files".into(),offset,limit:1},generation:0,result:Ok(serde_json::json!({"path":"/files","entries":[{"name":name,"path":format!("/files/{name}"),"kind":"file","size":1}],"next_offset":next}))});
         }
         let browser = a.browser.as_ref().unwrap();
         assert_eq!(browser.entries[browser.selected].path, "/files/z");
@@ -5428,6 +6164,7 @@ mod tests {
         );
         assert_eq!(a.job_rows()[a.dialog_selected].1["key"], "a");
         a.apply(Reply {
+            preview: None,
             device: 0,
             op: Operation::TransferJobs,
             generation: 0,
@@ -5445,6 +6182,7 @@ mod tests {
         for result in [Ok(serde_json::json!({})), Err(anyhow::anyhow!("offline"))] {
             a.network_loading = true;
             a.apply(Reply {
+                preview: None,
                 device: 1,
                 op: Operation::Network,
                 generation: 0,
@@ -5470,6 +6208,7 @@ mod tests {
         assert!(matches!(a.dialog, Some(Dialog::Provider(1, None))));
         assert!(matches!(rx.try_recv().unwrap().op, Operation::Info));
         a.apply(Reply {
+            preview: None,
             device: 1,
             op: Operation::Info,
             generation: 0,
@@ -5508,6 +6247,7 @@ mod tests {
         let (mut a, _rx) = queued_app();
         a.generation = 8;
         a.apply(Reply {
+            preview: None,
             device: 1,
             op: Operation::Info,
             generation: 0,
@@ -5515,6 +6255,7 @@ mod tests {
         });
         assert_eq!(a.provider_choices(1), vec!["shell", "codex"]);
         a.apply(Reply {
+            preview: None,
             device: 1,
             op: Operation::Info,
             generation: 1,
@@ -5544,6 +6285,7 @@ mod tests {
         assert_eq!(spec.provider, "codex");
         let session = serde_json::json!({"id":"new","name":"Codex","directory":"/project/remote","provider":"codex","account":"peace","host":"laptop","pid":1,"started":"x","boot_id":"boot","external":false,"socket":null});
         a.apply(Reply {
+            preview: None,
             device: 1,
             op: task.op,
             generation: 0,
@@ -5575,6 +6317,12 @@ mod tests {
             .palette()
             .iter()
             .any(|(_, label)| label.contains("Start here")));
+        assert!(!a
+            .palette()
+            .iter()
+            .any(|(action, _)| *action == Action::Command));
+        press(&mut a, ':');
+        assert!(a.input == Some(Input::Command));
     }
     #[test]
     fn new_shortcut_uses_focused_folder_and_available_providers() {
@@ -5655,7 +6403,7 @@ mod tests {
         let (mut a, _) = queued_app();
         a.view = View::Files;
         a.browser = Some(Browser::new(1, "/remote/folder".into()));
-        a.apply(Reply { device: 1, op: Operation::Info, generation: a.generation,
+        a.apply(Reply { preview:None, device: 1, op: Operation::Info, generation: a.generation,
             result: Ok(serde_json::json!({"capabilities": ["shell", "tmux", "native-command-v1", "unrecognized"]})) });
         assert_eq!(a.provider_choices(1), vec!["shell"]);
         assert_eq!(a.providers[&1].0, vec!["native-command-v1"]);
@@ -5992,6 +6740,7 @@ mod tests {
         a.browser = Some(Browser::new(0, "/new".into()));
         a.generation = 2;
         a.apply(Reply {
+            preview: None,
             device: 0,
             op: Operation::List {
                 path: "/old".into(),
@@ -6054,5 +6803,358 @@ mod tests {
     #[test]
     fn labels_cannot_spoof_rows_or_direction() {
         assert_eq!(safe_label("name\n\t\u{202e}abc"), "name���abc");
+    }
+    #[test]
+    fn rich_preview_rejects_bad_images_and_keeps_transparent_pixels_default() {
+        use base64::Engine;
+        let valid = serde_json::json!({"kind":"image","title":"PNG 2x2", "image":{"width":2,"height":2,"rgba":base64::engine::general_purpose::STANDARD.encode([255u8,0,0,255,0,0,0,0,0,255,0,255,0,0,255,255])}});
+        let rich = RichPreview::from_value(&valid);
+        let (w, h, bytes) = rich.raster.unwrap();
+        let lines = raster_lines(w, h, &bytes, Rect::new(0, 0, 2, 1));
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Rgb(255, 0, 0)));
+        assert_eq!(lines[0].spans[0].style.bg, Some(Color::Rgb(0, 255, 0)));
+        assert_eq!(lines[0].spans[1].content, "▄");
+        assert_eq!(lines[0].spans[1].style.bg, None);
+        for image in [
+            serde_json::json!({"width":0,"height":1,"rgba":""}),
+            serde_json::json!({"width":161,"height":1,"rgba":""}),
+            serde_json::json!({"width":1,"height":1,"rgba":"bad"}),
+            serde_json::json!({"width":1,"height":1,"rgba":"AA=="}),
+        ] {
+            assert!(RichPreview::from_value(&serde_json::json!({"image":image}))
+                .raster
+                .is_none());
+        }
+        assert!(raster_lines(w, h, &bytes, Rect::new(0, 0, 0, 0)).is_empty());
+    }
+    #[test]
+    fn markdown_preview_styles_without_controls_or_active_content() {
+        let lines=preview_lines("# Heading\n- **strong** and `code`\n```rust\nfn main() {}\n```\n<img src='https://example.test'>\n\x1b[31m", "markdown");
+        assert!(lines[0].spans[0]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert!(lines[1]
+            .spans
+            .iter()
+            .any(|s| s.content == "strong" && s.style.add_modifier.contains(Modifier::BOLD)));
+        let rendered = lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        assert!(!rendered.contains('\x1b'));
+        assert!(rendered.contains("https://example.test"));
+    }
+    #[test]
+    fn preview_reply_is_scoped_and_content_is_not_serialized() {
+        let (mut a, _rx) = file_app();
+        let reply = || serde_json::json!({"text":"# Safe","kind":"markdown","title":"Heading"});
+        a.apply(Reply {
+            preview: None,
+            device: 1,
+            op: Operation::Preview {
+                path: "/remote".into(),
+            },
+            generation: a.generation,
+            result: Ok(reply()),
+        });
+        assert!(a.browser.as_ref().unwrap().preview.is_none());
+        a.apply(Reply {
+            preview: None,
+            device: 0,
+            op: Operation::Preview {
+                path: "/files/a".into(),
+            },
+            generation: a.generation,
+            result: Ok(reply()),
+        });
+        assert!(a.browser.as_ref().unwrap().preview_rich.is_some());
+        let encoded = serde_json::to_string(a.browser.as_ref().unwrap()).unwrap();
+        assert!(!encoded.contains("Heading") && !encoded.contains("# Safe"));
+        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(a.browser.as_ref().unwrap().preview_rich.is_none());
+        a.apply(Reply {
+            preview: None,
+            device: 0,
+            op: Operation::Preview {
+                path: "/files/a".into(),
+            },
+            generation: a.generation - 1,
+            result: Ok(reply()),
+        });
+        assert!(a.browser.as_ref().unwrap().preview.is_none());
+    }
+    fn disposable_shell() -> Session {
+        serde_json::from_value(serde_json::json!({"id":"cx-disposable", "name":"Disposable shell", "directory":"/tmp/cx-disposable", "provider":"shell", "host":"workstation", "account":"tester", "pid":1234,"started":"100", "boot_id":"test-boot", "external":false,"socket":"cx"})).unwrap()
+    }
+    #[test]
+    fn stop_shell_confirmation_protects_agents_and_captures_runtime_identity() {
+        let (mut a, rx) = queued_app();
+        a.work[0].sessions = vec![disposable_shell()];
+        a.providers
+            .insert(0, (vec!["stop-session-v1".into()], transport::now()));
+        press(&mut a, 'd');
+        assert!(matches!(a.dialog, Some(Dialog::StopShell(..))) && a.dialog_selected == 0);
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(rx.try_recv().is_err());
+        press(&mut a, 'd');
+        a.work[0].sessions[0].pid = 9999;
+        press(&mut a, 'y');
+        assert!(
+            matches!(rx.try_recv().unwrap().op,Operation::StopSession{id,pid:1234,started,boot_id} if id=="cx-disposable" && started=="100" && boot_id=="test-boot")
+        );
+        assert!(a.pending_attach.is_none());
+        a.work[0].sessions[0].provider = "codex".into();
+        press(&mut a, 'd');
+        assert!(a.dialog.is_none());
+        a.work[0].sessions[0].provider = "shell".into();
+        a.work[0].sessions[0].external = true;
+        press(&mut a, 'd');
+        assert!(a.dialog.is_none());
+    }
+    #[test]
+    fn preview_and_confirmation_capture_sizes() {
+        use base64::Engine;
+        for (width, height) in [(120, 40), (80, 24), (48, 24)] {
+            let (mut a, _rx) = file_app();
+            a.browser.as_mut().unwrap().preview =
+                Some("# Recording\n- **Robot** capture\n```rust\nfn main() {}\n```".into());
+            a.browser.as_mut().unwrap().preview_rich = Some(RichPreview::from_value(
+                &serde_json::json!({"kind":"markdown","title":"README.md"}),
+            ));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let write = |terminal: &Terminal<TestBackend>, name: &str| {
+                if let Some(directory) = std::env::var_os("CX_PREVIEW_CAPTURE_DIR") {
+                    let directory = std::path::PathBuf::from(directory);
+                    std::fs::create_dir_all(&directory).unwrap();
+                    let buffer = terminal.backend().buffer();
+                    let text = buffer
+                        .content
+                        .chunks(usize::from(width))
+                        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    std::fs::write(directory.join(format!("{width}x{height}-{name}.txt")), text)
+                        .unwrap();
+                    let cells=buffer.content.iter().map(|cell|serde_json::json!({"text":cell.symbol(),"fg":format!("{:?}",cell.fg),"bg":format!("{:?}",cell.bg),"modifier":format!("{:?}",cell.modifier)})).collect::<Vec<_>>();
+                    std::fs::write(directory.join(format!("{width}x{height}-{name}.json")),serde_json::to_vec(&serde_json::json!({"width":width,"height":height,"cells":cells,"backend":"Ratatui TestBackend fixture; not physical emulator"})).unwrap()).unwrap();
+                }
+            };
+            terminal.draw(|f| render(f, &a)).unwrap();
+            write(&terminal, "markdown");
+            let rgba = (0..32 * 20)
+                .flat_map(|i| {
+                    [
+                        if i % 32 < 16 { 255 } else { 0 },
+                        if i / 32 < 10 { 180 } else { 0 },
+                        180,
+                        if i % 5 == 0 { 0 } else { 255 },
+                    ]
+                })
+                .collect::<Vec<u8>>();
+            a.browser.as_mut().unwrap().preview_rich = Some(RichPreview::from_value(
+                &serde_json::json!({"kind":"image","title":"PNG 32x20","image":{"width":32,"height":20,"rgba":base64::engine::general_purpose::STANDARD.encode(rgba)}}),
+            ));
+            terminal.draw(|f| render(f, &a)).unwrap();
+            write(&terminal, "image");
+            a.browser.as_mut().unwrap().preview = None;
+            a.dialog = Some(Dialog::Delete(
+                0,
+                vec![a.browser.as_ref().unwrap().entries[0].clone()],
+            ));
+            terminal.draw(|f| render(f, &a)).unwrap();
+            write(&terminal, "delete");
+            a.dialog = Some(Dialog::StopShell(0, disposable_shell()));
+            terminal.draw(|f| render(f, &a)).unwrap();
+            write(&terminal, "stop-shell");
+        }
+    }
+    #[test]
+    fn boxed_confirmation_variant_captures() {
+        for (width, height) in [(120, 40), (80, 24), (48, 24), (36, 24)] {
+            for (variant, name) in [
+                (ConfirmationLayout::Separate, "a-separate"),
+                (ConfirmationLayout::Joined, "b-joined"),
+                (ConfirmationLayout::Compact, "c-compact"),
+            ] {
+                for stop in [false, true] {
+                    for selected in [0, 1] {
+                        let (mut a, _rx) = file_app();
+                        a.dialog = Some(if stop {
+                            Dialog::StopShell(0, disposable_shell())
+                        } else {
+                            Dialog::Delete(0, vec![a.browser.as_ref().unwrap().entries[0].clone()])
+                        });
+                        a.dialog_selected = selected;
+                        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                        terminal
+                            .draw(|frame| {
+                                render(frame, &a);
+                                let detail = if stop {"Running commands in this shell will end.\ntester@workstation\nDisposable shell\n/tmp/cx-disposable"} else {"Deletion cannot be undone.\ntester@workstation\n• alpha.txt"};
+                            let rect = confirmation_popup(frame.area(), detail);
+                                let inner = Rect::new(
+                                    rect.x + 2,
+                                    rect.y + 1,
+                                    rect.width.saturating_sub(4),
+                                    rect.height.saturating_sub(2),
+                                );
+                                let rows = Layout::default()
+                                    .direction(Direction::Vertical)
+                                    .constraints([
+                                        Constraint::Min(2),
+                                        Constraint::Length(1),
+                                        Constraint::Length(3),
+                                        Constraint::Length(1),
+                                    ])
+                                    .split(inner);
+                                confirmation_buttons(
+                                    frame, rows[2], stop, selected, false, variant,
+                                );
+                            })
+                            .unwrap();
+                        let buffer = terminal.backend().buffer();
+                        let text = buffer
+                            .content
+                            .chunks(usize::from(width))
+                            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        assert!(text.contains(if stop {
+                            "Running commands"
+                        } else {
+                            "Deletion cannot be"
+                        }));
+                        assert!(text.contains("tester@workstation"));
+                        assert!(
+                            text.contains(if stop {
+                                if width < 48 {
+                                    "Keep"
+                                } else {
+                                    "Keep shell"
+                                }
+                            } else {
+                                "Cancel"
+                            }) && text.contains(if stop { "Stop shell" } else { "Delete" })
+                        );
+                        if let Some(directory) = std::env::var_os("CX_CONFIRMATION_CAPTURE_DIR") {
+                            let directory = std::path::PathBuf::from(directory);
+                            std::fs::create_dir_all(&directory).unwrap();
+                            let file = format!(
+                                "{width}x{height}-{name}-{}-{}",
+                                if stop { "stop-shell" } else { "delete" },
+                                if selected == 0 { "cancel" } else { "confirm" }
+                            );
+                            std::fs::write(directory.join(format!("{file}.txt")), text).unwrap();
+                            let cells=buffer.content.iter().map(|cell|serde_json::json!({"text":cell.symbol(),"fg":format!("{:?}",cell.fg),"bg":format!("{:?}",cell.bg),"modifier":format!("{:?}",cell.modifier)})).collect::<Vec<_>>();
+                            std::fs::write(directory.join(format!("{file}.json")),serde_json::to_vec(&serde_json::json!({"width":width,"height":height,"cells":cells,"backend":"TestBackend fixture; not physical emulator"})).unwrap()).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn larger_image_preview_uses_workspace_without_changing_locations() {
+        use base64::Engine;
+        let (mut a, _rx) = file_app();
+        a.other_browser = Some(Browser::new(1, "/other-device".into()));
+        let browser = a.browser.as_mut().unwrap();
+        browser.selected = 1;
+        browser.preview = Some("Image preview".into());
+        browser.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"image","title":"Photo","image":{"width":2,"height":2,"rgba":base64::engine::general_purpose::STANDARD.encode([255u8;16])}}),
+        ));
+        let text = capture_app(&a, 80);
+        assert!(
+            text.contains("tester@workstation")
+                && text.contains("Photo")
+                && !text.contains("NORMAL")
+        );
+        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
+        assert_eq!(a.other_browser.as_ref().unwrap().path, "/other-device");
+        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(a.browser.as_ref().unwrap().preview.is_none());
+        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
+        assert_eq!(a.other_browser.as_ref().unwrap().device, 1);
+        let lines = raster_lines(2, 2, &[255u8; 16], Rect::new(0, 0, 20, 10));
+        assert_eq!(lines.len(), 10);
+        assert_eq!(lines[0].spans.len(), 20);
+    }
+    #[test]
+    fn native_bitmap_geometry_tracks_workspace_and_suppresses_overlays() {
+        use base64::Engine;
+        let (mut a, _rx) = file_app();
+        let browser = a.browser.as_mut().unwrap();
+        browser.preview = Some("Image".into());
+        browser.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"image","title":"PNG","image":{"width":2,"height":2,"rgba":base64::engine::general_purpose::STANDARD.encode([255u8;16])}}),
+        ));
+        let screen = Rect::new(0, 0, 80, 24);
+        assert_eq!(
+            native_preview_area(&a, screen),
+            Some(Rect::new(22, 4, 57, 15))
+        );
+        a.transfer_drawer = true;
+        assert_eq!(
+            native_preview_area(&a, screen),
+            Some(Rect::new(22, 4, 57, 11))
+        );
+        a.browser.as_mut().unwrap().search = "photo".into();
+        assert_eq!(
+            native_preview_area(&a, screen),
+            Some(Rect::new(22, 4, 57, 8))
+        );
+        a.transfer_drawer = false;
+        a.browser.as_mut().unwrap().search.clear();
+        assert_eq!(
+            native_preview_area(&a, Rect::new(0, 0, 48, 24)),
+            Some(Rect::new(15, 4, 32, 15))
+        );
+        a.help = true;
+        assert!(native_preview_area(&a, screen).is_none());
+        a.help = false;
+        for input in [Input::Palette, Input::Search, Input::Filter, Input::Rename] {
+            a.input = Some(input);
+            assert!(native_preview_area(&a, screen).is_none());
+        }
+        a.input = None;
+        a.dialog = Some(Dialog::Jobs);
+        assert!(native_preview_area(&a, screen).is_none());
+        a.dialog = None;
+        a.view = View::Work;
+        assert!(native_preview_area(&a, screen).is_none());
+        a.view = View::Files;
+        assert!(native_preview_area(&a, Rect::new(0, 0, 35, 24)).is_none());
+        assert!(native_preview_area(&a, Rect::new(0, 0, 80, 9)).is_none());
+    }
+    #[test]
+    fn accepted_preview_responses_change_native_identity_even_when_metadata_matches() {
+        let (mut a, _rx) = file_app();
+        for revision in [1, 2] {
+            a.apply(Reply {
+                device: 0,
+                op: Operation::Preview {
+                    path: "/files/alpha.txt".into(),
+                },
+                generation: a.generation,
+                preview: None,
+                result: Ok(serde_json::json!({"kind":"text","title":"same","text":"same"})),
+            });
+            assert_eq!(a.browser.as_ref().unwrap().preview_revision, revision);
+        }
+        let encoded = serde_json::to_string(a.browser.as_ref().unwrap()).unwrap();
+        assert!(!encoded.contains("preview_revision"));
+        let before = a.browser.as_ref().unwrap().preview_revision;
+        a.apply(Reply {
+            device: 1,
+            op: Operation::Preview {
+                path: "/remote".into(),
+            },
+            generation: a.generation,
+            preview: None,
+            result: Ok(serde_json::json!({"text":"stale"})),
+        });
+        assert_eq!(a.browser.as_ref().unwrap().preview_revision, before);
     }
 }

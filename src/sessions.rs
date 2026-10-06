@@ -92,9 +92,11 @@ fn ids(managed: bool) -> Result<Vec<String>> {
     let out = c.output()?;
     if !out.status.success() {
         let e = String::from_utf8_lossy(&out.stderr);
-        if e.contains("no server running")
-            || e.contains("No such file")
-            || e.contains("Connection refused")
+        let e = e.trim();
+        if e.starts_with("no server running on ")
+            || (e.starts_with("error connecting to ")
+                && (e.ends_with("(No such file or directory)")
+                    || e.ends_with("(Connection refused)")))
         {
             return Ok(vec![]);
         }
@@ -257,6 +259,148 @@ fn foreground_provider(pane: u32) -> Option<(&'static str, ProcessIdentity)> {
     }
     None
 }
+// Codex's working root can differ from its process cwd (notably with -C).
+// Retain only that allowlisted path; arguments may otherwise contain prompts.
+fn codex_directory_arg(args: &[Vec<u8>]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut args = args.iter().skip(1);
+    let mut directory = None;
+    while let Some(arg) = args.next() {
+        if arg == b"--" {
+            break;
+        }
+        let path = if arg == b"-C" || arg == b"--cd" {
+            args.next()?.as_slice()
+        } else if let Some(path) = arg.strip_prefix(b"--cd=") {
+            path
+        } else if let Some(path) = arg.strip_prefix(b"-C") {
+            path
+        } else {
+            // Skip option values so a config value or image named -C cannot
+            // masquerade as the workspace. Unknown flags fail closed.
+            if [
+                b"-c".as_slice(),
+                b"--config",
+                b"-m",
+                b"--model",
+                b"-p",
+                b"--profile",
+                b"-s",
+                b"--sandbox",
+                b"-a",
+                b"--ask-for-approval",
+                b"-i",
+                b"--image",
+                b"--add-dir",
+                b"--enable",
+                b"--disable",
+                b"--remote",
+                b"--remote-auth-token-env",
+                b"--local-provider",
+            ]
+            .contains(&arg.as_slice())
+            {
+                args.next()?;
+            } else if arg.starts_with(b"-")
+                && !arg.contains(&b'=')
+                && ![
+                    b"--last".as_slice(),
+                    b"--all",
+                    b"--search",
+                    b"--no-alt-screen",
+                    b"--no-daemon",
+                    b"--worktree",
+                    b"--oss",
+                    b"--strict-config",
+                    b"--approve-for-me",
+                    b"--dangerously-bypass-approvals-and-sandbox",
+                    b"--dangerously-bypass-hook-trust",
+                ]
+                .contains(&arg.as_slice())
+            {
+                return None;
+            }
+            continue;
+        };
+        if path.is_empty() {
+            return None;
+        }
+        directory = Some(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())));
+    }
+    directory
+}
+
+fn provider_directory(provider: &str, process: &ProcessIdentity) -> Option<String> {
+    use std::io::Read;
+    // Guard PID reuse; never retarget a session to a replacement process.
+    let start = || -> Option<String> {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", process.pid)).ok()?;
+        Some(stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.into())
+    };
+    if start()? != process.start_ticks {
+        return None;
+    }
+    let cwd = fs::read_link(format!("/proc/{}/cwd", process.pid)).ok()?;
+    let directory = if provider == "codex" {
+        let mut bytes = Vec::new();
+        fs::File::open(format!("/proc/{}/cmdline", process.pid))
+            .ok()?
+            .take(16385)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() <= 16384 && bytes.last() == Some(&0) {
+            let args: Vec<_> = bytes[..bytes.len() - 1]
+                .split(|b| *b == 0)
+                .map(<[u8]>::to_vec)
+                .collect();
+            codex_directory_arg(&args)
+                .map(|path| {
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        cwd.join(path)
+                    }
+                })
+                .unwrap_or(cwd)
+        } else {
+            cwd
+        }
+    } else {
+        cwd
+    };
+    if start()? != process.start_ticks {
+        return None;
+    }
+    // Directory is metadata only: it is never a shell command or prompt.
+    Some(directory.canonicalize().ok()?.to_str()?.to_owned())
+}
+
+fn default_session_name(provider: &str, directory: &str) -> String {
+    let folder = directory
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .unwrap_or("root");
+    let folder: String = folder
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                '�'
+            } else {
+                c
+            }
+        })
+        .collect();
+    format!("{provider} · {folder}")
+}
+fn current_session_name(prior: &Session, provider: &str, directory: &str) -> String {
+    // Refresh the exact cx-generated title convention; preserve other names.
+    if prior.name == default_session_name(&prior.provider, &prior.directory) {
+        default_session_name(provider, directory)
+    } else {
+        prior.name.clone()
+    }
+}
+
 fn inspect(managed: bool, id: &str) -> Result<Session> {
     let (host, account, boot_id) = identity();
     let name = field(managed, id, "#{session_name}")?;
@@ -296,10 +440,18 @@ fn inspect(managed: bool, id: &str) -> Result<Session> {
     let process = detected
         .map(|(_, process)| process)
         .or_else(|| process_identity(pid, original_provider));
+    let directory = process
+        .as_ref()
+        .filter(|_| provider != "shell")
+        .and_then(|process| provider_directory(provider, process))
+        .unwrap_or(field(managed, id, "#{pane_current_path}")?);
     Ok(Session {
         id: if managed { name.clone() } else { id.into() },
-        name: prior.as_ref().map(|s| s.name.clone()).unwrap_or(name),
-        directory: field(managed, id, "#{pane_current_path}")?,
+        name: prior
+            .as_ref()
+            .map(|s| current_session_name(s, provider, &directory))
+            .unwrap_or(name),
+        directory,
         provider: provider.into(),
         host,
         account,
@@ -327,6 +479,137 @@ pub fn list() -> Result<Vec<Session>> {
     }
     result.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(result)
+}
+/// Stop only the exact cx-owned shell shown to the user at confirmation time.
+/// Never target personal/external tmux sessions or silently stop a provider takeover.
+pub fn stop_shell(id: &str, pid: u32, started: &str, boot_id: &str) -> Result<serde_json::Value> {
+    if id.len() != 67
+        || !id.starts_with("cx-")
+        || !id[3..].bytes().all(|b| b.is_ascii_hexdigit())
+        || pid == 0
+        || started.is_empty()
+        || started.contains("unknown")
+    {
+        bail!("invalid managed shell identity");
+    }
+    let current_boot = identity().2;
+    if boot_id.is_empty() || current_boot.is_empty() || boot_id != current_boot {
+        bail!("execution device restarted; refresh sessions before stopping work");
+    }
+    let root = state()?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(root.join("sessions.lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        bail!("session lock unavailable");
+    }
+    let record: Session = serde_json::from_slice(
+        &fs::read(root.join(format!("{id}.json"))).context("shell ownership record unavailable")?,
+    )?;
+    if record.id != id
+        || record.external
+        || record.provider != "shell"
+        || record.pid != pid
+        || record.started != started
+        || record.boot_id != boot_id
+    {
+        bail!("shell ownership or runtime identity changed; refresh sessions");
+    }
+    let mut target = None;
+    for session_id in ids(true)? {
+        if field(true, &session_id, "#{session_name}")? == id {
+            target = Some(session_id);
+            break;
+        }
+    }
+    let Some(target) = target else {
+        return Ok(serde_json::json!({"status": "already_stopped"}));
+    };
+    // Refuse expanded terminals: stopping a whole session must not kill unshown work.
+    let mut panes = tmux(true)?;
+    panes.args(["list-panes", "-s", "-t", &target, "-F", "#{pane_id}"]);
+    if output(panes)?.lines().count() != 1 {
+        bail!("shell has multiple panes; stop it from its terminal instead");
+    }
+    let current = inspect(true, &target)?;
+    if current.id != id
+        || current.pid != pid
+        || current.started != started
+        || current.boot_id != boot_id
+        || current.provider != "shell"
+    {
+        bail!("session changed or is running an agent; refresh sessions");
+    }
+    reject_provider_descendants(pid)?;
+    // Check again immediately before submitting an atomic tmux identity/shape guard.
+    let current = inspect(true, &target)?;
+    if current.pid != pid || current.started != started || current.provider != "shell" {
+        bail!("session changed while confirming; refresh sessions");
+    }
+    reject_provider_descendants(pid)?;
+    let created = started
+        .split_once(':')
+        .context("invalid process start identity")?
+        .0;
+    if !created.bytes().all(|b| b.is_ascii_digit()) || created.is_empty() {
+        bail!("invalid process start identity");
+    }
+    let runtime_guard =
+        format!("#{{&&:#{{==:#{{pane_pid}},{pid}}},#{{==:#{{session_created}},{created}}}}}");
+    let shape_guard = "#{&&:#{==:#{session_windows},1},#{==:#{window_panes},1}}";
+    // tmux checks its current command again in the same command queue as the kill.
+    // This narrows (but cannot completely eliminate) concurrent provider-start races.
+    let provider_guard =
+        "#{&&:#{!=:#{pane_current_command},claude},#{!=:#{pane_current_command},codex}}";
+    let guard = format!(
+        "#{{&&:#{{&&:{runtime_guard},{shape_guard}}},#{{&&:{provider_guard},#{{==:#{{session_name}},{id}}}}}}}"
+    );
+    let mut stop = tmux(true)?;
+    stop.args([
+        "if-shell",
+        "-F",
+        "-t",
+        &target,
+        &guard,
+        &format!("kill-session -t {target}"),
+        "display-message -p identity_changed",
+    ]);
+    let result = output(stop)?;
+    if result.contains("identity_changed") {
+        bail!("session changed while confirming; refresh sessions");
+    }
+    // Keep the original record as a creation/idempotency tombstone.
+    if ids(true)?.iter().any(|session| session == &target) {
+        bail!("shell stop was not confirmed; refresh sessions before retrying");
+    }
+    Ok(serde_json::json!({"status": "stopped"}))
+}
+
+fn reject_provider_descendants(pane: u32) -> Result<()> {
+    let mut queue = std::collections::VecDeque::from([(pane, 0)]);
+    let mut visited = 0;
+    while let Some((pid, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited > 128 || depth > 12 {
+            bail!("shell process tree exceeds safe stop limits; stop it from its terminal");
+        }
+        if running_provider(pid).is_some() {
+            bail!("shell is running an agent; stop it from its terminal instead");
+        }
+        let children = match fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+            Ok(children) => children,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => bail!("cannot verify shell processes; stop it from its terminal"),
+        };
+        for child in children.split_whitespace() {
+            queue.push_back((child.parse::<u32>()?, depth + 1));
+        }
+    }
+    Ok(())
 }
 pub fn set_launch_shell(name: &str) -> Result<serde_json::Value> {
     if !["fish", "bash", "zsh", "sh"].contains(&name) {
@@ -399,7 +682,8 @@ fn provider_available(shell: &str, probe: &str) -> bool {
 }
 
 // Fish runs init commands after its normal configuration. These tmux-supported
-// resets restore the viewer palette/defaults without editing any shell config.
+// resets restore pane defaults without editing shell config. They are safe only
+// inside managed tmux: on a native viewer terminal they erase its dynamic theme.
 const FISH_VIEWER_PALETTE: &str = r"printf '%b' '\e]104\e\\' '\e]110\e\\' '\e]111\e\\'";
 
 fn bounded_provider_check(mut command: Command, timeout: Duration) -> bool {
@@ -679,9 +963,18 @@ pub fn create(request: &CreateSession) -> Result<Session> {
     f.write_all(&serde_json::to_vec(&session)?)?;
     f.sync_all()?;
     fs::rename(temp, root.join(format!("{name}.json")))?;
-    let safe = |v: &str| {
-        v.chars()
-            .filter(|c| !c.is_control() && *c != '#')
+    set_managed_status(&session)?;
+    Ok(session)
+}
+fn set_managed_status(session: &Session) -> Result<()> {
+    let safe = |value: &str| {
+        value
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && *c != '#'
+                    && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
             .take(50)
             .collect::<String>()
     };
@@ -691,11 +984,19 @@ pub fn create(request: &CreateSession) -> Result<Session> {
         safe(&session.host),
         safe(&session.name)
     );
-    let mut c = tmux(true)?;
-    c.args(["set-option", "-t", &name, "status-right", &status]);
-    output(c)?;
-    Ok(session)
+    let mut command = tmux(true)?;
+    command.args(["set-option", "-t", &session.id, "status-right", &status]);
+    output(command)?;
+    Ok(())
 }
+pub fn refresh_managed_status(id: &str) -> Result<()> {
+    let id = id.strip_prefix('=').unwrap_or(id);
+    if !id.starts_with("cx-") || id.len() != 67 || !id[3..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid managed session identity");
+    }
+    set_managed_status(&inspect(true, id)?)
+}
+
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -715,6 +1016,7 @@ pub fn attach(device: &Device, session: &Session, observe: bool) -> Result<()> {
     }
     if !session.external && device.target.is_none() {
         configure_managed()?;
+        refresh_managed_status(&session.id)?;
     }
     let mut args = vec![
         "attach-session".to_string(),
@@ -812,12 +1114,9 @@ pub fn execute_command(request: &RunCommand) -> Result<()> {
     }
     let shell = launch_shell()?;
     let mut command = Command::new(&shell);
-    if std::path::Path::new(&shell)
-        .file_name()
-        .is_some_and(|s| s == "fish")
-    {
-        command.args(["--init-command", FISH_VIEWER_PALETTE]);
-    }
+    // This shell writes directly to the viewing terminal. Palette resets here
+    // would erase its dynamic colors/background; only managed tmux panes may
+    // use FISH_VIEWER_PALETTE (tmux scopes those changes to the pane).
     let fish = std::path::Path::new(&shell)
         .file_name()
         .is_some_and(|s| s == "fish");
@@ -1087,6 +1386,80 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
     }
+    #[test]
+    fn codex_workspace_argument_ignores_prompt_and_config_values() {
+        let parse = |args: &[&str]| {
+            codex_directory_arg(
+                &args
+                    .iter()
+                    .map(|s| s.as_bytes().to_vec())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            parse(&["codex", "-C", "/projects/cx"]),
+            Some("/projects/cx".into())
+        );
+        assert_eq!(
+            parse(&["codex", "resume", "--last", "--cd=/projects/cx"]),
+            Some("/projects/cx".into())
+        );
+        assert_eq!(
+            parse(&["codex", "-C../quoted ' ☃"]),
+            Some("../quoted ' ☃".into())
+        );
+        assert_eq!(
+            parse(&["codex", "-c", "--cd=/misleading", "-C", "/correct"]),
+            Some("/correct".into())
+        );
+        assert_eq!(parse(&["codex", "--", "-C", "/prompt"]), None);
+        assert_eq!(parse(&["codex", "--future-option", "-C", "/unknown"]), None);
+        assert_eq!(parse(&["codex", "-C"]), None);
+    }
+
+    #[test]
+    fn provider_directory_rejects_pid_reuse() {
+        let process = ProcessIdentity {
+            pid: std::process::id(),
+            start_ticks: "wrong".into(),
+            native_id: None,
+        };
+        assert_eq!(provider_directory("claude", &process), None);
+    }
+
+    #[test]
+    fn generated_session_names_follow_provider_workspace_and_keep_custom_names() {
+        let mut session = Session {
+            id: "fixture".into(),
+            name: "shell · scaling-law".into(),
+            directory: "/projects/scaling-law".into(),
+            provider: "shell".into(),
+            host: "host".into(),
+            account: "account".into(),
+            pid: 1,
+            started: "start".into(),
+            boot_id: "boot".into(),
+            external: false,
+            socket: None,
+            launcher: None,
+            process: None,
+        };
+        assert_eq!(
+            current_session_name(&session, "codex", "/projects/cx"),
+            "codex · cx"
+        );
+        assert_eq!(
+            current_session_name(&session, "shell", "/projects/new"),
+            "shell · new"
+        );
+        session.name = "My important work".into();
+        assert_eq!(
+            current_session_name(&session, "codex", "/projects/cx"),
+            "My important work"
+        );
+        assert_eq!(default_session_name("shell", "/"), "shell · root");
+    }
+
     #[test]
     fn command_validation_is_bounded() {
         for text in [

@@ -171,6 +171,92 @@ fn process_identity(pane: u32, provider: &str) -> Option<ProcessIdentity> {
     }
     None
 }
+fn running_provider(pid: u32) -> Option<&'static str> {
+    let executable = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    // Claude's native installer uses a version-numbered executable behind claude.
+    if executable.parent()?.file_name()?.to_str()? == "versions"
+        && executable.parent()?.parent()?.file_name()?.to_str()? == "claude"
+        && executable
+            .file_name()?
+            .to_str()?
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return Some("claude");
+    }
+    match executable.file_name()?.to_str()? {
+        "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        "node" | "nodejs" | "bun" => {
+            // Only examine the executable/script arguments, never prompts or tool inputs.
+            use std::io::{BufRead, BufReader, Read};
+            let file = fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
+            let mut reader = BufReader::with_capacity(128, file.take(4096));
+            let mut script = Vec::new();
+            reader.read_until(0, &mut script).ok()?;
+            script.clear();
+            reader.read_until(0, &mut script).ok()?;
+            if script.pop()? != 0 {
+                return None;
+            }
+            if script.ends_with(b"/@anthropic-ai/claude-code/cli.js") {
+                Some("claude")
+            } else if script.ends_with(b"/@openai/codex/bin/codex.js") {
+                Some("codex")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+fn terminal_group(pid: u32) -> Option<(i32, i64, i32)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<_> = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .take(6)
+        .collect();
+    Some((
+        fields.get(2)?.parse().ok()?,
+        fields.get(4)?.parse().ok()?,
+        fields.get(5)?.parse().ok()?,
+    ))
+}
+fn foreground_provider(pane: u32) -> Option<(&'static str, ProcessIdentity)> {
+    let (_, terminal, foreground) = terminal_group(pane)?;
+    if terminal == 0 || foreground <= 0 {
+        return None;
+    }
+    let mut queue = std::collections::VecDeque::from([(pane, 0)]);
+    let mut visited = 0;
+    while let Some((pid, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited > 64 {
+            break;
+        }
+        if let Some((group, tty, _)) = terminal_group(pid) {
+            if group == foreground && tty == terminal {
+                if let Some(provider) = running_provider(pid) {
+                    let identity = process_identity(pid, provider)
+                        .or_else(|| process_identity(pid, "shell"))?;
+                    return Some((provider, identity));
+                }
+            }
+        }
+        if depth < 6 {
+            if let Ok(children) = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+                for child in children.split_whitespace().take(16) {
+                    if let Ok(child) = child.parse() {
+                        queue.push_back((child, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
 fn inspect(managed: bool, id: &str) -> Result<Session> {
     let (host, account, boot_id) = identity();
     let name = field(managed, id, "#{session_name}")?;
@@ -198,27 +284,30 @@ fn inspect(managed: bool, id: &str) -> Result<Session> {
         "{}:{process_start}",
         field(managed, id, "#{session_created}")?
     );
+    let original_provider = prior
+        .as_ref()
+        .map(|s| s.provider.as_str())
+        .unwrap_or("shell");
+    let detected = foreground_provider(pid);
+    let provider = detected
+        .as_ref()
+        .map(|(provider, _)| *provider)
+        .unwrap_or(original_provider);
+    let process = detected
+        .map(|(_, process)| process)
+        .or_else(|| process_identity(pid, original_provider));
     Ok(Session {
         id: if managed { name.clone() } else { id.into() },
         name: prior.as_ref().map(|s| s.name.clone()).unwrap_or(name),
         directory: field(managed, id, "#{pane_current_path}")?,
-        provider: prior
-            .as_ref()
-            .map(|s| s.provider.clone())
-            .unwrap_or_else(|| "shell".into()),
+        provider: provider.into(),
         host,
         account,
         pid,
         started,
         boot_id,
         external: !managed,
-        process: process_identity(
-            pid,
-            prior
-                .as_ref()
-                .map(|s| s.provider.as_str())
-                .unwrap_or("shell"),
-        ),
+        process,
         launcher: prior.as_ref().and_then(|s| s.launcher.clone()),
         socket: if managed {
             Some(socket()?.to_string_lossy().into_owned())
@@ -392,10 +481,29 @@ fn managed_config() -> String {
             bounded_terminfo(command)
         })
         .unwrap_or("screen-256color");
-    include_str!("../assets/tmux.conf").replace(
+    let mut config = include_str!("../assets/tmux.conf").replace(
         "set -g default-terminal 'tmux-256color'",
         &format!("set -g default-terminal '{terminal}'"),
-    )
+    );
+    // Reuse the bounded process-group probe; custom tmux wrappers cannot block setup.
+    let mut version = Command::new("/bin/sh");
+    version.args([
+        "-c",
+        r#"version=$("$1" -V 2>/dev/null | /usr/bin/head -c 128)
+case "$version" in 'tmux '*) version=${version#tmux };; *) exit 1;; esac
+major=${version%%.*}; minor=${version#*.}; minor=${minor%%[!0-9]*}
+case "$major:$minor" in *[!0-9:]*|:*|*:) exit 1;; esac
+[ "$major" -gt 3 ] || { [ "$major" -eq 3 ] && [ "$minor" -ge 4 ]; }
+"#,
+        "cx-tmux-version",
+    ]);
+    version.arg(tmux_executable());
+    let supports_terminal_color = bounded_provider_check(version, Duration::from_millis(200));
+    if !supports_terminal_color {
+        // Older tmux rejects `terminal`, opening an error pager instead of the shell.
+        config = config.replace("fg=terminal,bg=terminal", "fg=default,bg=default");
+    }
+    config
 }
 pub fn configure_managed() -> Result<()> {
     let conf = state()?.join("tmux.conf");
@@ -532,31 +640,31 @@ pub fn create(request: &CreateSession) -> Result<Session> {
         .open(root.join(format!("{name}.json")))?;
     intent.write_all(&serde_json::to_vec(&pending)?)?;
     intent.sync_all()?;
-    let mut c = tmux(true)?;
-    c.args([
-        "new-session",
-        "-d",
-        "-e",
-        "CX_VIEWER_THEME=1",
-        "-s",
-        &name,
-        "-n",
-        "work",
-        "-c",
-    ])
-    .arg(directory)
-    .arg(&shell);
+    // A single safely quoted shell-command works on tmux 2.7 as well as newer
+    // versions; multi-argument new-session and -e were added later.
+    let mut launcher = vec![shell.clone()];
     if std::path::Path::new(&shell)
         .file_name()
         .is_some_and(|name| name == "fish")
     {
-        c.args(["--init-command", FISH_VIEWER_PALETTE]);
+        launcher.extend(["--init-command".into(), FISH_VIEWER_PALETTE.into()]);
     }
-    if request.provider == "shell" {
-        c.arg("-l");
-    } else {
-        c.args(["-l", "-i", "-c", &request.provider]);
+    launcher.extend(["-l".into()]);
+    if request.provider != "shell" {
+        launcher.extend(["-i".into(), "-c".into(), request.provider.clone()]);
     }
+    let command = format!(
+        "exec env CX_VIEWER_THEME=1 {}",
+        launcher
+            .iter()
+            .map(|arg| quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let mut c = tmux(true)?;
+    c.args(["new-session", "-d", "-s", &name, "-n", "work", "-c"])
+        .arg(directory)
+        .arg(command);
     output(c)?;
     let mut session = inspect(true, &name)?;
     session.name = request.name.clone();
@@ -679,6 +787,8 @@ mod tests {
         let pid_path = fixture.path().join("child.pid");
         let mut command = Command::new("/bin/bash");
         command.args([
+            "--noprofile",
+            "--norc",
             "-i",
             "-m",
             "-c",
@@ -737,6 +847,48 @@ mod tests {
         ]);
         let output = command.output().unwrap();
         assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            b"\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\AFTER"
+        );
+    }
+    #[test]
+    fn managed_launcher_preserves_fish_palette_quoting() {
+        if !std::path::Path::new("/usr/bin/fish").exists() {
+            return;
+        }
+        let config = include_str!("../assets/tmux.conf");
+        let parser = config
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("set -g default-shell '")
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .expect("managed launcher must select its command parser");
+        let args = [
+            "/usr/bin/fish",
+            "--no-config",
+            "--init-command",
+            FISH_VIEWER_PALETTE,
+            "-c",
+            "printf AFTER",
+        ];
+        let command = format!(
+            "exec env CX_VIEWER_THEME=1 {}",
+            args.iter()
+                .map(|arg| quote(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let output = Command::new(parser)
+            .args(["-c", &command])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(
             output.stdout,
             b"\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\AFTER"

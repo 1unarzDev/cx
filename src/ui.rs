@@ -194,6 +194,8 @@ struct Browser {
     #[serde(skip)]
     preview_revision: u64,
     #[serde(skip)]
+    markdown_cache: std::cell::RefCell<Option<(u64, u16, String, Vec<Line<'static>>)>>,
+    #[serde(skip)]
     preview_path: Option<String>,
     #[serde(skip)]
     preview_requested_page: u32,
@@ -202,6 +204,8 @@ struct Browser {
     preview_scroll: std::cell::Cell<u16>,
     #[serde(skip)]
     preview_viewport: std::cell::Cell<(u16, u16)>,
+    #[serde(skip)]
+    preview_link_cells: std::cell::RefCell<Vec<(u16, u16)>>,
     #[serde(skip)]
     preview_find: PreviewFind,
     #[serde(default)]
@@ -226,11 +230,13 @@ impl Browser {
             preview: None,
             preview_rich: None,
             preview_revision: 0,
+            markdown_cache: std::cell::RefCell::new(None),
             preview_path: None,
             preview_requested_page: 1,
             preview_pending_page: None,
             preview_scroll: std::cell::Cell::new(0),
             preview_viewport: std::cell::Cell::new((0, 0)),
+            preview_link_cells: std::cell::RefCell::new(Vec::new()),
             preview_find: PreviewFind::default(),
             restore_selection: None,
         }
@@ -346,6 +352,7 @@ enum Dialog {
     Provider(usize, Option<String>),
     Matching(usize, String, String, Session),
     Jobs,
+    Links(Vec<crate::markdown_links::Link>),
     Delete(usize, Vec<Entry>),
     StopShell(usize, Session),
     PendingExit(usize),
@@ -513,6 +520,7 @@ impl App {
         }
         if let Some(dialog) = &self.dialog {
             return match dialog {
+                Dialog::Links(_) => "Links",
                 Dialog::Device(_) => "Device picker",
                 Dialog::Provider(..) => "Provider",
                 Dialog::Matching(..) => "Session choice",
@@ -699,11 +707,43 @@ impl App {
             if let Some(b) = &mut self.browser {
                 b.search = self.text.clone();
                 b.restore_selection = None;
-                b.selected = 0;
+                let rows = browser_entries(b);
+                if !b.search.is_empty() {
+                    let matches = file_search_matches(&rows, &b.search);
+                    if let Some(index) = matches
+                        .iter()
+                        .map(|(i, _)| *i)
+                        .find(|i| *i >= b.selected)
+                        .or_else(|| matches.first().map(|(i, _)| *i))
+                    {
+                        b.selected = index;
+                    }
+                }
             }
         } else {
             self.search = self.text.clone();
             self.selected = 0;
+        }
+    }
+    fn next_file_match(&mut self, direction: isize) {
+        if let Some(b) = &mut self.browser {
+            let matches = file_search_matches(&browser_entries(b), &b.search);
+            let index = if direction > 0 {
+                matches
+                    .iter()
+                    .find(|(i, _)| *i > b.selected)
+                    .or_else(|| matches.first())
+            } else {
+                matches
+                    .iter()
+                    .rev()
+                    .find(|(i, _)| *i < b.selected)
+                    .or_else(|| matches.last())
+            };
+            if let Some((index, _)) = index {
+                b.selected = *index;
+                b.restore_selection = None;
+            }
         }
     }
     fn command_context(&self) -> Option<(usize, String)> {
@@ -1836,6 +1876,7 @@ impl App {
             }
         }
         let count = match &dialog {
+            Dialog::Links(links) => links.len(),
             Dialog::Device(_) => self.devices.len(),
             Dialog::Provider(d, _) => self.provider_choices(*d).len(),
             Dialog::Matching(..) => 2,
@@ -1864,6 +1905,41 @@ impl App {
                 self.dialog_scroll = 0;
             }
             KeyCode::Enter => match dialog {
+                Dialog::Links(links) => {
+                    if let Some(link) = links.get(self.dialog_selected) {
+                        if !crate::markdown_links::web_target(&link.target) {
+                            self.notice =
+                                "Only HTTP/HTTPS links can open in the viewer browser".into();
+                            return;
+                        }
+                        if std::env::var_os("DISPLAY").is_none()
+                            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+                        {
+                            self.notice =
+                                "No graphical browser on this viewer · URL shown below".into();
+                            return;
+                        }
+                        match std::process::Command::new("xdg-open")
+                            .arg(&link.target)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                        {
+                            Ok(mut child) => {
+                                std::thread::spawn(move || {
+                                    let _ = child.wait();
+                                });
+                                self.notice = "Link sent to viewer browser".into();
+                                self.dialog = None;
+                            }
+                            Err(_) => {
+                                self.notice = "Viewer browser unavailable · URL shown below".into()
+                            }
+                        }
+                    }
+                }
+
                 Dialog::Device(purpose) => {
                     if self.dialog_selected < self.devices.len() {
                         self.chosen_device(self.dialog_selected, purpose);
@@ -2753,6 +2829,12 @@ impl App {
                 }
                 KeyCode::Down if mode == Input::PreviewSearch => self.next_preview_match(1),
                 KeyCode::Up if mode == Input::PreviewSearch => self.next_preview_match(-1),
+                KeyCode::Down if mode == Input::Search && self.view == View::Files => {
+                    self.next_file_match(1)
+                }
+                KeyCode::Up if mode == Input::Search && self.view == View::Files => {
+                    self.next_file_match(-1)
+                }
                 KeyCode::Down if mode == Input::Search => self.move_selection(1),
                 KeyCode::Up if mode == Input::Search => self.move_selection(-1),
                 KeyCode::Down if mode == Input::Filter => self.move_selection(1),
@@ -2797,7 +2879,9 @@ impl App {
                     Input::Search => {
                         self.input = None;
                         self.focus = Focus::Workspace;
-                        self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        if self.view != View::Files {
+                            self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        }
                     }
                     Input::PreviewSearch => {
                         self.input = None;
@@ -2902,6 +2986,10 @@ impl App {
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             match key.code {
+                KeyCode::Char('o') if self.markdown_preview_active() => {
+                    self.show_preview_links();
+                    return;
+                }
                 KeyCode::Char('/') => {
                     if self.text_preview_active() {
                         self.input = Some(Input::PreviewSearch);
@@ -3084,6 +3172,18 @@ impl App {
                     self.network_detail_scroll.saturating_sub(1)
                 };
             }
+            KeyCode::Char('n' | 'N')
+                if self.view == View::Files
+                    && self.focus == Focus::Workspace
+                    && self.browser.as_ref().is_some_and(|b| !b.search.is_empty()) =>
+            {
+                self.finish_visual();
+                self.next_file_match(if key.code == KeyCode::Char('n') {
+                    1
+                } else {
+                    -1
+                });
+            }
             KeyCode::Char('n') => self.execute(Action::New),
             KeyCode::Char('a') if self.view == View::Work && local_only(self) => {
                 self.execute(Action::Add)
@@ -3197,7 +3297,6 @@ impl App {
                                 b.selected = 0;
                             } else if !b.search.is_empty() {
                                 b.search.clear();
-                                b.selected = 0;
                             } else {
                                 self.view = View::Work;
                                 self.generation += 1;
@@ -3431,17 +3530,61 @@ impl App {
     }
     fn next_preview_match(&mut self, direction: isize) {
         if let Some(b) = &mut self.browser {
+            b.preview_find.matches = preview_matches(
+                &preview_display_lines(b, b.preview.as_deref().unwrap_or("")),
+                &b.preview_find.query,
+            );
             let count = b.preview_find.matches.len();
             if count > 0 {
+                b.preview_find.selected = b.preview_find.selected.min(count - 1);
                 b.preview_find.selected = (b.preview_find.selected as isize + direction)
                     .rem_euclid(count as isize) as usize;
                 b.preview_find.reveal.set(true);
             }
         }
     }
+    fn markdown_preview_active(&self) -> bool {
+        self.text_preview_active()
+            && self.browser.as_ref().is_some_and(|b| {
+                b.preview_rich
+                    .as_ref()
+                    .is_some_and(|p| p.kind == "markdown")
+            })
+    }
+    fn show_preview_links(&mut self) {
+        let links = self
+            .browser
+            .as_ref()
+            .and_then(|b| b.preview.as_ref())
+            .map(|s| markdown_preview_links(s))
+            .unwrap_or_default();
+        if links.is_empty() {
+            self.notice = "No Markdown links in this preview".into();
+            return;
+        }
+        self.dialog_selected = 0;
+        self.dialog_scroll = 0;
+        self.dialog_detail_focus = false;
+        self.dialog = Some(Dialog::Links(links));
+    }
     fn preview_mouse(&mut self, mouse: MouseEvent, area: Rect) -> bool {
-        if self.help || self.dialog.is_some() || self.input.is_some() || !self.pdf_preview_active()
-        {
+        if self.help || self.dialog.is_some() || self.input.is_some() {
+            return false;
+        }
+        if self.markdown_preview_active() {
+            if matches!(mouse.kind, MouseEventKind::Down(event::MouseButton::Left))
+                && self.browser.as_ref().is_some_and(|b| {
+                    b.preview_link_cells
+                        .borrow()
+                        .contains(&(mouse.column, mouse.row))
+                })
+            {
+                self.show_preview_links();
+                return true;
+            }
+            return false;
+        }
+        if !self.pdf_preview_active() {
             return false;
         }
         if !native_preview_area(self, area)
@@ -4578,13 +4721,17 @@ fn render_with_native(
                     .as_ref()
                     .filter(|b| b.preview.is_some() && app.view == View::Files)
                 {
-                    let count = b.preview_find.matches.len();
+                    let count = preview_matches(
+                        &preview_display_lines(b, b.preview.as_deref().unwrap_or("")),
+                        &b.preview_find.query,
+                    )
+                    .len();
                     format!(
                         "Search · {}/{}",
                         if count == 0 {
                             0
                         } else {
-                            b.preview_find.selected + 1
+                            (b.preview_find.selected + 1).min(count)
                         },
                         count
                     )
@@ -4698,7 +4845,9 @@ fn render_with_native(
             ("Esc", "Cancel"),
             ("Ctrl U", "Clear"),
         ]
-    } else if app.input == Some(Input::PreviewSearch) {
+    } else if app.input == Some(Input::PreviewSearch)
+        || (app.input == Some(Input::Search) && app.view == View::Files)
+    {
         vec![("↑↓", "Match"), ("Enter", "Done"), ("Esc", "Done")]
     } else if matches!(
         app.input,
@@ -4737,6 +4886,9 @@ fn render_with_native(
         if app.text_preview_active() {
             hints.insert(2, ("/", "Search"));
             hints.insert(3, ("n / N", "Next / previous"));
+            if app.markdown_preview_active() {
+                hints[1] = ("o", "Links");
+            }
         }
         hints
     } else if app.view == View::Network && app.focus == Focus::Workspace {
@@ -4754,7 +4906,18 @@ fn render_with_native(
             ("Space", "Select"),
             ("c / x", "Copy / cut"),
             ("p / t", "Paste / transfer"),
-            ("n / :", "Session / command"),
+            (
+                if app.browser.as_ref().is_some_and(|b| !b.search.is_empty()) {
+                    "n / N"
+                } else {
+                    "n / :"
+                },
+                if app.browser.as_ref().is_some_and(|b| !b.search.is_empty()) {
+                    "Next / previous"
+                } else {
+                    "Session / command"
+                },
+            ),
             ("r / d", "Rename / delete"),
             ("?", "All keys"),
         ]
@@ -4945,6 +5108,11 @@ fn render_with_native(
     }
     if let Some(dialog) = &app.dialog {
         let (title, labels, detail) = match dialog {
+            Dialog::Links(links) => (
+                "Links · viewer browser".into(),
+                links.iter().map(|l|safe_label(&l.label)).collect(),
+                links.get(app.dialog_selected).map(|l|safe_text(&l.target)).unwrap_or_default(),
+            ),
             Dialog::Device(purpose) => (
                 match purpose {
                     ChooseDevice::New => "New session · execution device",
@@ -5253,7 +5421,16 @@ fn render_with_native(
             key_row("Tab / Shift+Tab", "Next / previous panel"),
             key_row("/", "Search"),
             key_row("Ctrl+P", "Actions"),
-            key_row("n", "New session in current folder"),
+            key_row(
+                "n",
+                if app.view == View::Files
+                    && app.browser.as_ref().is_some_and(|b| !b.search.is_empty())
+                {
+                    "Next matching file; clear search for New session"
+                } else {
+                    "New session in current folder"
+                },
+            ),
             key_row(":", "Run command in current folder"),
             key_row("Ctrl+C", "Quit cx; work keeps running"),
         ];
@@ -5273,6 +5450,10 @@ fn render_with_native(
                 help.extend([
                     key_row("/", "Search preview text, live fuzzy matches"),
                     key_row("n / N", "Next / previous match, wrap around"),
+                    key_row(
+                        "o / click link",
+                        "Inspect links; Enter opens viewer browser",
+                    ),
                 ]);
             }
         } else if app.view == View::Files {
@@ -5282,6 +5463,7 @@ fn render_with_native(
                 ("Space", "Select and advance"),
                 ("v · u", "Visual range / clear selection"),
                 (".", "Show / hide hidden files"),
+                ("/ · n / N", "Highlight names / next / previous match"),
                 ("f", "Filter names"),
                 (
                     "c/y · x",
@@ -5374,12 +5556,224 @@ fn render_with_native(
         );
     }
 }
+fn markdown_preview_links(source: &str) -> Vec<crate::markdown_links::Link> {
+    let safe = safe_text(source);
+    let fences = crate::syntax_preview::fenced_blocks(&safe);
+    let mut links = Vec::new();
+    for (index, line) in source.lines().enumerate() {
+        if fences
+            .iter()
+            .any(|f| index >= f.opening && index <= f.closing.unwrap_or(usize::MAX))
+        {
+            continue;
+        }
+        links.extend(crate::markdown_links::links(line));
+        if links.len() >= 128 {
+            links.truncate(128);
+            break;
+        }
+    }
+    links
+}
+
 fn preview_inline(text: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for link in crate::markdown_links::links(text) {
+        spans.extend(preview_emphasis(&text[at..link.start]));
+        let style = tint(Color::Cyan).add_modifier(Modifier::UNDERLINED);
+        for mut span in preview_emphasis(&link.label) {
+            span.style = span.style.patch(style);
+            spans.push(span);
+        }
+        at = link.end;
+    }
+    spans.extend(preview_emphasis(&text[at..]));
+    spans
+}
+
+// Wrap the body using Ratatui's own Unicode/word layout, then restore the
+// list prefix. Continuation rows have the exact same content starting column.
+fn hanging_lines(line: &Line<'static>, prefix: usize, width: u16) -> Vec<Line<'static>> {
+    if prefix >= usize::from(width) || prefix == 0 {
+        return vec![line.clone()];
+    }
+    let mut leading = Vec::new();
+    let mut body = Vec::new();
+    let mut remaining = prefix;
+    for span in &line.spans {
+        let take = remaining.min(span.content.chars().count());
+        let split = span
+            .content
+            .char_indices()
+            .nth(take)
+            .map(|(i, _)| i)
+            .unwrap_or(span.content.len());
+        if split > 0 {
+            leading.push(Span::styled(span.content[..split].to_owned(), span.style));
+        }
+        if split < span.content.len() {
+            body.push(Span::styled(span.content[split..].to_owned(), span.style));
+        }
+        remaining -= take;
+    }
+    let body_width = width - prefix as u16;
+    let paragraph = Paragraph::new(Line::from(body)).wrap(Wrap { trim: true });
+    let height = paragraph.line_count(body_width).max(1);
+    if height > 8192 {
+        return vec![line.clone()];
+    }
+    let rect = Rect::new(0, 0, body_width, height as u16);
+    let mut buffer = ratatui::buffer::Buffer::empty(rect);
+    ratatui::widgets::Widget::render(paragraph, rect, &mut buffer);
+    (0..height as u16)
+        .map(|y| {
+            let mut spans = if y == 0 {
+                leading.clone()
+            } else {
+                vec![Span::raw(" ".repeat(prefix))]
+            };
+            let mut x = 0;
+            while x < body_width {
+                let cell = &buffer[(x, y)];
+                let symbol = cell.symbol();
+                let step = Span::raw(symbol).width().max(1) as u16;
+                if let Some(last) = spans.last_mut().filter(|s| s.style == cell.style()) {
+                    last.content.to_mut().push_str(symbol);
+                } else {
+                    spans.push(Span::styled(symbol.to_owned(), cell.style()));
+                }
+                x = x.saturating_add(step);
+            }
+            if let Some(last) = spans.last_mut() {
+                last.content = last.content.trim_end().to_owned().into();
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+fn list_prefix(source: &str) -> Option<usize> {
+    let trimmed = source.trim_start_matches(' ');
+    let indent = source.len() - trimmed.len();
+    if ["- ", "* ", "+ "].iter().any(|p| trimmed.starts_with(p)) {
+        return Some(indent + 2);
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits)
+        && (trimmed[digits..].starts_with(". ") || trimmed[digits..].starts_with(") "))
+    {
+        return Some(indent + digits + 2);
+    }
+    None
+}
+
+fn preview_emphasis(text: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    let mut plain = 0;
+    let mut slashes = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        if rest.starts_with('`') {
+            let run = rest.bytes().take_while(|b| *b == b'`').count();
+            if let Some(end) = rest[run..].find(&"`".repeat(run)) {
+                at += run + end + run;
+                slashes = 0;
+                continue;
+            }
+            break;
+        }
+        let escaped = slashes % 2 == 1;
+        let delimiter = if !escaped && rest.starts_with("$$") {
+            Some(("$$", "$$"))
+        } else if !escaped && rest.starts_with('$') {
+            Some(("$", "$"))
+        } else if !escaped && rest.starts_with("\\(") {
+            Some(("\\(", "\\)"))
+        } else if !escaped && rest.starts_with("\\[") {
+            Some(("\\[", "\\]"))
+        } else {
+            None
+        };
+        if let Some((open, close)) = delimiter {
+            let after = &rest[open.len()..];
+            if let Some(end) = after.match_indices(close).find_map(|(end, _)| {
+                (after[..end]
+                    .bytes()
+                    .rev()
+                    .take_while(|b| *b == b'\\')
+                    .count()
+                    % 2
+                    == 0)
+                    .then_some(end)
+            }) {
+                let expression = &after[..end];
+                if end == 0
+                    || (open == "$"
+                        && (expression.starts_with(char::is_whitespace)
+                            || expression.ends_with(char::is_whitespace)
+                            || after[end + close.len()..]
+                                .starts_with(|c: char| c.is_ascii_digit())))
+                {
+                    at += open.len();
+                    slashes = 0;
+                    continue;
+                }
+                if !ascii() {
+                    if let Some(rendered) = crate::markdown_math::render_math(expression) {
+                        spans.extend(preview_emphasis_only(&text[plain..at]));
+                        spans.push(Span::styled(rendered, tint(Color::Magenta)));
+                        at += open.len() + end + close.len();
+                        plain = at;
+                        slashes = 0;
+                        continue;
+                    }
+                }
+                // Unsupported math remains literal, including delimiters and scripts.
+                spans.extend(preview_emphasis_only(&text[plain..at]));
+                let length = open.len() + end + close.len();
+                spans.push(Span::raw(rest[..length].to_owned()));
+                at += length;
+                plain = at;
+                slashes = 0;
+                continue;
+            }
+        }
+        let ch = text[at..].chars().next().unwrap();
+        slashes = if ch == '\\' { slashes + 1 } else { 0 };
+        at += ch.len_utf8();
+    }
+    spans.extend(preview_emphasis_only(&text[plain..]));
+    spans
+}
+
+fn preview_emphasis_only(text: &str) -> Vec<Span<'static>> {
     // A deliberately small prose renderer: no HTML execution, links or image fetches.
     let mut spans = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        let found = rest.char_indices().find(|(_, c)| *c == '`' || *c == '*');
+        let offset = text.len() - rest.len();
+        let found = rest.char_indices().find(|(at, c)| {
+            if *c != '_' {
+                return *c == '`' || *c == '*';
+            }
+            let absolute = offset + at;
+            let previous = text[..absolute].chars().next_back();
+            let escaped = text[..absolute]
+                .chars()
+                .rev()
+                .take_while(|c| *c == '\\')
+                .count()
+                % 2
+                == 1;
+            let length = if rest[*at..].starts_with("__") { 2 } else { 1 };
+            !escaped
+                && !previous.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                && rest[*at + length..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace() && c != '_')
+        });
         let Some((at, marker)) = found else {
             spans.push(Span::raw(rest.to_owned()));
             break;
@@ -5391,18 +5785,44 @@ fn preview_inline(text: &str) -> Vec<Span<'static>> {
             "**"
         } else if marker == '*' {
             "*"
+        } else if marker == '_' && rest[at..].starts_with("__") {
+            "__"
+        } else if marker == '_' {
+            "_"
         } else {
             "`"
         };
         let after = &rest[at + token.len()..];
-        if let Some(end) = after.find(token) {
+        let end = if marker == '_' {
+            after.match_indices(token).find_map(|(end, _)| {
+                let before = after[..end].chars().next_back();
+                let next = after[end + token.len()..].chars().next();
+                let escaped = after[..end]
+                    .chars()
+                    .rev()
+                    .take_while(|c| *c == '\\')
+                    .count()
+                    % 2
+                    == 1;
+                (!escaped
+                    && before.is_some_and(|c| !c.is_whitespace() && c != '_')
+                    && !next.is_some_and(|c| c.is_alphanumeric() || c == '_'))
+                .then_some(end)
+            })
+        } else {
+            after.find(token)
+        };
+        if let Some(end) = end {
             let style = match token {
                 "`" => tint(Color::Yellow),
-                "**" => Style::default().add_modifier(Modifier::BOLD),
+                "**" | "__" => Style::default().add_modifier(Modifier::BOLD),
                 _ => Style::default().add_modifier(Modifier::ITALIC),
             };
             spans.push(Span::styled(after[..end].to_owned(), style));
             rest = &after[end + token.len()..];
+        } else if marker == '_' {
+            spans.push(Span::raw(token.to_owned()));
+            rest = after;
         } else {
             spans.push(Span::raw(rest[at..].to_owned()));
             break;
@@ -5417,29 +5837,51 @@ fn preview_lines(text: &str, kind: &str) -> Vec<Line<'static>> {
     } else {
         Vec::new()
     };
-    let mut fenced = false;
+    let fences = if kind == "markdown" {
+        crate::syntax_preview::fenced_blocks(&safe)
+    } else {
+        Vec::new()
+    };
+    let openings: HashMap<_, _> = fences.iter().map(|f| (f.opening, f)).collect();
+    let closings: BTreeSet<_> = fences.iter().filter_map(|f| f.closing).collect();
     safe.lines()
         .enumerate()
         .map(|(index, line)| {
             if kind == "markdown" {
                 if let Some(Some(highlighted)) = code.get(index) {
-                    return highlighted.clone();
+                    let mut spans = vec![Span::styled(if ascii() { "| " } else { "│ " }, muted())];
+                    spans.extend(highlighted.spans.clone());
+                    return Line::from(spans);
                 }
-                if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
-                    fenced = !fenced;
-                    return Line::from(Span::styled(line.to_owned(), muted()));
+                if let Some(fence) = openings.get(&index) {
+                    return Line::from(vec![
+                        Span::styled(if ascii() { "+-- " } else { "┌─ " }, muted()),
+                        Span::styled(
+                            if fence.language.is_empty() {
+                                "code".into()
+                            } else {
+                                fence.language.clone()
+                            },
+                            accent().add_modifier(Modifier::BOLD),
+                        ),
+                    ]);
                 }
-                if fenced {
-                    return Line::from(Span::styled(line.to_owned(), tint(Color::Yellow)));
+                if closings.contains(&index) {
+                    return Line::from(Span::styled(if ascii() { "+--" } else { "└─" }, muted()));
                 }
                 let hashes = line.chars().take_while(|c| *c == '#').count();
                 if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
-                    return Line::from(Span::styled(
-                        line[hashes + 1..].to_owned(),
-                        accent().add_modifier(Modifier::BOLD),
-                    ));
+                    let style = accent().add_modifier(Modifier::BOLD);
+                    let mut spans = preview_inline(&line[hashes + 1..]);
+                    for span in &mut spans {
+                        span.style = style.patch(span.style);
+                    }
+                    return Line::from(spans);
                 }
-                if line.trim_start().starts_with("- ") || line.trim_start().starts_with("* ") {
+                if ["- ", "* ", "+ "]
+                    .iter()
+                    .any(|p| line.trim_start().starts_with(p))
+                {
                     let prefix = line.len() - line.trim_start().len();
                     let mut spans = vec![Span::styled(
                         format!("{}{} ", " ".repeat(prefix), if ascii() { "-" } else { "•" }),
@@ -5659,9 +6101,153 @@ fn confirmation_buttons(
     }
 }
 
+fn markdown_display_lines(browser: &Browser, text: &str) -> Vec<Line<'static>> {
+    let width = browser.preview_viewport.get().0;
+    if let Some((revision, cached_width, source, lines)) = browser.markdown_cache.borrow().as_ref()
+    {
+        if *revision == browser.preview_revision && *cached_width == width && source == text {
+            return lines.clone();
+        }
+    }
+    let mut lines = browser
+        .preview_rich
+        .as_ref()
+        .and_then(|p| p.styled.clone())
+        .unwrap_or_else(|| preview_lines(text, "markdown"));
+    let safe = safe_text(text);
+    let source: Vec<_> = safe.lines().collect();
+    let fences = crate::syntax_preview::fenced_blocks(&safe);
+    let mut at = 0;
+    let mut protected = BTreeSet::new();
+    let mut fence = fences.iter().peekable();
+    while at < source.len() {
+        if let Some(block) = fence.peek().filter(|block| block.opening == at) {
+            let end = block.closing.map(|i| i + 1).unwrap_or(source.len());
+            protected.extend(at..end);
+            at = end;
+            fence.next();
+            continue;
+        }
+        // A table body must never consume an upcoming fenced block.
+        let table_end = fence
+            .peek()
+            .map(|block| block.opening)
+            .unwrap_or(source.len());
+        if let Some((consumed, rendered)) = crate::markdown_tables::render_inline(
+            &source[..table_end],
+            at,
+            if width == 0 { 80 } else { usize::from(width) },
+            ascii(),
+            preview_inline,
+        ) {
+            if consumed > 0 && rendered.len() == consumed && at + consumed <= lines.len() {
+                protected.extend(at..at + consumed);
+                lines.splice(at..at + consumed, rendered);
+                at += consumed;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    let mut row = 0;
+    while row < source.len() {
+        let opening = source[row].trim();
+        let closing = match opening {
+            "$$" => Some("$$"),
+            "\\[" => Some("\\]"),
+            _ => None,
+        };
+        if !protected.contains(&row) {
+            if let Some(closing) = closing {
+                if let Some(end) = (row + 1..source.len())
+                    .take(128)
+                    .find(|i| protected.contains(i) || source[*i].trim() == closing)
+                {
+                    if !protected.contains(&end) {
+                        for index in row..=end {
+                            lines[index] = Line::raw(source[index].to_owned());
+                        }
+                        protected.extend(row..=end);
+                        let expression = source[row + 1..end].join(" ");
+                        if let Some(rendered) = (!ascii())
+                            .then(|| crate::markdown_math::render_math(&expression))
+                            .flatten()
+                        {
+                            protected.extend(row..=end);
+                            lines[row] = Line::from(Span::styled(
+                                if ascii() { "Math" } else { "∷ Math" },
+                                muted(),
+                            ));
+                            for line in &mut lines[row + 1..=end] {
+                                *line = Line::raw("");
+                            }
+                            if row + 1 < end {
+                                lines[row + 1] =
+                                    Line::from(Span::styled(rendered, tint(Color::Magenta)));
+                            } else {
+                                lines[row] =
+                                    Line::from(Span::styled(rendered, tint(Color::Magenta)));
+                            }
+                            row = end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        row += 1;
+    }
+    let mut wrapped = Vec::new();
+    let mut indent = 0;
+    for (index, mut line) in lines.into_iter().enumerate() {
+        let raw = source.get(index).copied().unwrap_or("");
+        if protected.contains(&index)
+            || raw.trim().is_empty()
+            || raw.trim_start().starts_with(['#', '>'])
+        {
+            indent = 0;
+            wrapped.push(line);
+            continue;
+        }
+        if let Some(prefix) = list_prefix(raw) {
+            indent = prefix;
+        } else if indent > 0 {
+            let spaces = raw.len() - raw.trim_start_matches(' ').len();
+            if spaces < indent {
+                line.spans.insert(0, Span::raw(" ".repeat(indent - spaces)));
+            }
+        }
+        wrapped.extend(hanging_lines(
+            &line,
+            indent,
+            if width == 0 { 80 } else { width },
+        ));
+    }
+    let lines = wrapped;
+    *browser.markdown_cache.borrow_mut() = Some((
+        browser.preview_revision,
+        width,
+        text.to_owned(),
+        lines.clone(),
+    ));
+    lines
+}
 fn preview_display_lines(browser: &Browser, text: &str) -> Vec<Line<'static>> {
     let rich = browser.preview_rich.as_ref();
-    if !ascii() && std::env::var_os("NO_COLOR").is_none() {
+    if rich.is_some_and(|p| p.kind == "markdown") {
+        let mut lines = markdown_display_lines(browser, text);
+        if ascii() || std::env::var_os("NO_COLOR").is_some() {
+            for line in &mut lines {
+                line.style.fg = None;
+                line.style.bg = None;
+                for span in &mut line.spans {
+                    span.style.fg = None;
+                    span.style.bg = None;
+                }
+            }
+        }
+        lines
+    } else if !ascii() && std::env::var_os("NO_COLOR").is_none() {
         rich.and_then(|p| p.styled.clone())
             .unwrap_or_else(|| preview_lines(text, rich.map(|p| p.kind.as_str()).unwrap_or("text")))
     } else {
@@ -5826,7 +6412,6 @@ fn render_preview_with_native(
     } else {
         text
     };
-    let mut lines = preview_display_lines(browser, text);
     if browser
         .preview_viewport
         .replace((inner.width, inner.height))
@@ -5835,14 +6420,14 @@ fn render_preview_with_native(
     {
         browser.preview_find.reveal.set(true);
     }
+    let mut lines = preview_display_lines(browser, text);
+    let mut find = browser.preview_find.clone();
+    find.matches = preview_matches(&lines, &find.query);
+    find.selected = find.selected.min(find.matches.len().saturating_sub(1));
     let max = preview_max_scroll(&lines, inner.width, inner.height);
     let mut scroll = browser.preview_scroll.get().min(max);
     if browser.preview_find.reveal.replace(false) {
-        if let Some((line, positions)) = browser
-            .preview_find
-            .matches
-            .get(browser.preview_find.selected)
-        {
+        if let Some((line, positions)) = find.matches.get(find.selected) {
             let before = Paragraph::new(lines[..*line].to_vec())
                 .wrap(Wrap { trim: false })
                 .line_count(inner.width.max(1));
@@ -5861,7 +6446,27 @@ fn render_preview_with_native(
         }
     }
     browser.preview_scroll.set(scroll);
-    highlight_preview_matches(&mut lines, &browser.preview_find);
+    browser.preview_link_cells.borrow_mut().clear();
+    if rich.is_some_and(|p| p.kind == "markdown") && !markdown_preview_links(text).is_empty() {
+        // Hit-test the unhighlighted presentation. Search underlines are not links.
+        let mut buffer = ratatui::buffer::Buffer::empty(inner);
+        ratatui::widgets::Widget::render(
+            Paragraph::new(lines.clone())
+                .wrap(Wrap { trim: false })
+                .scroll((scroll, 0)),
+            inner,
+            &mut buffer,
+        );
+        let mut cells = browser.preview_link_cells.borrow_mut();
+        for y in inner.y..inner.bottom() {
+            for x in inner.x..inner.right() {
+                if buffer[(x, y)].modifier.contains(Modifier::UNDERLINED) {
+                    cells.push((x, y));
+                }
+            }
+        }
+    }
+    highlight_preview_matches(&mut lines, &find);
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -5871,18 +6476,34 @@ fn render_preview_with_native(
 }
 
 fn browser_entries(b: &Browser) -> Vec<Entry> {
-    let mut rows = b
-        .entries
+    b.entries
         .iter()
-        .enumerate()
-        .filter(|(_, e)| {
+        .filter(|e| {
             (b.show_hidden || !(e.hidden || e.name.starts_with('.')))
                 && e.name.to_lowercase().contains(&b.filter.to_lowercase())
         })
-        .filter_map(|(i, e)| fuzzy_score(&b.search, &e.name).map(|score| (score, i, e.clone())))
-        .collect::<Vec<_>>();
-    rows.sort_by(|(a, i, _), (b, j, _)| b.cmp(a).then_with(|| i.cmp(j)));
-    rows.into_iter().map(|(_, _, e)| e).collect()
+        .cloned()
+        .collect()
+}
+fn file_search_matches(rows: &[Entry], query: &str) -> Vec<(usize, Vec<usize>)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<_> = rows
+        .iter()
+        .map(|e| Line::raw(safe_label(&e.name)))
+        .collect();
+    let mut matches: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (row, positions) in preview_matches(&lines, query) {
+        if let Some((_, last_positions)) =
+            matches.last_mut().filter(|(last_row, _)| *last_row == row)
+        {
+            last_positions.extend(positions);
+        } else {
+            matches.push((row, positions));
+        }
+    }
+    matches
 }
 fn compact_path(path: &str, width: usize) -> String {
     let safe = safe_label(path);
@@ -5996,6 +6617,46 @@ fn render_browser(
                 parts[1],
             );
         } else {
+            let matches = file_search_matches(&rows, &b.search);
+            let matched_rows: BTreeSet<_> = matches.iter().map(|(row, _)| *row).collect();
+            let mut names: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .map(|(index, e)| {
+                    let style = if index == b.selected && focused {
+                        accent().add_modifier(Modifier::BOLD)
+                    } else if index == b.selected {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else if matched_rows.contains(&index) {
+                        tint(Color::Yellow).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    } else if e.kind == "directory" {
+                        tint(Color::Blue).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    Line::from(Span::styled(
+                        if b.search.is_empty() {
+                            compact_path(&e.name, area.width.saturating_sub(18) as usize)
+                        } else {
+                            safe_label(&e.name)
+                        },
+                        style,
+                    ))
+                })
+                .collect();
+            let selected_match = matches
+                .iter()
+                .position(|(i, _)| *i == b.selected)
+                .unwrap_or(usize::MAX);
+            highlight_preview_matches(
+                &mut names,
+                &PreviewFind {
+                    query: b.search.clone(),
+                    matches,
+                    selected: selected_match,
+                    reveal: std::cell::Cell::new(false),
+                },
+            );
             let table_rows = rows
                 .iter()
                 .enumerate()
@@ -6042,16 +6703,15 @@ fn render_browser(
                         .style(accent()),
                         // Keep the cursor attached to its filename instead of a remote rail.
                         // ANSI foreground only: preserve light/dark defaults and transparency.
-                        Cell::from(Line::from(vec![
-                            Span::styled(cursor, if focused { name_style } else { muted() }),
-                            Span::styled(
-                                format!(
-                                    "{} ",
-                                    compact_path(&e.name, area.width.saturating_sub(18) as usize)
-                                ),
-                                name_style,
-                            ),
-                        ])),
+                        Cell::from(Line::from(
+                            vec![Span::styled(
+                                cursor,
+                                if focused { name_style } else { muted() },
+                            )]
+                            .into_iter()
+                            .chain(names[index].spans.clone())
+                            .collect::<Vec<_>>(),
+                        )),
                         Cell::from(if e.kind == "file" {
                             human_size(e.size)
                         } else {
@@ -6094,6 +6754,24 @@ fn render_browser(
             safe_label(&c.source_label),
             if b.filter.is_empty() {
                 " · p paste here".into()
+            } else {
+                format!(" · f {}", safe_label(&b.filter))
+            }
+        )
+    } else if !b.search.is_empty() {
+        let matches = file_search_matches(&browser_entries(b), &b.search);
+        let current = matches
+            .iter()
+            .position(|(i, _)| *i == b.selected)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        format!(
+            " / {} · {}/{} · n/N matches{}",
+            safe_label(&b.search),
+            current,
+            matches.len(),
+            if b.filter.is_empty() {
+                String::new()
             } else {
                 format!(" · f {}", safe_label(&b.filter))
             }
@@ -7355,7 +8033,10 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             dirty = true;
         }
         screen.preview_mouse(
-            app.pdf_preview_active() && !app.help && app.dialog.is_none() && app.input.is_none(),
+            (app.pdf_preview_active() || app.markdown_preview_active())
+                && !app.help
+                && app.dialog.is_none()
+                && app.input.is_none(),
         )?;
         if dirty {
             screen
@@ -7542,6 +8223,141 @@ mod tests {
             {"address":"192.0.2.22","interface":"eth0","lladdr":"02:11:22:33:44:55","link_state":"STALE","source":"neighbor"}
         ],"internet":{"state":"unknown"}}));
     }
+    #[test]
+    fn markdown_links_math_and_click_picker_are_safe() {
+        let (mut a, _tasks) = file_app();
+        let source = "# [Docs](https://example.org/docs) [Bad](javascript:alert(1))\n\n- first second third fourth fifth sixth\n  continued bullet text\n\nInline $x^2 + \\alpha$ and `\\alpha`\n\n$$\n\\frac{a}{b} + \\sqrt{x}\n$$\n\n~~~text\n[code](https://ignored) $x^2$\n~~~";
+        let b = a.browser.as_mut().unwrap();
+        b.preview = Some(source.into());
+        b.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"markdown", "text":source}),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| render(f, &a)).unwrap();
+        let b = a.browser.as_ref().unwrap();
+        assert!(!b.preview_link_cells.borrow().is_empty());
+        let position = b.preview_link_cells.borrow()[0];
+        assert!(a.preview_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(event::MouseButton::Left),
+                column: position.0,
+                row: position.1,
+                modifiers: KeyModifiers::NONE
+            },
+            Rect::new(0, 0, 80, 24)
+        ));
+        assert!(
+            matches!(&a.dialog,Some(Dialog::Links(links)) if links.len()==2 && links[0].target=="https://example.org/docs")
+        );
+        a.dialog_selected = 1;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(a.notice.contains("Only HTTP/HTTPS"));
+        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let b = a.browser.as_ref().unwrap();
+        let display = preview_display_lines(b, source)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !ascii() {
+            assert!(display.contains("x² + α"), "{display}");
+            assert!(display.contains("√"), "{display}");
+        }
+        assert!(display.contains("[code](https://ignored) $x^2$"));
+        assert!(!display.contains("[Docs]"));
+        assert!(a.browser.as_ref().unwrap().preview.is_some());
+        a.text = "Inline".into();
+        a.update_preview_search();
+        terminal.draw(|f| render(f, &a)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut nonlink = None;
+        for y in 0..24 {
+            for x in 0..80 {
+                if buffer[(x, y)].symbol() == "I"
+                    && buffer[(x, y)].modifier.contains(Modifier::UNDERLINED)
+                {
+                    nonlink = Some((x, y));
+                }
+            }
+        }
+        let (x, y) = nonlink.expect("highlighted ordinary search text");
+        assert!(!a.preview_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(event::MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE
+            },
+            Rect::new(0, 0, 80, 24)
+        ));
+        assert!(a.dialog.is_none());
+    }
+    #[test]
+    fn markdown_lists_continuations_unicode_and_code_keep_layout() {
+        for width in [12, 20, 40] {
+            let mut b = Browser::new(0, "/fixture".into());
+            let source="1. 漢字 one two three four five six\n   continued words below\n  - nested words one two three four\n\n~~~sh\n- literal code bullet\n~~~";
+            b.preview_rich = Some(RichPreview::from_value(
+                &serde_json::json!({"kind":"markdown","text":source}),
+            ));
+            b.preview_viewport.set((width, 20));
+            let lines = preview_display_lines(&b, source);
+            let contents = lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                contents.iter().any(|l| l.starts_with("   continued")),
+                "{contents:?}"
+            );
+            assert!(contents.iter().any(|l| l.contains("literal code bullet")));
+            assert!(lines.iter().all(|l| l.width() <= usize::from(width)
+                || l.spans.iter().any(|s| s.content.contains("literal code"))));
+        }
+        let raw = preview_inline(
+            "Unsupported $\\begin{matrix}x_1\\end{matrix}$ and escaped \\$x^2\\$ and `x^2`",
+        );
+        let content = raw.iter().map(|s| s.content.as_ref()).collect::<String>();
+        assert!(content.contains("$\\begin{matrix}x_1\\end{matrix}$"));
+        assert!(content.contains("\\$x^2\\$"));
+        assert_eq!(
+            preview_inline("Costs $5 and $10")
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>(),
+            "Costs $5 and $10"
+        );
+    }
+
+    #[test]
+    fn markdown_bullet_wrap_has_hanging_indent() {
+        let mut b = Browser::new(0, "/fixture".into());
+        b.preview_viewport.set((16, 8));
+        let source = "- one two three four five six";
+        b.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"markdown", "text":source}),
+        ));
+        let lines = preview_display_lines(&b, source);
+        let mut terminal = Terminal::new(TestBackend::new(16, 8)).unwrap();
+        terminal
+            .draw(|f| f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), f.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 1)].symbol(), " ");
+        assert_eq!(buffer[(1, 1)].symbol(), " ");
+        assert_ne!(buffer[(2, 1)].symbol(), " ");
+    }
+
     #[test]
     fn network_observer_tree_preserves_every_distinct_route_without_merging() {
         let (mut a, _rx) = queued_app();
@@ -9304,6 +10120,135 @@ mod tests {
         }
     }
     #[test]
+    fn clipped_directory_find_has_a_distinct_noncolor_modifier() {
+        let (mut a, _tasks) = file_app();
+        a.focus = Focus::Workspace;
+        let b = a.browser.as_mut().unwrap();
+        b.search = "needle".into();
+        b.entries.truncate(1);
+        let matching = b.entries[0].clone();
+        b.entries[0].name = "ordinary".into();
+        b.entries[0].kind = "directory".into();
+        let mut matching = matching;
+        matching.name = format!("visible-{}-needle", "élong".repeat(30));
+        matching.kind = "directory".into();
+        b.entries.push(matching);
+        b.selected = 0;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &a)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let found = (0..24).any(|y| {
+            (0..72).any(|x| {
+                (0..8)
+                    .map(|i| buffer[(x + i, y)].symbol())
+                    .collect::<String>()
+                    == "visible-"
+                    && (0..8).all(|i| buffer[(x + i, y)].modifier.contains(Modifier::UNDERLINED))
+            })
+        });
+        assert!(
+            found,
+            "clipped directory match must remain visibly distinct without color"
+        );
+    }
+
+    #[test]
+    fn long_unicode_file_find_keeps_visible_match_positions() {
+        let (mut a, _tasks) = file_app();
+        a.focus = Focus::Workspace;
+        let b = a.browser.as_mut().unwrap();
+        b.search = "needle".into();
+        b.entries.truncate(1);
+        b.entries[0].name = format!("needle-{}-終.txt", "élong".repeat(30));
+        b.selected = 0;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &a)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let found = (0..24).any(|y| {
+            (0..74).any(|x| {
+                (0..6)
+                    .map(|i| buffer[(x + i, y)].symbol())
+                    .collect::<String>()
+                    == "needle"
+                    && (0..6).all(|i| buffer[(x + i, y)].modifier.contains(Modifier::UNDERLINED))
+            })
+        });
+        assert!(
+            found,
+            "visible filename match lost its highlight after clipping"
+        );
+    }
+
+    #[test]
+    fn file_find_highlights_without_filtering_and_wraps_between_files() {
+        let (mut a, _tasks) = file_app();
+        a.focus = Focus::Workspace;
+        let b = a.browser.as_mut().unwrap();
+        b.entries = ["alpha-alpha.txt", "other.txt", "a-long-pha.txt", ".alpha"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Entry {
+                name: (*name).into(),
+                path: format!("/fixture/{i}"),
+                kind: "file".into(),
+                size: 0,
+                identity: None,
+                hidden: name.starts_with('.'),
+                rename_name: None,
+            })
+            .collect();
+        b.marked.insert("/fixture/1".into());
+        let before: Vec<_> = a.visible_entries().iter().map(|e| e.path.clone()).collect();
+        a.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for c in "alpha".chars() {
+            a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(
+            a.visible_entries()
+                .iter()
+                .map(|e| e.path.clone())
+                .collect::<Vec<_>>(),
+            before
+        );
+        assert_eq!(file_search_matches(&a.visible_entries(), "alpha").len(), 2);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| render(frame, &a)).unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
+                .count()
+                >= 10
+        );
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(a.input.is_none());
+        assert!(a.browser.as_ref().unwrap().preview.is_none());
+        for (key, expected) in [('n', 2), ('n', 0), ('N', 2), ('N', 0)] {
+            a.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            assert_eq!(a.browser.as_ref().unwrap().selected, expected);
+            assert!(!a.creating);
+        }
+        a.browser.as_mut().unwrap().search = "missing".into();
+        a.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(a.visible_entries().len(), 3);
+        assert_eq!(a.browser.as_ref().unwrap().selected, 0);
+        assert!(a.browser.as_ref().unwrap().marked.contains("/fixture/1"));
+        a.browser.as_mut().unwrap().filter = "other".into();
+        assert_eq!(a.visible_entries().len(), 1);
+        a.browser.as_mut().unwrap().filter.clear();
+        a.browser.as_mut().unwrap().show_hidden = true;
+        assert_eq!(
+            file_search_matches(&a.visible_entries(), "missing").len(),
+            0
+        );
+        a.browser.as_mut().unwrap().search = "alpha".into();
+        assert_eq!(file_search_matches(&a.visible_entries(), "alpha").len(), 3);
+    }
+
+    #[test]
     fn fuzzy_search_is_live_and_selection_survives_arrow_keys() {
         let mut a = app();
         a.view = View::Files;
@@ -9341,7 +10286,7 @@ mod tests {
         for c in "rcb".chars() {
             a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
-        assert_eq!(a.visible_entries().len(), 2);
+        assert_eq!(a.visible_entries().len(), 3);
         assert_eq!(a.browser.as_ref().unwrap().search, "rcb");
         a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(a.browser.as_ref().unwrap().selected, 1);
@@ -10023,6 +10968,157 @@ mod tests {
         }
         assert!(raster_lines(w, h, &bytes, Rect::new(0, 0, 0, 0)).is_empty());
     }
+    #[test]
+    fn markdown_table_search_clamps_stored_selection_after_resize() {
+        let (mut a, _tasks) = file_app();
+        let source = "| Key | Note |\n| --- | --- |\n| Key | A |\n| Key | B |";
+        let b = a.browser.as_mut().unwrap();
+        b.preview = Some(source.into());
+        b.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"markdown", "text":source}),
+        ));
+        b.preview_viewport.set((8, 20));
+        b.preview_find.query = "Key".into();
+        b.preview_find.matches = preview_matches(&preview_display_lines(b, source), "Key");
+        assert_eq!(b.preview_find.matches.len(), 5);
+        b.preview_find.selected = 4;
+        b.preview_viewport.set((80, 20));
+        a.next_preview_match(1);
+        assert_eq!(a.browser.as_ref().unwrap().preview_find.matches.len(), 3);
+        assert_eq!(a.browser.as_ref().unwrap().preview_find.selected, 0);
+        a.browser.as_mut().unwrap().preview_find.selected = 4;
+        a.next_preview_match(-1);
+        assert_eq!(a.browser.as_ref().unwrap().preview_find.selected, 1);
+    }
+
+    #[test]
+    fn table_body_stops_before_a_pipe_in_a_code_fence() {
+        let (mut a, _tasks) = file_app();
+        let source = "| A | B |\n| --- | --- |\n```python | extra\n| literal | value |\n```";
+        let b = a.browser.as_mut().unwrap();
+        b.preview = Some(source.into());
+        b.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"markdown", "text":source}),
+        ));
+        b.preview_viewport.set((80, 20));
+        let lines = preview_display_lines(b, source);
+        let opening = lines[2]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        let code = lines[3]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        assert!(opening.contains("python") && !opening.contains("```"));
+        assert!(code.contains("| literal | value |"));
+    }
+
+    #[test]
+    fn markdown_table_cells_keep_inline_emphasis_and_width() {
+        let (mut a, _tasks) = file_app();
+        let source = "| Name | Note |\n| --- | --- |\n| _italic_ | `a|b` |";
+        let b = a.browser.as_mut().unwrap();
+        b.preview = Some(source.into());
+        b.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"markdown", "text":source}),
+        ));
+        b.preview_viewport.set((80, 20));
+        let lines = preview_display_lines(b, source);
+        assert!(lines[2]
+            .spans
+            .iter()
+            .any(|s| s.content == "italic" && s.style.add_modifier.contains(Modifier::ITALIC)));
+        let text = lines[2]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        assert!(text.contains("a|b") && !text.contains('`') && !text.contains('_'));
+        b.preview_viewport.set((8, 20));
+        let narrow = preview_display_lines(b, source);
+        assert!(narrow[2]
+            .spans
+            .iter()
+            .any(|s| s.content == "italic" && s.style.add_modifier.contains(Modifier::ITALIC)));
+    }
+
+    #[test]
+    fn markdown_tables_resize_and_code_blocks_remain_literal() {
+        let (mut a, _tasks) = file_app();
+        let source = "| Device | Count |\n| :--- | ---: |\n| workstation | 42 |\n\n~~~python\nprint(\"hello\")\n| not | a table |\n| --- | --- |\n~~~";
+        let b = a.browser.as_mut().unwrap();
+        b.preview = Some(source.into());
+        b.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"markdown", "text":source}),
+        ));
+        b.preview_viewport.set((80, 20));
+        let wide = preview_display_lines(b, source);
+        assert_eq!(wide.len(), source.lines().count());
+        let rendered = wide
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert!(!rendered[0].starts_with('|'));
+        assert!(rendered[0].contains("Device") && rendered[2].contains("42"));
+        assert!(rendered[4].contains("python") && !rendered[4].contains("~~~"));
+        assert!(rendered[6].contains("| not | a table |"));
+        b.preview_viewport.set((12, 20));
+        let narrow = preview_display_lines(b, source);
+        let row = narrow[2]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        assert!(row.contains("Device: workstation") && row.contains("Count: 42"));
+        assert_eq!(narrow.len(), wide.len());
+        b.preview_find.query = "42".into();
+        b.preview_find.matches = preview_matches(&narrow, "42");
+        b.preview_viewport.set((80, 20));
+        a.next_preview_match(1);
+        assert_eq!(a.browser.as_ref().unwrap().preview_find.matches.len(), 1);
+        assert_eq!(a.browser.as_ref().unwrap().preview_find.matches[0].0, 2);
+    }
+
+    #[test]
+    fn markdown_underscore_emphasis_preserves_identifiers_and_code() {
+        let lines = preview_lines("_italic words_ and __strong words__\nfile_name_here and `_literal_`\n\\_escaped_ and _ unmatched\n_élégant_", "markdown");
+        assert!(lines[0].spans.iter().any(
+            |s| s.content == "italic words" && s.style.add_modifier.contains(Modifier::ITALIC)
+        ));
+        assert!(lines[0]
+            .spans
+            .iter()
+            .any(|s| s.content == "strong words" && s.style.add_modifier.contains(Modifier::BOLD)));
+        assert_eq!(
+            lines[1]
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>(),
+            "file_name_here and _literal_"
+        );
+        assert!(!lines[1]
+            .spans
+            .iter()
+            .any(|s| s.style.add_modifier.contains(Modifier::ITALIC)));
+        assert!(!lines[2]
+            .spans
+            .iter()
+            .any(|s| s.style.add_modifier.contains(Modifier::ITALIC)));
+        assert!(lines[3]
+            .spans
+            .iter()
+            .any(|s| s.content == "élégant" && s.style.add_modifier.contains(Modifier::ITALIC)));
+    }
+
     #[test]
     fn markdown_preview_styles_without_controls_or_active_content() {
         let lines=preview_lines("# Heading\n- **strong** and `code`\n```rust\nfn main() {}\n```\n<img src='https://example.test'>\n\x1b[31m", "markdown");

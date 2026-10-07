@@ -6,6 +6,43 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 No changes queued.
 
+## v0.1.27
+
+### Fixes
+- Show fresh unnamed shells as New shell rather than a generated identifier or directory label. Switch to the observed running/last-command label as work starts. Recognize older generated shell names by their creation-key hash; preserve custom names and the same running terminal.
+- Avoid updater failures when a reused filesystem inode collides with an older rollback filename. Allocate a fresh private backup name without overwriting existing backups, retaining atomic replacement and rollback safeguards.
+
+## v0.1.26
+
+### Features
+- Format inline Markdown links with underlined labels. Click a link or press o to inspect destinations; Enter opens an HTTP/HTTPS link in the viewing machine's browser. Previewing never opens links or downloads content automatically.
+- Add a bundled, lightweight math preview for common TeX expressions: Greek symbols, operators, scripts, fractions and square roots in dollar or bracket delimiters. Unsupported TeX stays visible as source; no interpreters, TeX packages or network resources are required. ASCII mode retains math source.
+
+### Fixes
+- Align soft-wrapped and explicit list continuation lines under their text, including ordered and nested lists. Preserve Unicode widths, code blocks, search and terminal-default backgrounds.
+- Keep clickable link regions separate from search underlines so clicking an ordinary search match cannot open an unrelated link picker.
+
+## v0.1.25
+
+### Features
+- Render Markdown tables with aligned columns, bold headers and left/right/center alignment. Preserve Unicode widths, escaped pipes and inline formatting; switch to labeled wrapping rows when the preview is too narrow.
+- Give fenced code blocks clear boundaries and language labels. Use bundled language grammars for syntax highlighting—including common aliases such as python3, JavaScript and shell—without executing code or requiring an interpreter on the device.
+
+### Fixes
+- Match the correct fence marker and length, keeping table-like text inside code literal. Unknown languages and exhausted highlighting budgets degrade to plain code.
+- Cache table layout by viewport/source revision and keep preview search highlights, n/N navigation and scrolling aligned after resizing. Preserve terminal-default backgrounds and monochrome formatting.
+
+## v0.1.24
+
+### Fixes
+- Render underscore Markdown emphasis in previews: `_text_` uses italics and `__text__` uses bold. Keep underscores within identifiers, escaped delimiters and inline code literal. Preserve Markdown emphasis in monochrome previews without adding colors.
+
+## v0.1.23
+
+### Features
+- Find files with `/` without hiding or reordering directory entries. Highlight every exact or fuzzy filename match, then use `n`/`N` to move between matching files with wraparound, just like text-preview search.
+- Enter finishes the file search rather than opening a file; Escape clears it. Keep `f` as the separate name filter and show the current match count in the browser footer.
+
 ## v0.1.22
 
 ### Fixes

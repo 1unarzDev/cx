@@ -6,6 +6,37 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 No changes queued.
 
+## v0.1.22
+
+### Fixes
+- Give blank saved session labels the same native-name lookup and execution-folder fallback as automatically named sessions. Preserve explicit names; Codex conversations without a verified terminal identity still use a folder fallback.
+- Reload managed tmux bindings when starting work on an empty persistent server, so updates take effect even after the last session closes. Use a readiness check compatible with older tmux.
+
+## v0.1.21
+
+### Fixes
+- Scroll fullscreen Codex’s native chat when its startup mouse policy is stale, instead of opening tmux’s empty `0/0` history buffer. Preserve the running process, draft and application-owned keyboard controls.
+- Reject wheel fallback for read-only viewers and foreground editors, and keep empty history from opening copy mode. Older tmux retains guarded ordinary scrollback and requested native mouse input.
+
+## v0.1.20
+
+### Features
+- Search text previews live with `/`, case-insensitive fuzzy matching and highlighted results. Use `n`/`N` for next/previous matches without losing the file-tree selection or search.
+
+### Fixes
+- Keep `G` within the preview’s actual wrapped content instead of scrolling into a blank screen. Preserve the selected search result after resizing or refreshing a preview.
+- Keep loading placeholders out of content search and preserve terminal-default backgrounds in highlighted previews.
+
+## v0.1.19
+
+### Features
+- Identify automatically named shells by the running executable or last observed command, without recording command arguments or history. New managed Fish shells capture short commands too.
+- Display Claude’s native session name when its PID/start record matches. Read Codex’s native name only when a unique writable session handle establishes the conversation identity; unsupported daemon-backed sessions retain their folder label.
+
+### Fixes
+- Preserve explicitly named sessions and stable session ordering as labels change. Resolve default labels on the execution host after canonicalizing the selected folder.
+- Remember shell commands with session-scoped metadata compatible with older tmux, including Rocky Linux 8.
+
 ## v0.1.18
 
 ### Fixes

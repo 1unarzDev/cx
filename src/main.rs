@@ -2,6 +2,7 @@ mod auth;
 mod files;
 mod model;
 mod network;
+mod session_titles;
 mod sessions;
 mod sharing;
 mod store;
@@ -26,6 +27,14 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(hide = true)]
+    NativeWheel {
+        pane: String,
+        direction: String,
+        x: u16,
+        y: u16,
+        client: u32,
+    },
     #[command(hide = true)]
     NativeCommand {
         payload: String,
@@ -69,8 +78,8 @@ enum Cmd {
         directory: String,
         #[arg(long)]
         key: Option<String>,
-        #[arg(long, default_value = "work")]
-        name: String,
+        #[arg(long)]
+        name: Option<String>,
     },
     Attach {
         id: String,
@@ -512,6 +521,13 @@ fn run() -> Result<()> {
             let s: TransferSpec = serde_json::from_reader(f.take(1024 * 1024))?;
             transfers::worker(&s)
         }
+        Some(Cmd::NativeWheel {
+            pane,
+            direction,
+            x,
+            y,
+            client,
+        }) => sessions::native_wheel(&pane, &direction, x, y, client),
         Some(Cmd::NativeAttach { external, args }) => {
             if args.first().map(String::as_str) != Some("attach-session") {
                 bail!("invalid native operation")
@@ -567,6 +583,7 @@ fn run() -> Result<()> {
             name,
         }) => {
             let key = key.unwrap_or_else(|| format!("{}-{}", std::process::id(), transport::now()));
+            let name = name.unwrap_or_default();
             println!(
                 "{}",
                 transport::request(

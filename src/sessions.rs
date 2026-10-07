@@ -392,13 +392,60 @@ fn default_session_name(provider: &str, directory: &str) -> String {
         .collect();
     format!("{provider} · {folder}")
 }
+fn automatically_named(prior: &Session) -> bool {
+    prior.name.trim().is_empty()
+        || prior.name == default_session_name(&prior.provider, &prior.directory)
+}
+
 fn current_session_name(prior: &Session, provider: &str, directory: &str) -> String {
-    // Refresh the exact cx-generated title convention; preserve other names.
-    if prior.name == default_session_name(&prior.provider, &prior.directory) {
+    // Refresh blank or cx-generated labels; preserve explicitly chosen names.
+    if automatically_named(prior) {
         default_session_name(provider, directory)
     } else {
         prior.name.clone()
     }
+}
+
+fn shell_command_label(command: &str) -> Option<String> {
+    // Command name only: never arguments, shell history or terminal contents.
+    let command = command.trim();
+    if command.is_empty()
+        || command.len() > 64
+        || !command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        || ["fish", "bash", "zsh", "sh", "dash", "tmux", "cx"].contains(&command)
+    {
+        return None;
+    }
+    Some(command.into())
+}
+fn shell_activity(managed: bool, id: &str) -> Option<String> {
+    let current = field(managed, id, "#{pane_current_command}")
+        .ok()
+        .and_then(|name| shell_command_label(&name));
+    if let Some(name) = current {
+        if managed {
+            let mut c = tmux(true).ok()?;
+            c.args(["set-option", "-t", id, "@cx_recent_command", &name]);
+            // Best effort; this metadata cannot prevent listing a running terminal.
+            let _ = output(c);
+        }
+        return Some(format!("running {name}"));
+    }
+    if managed {
+        if let Some(name) = field(true, id, "#{@cx_last_command}")
+            .ok()
+            .and_then(|name| shell_command_label(&name))
+        {
+            return Some(format!("last: {name}"));
+        }
+        return field(true, id, "#{@cx_recent_command}")
+            .ok()
+            .and_then(|name| shell_command_label(&name))
+            .map(|name| format!("recent: {name}"));
+    }
+    None
 }
 
 fn inspect(managed: bool, id: &str) -> Result<Session> {
@@ -445,12 +492,24 @@ fn inspect(managed: bool, id: &str) -> Result<Session> {
         .filter(|_| provider != "shell")
         .and_then(|process| provider_directory(provider, process))
         .unwrap_or(field(managed, id, "#{pane_current_path}")?);
-    Ok(Session {
-        id: if managed { name.clone() } else { id.into() },
-        name: prior
+    let saved_name = prior
+        .as_ref()
+        .map(|s| current_session_name(s, provider, &directory))
+        .unwrap_or_else(|| name.clone());
+    let automatic = prior.as_ref().is_some_and(automatically_named);
+    let display_name = if automatic && provider == "shell" {
+        shell_activity(managed, id).unwrap_or(saved_name)
+    } else if automatic {
+        process
             .as_ref()
-            .map(|s| current_session_name(s, provider, &directory))
-            .unwrap_or(name),
+            .and_then(|p| crate::session_titles::native_title(provider, p.pid))
+            .unwrap_or(saved_name)
+    } else {
+        saved_name
+    };
+    Ok(Session {
+        id: if managed { name } else { id.into() },
+        name: display_name,
         directory,
         provider: provider.into(),
         host,
@@ -477,7 +536,8 @@ pub fn list() -> Result<Vec<Session>> {
             }
         }
     }
-    result.sort_by(|a, b| a.name.cmp(&b.name));
+    // Labels change as commands and native names change; identity ordering stays stable.
+    result.sort_by(|a, b| (a.external, &a.id).cmp(&(b.external, &b.id)));
     Ok(result)
 }
 /// Stop only the exact cx-owned shell shown to the user at confirmation time.
@@ -685,6 +745,21 @@ fn provider_available(shell: &str, probe: &str) -> bool {
 // resets restore pane defaults without editing shell config. They are safe only
 // inside managed tmux: on a native viewer terminal they erase its dynamic theme.
 const FISH_VIEWER_PALETTE: &str = r"printf '%b' '\e]104\e\\' '\e]110\e\\' '\e]111\e\\'";
+// Installed only in newly created managed Fish shells; no personal startup file changes.
+// Token parsing happens in-process and persists only a conservative first command name.
+const FISH_COMMAND_LABEL: &str = r#"
+function __cx_command_label --on-event fish_preexec
+    set -l token (string split -m 1 ' ' -- (string trim -- $argv[1]))[1]
+    set -l name (string replace -r '^.*/' '' -- $token)
+    if string match -qr '^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$' -- $name
+        switch $name
+            case fish bash zsh sh dash tmux cx
+                return
+        end
+        command timeout 0.2s "$CX_TMUX_BIN" -u -S "$CX_MANAGED_SOCKET" set-option -t "$CX_MANAGED_SESSION" @cx_last_command "$name" >/dev/null 2>&1
+    end
+end
+"#;
 
 fn bounded_provider_check(mut command: Command, timeout: Duration) -> bool {
     use std::os::unix::process::CommandExt;
@@ -786,6 +861,19 @@ case "$major:$minor" in *[!0-9:]*|:*|*:) exit 1;; esac
     if !supports_terminal_color {
         // Older tmux rejects `terminal`, opening an error pager instead of the shell.
         config = config.replace("fg=terminal,bg=terminal", "fg=default,bg=default");
+        // Old tmux lacks mouse event coordinates in run-shell format expansion.
+        // Preserve native requested mouse input and guarded ordinary scrollback.
+        config = config.lines().map(|line| {
+            if line.starts_with("bind-key -n WheelUpPane ") {
+                "bind-key -n WheelUpPane if-shell -F -t = '#{||:#{mouse_any_flag},#{&&:#{pane_in_mode},#{!=:#{history_size},0}}}' 'send-keys -M' \"if-shell -F -t = '#{!=:#{history_size},0}' 'copy-mode -e -t = ; send-keys -X -t = scroll-up'\"".to_owned()
+            } else if line.starts_with("bind-key -n WheelDownPane ") {
+                "bind-key -n WheelDownPane if-shell -F -t = '#{||:#{mouse_any_flag},#{&&:#{pane_in_mode},#{!=:#{history_size},0}}}' 'send-keys -M'".to_owned()
+            } else if line.contains("WheelUpPane") && line.starts_with("bind-key -T copy-mode") {
+                line.split(" if-shell").next().unwrap().to_owned() + " if-shell -F -t = '#{!=:#{history_size},0}' 'send-keys -X -N 5 scroll-up'"
+            } else if line.contains("WheelDownPane") && line.starts_with("bind-key -T copy-mode") {
+                line.split(" if-shell").next().unwrap().to_owned() + " if-shell -F -t = '#{!=:#{history_size},0}' 'send-keys -X -N 5 scroll-down'"
+            } else { line.to_owned() }
+        }).collect::<Vec<_>>().join("\n");
     }
     config
 }
@@ -799,7 +887,11 @@ pub fn configure_managed() -> Result<()> {
     Ok(())
 }
 fn ensure_server() -> Result<()> {
-    if !ids(true)?.is_empty() {
+    // An owned server may persist after its last session ends. New binaries
+    // must reload its configuration too, rather than reusing old key bindings.
+    let mut existing = tmux(true)?;
+    existing.args(["show-options", "-g"]);
+    if existing.output()?.status.success() {
         return configure_managed();
     }
     let root = state()?;
@@ -835,9 +927,9 @@ fn ensure_server() -> Result<()> {
         // An existing owned service is acceptable if its socket responds.
         for _ in 0..40 {
             let mut c = tmux(true)?;
-            c.args(["show-options", "-g", "exit-empty"]);
+            c.args(["show-options", "-g"]);
             if c.output()?.status.success() {
-                return Ok(());
+                return configure_managed();
             }
             thread::sleep(Duration::from_millis(25));
         }
@@ -864,6 +956,11 @@ pub fn create(request: &CreateSession) -> Result<Session> {
     if !directory.is_dir() {
         bail!("execution location is not a directory");
     }
+    let display_name = if request.name.is_empty() {
+        default_session_name(&request.provider, &directory.to_string_lossy())
+    } else {
+        request.name.clone()
+    };
     let root = state()?;
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -903,7 +1000,7 @@ pub fn create(request: &CreateSession) -> Result<Session> {
     let (host, account, boot_id) = identity();
     let pending = Session {
         id: name.clone(),
-        name: request.name.clone(),
+        name: display_name.clone(),
         directory: directory.to_string_lossy().into_owned(),
         provider: request.provider.clone(),
         host,
@@ -931,14 +1028,24 @@ pub fn create(request: &CreateSession) -> Result<Session> {
         .file_name()
         .is_some_and(|name| name == "fish")
     {
-        launcher.extend(["--init-command".into(), FISH_VIEWER_PALETTE.into()]);
+        launcher.extend([
+            "--init-command".into(),
+            format!("{FISH_VIEWER_PALETTE}; {FISH_COMMAND_LABEL}"),
+        ]);
     }
     launcher.extend(["-l".into()]);
     if request.provider != "shell" {
         launcher.extend(["-i".into(), "-c".into(), request.provider.clone()]);
     }
     let command = format!(
-        "exec env CX_VIEWER_THEME=1 {}",
+        "exec env CX_VIEWER_THEME=1 CX_TMUX_BIN={} CX_MANAGED_SOCKET={} CX_MANAGED_SESSION={} {}",
+        quote(
+            tmux_executable()
+                .to_str()
+                .context("tmux path is not UTF-8")?
+        ),
+        quote(socket()?.to_str().context("socket path is not UTF-8")?),
+        quote(&name),
         launcher
             .iter()
             .map(|arg| quote(arg))
@@ -951,7 +1058,7 @@ pub fn create(request: &CreateSession) -> Result<Session> {
         .arg(command);
     output(c)?;
     let mut session = inspect(true, &name)?;
-    session.name = request.name.clone();
+    session.name = display_name;
     session.provider = request.provider.clone();
     let temp = root.join(format!("{name}.tmp"));
     let mut f = fs::OpenOptions::new()
@@ -989,6 +1096,175 @@ fn set_managed_status(session: &Session) -> Result<()> {
     output(command)?;
     Ok(())
 }
+// Codex can spawn an editor in its own foreground process group. A provider
+// ancestor is not enough: another process on this PTY must retain input.
+// Conservatively reject same-group children even with redirected stdin; they
+// may open /dev/tty independently.
+fn wheel_codex_owner(pane: u32) -> Option<ProcessIdentity> {
+    let (provider, identity) = foreground_provider(pane)?;
+    if provider != "codex" {
+        return None;
+    }
+    let (_, terminal, foreground) = terminal_group(pane)?;
+    let mut queue = std::collections::VecDeque::from([(pane, 0)]);
+    let mut parents = std::collections::HashMap::new();
+    let mut readers = Vec::new();
+    let mut visited = 0;
+    let mut seen = std::collections::HashSet::new();
+    let mut tasks = 0;
+    while let Some((pid, depth)) = queue.pop_front() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        visited += 1;
+        if visited > 64 || depth > 6 {
+            return None;
+        }
+        if pid != pane
+            && terminal_group(pid)
+                .is_some_and(|(group, tty, _)| group == foreground && tty == terminal)
+            && running_provider(pid) != Some("codex")
+        {
+            readers.push(pid);
+        }
+        // /task/PID/children lists only leader-spawned children. Editors may
+        // be created by a worker thread, so inspect all bounded task lists.
+        use std::io::Read;
+        for task in fs::read_dir(format!("/proc/{pid}/task")).ok()? {
+            tasks += 1;
+            if tasks > 256 {
+                return None;
+            }
+            let mut children = String::new();
+            fs::File::open(task.ok()?.path().join("children"))
+                .ok()?
+                .take(8193)
+                .read_to_string(&mut children)
+                .ok()?;
+            if children.len() > 8192 {
+                return None;
+            }
+            for child in children.split_whitespace() {
+                let child = child.parse().ok()?;
+                parents.insert(child, pid);
+                queue.push_back((child, depth + 1));
+                if queue.len() > 64 {
+                    return None;
+                }
+            }
+        }
+    }
+    // Fish/Node launchers waiting above the native provider do not own input.
+    let mut ancestors = std::collections::HashSet::new();
+    let mut pid = identity.pid;
+    while let Some(parent) = parents.get(&pid) {
+        ancestors.insert(*parent);
+        pid = *parent;
+    }
+    if readers.iter().any(|pid| !ancestors.contains(pid)) {
+        return None;
+    }
+    Some(identity)
+}
+
+/// Wheel fallback belongs only to our managed terminal. Never synthesize prompt
+/// history arrows or send mouse input to an unrelated foreground editor/shell.
+pub fn native_wheel(pane: &str, direction: &str, x: u16, y: u16, client: u32) -> Result<()> {
+    if !pane.starts_with('%')
+        || pane.len() > 12
+        || !pane[1..].bytes().all(|c| c.is_ascii_digit())
+        || pane.len() == 1
+        || !matches!(direction, "up" | "down")
+    {
+        bail!("invalid managed wheel event");
+    }
+    let mut command = tmux(true)?;
+    command.args(["display-message", "-p", "-t", pane,
+        "#{session_name} #{pane_pid} #{alternate_on} #{history_size} #{pane_in_mode} #{pane_left} #{pane_top} #{pane_width} #{pane_height} #{mouse_any_flag}"]);
+    let snapshot = output(command)?;
+    let fields: Vec<_> = snapshot.split_whitespace().collect();
+    if fields.len() != 10
+        || fields[0].len() != 67
+        || !fields[0].starts_with("cx-")
+        || !fields[0][3..].bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Ok(());
+    }
+    // A fallback tmux subprocess must not bypass the originating viewer's
+    // read-only/no-resize attachment policy. Detached/stale events are discarded.
+    let mut clients = tmux(true)?;
+    clients.args([
+        "list-clients",
+        "-t",
+        fields[0],
+        "-F",
+        "#{client_pid} #{client_readonly}",
+    ]);
+    if !output(clients)?
+        .lines()
+        .any(|line| line == format!("{client} 0"))
+    {
+        return Ok(());
+    }
+    let pid: u32 = fields[1].parse()?;
+    let mode = fields[4] == "1";
+    let history: u32 = fields[3].parse()?;
+    let provider = wheel_codex_owner(pid);
+    if fields[2] == "1" && fields[9] == "0" && provider.is_some() {
+        let left: u16 = fields[5].parse()?;
+        let top: u16 = fields[6].parse()?;
+        let width: u16 = fields[7].parse()?;
+        let height: u16 = fields[8].parse()?;
+        let (Some(column), Some(row)) = (x.checked_sub(left), y.checked_sub(top)) else {
+            return Ok(());
+        };
+        if column >= width || row >= height {
+            return Ok(());
+        }
+        // Recheck the foreground group and start identity immediately before
+        // dispatch. A provider launched inside a shell is still recognized, but
+        // suspended Codex and its foreground editors receive no fabricated input.
+        if wheel_codex_owner(pid).map(|p| (p.pid, p.start_ticks))
+            != provider.map(|p| (p.pid, p.start_ticks))
+        {
+            return Ok(());
+        }
+        if mode {
+            if history > 0 {
+                return Ok(());
+            }
+            let mut cancel = tmux(true)?;
+            cancel.args(["send-keys", "-t", pane, "-X", "cancel"]);
+            output(cancel)?;
+        }
+        let event = format!(
+            "\x1b[<{};{};{}M",
+            if direction == "up" { 64 } else { 65 },
+            column + 1,
+            row + 1
+        );
+        let mut send = tmux(true)?;
+        send.args(["send-keys", "-t", pane, "-l", &event]);
+        output(send)?;
+    } else if direction == "up" && history > 0 && !mode {
+        let mut copy = tmux(true)?;
+        copy.args([
+            "copy-mode",
+            "-e",
+            "-t",
+            pane,
+            ";",
+            "send-keys",
+            "-t",
+            pane,
+            "-X",
+            "scroll-up",
+        ]);
+        output(copy)?;
+    }
+    Ok(())
+}
+
 pub fn refresh_managed_status(id: &str) -> Result<()> {
     let id = id.strip_prefix('=').unwrap_or(id);
     if !id.starts_with("cx-") || id.len() != 67 || !id[3..].bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1392,6 +1668,22 @@ mod tests {
         }
     }
     #[test]
+    fn shell_labels_never_include_arguments_or_terminal_controls() {
+        assert_eq!(shell_command_label("cargo"), Some("cargo".into()));
+        assert_eq!(shell_command_label("python3"), Some("python3".into()));
+        for name in [
+            "bash",
+            "fish",
+            "curl -H secret",
+            "TOKEN=secret",
+            "evil\x1b[31m",
+            "$(secret)",
+            "",
+        ] {
+            assert!(shell_command_label(name).is_none(), "{name:?}");
+        }
+    }
+    #[test]
     fn codex_workspace_argument_ignores_prompt_and_config_values() {
         let parse = |args: &[&str]| {
             codex_directory_arg(
@@ -1457,6 +1749,13 @@ mod tests {
             current_session_name(&session, "shell", "/projects/new"),
             "shell · new"
         );
+        for blank in ["", "  \t "] {
+            session.name = blank.into();
+            assert_eq!(
+                current_session_name(&session, "codex", "/projects/cx"),
+                "codex · cx"
+            );
+        }
         session.name = "My important work".into();
         assert_eq!(
             current_session_name(&session, "codex", "/projects/cx"),

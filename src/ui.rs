@@ -1,8 +1,22 @@
 //! Native workspace. Remote work runs off the input/render thread; attachment owns the terminal.
 use crate::{
-    model::{CreateSession, Device, Operation, RunCommand, Session},
+    model::{ContainerScope, CreateSession, Device, Operation, RunCommand, Session},
     sessions, store, transport,
 };
+mod filters;
+mod rendering;
+#[cfg(test)]
+use rendering::render;
+use rendering::render_with_native;
+mod menus;
+mod navigation;
+mod notifications;
+mod panels;
+use filters::score as fuzzy_score;
+use menus::{container_action_labels, render_session_chooser};
+use navigation::{Motion as Navigation, Target};
+use notifications::Kind as NoticeKind;
+
 use anyhow::{Context, Result};
 use crossterm::{
     event::{
@@ -37,6 +51,7 @@ enum View {
     Work,
     Files,
     Network,
+    Containers,
 }
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Focus {
@@ -77,6 +92,8 @@ struct Clipboard {
     cut: bool,
     #[serde(default)]
     source_label: String,
+    #[serde(default)]
+    container: Option<ContainerScope>,
 }
 #[derive(Clone)]
 struct RichPreview {
@@ -168,6 +185,8 @@ struct PreviewFind {
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Browser {
+    #[serde(default)]
+    container: Option<ContainerScope>,
     device: usize,
     path: String,
     display_path: String,
@@ -224,6 +243,7 @@ struct Browser {
 impl Browser {
     fn new(device: usize, path: String) -> Self {
         Self {
+            container: None,
             device,
             display_path: path.clone(),
             path,
@@ -278,6 +298,8 @@ struct Reply {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    DevcontainerUp,
+    Containers,
     Add,
     Terminal,
     Files,
@@ -307,11 +329,15 @@ enum Action {
     Quit,
 }
 const ACTIONS: &[(Action, &str)] = &[
-    (Action::Add, "Add by SSH address · alias / user@host"),
     (
-        Action::Terminal,
-        "SSH terminal · ordinary login · exit returns",
+        Action::DevcontainerUp,
+        "Start devcontainer workspace here · Files folder",
     ),
+    (
+        Action::Containers,
+        "Containers · choose device / All devices",
+    ),
+    (Action::Add, "Add by SSH address · alias / user@host"),
     (Action::Files, "Files · choose device · browse home"),
     (Action::Shell, "New shell · choose device · start in home"),
     (
@@ -361,6 +387,8 @@ const ACTIONS: &[(Action, &str)] = &[
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChooseDevice {
+    SessionChooser,
+    Containers,
     Work,
     Network,
     AddGateway,
@@ -372,6 +400,12 @@ enum ChooseDevice {
 }
 #[derive(Clone)]
 enum Dialog {
+    SessionChooser(usize, String),
+    DevcontainerUp(usize, String),
+    ContainerActions(usize, crate::containers::Container),
+    ContainerProvider(usize, ContainerScope),
+    DestinationScope(usize, Vec<crate::containers::Container>),
+    ContainerConfirm(usize, crate::containers::Container, String),
     Device(ChooseDevice),
     Provider(usize, Option<String>),
     Permissions(usize, String, String),
@@ -397,11 +431,16 @@ struct App {
     input: Option<Input>,
     text: String,
     palette_selected: usize,
-    motion_count: Option<usize>,
-    pending_g: bool,
+    navigation: navigation::State,
+    device_filter: String,
+    job_filter: String,
     help: bool,
     help_scroll: u16,
     notice: String,
+    notice_kind: NoticeKind,
+    notice_started: Option<Instant>,
+    notice_deadline: Option<Instant>,
+    unavailable_notified: BTreeSet<String>,
     browser: Option<Browser>,
     other_browser: Option<Browser>,
     destination_active: bool,
@@ -410,11 +449,21 @@ struct App {
     dialog_selected: usize,
     dialog_detail_focus: bool,
     dialog_scroll: u16,
+    dialog_scroll_max: std::cell::Cell<u16>,
     launch_provider: Option<String>,
     submitted: HashMap<String, crate::model::TransferSpec>,
     submitted_clipboards: HashMap<String, String>,
+    pending_transfers: BTreeSet<String>,
+    transfer_frame: usize,
     watched_jobs: BTreeSet<String>,
-    browser_cache: HashMap<(usize, String), Browser>,
+    browser_cache: HashMap<(usize, String, String), Browser>,
+    container_locations: HashMap<(usize, String), String>,
+    containers: HashMap<usize, Vec<crate::containers::Container>>,
+    container_errors: HashMap<usize, String>,
+    containers_loading: BTreeSet<usize>,
+    rebuilding: BTreeSet<(usize, String)>,
+    container_selected: usize,
+    container_collapsed: BTreeSet<usize>,
     file_locations: HashMap<usize, String>,
     generation: u64,
     creating: bool,
@@ -458,6 +507,28 @@ struct App {
     tx: mpsc::SyncSender<Task>,
 }
 impl App {
+    fn set_notice(&mut self, message: String) {
+        self.set_notice_as(NoticeKind::Info, message);
+    }
+    fn set_notice_as(&mut self, kind: NoticeKind, message: String) {
+        self.notice_kind = kind;
+        self.notice_started = (!message.is_empty()).then(Instant::now);
+        self.notice_deadline = self
+            .notice_started
+            .map(|start| start + Duration::from_secs(5));
+        self.notice = message;
+    }
+    fn expire_notice(&mut self, now: Instant) -> bool {
+        if self.notice_deadline.is_some_and(|deadline| now >= deadline) {
+            self.notice.clear();
+            self.notice_deadline = None;
+            self.notice_started = None;
+            true
+        } else {
+            false
+        }
+    }
+
     fn new(devices: Vec<Device>, tx: mpsc::SyncSender<Task>) -> Self {
         let work = devices
             .iter()
@@ -480,11 +551,16 @@ impl App {
             input: None,
             text: String::new(),
             palette_selected: 0,
-            motion_count: None,
-            pending_g: false,
+            device_filter: String::new(),
+            job_filter: String::new(),
+            navigation: navigation::State::default(),
             help: false,
             help_scroll: 0,
             notice: String::new(),
+            notice_kind: NoticeKind::Info,
+            notice_started: None,
+            notice_deadline: None,
+            unavailable_notified: BTreeSet::new(),
             browser: None,
             other_browser: None,
             destination_active: false,
@@ -493,11 +569,21 @@ impl App {
             dialog_selected: 0,
             dialog_detail_focus: false,
             dialog_scroll: 0,
+            dialog_scroll_max: std::cell::Cell::new(4096),
             launch_provider: None,
             submitted: HashMap::new(),
             submitted_clipboards: HashMap::new(),
+            pending_transfers: BTreeSet::new(),
+            transfer_frame: 0,
             watched_jobs: BTreeSet::new(),
             browser_cache: HashMap::new(),
+            container_locations: HashMap::new(),
+            containers: HashMap::new(),
+            container_errors: HashMap::new(),
+            containers_loading: BTreeSet::new(),
+            rebuilding: BTreeSet::new(),
+            container_selected: 0,
+            container_collapsed: BTreeSet::new(),
             file_locations: HashMap::new(),
             generation: 0,
             creating: false,
@@ -547,8 +633,14 @@ impl App {
         }
         if let Some(dialog) = &self.dialog {
             return match dialog {
+                Dialog::DevcontainerUp(..) => "Start devcontainer workspace",
+                Dialog::ContainerActions(..) => "Container actions",
+                Dialog::ContainerProvider(..) => "Container session",
+                Dialog::DestinationScope(..) => "Transfer destination",
+                Dialog::ContainerConfirm(..) => "Container confirmation",
                 Dialog::Links(_) => "Links",
                 Dialog::Device(_) => "Device picker",
+                Dialog::SessionChooser(..) => "New session",
                 Dialog::Provider(..) => "Provider",
                 Dialog::Permissions(..) => "Session permissions",
                 Dialog::Matching(..) => "Session choice",
@@ -583,6 +675,7 @@ impl App {
             Focus::Workspace => match self.view {
                 View::Work => "Sessions",
                 View::Network => "Network",
+                View::Containers => "Containers",
                 View::Files if self.other_browser.is_some() => {
                     if self.destination_active {
                         "Destination"
@@ -594,7 +687,46 @@ impl App {
             },
         }
     }
+    fn scoped_file_operation(&self, device: usize, op: Operation) -> Operation {
+        if let Some(scope) = self
+            .browser
+            .as_ref()
+            .filter(|b| self.view == View::Files && b.device == device)
+            .and_then(|b| b.container.as_ref())
+        {
+            if matches!(
+                op,
+                Operation::List { .. }
+                    | Operation::ListPage { .. }
+                    | Operation::Preview { .. }
+                    | Operation::PreviewPage { .. }
+                    | Operation::FileInfo { .. }
+            ) {
+                return Operation::ContainerFiles {
+                    scope: scope.clone(),
+                    operation: Box::new(op),
+                };
+            }
+            if matches!(
+                op,
+                Operation::Mkdir { .. }
+                    | Operation::Remove { .. }
+                    | Operation::Rename { .. }
+                    | Operation::Move { .. }
+                    | Operation::SetPermissions { .. }
+            ) {
+                return Operation::ContainerFileAction {
+                    scope: scope.clone(),
+                    operation: Box::new(op),
+                };
+            }
+        }
+        op
+    }
     fn send(&self, device: usize, op: Operation) -> bool {
+        self.send_explicit(device, self.scoped_file_operation(device, op))
+    }
+    fn send_explicit(&self, device: usize, op: Operation) -> bool {
         let sent = self
             .tx
             .try_send(Task {
@@ -614,7 +746,10 @@ impl App {
             if (self.device == 0 || self.device == index + 1) && !self.work[index].loading {
                 self.work[index].loading = self.send(index, Operation::Sessions);
                 if !self.work[index].loading {
-                    self.notice = "Refresh queue busy · retry shortly".into();
+                    self.set_notice_as(
+                        NoticeKind::Warning,
+                        "Refresh queue busy · retry shortly".into(),
+                    );
                 }
             }
         }
@@ -642,8 +777,13 @@ impl App {
                 fuzzy_score(
                     &self.search,
                     &format!(
-                        "{} {} {} {} {}",
-                        s.name, s.directory, s.host, s.account, s.provider
+                        "{} {} {} {} {} {}",
+                        s.name,
+                        s.directory,
+                        s.host,
+                        s.account,
+                        s.provider,
+                        menus::session_label(self, i, s)
                     ),
                 )
                 .map(|score| (score, i, s))
@@ -709,17 +849,24 @@ impl App {
                 self.watched_jobs.insert(key.clone());
             }
         }
+        let actions = actions
+            .into_iter()
+            .map(|(d, op)| (d, self.scoped_file_operation(d, op)))
+            .collect::<Vec<_>>();
         self.file_queue.extend(actions);
         self.start_next_file_action();
     }
     fn start_next_file_action(&mut self) {
         if !self.file_busy {
             if let Some((d, op)) = self.file_queue.front().cloned() {
-                if self.send(d, op) {
+                if self.send_explicit(d, op) {
                     self.file_queue.pop_front();
                     self.file_busy = true;
                 } else {
-                    self.notice = "Request queue busy · file action remains pending".into();
+                    self.set_notice_as(
+                        NoticeKind::Warning,
+                        "Request queue busy · file action remains pending".into(),
+                    );
                 }
             }
         }
@@ -751,6 +898,7 @@ impl App {
         } else {
             self.search = self.text.clone();
             self.selected = 0;
+            self.container_selected = 0;
         }
     }
     fn next_file_match(&mut self, direction: isize) {
@@ -775,6 +923,12 @@ impl App {
         }
     }
     fn command_context(&self) -> Option<(usize, String)> {
+        if self.view == View::Containers
+            || (self.view == View::Files
+                && self.browser.as_ref().is_some_and(|b| b.container.is_some()))
+        {
+            return None;
+        }
         if self.view == View::Network {
             return self.network_action_device().map(|d| (d, "~".into()));
         }
@@ -783,6 +937,9 @@ impl App {
         }
         if self.view == View::Work {
             if let Some((d, session)) = self.selected_session() {
+                if session.container.is_some() {
+                    return None;
+                }
                 return Some((d, session.directory));
             }
         }
@@ -843,6 +1000,9 @@ impl App {
                         choices.push(provider);
                     }
                 }
+                if available.iter().any(|p| p == "containers-v1") {
+                    choices.push("container");
+                }
             }
         }
         choices
@@ -858,8 +1018,24 @@ impl App {
             self.provider_loading.insert(device);
         }
     }
+    fn container_read_only_action(&self, action: Action) -> bool {
+        self.view == View::Files
+            && self.browser.as_ref().is_some_and(|b| b.container.is_some())
+            && action == Action::Command
+    }
     fn action_enabled(&self, action: Action) -> bool {
+        if self.container_read_only_action(action) {
+            return false;
+        }
         match action {
+            Action::DevcontainerUp => {
+                self.view == View::Files
+                    && self
+                        .browser
+                        .as_ref()
+                        .is_some_and(|b| b.container.is_none() && b.preview.is_none())
+            }
+            Action::Containers => self.view != View::Containers,
             Action::Work => self.view != View::Work,
             Action::Terminal if self.view == View::Network => self
                 .network_rows()
@@ -901,6 +1077,27 @@ impl App {
         }
     }
     fn open_browser(&mut self, device: usize, path: String) {
+        let scope = self
+            .browser
+            .as_ref()
+            .filter(|b| self.view == View::Files && b.device == device)
+            .and_then(|b| b.container.clone());
+        self.open_scoped_browser(device, path, scope);
+    }
+    fn open_host_browser(&mut self, device: usize, path: String) {
+        self.open_scoped_browser(device, path, None);
+    }
+    fn open_container_browser(&mut self, device: usize, scope: ContainerScope) {
+        self.other_browser = None;
+        self.destination_active = false;
+        let path = self
+            .container_locations
+            .get(&(device, scope.id.clone()))
+            .cloned()
+            .unwrap_or_else(|| scope.folder.clone());
+        self.open_scoped_browser(device, path, Some(scope));
+    }
+    fn open_scoped_browser(&mut self, device: usize, path: String, scope: Option<ContainerScope>) {
         self.device = device + 1;
         let show_hidden = self
             .browser
@@ -916,22 +1113,34 @@ impl App {
             old.preview_restore = None;
             old.preview_anchor = None;
             old.preview_link_cells.borrow_mut().clear();
-            self.file_locations.insert(old.device, old.path.clone());
+            if let Some(scope) = &old.container {
+                self.container_locations
+                    .insert((old.device, scope.id.clone()), old.path.clone());
+            } else {
+                self.file_locations.insert(old.device, old.path.clone());
+            }
             if self.browser_cache.len() >= 8 {
                 if let Some(key) = self.browser_cache.keys().next().cloned() {
                     self.browser_cache.remove(&key);
                 }
             }
-            self.browser_cache
-                .insert((old.device, old.path.clone()), old);
+            self.browser_cache.insert(
+                (
+                    old.device,
+                    old.path.clone(),
+                    browser_scope_key(old.container.as_ref()),
+                ),
+                old,
+            );
         }
         self.browser = Some(
             self.browser_cache
-                .remove(&(device, path.clone()))
+                .remove(&(device, path.clone(), browser_scope_key(scope.as_ref())))
                 .unwrap_or_else(|| Browser::new(device, path)),
         );
         if let Some(b) = &mut self.browser {
             b.show_hidden = show_hidden;
+            b.container = scope;
         }
         self.view = View::Files;
         self.focus = Focus::Workspace;
@@ -945,13 +1154,17 @@ impl App {
             .checked_sub(1)
             .or_else(|| self.devices.iter().position(|d| d.target.is_none()));
         if let Some(device) = device {
-            if self.browser.as_ref().is_none_or(|b| b.device != device) {
+            if self
+                .browser
+                .as_ref()
+                .is_none_or(|b| b.device != device || b.container.is_some())
+            {
                 let path = self
                     .file_locations
                     .get(&device)
                     .cloned()
                     .unwrap_or_else(|| "~".into());
-                self.open_browser(device, path);
+                self.open_host_browser(device, path);
             }
         }
         self.focus = Focus::Devices;
@@ -977,11 +1190,123 @@ impl App {
                 if let Some(b) = &mut self.browser {
                     b.loading = false;
                 }
-                self.notice = "Refresh queue busy · retry shortly".into();
+                self.set_notice_as(
+                    NoticeKind::Warning,
+                    "Refresh queue busy · retry shortly".into(),
+                );
             }
         }
     }
     // Network browser owns candidate selection and captures scope before actions.
+    fn open_containers(&mut self) {
+        self.view = View::Containers;
+        self.focus = Focus::Workspace;
+        self.search.clear();
+        self.container_selected = 0;
+        self.refresh_containers();
+    }
+    fn refresh_containers(&mut self) {
+        for d in 0..self.devices.len() {
+            if (self.device == 0 || self.device == d + 1)
+                && !self.containers_loading.contains(&d)
+                && self.send(d, Operation::Containers)
+            {
+                self.containers_loading.insert(d);
+            }
+        }
+    }
+    fn container_rows(&self) -> Vec<(usize, Option<crate::containers::Container>)> {
+        let mut rows = vec![];
+        for d in 0..self.devices.len() {
+            if self.device > 0 && self.device != d + 1 {
+                continue;
+            }
+            rows.push((d, None));
+            if self.container_collapsed.contains(&d) {
+                continue;
+            }
+            if let Some(items) = self.containers.get(&d) {
+                for c in items {
+                    if fuzzy_score(
+                        &self.search,
+                        &format!(
+                            "{} {} {} {}",
+                            c.name,
+                            c.image,
+                            c.state,
+                            if c.devcontainer {
+                                "devcontainer"
+                            } else {
+                                "docker"
+                            }
+                        ),
+                    )
+                    .is_some()
+                    {
+                        rows.push((d, Some(c.clone())));
+                    }
+                }
+            }
+        }
+        rows
+    }
+    fn selected_container(&self) -> Option<(usize, crate::containers::Container)> {
+        self.container_rows()
+            .get(self.container_selected)
+            .and_then(|(d, c)| c.clone().map(|c| (*d, c)))
+    }
+    fn open_container_actions(&mut self) {
+        if let Some((d, c)) = self.selected_container() {
+            self.dialog = Some(Dialog::ContainerActions(d, c));
+            self.dialog_selected = 0;
+        } else if let Some((d, _)) = self.container_rows().get(self.container_selected) {
+            let d = *d;
+            if !self.container_collapsed.remove(&d) {
+                self.container_collapsed.insert(d);
+            }
+        }
+    }
+    fn container_tree_motion(&mut self, expand: bool) {
+        if let Some((d, c)) = self.container_rows().get(self.container_selected) {
+            let d = *d;
+            if expand {
+                self.container_collapsed.remove(&d);
+                if c.is_some() {
+                    self.open_container_actions();
+                }
+            } else {
+                self.container_collapsed.insert(d);
+                self.container_selected = self
+                    .container_rows()
+                    .iter()
+                    .position(|(i, c)| *i == d && c.is_none())
+                    .unwrap_or(0);
+            }
+        }
+    }
+    fn start_container_session(
+        &mut self,
+        d: usize,
+        scope: ContainerScope,
+        provider: String,
+        yolo: bool,
+    ) {
+        let request = CreateSession {
+            key: unique_key(),
+            directory: scope.folder.clone(),
+            provider,
+            name: String::new(),
+        };
+        self.creating = self.send(
+            d,
+            Operation::ContainerCreate {
+                scope,
+                request,
+                yolo,
+            },
+        );
+        self.set_notice("Starting container session · existing networks are preserved".into());
+    }
     fn network_device(&self) -> Option<usize> {
         if self.device > 0 {
             Some(self.device - 1)
@@ -1292,7 +1617,10 @@ impl App {
                 self.connect_neighbor(d as usize, row);
             }
         } else {
-            self.notice = "No devices or observed LAN neighbors".into();
+            self.set_notice_as(
+                NoticeKind::Warning,
+                "No devices or observed LAN neighbors".into(),
+            );
         }
     }
     fn pump_network_refresh(&mut self) {
@@ -1331,14 +1659,17 @@ impl App {
     }
     fn connect_neighbor(&mut self, d: usize, candidate: Value) {
         if !neighbor_connectable(&candidate) {
-            self.notice =
-                "Link-local SSH enrollment needs an interface scope · unavailable here".into();
+            self.set_notice_as(
+                NoticeKind::Warning,
+                "Link-local SSH enrollment needs an interface scope · unavailable here".into(),
+            );
         } else if let Some(address) = candidate["address"].as_str() {
             self.network_add_target = Some((d, address.into()));
             self.input = Some(Input::Add);
             self.text.clear();
-            self.notice =
-                "Enter SSH account · enrollment checks authentication and helper access".into();
+            self.set_notice(
+                "Enter SSH account · enrollment checks authentication and helper access".into(),
+            );
         }
     }
     fn queue_neighbor_checks(&mut self) {
@@ -1465,6 +1796,7 @@ impl App {
             }
         }
         match self.view {
+            View::Containers => self.refresh_containers(),
             View::Work => self.refresh_work(),
             View::Files => self.refresh_browser(),
             View::Network => {
@@ -1512,9 +1844,49 @@ impl App {
         }
     }
     fn execute(&mut self, action: Action) {
+        if self.container_read_only_action(action) {
+            self.set_notice_as(
+                NoticeKind::Warning,
+                "Open the container terminal to run commands".into(),
+            );
+            return;
+        }
+        if action == Action::New && self.view == View::Containers {
+            if let Some((d, c)) = self.selected_container() {
+                if (c.devcontainer || c.allowed) && c.state == "running" {
+                    self.dialog = Some(Dialog::ContainerProvider(d, c.scope()));
+                    self.dialog_selected = 0;
+                } else {
+                    self.open_container_actions();
+                }
+            }
+            return;
+        }
+        if action == Action::New && self.view == View::Files {
+            if let Some(b) = &self.browser {
+                if let Some(scope) = &b.container {
+                    let mut scope = scope.clone();
+                    scope.folder = b.path.clone();
+                    self.dialog = Some(Dialog::ContainerProvider(b.device, scope));
+                    self.dialog_selected = 0;
+                    return;
+                }
+            }
+        }
         self.input = None;
         self.text.clear();
         match action {
+            Action::DevcontainerUp => {
+                if let Some(b) = self
+                    .browser
+                    .as_ref()
+                    .filter(|b| self.view == View::Files && b.container.is_none())
+                {
+                    self.dialog = Some(Dialog::DevcontainerUp(b.device, b.path.clone()));
+                    self.dialog_selected = 0;
+                }
+            }
+            Action::Containers => self.choose_device(ChooseDevice::Containers),
             Action::Terminal => {
                 if self.view == View::Network {
                     if let Some(d) = self
@@ -1561,9 +1933,10 @@ impl App {
                         })
                     {
                         self.check_providers(d);
-                        self.notice =
+                        self.set_notice(
                             "Checking command support on this device · press : again shortly"
-                                .into();
+                                .into(),
+                        );
                         return;
                     }
                     let supported = self.devices[d].target.is_none()
@@ -1573,7 +1946,7 @@ impl App {
                         });
                     if !supported {
                         self.check_providers(d);
-                        self.notice = "Run command needs a current cx helper on this device · update it and retry".into();
+                        self.set_notice_as(NoticeKind::Warning, "Run command needs a current cx helper on this device · update it and retry".into());
                         return;
                     }
                     self.rename_cursor = 0;
@@ -1581,7 +1954,10 @@ impl App {
                     self.text.clear();
                     self.input = Some(Input::Command);
                 } else {
-                    self.notice = "Select a device or open its files first".into();
+                    self.set_notice_as(
+                        NoticeKind::Warning,
+                        "Select a device or open its files first".into(),
+                    );
                 }
             }
             Action::New => {
@@ -1616,6 +1992,11 @@ impl App {
                 self.launch_provider = None;
                 if self.view == View::Work {
                     if let Some((d, session)) = self.selected_session() {
+                        if let Some(scope) = session.container {
+                            self.dialog = Some(Dialog::ContainerProvider(d, scope));
+                            self.dialog_selected = 0;
+                            return;
+                        }
                         self.check_providers(d);
                         self.dialog = Some(Dialog::Provider(d, Some(session.directory)));
                         self.dialog_selected = 0;
@@ -1637,7 +2018,11 @@ impl App {
                 if let Some((d, session)) =
                     self.selected_session().filter(|_| self.view == View::Work)
                 {
-                    self.open_browser(d, session.directory);
+                    if let Some(scope) = session.container {
+                        self.open_container_browser(d, scope);
+                    } else {
+                        self.open_host_browser(d, session.directory);
+                    }
                 } else {
                     self.choose_device(ChooseDevice::Files);
                 }
@@ -1653,7 +2038,7 @@ impl App {
             }
             Action::Conflict => {
                 self.conflict = (self.conflict + 1) % 3;
-                self.notice = format!("Existing files: {}", self.conflict_policy());
+                self.set_notice(format!("Existing files: {}", self.conflict_policy()));
             }
             Action::Jobs => {
                 self.dialog = Some(Dialog::Jobs);
@@ -1679,11 +2064,22 @@ impl App {
                             device: b.device,
                             entries,
                             cut: action == Action::Cut,
-                            source_label: identity(&self.devices[b.device]),
+                            source_label: file_endpoint_label(
+                                &self.devices[b.device],
+                                &b.container,
+                            ),
+                            container: b.container.clone(),
                         });
                         self.launch_provider = None;
-                        self.notice = format!("{} {count} item{} · p pastes here · switch device then p to paste · t chooses a destination",
-                            if action == Action::Cut { "Cut" } else { "Copied" }, if count == 1 { "" } else { "s" });
+                        self.set_notice(format!(
+                            "{} {count} item{}",
+                            if action == Action::Cut {
+                                "Cut"
+                            } else {
+                                "Copied"
+                            },
+                            if count == 1 { "" } else { "s" }
+                        ));
                         self.finish_visual();
                         if let Some(b) = &mut self.browser {
                             b.marked.clear();
@@ -1773,6 +2169,7 @@ impl App {
     }
     fn execute_palette(&mut self, action: Action) {
         let purpose = match action {
+            Action::Containers => Some(ChooseDevice::Containers),
             Action::Work => Some(ChooseDevice::Work),
             Action::Network => Some(ChooseDevice::Network),
             Action::Files => Some(ChooseDevice::Files),
@@ -1802,20 +2199,108 @@ impl App {
         let mut choices = Vec::new();
         if matches!(
             purpose,
-            ChooseDevice::Work | ChooseDevice::Network | ChooseDevice::AddGateway
+            ChooseDevice::Work
+                | ChooseDevice::Network
+                | ChooseDevice::Containers
+                | ChooseDevice::AddGateway
         ) {
             choices.push(None);
         }
         choices.extend(
             (0..self.devices.len())
                 .filter(|d| {
-                    purpose != ChooseDevice::AddGateway || self.devices[*d].target.is_some()
+                    self.device_matches(*d)
+                        && (purpose != ChooseDevice::AddGateway
+                            || self.devices[*d].target.is_some())
                 })
                 .map(Some),
         );
         choices
     }
+    fn session_shortcut(&mut self) {
+        if self.creating {
+            return;
+        }
+        self.launch_provider = None;
+        if self.focus != Focus::Devices && self.view == View::Containers {
+            if let Some((d, c)) = self.selected_container() {
+                if (c.devcontainer || c.allowed) && c.state == "running" {
+                    self.dialog = Some(Dialog::ContainerProvider(d, c.scope()));
+                    self.dialog_selected = 0;
+                } else {
+                    self.open_container_actions();
+                }
+            }
+            return;
+        }
+        if self.focus != Focus::Devices && self.view == View::Files {
+            if let Some(b) = &self.browser {
+                if let Some(scope) = &b.container {
+                    let mut scope = scope.clone();
+                    scope.folder = b.path.clone();
+                    self.dialog = Some(Dialog::ContainerProvider(b.device, scope));
+                    self.dialog_selected = 0;
+                    return;
+                }
+            }
+        }
+        if self.focus == Focus::Workspace && self.view == View::Work {
+            if let Some((d, session)) = self.selected_session() {
+                if let Some(scope) = session.container {
+                    self.dialog = Some(Dialog::ContainerProvider(d, scope));
+                    self.dialog_selected = 0;
+                    return;
+                }
+            }
+        }
+        let location = if self.focus == Focus::Devices {
+            self.actual_device().map(|d| (d, "~".into()))
+        } else if self.view == View::Files {
+            self.browser.as_ref().map(|b| (b.device, b.path.clone()))
+        } else if self.view == View::Network {
+            self.network_action_device().map(|d| (d, "~".into()))
+        } else {
+            self.actual_device().map(|d| (d, "~".into()))
+        };
+        if let Some((d, path)) = location {
+            self.open_session_chooser(d, path);
+        } else {
+            self.dialog = Some(Dialog::Device(ChooseDevice::SessionChooser));
+            self.dialog_selected = 0;
+        }
+    }
+    fn open_session_chooser(&mut self, d: usize, path: String) {
+        self.check_providers(d);
+        self.dialog = Some(Dialog::SessionChooser(d, path));
+        self.dialog_selected = 0;
+    }
     fn start_shell(&mut self) {
+        if self.view == View::Containers {
+            if let Some((d, c)) = self.selected_container() {
+                if (!c.devcontainer && !c.allowed) || c.state != "running" {
+                    self.open_container_actions();
+                    return;
+                }
+                self.start_container_session(d, c.scope(), "shell".into(), false);
+            }
+            return;
+        }
+        if self.view == View::Files {
+            if let Some(b) = &self.browser {
+                if let Some(scope) = &b.container {
+                    let d = b.device;
+                    let mut scope = scope.clone();
+                    scope.folder = b.path.clone();
+                    self.start_container_session(
+                        d,
+                        scope,
+                        menus::CONTAINER[self.dialog_selected].provider.into(),
+                        false,
+                    );
+                    return;
+                }
+            }
+        }
         if self.creating {
             return;
         }
@@ -1867,6 +2352,11 @@ impl App {
                 self.input = Some(Input::Add);
                 self.text.clear();
             }
+            ChooseDevice::Containers => {
+                self.device = d + 1;
+                self.open_containers();
+            }
+            ChooseDevice::SessionChooser => self.open_session_chooser(d, "~".into()),
             ChooseDevice::Shell => {
                 self.device = d + 1;
                 self.view = View::Work;
@@ -1885,7 +2375,7 @@ impl App {
             }
             ChooseDevice::Files => {
                 self.device = d + 1;
-                self.open_browser(d, "~".into());
+                self.open_host_browser(d, "~".into());
             }
             ChooseDevice::Destination => {
                 self.device = d + 1;
@@ -1893,9 +2383,27 @@ impl App {
                     self.other_browser = self.browser.take();
                     self.destination_active = true;
                 }
-                self.open_browser(d, "~".into());
+                if self
+                    .providers
+                    .get(&d)
+                    .is_some_and(|(caps, _)| caps.iter().any(|v| v == "containers-v1"))
+                    || self.containers.contains_key(&d)
+                {
+                    self.send(d, Operation::Containers);
+                    self.containers_loading.insert(d);
+                    self.dialog = Some(Dialog::DestinationScope(d, self.destination_containers(d)));
+                    self.dialog_selected = 0;
+                } else {
+                    self.open_host_browser(d, "~".into());
+                }
             }
         }
+    }
+    fn destination_containers(&self, device: usize) -> Vec<crate::containers::Container> {
+        let mut containers = self.containers.get(&device).cloned().unwrap_or_default();
+        containers.retain(|c| c.state == "running" && (c.devcontainer || c.allowed));
+        containers.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        containers
     }
     fn conflict_policy(&self) -> &'static str {
         ["skip", "overwrite", "rename"][self.conflict]
@@ -1903,13 +2411,16 @@ impl App {
     fn start_at(&mut self, d: usize, directory: String, provider: String) {
         if !self.provider_choices(d).contains(&provider.as_str()) {
             self.check_providers(d);
-            self.notice = "Launch profile unavailable or not yet checked on this device".into();
+            self.set_notice_as(
+                NoticeKind::Warning,
+                "Launch profile unavailable or not yet checked on this device".into(),
+            );
             return;
         }
         if let Some(s) = self.work[d]
             .sessions
             .iter()
-            .find(|s| s.directory == directory && s.provider == provider)
+            .find(|s| s.container.is_none() && s.directory == directory && s.provider == provider)
             .cloned()
         {
             self.dialog = Some(Dialog::Matching(d, directory, provider, s));
@@ -1950,11 +2461,28 @@ impl App {
                 Operation::Create(spec)
             },
         );
-        self.notice = if self.creating {
-            format!("Creating {provider} on {}…", identity(&self.devices[d]))
-        } else {
-            "Request queue busy · retry shortly".into()
-        };
+        self.set_notice_as(
+            NoticeKind::Warning,
+            if self.creating {
+                format!("Creating {provider} on {}…", identity(&self.devices[d]))
+            } else {
+                "Request queue busy · retry shortly".into()
+            },
+        );
+    }
+    fn active_transfer_keys(&self) -> BTreeSet<String> {
+        let mut keys = self.pending_transfers.clone();
+        for (_, job) in self.job_rows() {
+            if matches!(
+                job["status"].as_str(),
+                Some("queued" | "running" | "submitting")
+            ) {
+                if let Some(key) = job["key"].as_str() {
+                    keys.insert(key.into());
+                }
+            }
+        }
+        keys
     }
     fn submit_transfer(&mut self) {
         let (Some(clip), Some(b)) = (self.clipboard.clone(), self.browser.as_ref()) else {
@@ -1965,9 +2493,28 @@ impl App {
         };
         let destination = self.devices[b.device].clone();
         let destination_path = b.path.clone();
+        let destination_container = b.container.clone();
+        let active = self.active_transfer_keys();
+        if self.submitted.iter().any(|(key, spec)| {
+            active.contains(key)
+                && spec.source.id == self.devices[clip.device].id
+                && spec.destination.id == destination.id
+                && spec.source_container == clip.container
+                && spec.destination_container == destination_container
+                && spec.destination_path == destination_path
+                && clip.entries.iter().any(|e| e.path == spec.source_path)
+        }) {
+            self.set_notice_as(
+                NoticeKind::Warning,
+                "Transfer already pending · T shows progress".into(),
+            );
+            return;
+        }
         let mut actions = Vec::new();
         for entry in &clip.entries {
             let spec = crate::model::TransferSpec {
+                source_container: clip.container.clone(),
+                destination_container: destination_container.clone(),
                 source: self.devices[clip.device].clone(),
                 source_path: entry.path.clone(),
                 destination: destination.clone(),
@@ -1986,21 +2533,22 @@ impl App {
                     self.submitted.remove(&key);
                 }
             }
+            self.pending_transfers.insert(spec.key.clone());
             self.submitted.insert(spec.key.clone(), spec.clone());
             if clip.cut {
                 self.submitted_clipboards
                     .insert(spec.key.clone(), clip.id.clone());
             }
-            actions.push((local, Operation::Transfer(spec)));
+            actions.push((local, spec.operation()));
         }
-        self.notice = format!(
+        self.set_notice(format!(
             "{} {} items · {} → {} · existing: {}",
             if clip.cut { "Moving" } else { "Copying" },
             clip.entries.len(),
-            identity(&self.devices[clip.device]),
-            identity(&destination),
+            file_endpoint_label(&self.devices[clip.device], &clip.container),
+            file_endpoint_label(&destination, &destination_container),
             self.conflict_policy()
-        );
+        ));
         self.queue_file_actions(actions);
         self.transfer_drawer = true;
     }
@@ -2026,7 +2574,27 @@ impl App {
                 }
             }
         }
-        let mut rows = unique.into_values().collect::<Vec<_>>();
+        let mut rows = unique
+            .into_values()
+            .filter(|(_, job)| {
+                fuzzy_score(
+                    &self.job_filter,
+                    &format!(
+                        "{} {} {} {} {} {}",
+                        transfer_name(job),
+                        transfer_status(job),
+                        job["source_host"].as_str().unwrap_or(""),
+                        job["destination_host"].as_str().unwrap_or(""),
+                        job["source_display"]
+                            .as_str()
+                            .or(job["source_path"].as_str())
+                            .unwrap_or(""),
+                        transfer_destination(job)
+                    ),
+                )
+                .is_some()
+            })
+            .collect::<Vec<_>>();
         rows.sort_by(|(a, x), (b, y)| {
             y["updated"]
                 .as_u64()
@@ -2037,6 +2605,75 @@ impl App {
         rows
     }
     fn dialog_key(&mut self, key: KeyEvent, dialog: Dialog) {
+        if matches!(dialog, Dialog::Jobs | Dialog::Device(_))
+            && matches!(key.code, KeyCode::Char('/' | 'f'))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.navigation.reset();
+            self.begin_list_filter();
+            return;
+        }
+        let count = match &dialog {
+            Dialog::SessionChooser(..) => menus::HOST.len(),
+            Dialog::DevcontainerUp(..) => 2,
+            Dialog::ContainerActions(_, c) => container_action_labels(c).len(),
+            Dialog::ContainerProvider(..) => menus::CONTAINER.len(),
+            Dialog::DestinationScope(_, containers) => 1 + containers.len(),
+            Dialog::ContainerConfirm(..) => 2,
+            Dialog::Links(links) => links.len(),
+            Dialog::Device(purpose) => self.device_choices(*purpose).len(),
+            Dialog::Provider(d, _) => self.provider_choices(*d).len(),
+            Dialog::Matching(..) | Dialog::Permissions(..) => 2,
+            Dialog::Jobs => self.job_rows().len(),
+            Dialog::Delete(..) | Dialog::StopShell(..) => 2,
+            Dialog::PendingExit(_) => 2,
+            Dialog::Neighbor(..) => 1,
+            Dialog::Peer(_) => 5,
+        };
+        let horizontal = matches!(
+            dialog,
+            Dialog::SessionChooser(..) | Dialog::ContainerProvider(..)
+        );
+        if let Some(motion) = self.navigation.read(key, 5, horizontal) {
+            let detail = self.dialog_detail_focus
+                || (matches!(key.code, KeyCode::PageDown | KeyCode::PageUp)
+                    && self.dialog_scroll_max.get() > 0);
+            if detail {
+                navigation::Scroll {
+                    offset: &mut self.dialog_scroll,
+                    max: self.dialog_scroll_max.get(),
+                }
+                .apply(motion);
+            } else if !matches!(motion, Navigation::Pending) {
+                navigation::List {
+                    selected: &mut self.dialog_selected,
+                    length: count,
+                }
+                .apply(motion);
+                self.dialog_scroll = 0;
+            }
+            return;
+        }
+        if let Some(choices) = menus::session_choices(&dialog) {
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                if let KeyCode::Char(c @ ('c' | 'C' | 'x' | 'X' | 's' | 'S' | 'd' | 'D')) = key.code
+                {
+                    if let Some(index) = choices
+                        .iter()
+                        .position(|choice| choice.key == c.to_ascii_lowercase())
+                    {
+                        self.dialog_selected = index;
+                        self.dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), dialog);
+                    }
+                    return;
+                }
+            }
+        }
         if matches!(dialog, Dialog::Delete(..) | Dialog::StopShell(..))
             && !key
                 .modifiers
@@ -2069,7 +2706,11 @@ impl App {
         }
         if matches!(
             dialog,
-            Dialog::Jobs | Dialog::Delete(..) | Dialog::StopShell(..)
+            Dialog::Jobs
+                | Dialog::Delete(..)
+                | Dialog::StopShell(..)
+                | Dialog::ContainerConfirm(..)
+                | Dialog::DestinationScope(..)
         ) {
             match key.code {
                 KeyCode::Tab | KeyCode::BackTab => {
@@ -2111,21 +2752,10 @@ impl App {
                 _ => {}
             }
         }
-        let count = match &dialog {
-            Dialog::Links(links) => links.len(),
-            Dialog::Device(purpose) => self.device_choices(*purpose).len(),
-            Dialog::Provider(d, _) => self.provider_choices(*d).len(),
-            Dialog::Matching(..) | Dialog::Permissions(..) => 2,
-            Dialog::Jobs => self.job_rows().len(),
-            Dialog::Delete(..) | Dialog::StopShell(..) => 2,
-            Dialog::PendingExit(_) => 2,
-            Dialog::Neighbor(..) => 1,
-            Dialog::Peer(_) => 5,
-        };
         if let Dialog::Provider(device, _) = dialog {
             if key.code == KeyCode::Enter && self.dialog_selected >= count {
                 self.check_providers(device);
-                self.notice = "Agent availability changed · checking before launch".into();
+                self.set_notice("Agent availability changed · checking before launch".into());
                 return;
             }
         }
@@ -2140,159 +2770,288 @@ impl App {
                 self.dialog_selected = shift(self.dialog_selected, -1, count);
                 self.dialog_scroll = 0;
             }
-            KeyCode::Enter => match dialog {
-                Dialog::Links(links) => {
-                    if let Some(link) = links.get(self.dialog_selected) {
-                        self.open_markdown_link(link);
-                    }
-                }
-
-                Dialog::Device(purpose) => {
-                    let choice = self
-                        .device_choices(purpose)
-                        .get(self.dialog_selected)
-                        .copied();
-                    match choice {
-                        Some(Some(d)) => self.chosen_device(d, purpose),
-                        Some(None) if purpose == ChooseDevice::AddGateway => {
-                            self.dialog = None;
-                            self.pending_add_via = None;
-                            self.network_add_target = None;
-                            self.input = Some(Input::Add);
-                            self.text.clear();
-                        }
-                        Some(None) => {
-                            self.dialog = None;
-                            self.device = 0;
-                            self.view = if purpose == ChooseDevice::Network {
-                                View::Network
-                            } else {
-                                View::Work
-                            };
-                            self.focus = Focus::Workspace;
-                            self.network_selected = 0;
-                            self.refresh();
-                        }
-                        None => (),
-                    }
-                }
-                Dialog::Provider(d, path) => {
-                    let choices = self.provider_choices(d);
-                    let Some(provider) = choices.get(self.dialog_selected) else {
-                        return;
-                    };
-                    let provider = (*provider).to_string();
-                    self.dialog = None;
-                    if let Some(directory) = path {
-                        self.start_at(d, directory, provider);
-                        return;
-                    }
-                    self.launch_provider = Some(provider);
-                    self.open_browser(d, "~".into());
-                    self.notice = "Browse to a folder · n starts here (Enter opens files)".into();
-                }
-                Dialog::Permissions(d, path, provider) => {
-                    let yolo = self.dialog_selected == 1;
-                    if yolo
-                        && self.devices[d].target.is_some()
-                        && !self.providers.get(&d).is_some_and(|(caps, checked)| {
-                            transport::now().saturating_sub(*checked) < 60
-                                && caps.iter().any(|c| c == "session-yolo-v1")
-                        })
-                    {
-                        self.check_providers(d);
-                        self.notice = "YOLO needs an updated execution helper · update this device, then retry".into();
-                        return;
-                    }
-                    self.dialog = None;
-                    self.create_permission_session(d, path, provider, yolo);
-                }
-                Dialog::Matching(d, path, provider, session) => {
-                    self.dialog = None;
-                    if self.dialog_selected == 0 {
-                        self.pending_attach = Some((d, session, false));
-                    } else {
-                        self.create_at(d, path, provider);
-                    }
-                }
-                Dialog::Jobs => {
-                    self.dialog_detail_focus = true;
-                }
-                Dialog::Delete(d, entries) => {
-                    self.dialog = None;
-                    if self.dialog_selected == 1 {
-                        self.queue_file_actions(
-                            entries
-                                .into_iter()
-                                .map(|e| {
-                                    (
-                                        d,
-                                        Operation::Remove {
-                                            path: e.path,
-                                            expected_identity: e.identity,
-                                        },
-                                    )
-                                })
-                                .collect(),
-                        );
-                        self.notice = "Deleting confirmed items permanently…".into();
-                    }
-                }
-                Dialog::StopShell(d, session) => {
-                    self.dialog = None;
-                    if self.dialog_selected == 1 {
-                        self.send(
-                            d,
-                            if session.provider == "shell" {
-                                Operation::StopSession {
-                                    id: session.id,
-                                    pid: session.pid,
-                                    started: session.started,
-                                    boot_id: session.boot_id,
-                                }
-                            } else {
-                                Operation::StopAgentSession {
-                                    id: session.id,
-                                    pid: session.pid,
-                                    started: session.started,
-                                    boot_id: session.boot_id,
-                                    provider: session.provider,
-                                }
-                            },
-                        );
-                        self.notice = "Stopping confirmed session…".into();
-                    }
-                }
-                Dialog::Peer(d) => {
-                    self.dialog = None;
-                    match self.dialog_selected {
-                        0 => {
-                            self.device = d + 1;
-                            self.view = View::Work;
-                            self.selected = 0;
-                            self.refresh_work();
-                        }
-                        1 => self.open_browser(d, "~".into()),
-                        2 => self.start_at(d, "~".into(), "shell".into()),
-                        4 => self.pending_terminal = Some(self.devices[d].clone()),
-                        _ => {
+            KeyCode::Enter => {
+                match dialog {
+                    Dialog::SessionChooser(d, path) => {
+                        let provider = menus::HOST[self.dialog_selected].provider;
+                        if !self.provider_choices(d).contains(&provider) {
                             self.check_providers(d);
-                            self.dialog = Some(Dialog::Provider(d, None));
-                            self.dialog_selected = 0;
+                            self.set_notice_as(NoticeKind::Warning, if self.provider_loading.contains(&d) {
+                            "Checking availability · choose again when ready".into()
+                        } else {
+                            format!("{} is unavailable on {} · install its runtime or update the helper", provider, self.devices[d].name)
+                        });
+                            return;
+                        }
+                        self.dialog = None;
+                        if provider == "container" {
+                            self.device = d + 1;
+                            self.open_containers();
+                        } else {
+                            self.start_at(d, path, provider.into());
                         }
                     }
-                }
-                Dialog::Neighbor(d, candidate) => {
-                    self.dialog = None;
-                    self.connect_neighbor(d, candidate);
-                }
-                Dialog::PendingExit(_) => {
-                    if self.dialog_selected == 1 {
-                        self.quit = true;
+
+                    Dialog::Links(links) => {
+                        if let Some(link) = links.get(self.dialog_selected) {
+                            self.open_markdown_link(link);
+                        }
                     }
-                    self.dialog = None;
+
+                    Dialog::Device(purpose) => {
+                        let choice = self
+                            .device_choices(purpose)
+                            .get(self.dialog_selected)
+                            .copied();
+                        match choice {
+                            Some(Some(d)) => self.chosen_device(d, purpose),
+                            Some(None) if purpose == ChooseDevice::AddGateway => {
+                                self.dialog = None;
+                                self.pending_add_via = None;
+                                self.network_add_target = None;
+                                self.input = Some(Input::Add);
+                                self.text.clear();
+                            }
+                            Some(None) => {
+                                self.dialog = None;
+                                self.device = 0;
+                                self.view = if purpose == ChooseDevice::Containers {
+                                    View::Containers
+                                } else if purpose == ChooseDevice::Network {
+                                    View::Network
+                                } else {
+                                    View::Work
+                                };
+                                self.focus = Focus::Workspace;
+                                self.network_selected = 0;
+                                self.refresh();
+                            }
+                            None => (),
+                        }
+                    }
+                    Dialog::DevcontainerUp(d, workspace) => {
+                        self.dialog = None;
+                        if self.dialog_selected == 1 {
+                            self.send(d, Operation::DevcontainerUp { workspace });
+                            self.set_notice("Starting workspace · configuration hooks may run · up to 10 minutes"
+                                .into());
+                        }
+                    }
+                    Dialog::ContainerActions(d, c) => {
+                        let labels = container_action_labels(&c);
+                        let Some(action) = labels.get(self.dialog_selected) else {
+                            return;
+                        };
+                        let action = *action;
+                        self.dialog = None;
+                        match action {
+                            "Shell" | "Devcontainer terminal" => {
+                                self.start_container_session(d, c.scope(), "shell".into(), false)
+                            }
+                            "Files" => self.open_container_browser(d, c.scope()),
+                            "Start" | "Stop" | "Rebuild" | "Enable access" | "Disable access" => {
+                                self.dialog = Some(Dialog::ContainerConfirm(d, c, action.into()));
+                                self.dialog_selected = 0;
+                            }
+                            _ => (),
+                        }
+                    }
+                    Dialog::DestinationScope(d, containers) => {
+                        if self.dialog_selected == 0 {
+                            self.dialog = None;
+                            self.open_host_browser(d, "~".into());
+                        } else if let Some(c) = containers.get(self.dialog_selected - 1).cloned() {
+                            self.dialog = None;
+                            self.open_scoped_browser(d, c.folder.clone(), Some(c.scope()));
+                        }
+                    }
+                    Dialog::ContainerProvider(d, scope) => {
+                        self.dialog = None;
+                        self.start_container_session(d, scope, "shell".into(), false);
+                    }
+                    Dialog::ContainerConfirm(d, c, action) => {
+                        self.dialog = None;
+                        if self.dialog_selected == 1 {
+                            let op = if action == "Rebuild" {
+                                if self.devices[d].target.is_some()
+                                    && !self.providers.get(&d).is_some_and(|(caps, _)| {
+                                        caps.iter().any(|v| v == "devcontainer-rebuild-v1")
+                                    })
+                                {
+                                    self.set_notice_as(
+                                        NoticeKind::Warning,
+                                        "Update CX on this device before rebuilding devcontainers"
+                                            .into(),
+                                    );
+                                    return;
+                                }
+                                Operation::DevcontainerRebuild { scope: c.scope() }
+                            } else if action == "Enable access" || action == "Disable access" {
+                                Operation::ContainerAccess {
+                                    engine: c.engine,
+                                    id: c.id,
+                                    enabled: action == "Enable access",
+                                }
+                            } else {
+                                Operation::ContainerLifecycle {
+                                    engine: c.engine,
+                                    id: c.id,
+                                    started_at: c.started_at,
+                                    action: action.to_lowercase(),
+                                }
+                            };
+                            if let Operation::DevcontainerRebuild { scope } = &op {
+                                let key = (d, scope.id.clone());
+                                if self.rebuilding.contains(&key) {
+                                    self.set_notice_as(
+                                        NoticeKind::Warning,
+                                        "Rebuild already running · wait for its result".into(),
+                                    );
+                                    return;
+                                }
+                                if !self.send(d, op.clone()) {
+                                    self.set_notice_as(
+                                        NoticeKind::Warning,
+                                        "Request queue busy · rebuild was not started".into(),
+                                    );
+                                    return;
+                                }
+                                self.rebuilding.insert(key);
+                            } else if !self.send(d, op) {
+                                self.set_notice_as(
+                                    NoticeKind::Warning,
+                                    "Request queue busy · action was not started".into(),
+                                );
+                                return;
+                            }
+                            self.set_notice(format!(
+                                "{action} requested for {} · refresh checks the outcome",
+                                c.name
+                            ));
+                        }
+                    }
+                    Dialog::Provider(d, path) => {
+                        let choices = self.provider_choices(d);
+                        let Some(provider) = choices.get(self.dialog_selected) else {
+                            return;
+                        };
+                        let provider = (*provider).to_string();
+                        self.dialog = None;
+                        if provider == "container" {
+                            self.device = d + 1;
+                            self.open_containers();
+                            return;
+                        }
+                        if let Some(directory) = path {
+                            self.start_at(d, directory, provider);
+                            return;
+                        }
+                        self.launch_provider = Some(provider);
+                        self.open_browser(d, "~".into());
+                    }
+                    Dialog::Permissions(d, path, provider) => {
+                        let yolo = self.dialog_selected == 1;
+                        if yolo
+                            && self.devices[d].target.is_some()
+                            && !self.providers.get(&d).is_some_and(|(caps, checked)| {
+                                transport::now().saturating_sub(*checked) < 60
+                                    && caps.iter().any(|c| c == "session-yolo-v1")
+                            })
+                        {
+                            self.check_providers(d);
+                            self.set_notice_as(NoticeKind::Warning, "YOLO needs an updated execution helper · update this device, then retry".into());
+                            return;
+                        }
+                        self.dialog = None;
+                        self.create_permission_session(d, path, provider, yolo);
+                    }
+                    Dialog::Matching(d, path, provider, session) => {
+                        self.dialog = None;
+                        if self.dialog_selected == 0 {
+                            self.pending_attach = Some((d, session, false));
+                        } else {
+                            self.create_at(d, path, provider);
+                        }
+                    }
+                    Dialog::Jobs => {
+                        self.dialog_detail_focus = true;
+                    }
+                    Dialog::Delete(d, entries) => {
+                        self.dialog = None;
+                        if self.dialog_selected == 1 {
+                            self.queue_file_actions(
+                                entries
+                                    .into_iter()
+                                    .map(|e| {
+                                        (
+                                            d,
+                                            Operation::Remove {
+                                                path: e.path,
+                                                expected_identity: e.identity,
+                                            },
+                                        )
+                                    })
+                                    .collect(),
+                            );
+                            self.set_notice("Deleting confirmed items permanently…".into());
+                        }
+                    }
+                    Dialog::StopShell(d, session) => {
+                        self.dialog = None;
+                        if self.dialog_selected == 1 {
+                            self.send(
+                                d,
+                                if session.provider == "shell" {
+                                    Operation::StopSession {
+                                        id: session.id,
+                                        pid: session.pid,
+                                        started: session.started,
+                                        boot_id: session.boot_id,
+                                    }
+                                } else {
+                                    Operation::StopAgentSession {
+                                        id: session.id,
+                                        pid: session.pid,
+                                        started: session.started,
+                                        boot_id: session.boot_id,
+                                        provider: session.provider,
+                                    }
+                                },
+                            );
+                            self.set_notice("Stopping confirmed session…".into());
+                        }
+                    }
+                    Dialog::Peer(d) => {
+                        self.dialog = None;
+                        match self.dialog_selected {
+                            0 => {
+                                self.device = d + 1;
+                                self.view = View::Work;
+                                self.selected = 0;
+                                self.refresh_work();
+                            }
+                            1 => self.open_browser(d, "~".into()),
+                            2 => self.start_at(d, "~".into(), "shell".into()),
+                            4 => self.pending_terminal = Some(self.devices[d].clone()),
+                            _ => {
+                                self.check_providers(d);
+                                self.dialog = Some(Dialog::Provider(d, None));
+                                self.dialog_selected = 0;
+                            }
+                        }
+                    }
+                    Dialog::Neighbor(d, candidate) => {
+                        self.dialog = None;
+                        self.connect_neighbor(d, candidate);
+                    }
+                    Dialog::PendingExit(_) => {
+                        if self.dialog_selected == 1 {
+                            self.quit = true;
+                        }
+                        self.dialog = None;
+                    }
                 }
-            },
+            }
             KeyCode::Char('c') if matches!(dialog, Dialog::Jobs) => {
                 if let Some((d, job)) = self.job_rows().get(self.dialog_selected).cloned() {
                     if matches!(
@@ -2326,20 +3085,57 @@ impl App {
             _ => {}
         }
     }
-    fn apply(&mut self, reply: Reply) {
+    fn apply(&mut self, mut reply: Reply) {
         self.pending_requests
             .set(self.pending_requests.get().saturating_sub(1));
+        if let Operation::ContainerFiles { scope, operation } = &reply.op {
+            if self
+                .browser
+                .as_ref()
+                .is_none_or(|b| b.device != reply.device || b.container.as_ref() != Some(scope))
+                || reply.generation != self.generation
+            {
+                return;
+            }
+            reply.op = *operation.clone();
+        }
+        if let Operation::ContainerFileAction { operation, .. } = &reply.op {
+            // Mutation replies release the serialized queue even after navigating away.
+            reply.op = *operation.clone();
+        }
         let file_action = matches!(
             reply.op,
             Operation::Remove { .. }
                 | Operation::Rename { .. }
                 | Operation::Transfer(_)
+                | Operation::ScopedTransfer(_)
                 | Operation::TransferRetry { .. }
         );
         if file_action {
             self.file_busy = false;
             self.start_next_file_action();
         }
+        let connection_failure = reply
+            .result
+            .as_ref()
+            .err()
+            .is_some_and(transport::is_connection_failure);
+        let notify_error = if reply.result.is_ok() {
+            if reply.generation == self.generation {
+                self.unavailable_notified
+                    .remove(&self.devices[reply.device].id);
+            }
+            true
+        } else if connection_failure {
+            // Quiet neighbor probes and obsolete file replies must not consume the first notice.
+            !matches!(reply.op, Operation::ProbeCandidate { .. })
+                && (reply.generation == self.generation || file_action)
+                && self
+                    .unavailable_notified
+                    .insert(self.devices[reply.device].id.clone())
+        } else {
+            true
+        };
         let listing_offset = match &reply.op {
             Operation::ListPage { offset, .. } => *offset,
             _ => 0,
@@ -2381,12 +3177,116 @@ impl App {
         if is_sessions {
             self.work[reply.device].loading = false;
         }
-        if matches!(reply.op, Operation::Create(_) | Operation::CreateYolo(_)) {
+        if matches!(
+            reply.op,
+            Operation::Create(_) | Operation::CreateYolo(_) | Operation::ContainerCreate { .. }
+        ) {
             self.creating = false;
+        }
+        if matches!(reply.op, Operation::Containers) {
+            self.containers_loading.remove(&reply.device);
+            match &reply.result {
+                Ok(v) => {
+                    match serde_json::from_value::<Vec<crate::containers::Container>>(
+                        v["containers"].clone(),
+                    ) {
+                        Ok(items) => {
+                            self.containers.insert(reply.device, items);
+                            self.container_errors.remove(&reply.device);
+                        }
+                        Err(_) => {
+                            self.container_errors.insert(
+                                reply.device,
+                                "Invalid container discovery response".into(),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.container_errors.insert(reply.device, format!("{e:#}"));
+                    self.containers.remove(&reply.device);
+                    if connection_failure && notify_error {
+                        self.set_notice_as(
+                            NoticeKind::Error,
+                            safe_text(&format!("{}: {e:#}", identity(&self.devices[reply.device]))),
+                        );
+                    }
+                }
+            }
+            if let Some(Dialog::DestinationScope(d, choices)) = &self.dialog {
+                if *d == reply.device && choices.is_empty() && reply.result.is_ok() {
+                    // The initial scan fills an empty picker; once populated, choices
+                    // stay pinned so refresh cannot silently select a different container.
+                    self.dialog = Some(Dialog::DestinationScope(
+                        *d,
+                        self.destination_containers(*d),
+                    ));
+                }
+            }
+            self.container_selected = self
+                .container_selected
+                .min(self.container_rows().len().saturating_sub(1));
+            return;
+        }
+        if matches!(
+            reply.op,
+            Operation::DevcontainerUp { .. } | Operation::DevcontainerRebuild { .. }
+        ) {
+            let rebuild = if let Operation::DevcontainerRebuild { scope } = &reply.op {
+                self.rebuilding.remove(&(reply.device, scope.id.clone()));
+                true
+            } else {
+                false
+            };
+            self.send(reply.device, Operation::Containers);
+            self.containers_loading.insert(reply.device);
+            match &reply.result {
+                Ok(_) => {
+                    if !rebuild {
+                        self.device = reply.device + 1;
+                        self.open_containers();
+                    }
+                    self.set_notice_as(
+                        NoticeKind::Success,
+                        "Workspace ready · choose its terminal or files".into(),
+                    );
+                }
+                Err(e) if notify_error => self.set_notice_as(
+                    NoticeKind::Error,
+                    format!("{e:#} · refresh checks workspace state"),
+                ),
+                Err(_) => (),
+            }
+            return;
+        }
+        if matches!(
+            reply.op,
+            Operation::ContainerLifecycle { .. } | Operation::ContainerAccess { .. }
+        ) {
+            if reply.result.is_ok() || notify_error {
+                self.set_notice_as(
+                    if reply.result.is_err() {
+                        NoticeKind::Error
+                    } else {
+                        NoticeKind::Success
+                    },
+                    match &reply.result {
+                        Ok(_) => {
+                            "Container action complete · network configuration preserved".into()
+                        }
+                        Err(e) => format!("{e:#}"),
+                    },
+                );
+            }
+            self.refresh_containers();
+            return;
         }
         let value = match reply.result {
             Ok(v) => v,
             Err(e) => {
+                if let Operation::Transfer(spec) | Operation::ScopedTransfer(spec) = &reply.op {
+                    self.pending_transfers.remove(&spec.key);
+                }
                 if let Operation::ProbeCandidate { address, interface } = &reply.op {
                     if let Some(candidates) = self
                         .network
@@ -2430,13 +3330,18 @@ impl App {
                         if self.file_errors.len() < 8 {
                             self.file_errors.push(message.clone());
                         }
-                        self.notice = format!(
-                            "{} file actions failed · {}",
-                            self.file_errors.len(),
-                            message
-                        );
-                    } else {
-                        self.notice = message;
+                        if notify_error {
+                            self.set_notice_as(
+                                NoticeKind::Error,
+                                format!(
+                                    "{} file actions failed · {}",
+                                    self.file_errors.len(),
+                                    message
+                                ),
+                            );
+                        }
+                    } else if notify_error {
+                        self.set_notice_as(NoticeKind::Error, message.clone());
                     }
                 }
                 if reply.generation == self.generation
@@ -2449,7 +3354,7 @@ impl App {
                         b.preview_pending_page = None;
                         b.preview_requested_page = b.preview_rich.as_ref().map_or(1, |p| p.page);
                         if b.preview_rich.is_none() {
-                            b.preview = Some(self.notice.clone());
+                            b.preview = Some(message.clone());
                         }
                     }
                 }
@@ -2468,7 +3373,7 @@ impl App {
                 return;
             }
         };
-        if let Operation::Transfer(spec) = &reply.op {
+        if let Operation::Transfer(spec) | Operation::ScopedTransfer(spec) = &reply.op {
             if spec.cut
                 && matches!(
                     value["status"].as_str(),
@@ -2519,6 +3424,7 @@ impl App {
                                     "stop-session-v1",
                                     "stop-agent-session-v1",
                                     "session-yolo-v1",
+                                    "containers-v1",
                                     "pdf-pages-v1",
                                     "stable-update-v1",
                                 ]
@@ -2568,6 +3474,17 @@ impl App {
                         self.work[reply.device].sessions = s;
                         self.work[reply.device].error = None;
                         self.work[reply.device].fetched = transport::now();
+                        if self.work[reply.device]
+                            .sessions
+                            .iter()
+                            .any(|s| s.container.is_some())
+                            && !self.containers.contains_key(&reply.device)
+                            && !self.container_errors.contains_key(&reply.device)
+                            && !self.containers_loading.contains(&reply.device)
+                            && self.send(reply.device, Operation::Containers)
+                        {
+                            self.containers_loading.insert(reply.device);
+                        }
                         if let Some((device, id)) = selected_identity {
                             if let Some(index) = self
                                 .session_rows()
@@ -2587,18 +3504,26 @@ impl App {
                     }
                 }
             }
-            Operation::Create(_) | Operation::CreateYolo(_) => {
+            Operation::Create(_) | Operation::CreateYolo(_) | Operation::ContainerCreate { .. } => {
                 match serde_json::from_value::<Session>(value) {
                     Ok(s) => {
                         self.work[reply.device].sessions.push(s.clone());
                         self.pending_attach = Some((reply.device, s, false));
                     }
-                    Err(_) => {
-                        self.notice = "Creation response invalid · refresh before retrying".into()
-                    }
+                    Err(_) => self.set_notice_as(
+                        NoticeKind::Error,
+                        "Creation response invalid · refresh before retrying".into(),
+                    ),
                 }
             }
             Operation::Jobs | Operation::TransferJobs => {
+                if let Some(rows) = value["jobs"].as_array() {
+                    for job in rows {
+                        if let Some(key) = job["key"].as_str() {
+                            self.pending_transfers.remove(key);
+                        }
+                    }
+                }
                 let newly_finished = value["jobs"]
                     .as_array()
                     .map(|rows| {
@@ -2658,19 +3583,27 @@ impl App {
                     .last()
                     .filter(|j| self.file_errors.is_empty() || j["status"] == "failed")
                 {
-                    self.notice = format!(
-                        "{} {} · {}{}",
-                        if job["operation"] == "move" {
-                            "Move"
-                        } else {
-                            "Copy"
+                    self.set_notice_as(
+                        match job["status"].as_str() {
+                            Some("complete") => NoticeKind::Success,
+                            Some("failed") => NoticeKind::Error,
+                            Some("cancelled") => NoticeKind::Warning,
+                            _ => NoticeKind::Info,
                         },
-                        transfer_status(job),
-                        transfer_name(job),
-                        job["error"]
-                            .as_str()
-                            .map(|e| format!(" · {}", safe_label(e)))
-                            .unwrap_or_default()
+                        format!(
+                            "{} {} · {}{}",
+                            if job["operation"] == "move" {
+                                "Move"
+                            } else {
+                                "Copy"
+                            },
+                            transfer_status(job),
+                            transfer_name(job),
+                            job["error"]
+                                .as_str()
+                                .map(|e| format!(" · {}", safe_label(e)))
+                                .unwrap_or_default()
+                        ),
                     );
                 }
                 if let Some((owner, key)) = selected {
@@ -2687,33 +3620,38 @@ impl App {
             }
             Operation::TransferCancel { .. } => {
                 self.send(reply.device, Operation::TransferJobs);
-                self.notice = "Cancellation requested · waiting for worker".into();
+                self.set_notice("Cancellation requested · waiting for worker".into());
             }
-            Operation::Transfer(_) | Operation::TransferRetry { .. } => {
+            Operation::Transfer(_)
+            | Operation::ScopedTransfer(_)
+            | Operation::TransferRetry { .. } => {
                 if self.file_errors.is_empty() {
-                    self.notice = format!(
+                    self.set_notice(format!(
                         "Transfer {} · {}",
                         safe_label(value["status"].as_str().unwrap_or("queued")),
                         safe_label(value["route"].as_str().unwrap_or("worker host"))
-                    );
+                    ));
                 } else {
-                    self.notice = format!(
-                        "{} file actions failed · {}",
-                        self.file_errors.len(),
-                        self.file_errors.last().unwrap()
+                    self.set_notice_as(
+                        NoticeKind::Error,
+                        format!(
+                            "{} file actions failed · {}",
+                            self.file_errors.len(),
+                            self.file_errors.last().unwrap()
+                        ),
                     );
                 }
                 self.send(reply.device, Operation::TransferJobs);
             }
             Operation::Copy { .. } => {
-                self.notice = format!(
+                self.set_notice(format!(
                     "Copy {} on {}",
                     value
                         .get("status")
                         .and_then(Value::as_str)
                         .unwrap_or("status unknown"),
                     identity(&self.devices[reply.device])
-                );
+                ));
                 self.send(reply.device, Operation::Jobs);
             }
             Operation::Network => {
@@ -2830,10 +3768,9 @@ impl App {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    if b.visual_anchor.take().is_some() {
+                    let range_finished = b.visual_anchor.take().is_some();
+                    if range_finished {
                         b.visual_base.clear();
-                        self.notice =
-                            "Directory refreshed · range finished; selected files kept".into();
                     }
                     if b.restore_selection.is_none() && listing_offset > 0 {
                         b.restore_selection = browser_entries(b)
@@ -2871,6 +3808,11 @@ impl App {
                             b.entries.iter().map(|e| e.path.clone()).collect();
                         b.marked.retain(|p| existing.contains(p));
                     }
+                    if range_finished {
+                        self.set_notice(
+                            "Directory refreshed · range finished; selected files kept".into(),
+                        );
+                    }
                 }
                 if let Some(offset) = value["next_offset"].as_u64() {
                     if let Some(b) = &self.browser {
@@ -2886,10 +3828,11 @@ impl App {
                             if let Some(b) = &mut self.browser {
                                 b.loading = true;
                             }
-                            self.notice =
-                                "Loading more directory entries · fuzzy search stays live".into();
+                            self.set_notice(
+                                "Loading more directory entries · fuzzy search stays live".into(),
+                            );
                         } else {
-                            self.notice="10,000 entries loaded · remaining entries require a narrower directory".into();
+                            self.set_notice("10,000 entries loaded · remaining entries require a narrower directory".into());
                         }
                     }
                 }
@@ -2954,7 +3897,10 @@ impl App {
                                 b.preview_scroll.set(scroll);
                                 b.preview_find.reveal.set(false);
                             } else {
-                                self.notice = "Linked file opened · heading not found".into();
+                                self.set_notice_as(
+                                    NoticeKind::Warning,
+                                    "Linked file opened · heading not found".into(),
+                                );
                             }
                         }
                     }
@@ -2964,10 +3910,10 @@ impl App {
                 }
             }
             Operation::StopSession { .. } | Operation::StopAgentSession { .. } => {
-                self.notice = format!(
+                self.set_notice(format!(
                     "Session stopped · {}",
                     identity(&self.devices[reply.device])
-                );
+                ));
                 self.work[reply.device].loading = self.send(reply.device, Operation::Sessions);
             }
             Operation::Mkdir { .. } if reply.generation == self.generation => {
@@ -2975,12 +3921,12 @@ impl App {
             }
             Operation::Rename { path, .. } | Operation::Remove { path, .. } => {
                 if self.file_errors.is_empty() && self.file_queue.is_empty() && !self.file_busy {
-                    self.notice = format!(
+                    self.set_notice(format!(
                         "File action complete · {}",
                         identity(&self.devices[reply.device])
-                    );
+                    ));
                 }
-                self.browser_cache.retain(|(d, _), _| *d != reply.device);
+                self.browser_cache.retain(|(d, _, _), _| *d != reply.device);
                 for b in [&mut self.browser, &mut self.other_browser]
                     .into_iter()
                     .flatten()
@@ -3011,24 +3957,20 @@ impl App {
             return;
         }
         if self.help {
-            match key.code {
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.help_scroll = self.help_scroll.saturating_add(1).min(40)
+            if let Some(motion) = self.navigation.read(key, 8, false) {
+                navigation::Scroll {
+                    offset: &mut self.help_scroll,
+                    max: 40,
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.help_scroll = self.help_scroll.saturating_sub(1)
-                }
-                KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(8).min(40),
-                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(8),
-                KeyCode::Home => self.help_scroll = 0,
-                _ => {}
+                .apply(motion);
+                return;
             }
             if matches!(key.code, KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('?')) {
                 self.help = false;
             }
             return;
         }
-        if let Some(dialog) = self.dialog.clone() {
+        if let Some(dialog) = self.dialog.clone().filter(|_| self.input.is_none()) {
             if matches!(key.code, KeyCode::Char('?') | KeyCode::F(1)) {
                 self.help = true;
                 return;
@@ -3038,6 +3980,7 @@ impl App {
         }
         // Input fields own every printable key, including navigation shortcuts.
         if let Some(mode) = self.input {
+            self.navigation.reset();
             let before_text = self.text.clone();
             match key.code {
                 KeyCode::Esc => {
@@ -3117,6 +4060,16 @@ impl App {
                 }
                 KeyCode::Down if mode == Input::Search => self.move_selection(1),
                 KeyCode::Up if mode == Input::Search => self.move_selection(-1),
+                KeyCode::Down if mode == Input::Filter && self.dialog.is_some() => {
+                    if let Some(dialog) = self.dialog.clone() {
+                        self.dialog_key(key, dialog);
+                    }
+                }
+                KeyCode::Up if mode == Input::Filter && self.dialog.is_some() => {
+                    if let Some(dialog) = self.dialog.clone() {
+                        self.dialog_key(key, dialog);
+                    }
+                }
                 KeyCode::Down if mode == Input::Filter => self.move_selection(1),
                 KeyCode::Up if mode == Input::Filter => self.move_selection(-1),
                 KeyCode::Tab | KeyCode::BackTab
@@ -3169,7 +4122,6 @@ impl App {
                     }
                     Input::Filter => {
                         self.input = None;
-                        self.focus = Focus::Workspace;
                     }
                     Input::Rename => {
                         if !self.text.is_empty()
@@ -3180,7 +4132,10 @@ impl App {
                         {
                             if let Some((d, entry)) = self.rename_target.take() {
                                 if entry.rename_name.as_deref() == Some(self.text.as_str()) {
-                                    self.notice = "Name unchanged".into();
+                                    self.set_notice_as(
+                                        NoticeKind::Warning,
+                                        "Name unchanged".into(),
+                                    );
                                 } else {
                                     self.queue_file_actions(vec![(
                                         d,
@@ -3194,8 +4149,9 @@ impl App {
                             }
                             self.input = None;
                         } else {
-                            self.notice =
-                                "Enter one filename · existing files are never replaced".into();
+                            self.set_notice(
+                                "Enter one filename · existing files are never replaced".into(),
+                            );
                         }
                     }
                     Input::Add => {
@@ -3213,7 +4169,10 @@ impl App {
                             self.pending_add = Some(target);
                             self.input = None;
                         } else {
-                            self.notice = "Use an SSH alias or user@host".into();
+                            self.set_notice_as(
+                                NoticeKind::Warning,
+                                "Use an SSH alias or user@host".into(),
+                            );
                         }
                     }
                     Input::Mkdir => {
@@ -3229,7 +4188,10 @@ impl App {
                             }
                             self.input = None;
                         } else {
-                            self.notice = "Enter a single directory name".into();
+                            self.set_notice_as(
+                                NoticeKind::Warning,
+                                "Enter a single directory name".into(),
+                            );
                         }
                     }
                 },
@@ -3251,11 +4213,7 @@ impl App {
                 && self.input == Some(Input::Filter)
                 && self.text != before_text
             {
-                if let Some(b) = &mut self.browser {
-                    b.filter = self.text.clone();
-                    b.selected = 0;
-                    b.restore_selection = None;
-                }
+                self.update_list_filter();
             }
             return;
         }
@@ -3276,25 +4234,33 @@ impl App {
                         self.input = Some(Input::PreviewSearch);
                         self.text = self.browser.as_ref().unwrap().preview_find.query.clone();
                     } else {
-                        self.notice = if self
-                            .browser
-                            .as_ref()
-                            .is_some_and(|b| b.preview_pending_page.is_some())
-                        {
-                            "Preview is still loading"
-                        } else {
-                            "Search is available in text previews"
-                        }
-                        .into();
+                        self.set_notice(
+                            if self
+                                .browser
+                                .as_ref()
+                                .is_some_and(|b| b.preview_pending_page.is_some())
+                            {
+                                "Preview is still loading"
+                            } else {
+                                "Search is available in text previews"
+                            }
+                            .into(),
+                        );
                     }
                     return;
                 }
                 KeyCode::Char('n') => {
-                    self.next_preview_match(1);
+                    let count = self.navigation.take_count().unwrap_or(1);
+                    for _ in 0..count {
+                        self.next_preview_match(1);
+                    }
                     return;
                 }
                 KeyCode::Char('N') => {
-                    self.next_preview_match(-1);
+                    let count = self.navigation.take_count().unwrap_or(1);
+                    for _ in 0..count {
+                        self.next_preview_match(-1);
+                    }
                     return;
                 }
                 KeyCode::Esc
@@ -3322,60 +4288,32 @@ impl App {
                 _ => {}
             }
         }
-        if self.view == View::Files && self.focus == Focus::Workspace {
-            if let KeyCode::Char(c @ '0'..='9') = key.code {
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && (c != '0' || self.motion_count.is_some())
-                {
-                    self.motion_count = Some(
-                        self.motion_count
-                            .unwrap_or(0)
-                            .saturating_mul(10)
-                            .saturating_add((c as u8 - b'0') as usize)
-                            .min(10000),
-                    );
-                    self.pending_g = false;
-                    return;
-                }
-            }
-            if key.modifiers.is_empty() && key.code == KeyCode::Char('g') {
-                if self.pending_g {
-                    self.move_selection(-100_000);
-                    self.pending_g = false;
-                    self.motion_count = None;
+        if self.view == View::Files
+            && self.focus == Focus::Workspace
+            && self.browser.as_ref().is_some_and(|b| !b.search.is_empty())
+            && matches!(key.code, KeyCode::Char('n' | 'N'))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            let count = self.navigation.take_count().unwrap_or(1);
+            self.finish_visual();
+            for _ in 0..count {
+                self.next_file_match(if key.code == KeyCode::Char('n') {
+                    1
                 } else {
-                    self.pending_g = true;
-                }
-                return;
-            }
-            self.pending_g = false;
-            if key.code == KeyCode::Char('G')
-                && !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            {
-                self.move_selection(100_000);
-                self.motion_count = None;
-                return;
-            }
-            if matches!(
-                key.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k')
-            ) && key.modifiers.is_empty()
-            {
-                let count = self.motion_count.take().unwrap_or(1) as isize;
-                self.move_selection(if matches!(key.code, KeyCode::Up | KeyCode::Char('k')) {
-                    -count
-                } else {
-                    count
+                    -1
                 });
-                return;
             }
+            return;
         }
-        self.motion_count = None;
-        self.pending_g = false;
+        if let Some(motion) =
+            self.navigation
+                .read(key, if self.pdf_preview_active() { 1 } else { 10 }, false)
+        {
+            panels::active(self).apply(motion);
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('p') => {
@@ -3401,7 +4339,10 @@ impl App {
                 if session.external
                     || !["shell", "codex", "claude"].contains(&session.provider.as_str())
                 {
-                    self.notice = "Only CX-managed sessions can be stopped here".into();
+                    self.set_notice_as(
+                        NoticeKind::Warning,
+                        "Only CX-managed sessions can be stopped here".into(),
+                    );
                 } else if self.devices[device].target.is_some()
                     && !self.providers.get(&device).is_some_and(|(caps, checked)| {
                         transport::now().saturating_sub(*checked) < 60
@@ -3415,7 +4356,9 @@ impl App {
                     })
                 {
                     self.check_providers(device);
-                    self.notice = "Checking session-stop support · press d again when ready".into();
+                    self.set_notice(
+                        "Checking session-stop support · press d again when ready".into(),
+                    );
                 } else {
                     self.dialog_selected = 0;
                     self.dialog_scroll = 0;
@@ -3447,7 +4390,7 @@ impl App {
             };
             if key.code == KeyCode::Char('Y') {
                 self.clipboard = None;
-                self.notice = "Clipboard cleared · files unchanged".into();
+                self.set_notice("Clipboard cleared · files unchanged".into());
                 return;
             }
             if key.code == KeyCode::Char('u') {
@@ -3475,8 +4418,8 @@ impl App {
                 };
             }
             KeyCode::Char('n' | 'N')
-                if self.view == View::Files
-                    && self.focus == Focus::Workspace
+                if self.focus == Focus::Workspace
+                    && self.view == View::Files
                     && self.browser.as_ref().is_some_and(|b| !b.search.is_empty()) =>
             {
                 self.finish_visual();
@@ -3486,12 +4429,9 @@ impl App {
                     -1
                 });
             }
-            KeyCode::Char('n') => {
-                if self.view == View::Files && self.launch_provider.is_some() {
-                    self.execute(Action::New);
-                } else {
-                    self.start_shell();
-                }
+            KeyCode::Char('n') => self.session_shortcut(),
+            KeyCode::Char('w') if self.view == View::Work && self.focus == Focus::Workspace => {
+                self.execute(Action::Observe)
             }
             KeyCode::Char('a') if self.view == View::Work && local_only(self) => {
                 self.execute(Action::Add)
@@ -3499,6 +4439,10 @@ impl App {
             KeyCode::Char(':') => self.execute(Action::Command),
             KeyCode::Char('?') | KeyCode::F(1) => self.help = true,
             KeyCode::Char('T') => self.execute(Action::Jobs),
+            KeyCode::Char('f') if self.view != View::Files || self.focus == Focus::Devices => {
+                self.begin_list_filter()
+            }
+            KeyCode::Char('/') if self.focus == Focus::Devices => self.begin_list_filter(),
             KeyCode::Char('/') => {
                 self.finish_visual();
                 self.input = Some(Input::Search);
@@ -3518,7 +4462,9 @@ impl App {
                 );
             }
             KeyCode::Left | KeyCode::Char('h') => {
-                if self.view == View::Network && self.focus == Focus::Workspace {
+                if self.view == View::Containers && self.focus == Focus::Workspace {
+                    self.container_tree_motion(false);
+                } else if self.view == View::Network && self.focus == Focus::Workspace {
                     self.network_tree_motion(false);
                 } else if self.view == View::Files && self.focus == Focus::Workspace {
                     self.parent_directory();
@@ -3527,7 +4473,9 @@ impl App {
                 }
             }
             KeyCode::Right | KeyCode::Char('l') => {
-                if self.view == View::Network && self.focus == Focus::Workspace {
+                if self.view == View::Containers && self.focus == Focus::Workspace {
+                    self.container_tree_motion(true);
+                } else if self.view == View::Network && self.focus == Focus::Workspace {
                     self.network_tree_motion(true);
                 } else if self.view == View::Files && self.focus == Focus::Workspace {
                     if let Some(b) = &self.browser {
@@ -3566,6 +4514,7 @@ impl App {
                     self.focus = Focus::Workspace;
                 } else {
                     match self.view {
+                        View::Containers => self.open_container_actions(),
                         View::Work => {
                             if let Some((d, s)) = self.selected_session() {
                                 self.pending_attach = Some((d, s, false));
@@ -3574,7 +4523,14 @@ impl App {
                             }
                         }
                         View::Files => {
-                            if let Some(b) = &self.browser {
+                            if self.destination_active
+                                && self.clipboard.is_some()
+                                && self.browser.as_ref().is_some_and(|b| b.preview.is_none())
+                            {
+                                if self.browser.as_ref().is_some_and(|b| !b.loading) {
+                                    self.submit_transfer();
+                                }
+                            } else if let Some(b) = &self.browser {
                                 if let Some(e) = self.visible_entries().get(b.selected).cloned() {
                                     if e.kind == "directory" {
                                         self.open_browser(b.device, e.path);
@@ -3733,11 +4689,11 @@ impl App {
                     }
                 }
             }
-            self.notice = format!(
+            self.set_notice(format!(
                 "{} · cx {} updated",
                 identity(&self.devices[device]),
                 update.version
-            );
+            ));
         }
     }
     fn pdf_preview_active(&self) -> bool {
@@ -3799,7 +4755,7 @@ impl App {
         {
             self.providers.remove(&device);
             self.check_providers(device);
-            self.notice = "PDF pages need a current device helper · checking update".into();
+            self.set_notice("PDF pages need a current device helper · checking update".into());
             return;
         }
         if self.send(
@@ -3814,7 +4770,10 @@ impl App {
                 b.preview_pending_page = Some(page);
             }
         } else {
-            self.notice = "Preview queue busy · retry shortly".into();
+            self.set_notice_as(
+                NoticeKind::Warning,
+                "Preview queue busy · retry shortly".into(),
+            );
         }
     }
     fn text_preview_active(&self) -> bool {
@@ -3866,7 +4825,10 @@ impl App {
             if std::env::var_os("DISPLAY").is_none()
                 && std::env::var_os("WAYLAND_DISPLAY").is_none()
             {
-                self.notice = "No graphical browser on this viewer · inspect the URL with o".into();
+                self.set_notice_as(
+                    NoticeKind::Warning,
+                    "No graphical browser on this viewer · inspect the URL with o".into(),
+                );
                 return;
             }
             match std::process::Command::new("xdg-open")
@@ -3880,12 +4842,13 @@ impl App {
                     std::thread::spawn(move || {
                         let _ = child.wait();
                     });
-                    self.notice = "Link sent to viewer browser".into();
+                    self.set_notice_as(NoticeKind::Success, "Link sent to viewer browser".into());
                     self.dialog = None;
                 }
-                Err(_) => {
-                    self.notice = "Viewer browser unavailable · inspect the URL with o".into()
-                }
+                Err(_) => self.set_notice_as(
+                    NoticeKind::Warning,
+                    "Viewer browser unavailable · inspect the URL with o".into(),
+                ),
             }
             return;
         }
@@ -3893,7 +4856,10 @@ impl App {
             return;
         };
         let Some(document) = b.preview_path.as_ref() else {
-            self.notice = "Document path unavailable · reopen this file".into();
+            self.set_notice_as(
+                NoticeKind::Warning,
+                "Document path unavailable · reopen this file".into(),
+            );
             return;
         };
         let resolved = crate::files::decode_path(document)
@@ -3901,11 +4867,14 @@ impl App {
         let (path, anchor) = match resolved {
             Ok(Some(destination)) => destination,
             Ok(None) => {
-                self.notice = "Only web URLs and file links can open".into();
+                self.set_notice_as(
+                    NoticeKind::Warning,
+                    "Only web URLs and file links can open".into(),
+                );
                 return;
             }
             Err(error) => {
-                self.notice = safe_text(&error.to_string());
+                self.set_notice_as(NoticeKind::Error, safe_text(&error.to_string()));
                 return;
             }
         };
@@ -3918,7 +4887,10 @@ impl App {
                 b.preview_scroll.set(scroll);
                 b.preview_find.reveal.set(false);
             } else {
-                self.notice = "Heading not found in this preview".into();
+                self.set_notice_as(
+                    NoticeKind::Warning,
+                    "Heading not found in this preview".into(),
+                );
             }
             return;
         }
@@ -3930,7 +4902,6 @@ impl App {
             .is_some_and(|p| p.ends_with('/'))
         {
             self.open_browser(device, crate::files::encode_path(&path));
-            self.notice = "Browsing linked directory on the document's device".into();
             return;
         }
         let b = self.browser.as_mut().unwrap();
@@ -3943,7 +4914,6 @@ impl App {
         }
         self.open_preview(device, crate::files::encode_path(&path));
         self.browser.as_mut().unwrap().preview_anchor = anchor;
-        self.notice = format!("Opening linked file · {}", identity(&self.devices[device]));
     }
     fn show_preview_links(&mut self) {
         let links = self
@@ -3953,7 +4923,10 @@ impl App {
             .map(|s| markdown_preview_links(s))
             .unwrap_or_default();
         if links.is_empty() {
-            self.notice = "No Markdown links in this preview".into();
+            self.set_notice_as(
+                NoticeKind::Warning,
+                "No Markdown links in this preview".into(),
+            );
             return;
         }
         self.dialog_selected = 0;
@@ -4011,7 +4984,13 @@ impl App {
         // destructive/exit choice and leave a subsequent Enter armed.
         if matches!(
             self.dialog,
-            Some(Dialog::Delete(..) | Dialog::StopShell(..) | Dialog::PendingExit(..))
+            Some(
+                Dialog::Delete(..)
+                    | Dialog::StopShell(..)
+                    | Dialog::PendingExit(..)
+                    | Dialog::ContainerConfirm(..)
+                    | Dialog::DevcontainerUp(..)
+            )
         ) {
             self.dialog_scroll = if delta > 0 {
                 self.dialog_scroll.saturating_add(1).min(4096)
@@ -4136,113 +5115,8 @@ impl App {
         true
     }
     fn move_selection(&mut self, delta: isize) {
-        if self.view == View::Network {
-            self.network_detail_scroll = 0;
-        }
-        if self.view == View::Files && self.focus == Focus::Workspace {
-            if let Some(b) = &mut self.browser {
-                if b.preview.is_some() {
-                    if b.preview_rich.as_ref().is_some_and(|p| p.kind == "pdf") {
-                        let max = b
-                            .preview_rich
-                            .as_ref()
-                            .and_then(|p| p.pages)
-                            .unwrap_or(10000);
-                        let current = b.preview_requested_page.max(1);
-                        let requested =
-                            (i64::from(current) + delta as i64).clamp(1, i64::from(max)) as u32;
-                        if requested != current {
-                            b.preview_requested_page = requested;
-                            self.start_pdf_page_request();
-                        }
-                        return;
-                    }
-                    let (width, height) = b.preview_viewport.get();
-                    let lines = preview_display_lines(b, b.preview.as_deref().unwrap_or(""));
-                    let max = preview_max_scroll(&lines, width.max(1), height.max(1));
-                    b.preview_scroll.set(
-                        (i64::from(b.preview_scroll.get()) + delta as i64).clamp(0, i64::from(max))
-                            as u16,
-                    );
-                    b.preview_find.reveal.set(false);
-                    return;
-                }
-            }
-        }
-        if self.focus == Focus::Actions {
-            self.side_selected = shift(self.side_selected, delta, sidebar_actions(self).len());
-        } else if self.focus == Focus::Devices {
-            let network_selection = if self.view == View::Network {
-                self.network_selection()
-            } else {
-                None
-            };
-            self.device = shift(self.device, delta, self.devices.len() + 1);
-            self.selected = 0;
-            if self.view == View::Files {
-                self.select_file_device();
-            } else {
-                self.refresh();
-                if self.view == View::Network {
-                    self.restore_network_selection(network_selection);
-                }
-            }
-        } else if self.view == View::Files {
-            let len = self.visible_entries().len();
-            if let Some(b) = &mut self.browser {
-                b.restore_selection = None;
-                b.selected = shift(b.selected, delta, len);
-                if let Some(anchor) = b.visual_anchor {
-                    b.marked = b.visual_base.clone();
-                    let entries = browser_entries(b);
-                    let start = anchor.min(b.selected);
-                    let end = anchor.max(b.selected);
-                    for entry in entries.iter().skip(start).take(end - start + 1) {
-                        if b.marked.len() < 256 {
-                            b.marked.insert(entry.path.clone());
-                        }
-                    }
-                }
-            }
-        } else if self.view == View::Network {
-            self.network_selected = shift(self.network_selected, delta, self.network_rows().len());
-        } else {
-            self.selected = shift(self.selected, delta, self.session_rows().len());
-        }
+        panels::active(self).move_by(delta);
     }
-}
-/// Subsequence matcher with word-start and contiguous bonuses; empty queries retain order.
-fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
-    let hay: Vec<char> = text.to_lowercase().chars().collect();
-    let needle: Vec<char> = query
-        .to_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    if needle.is_empty() {
-        return Some(0);
-    }
-    let mut at = 0;
-    let mut prior = None;
-    let mut score = 0;
-    for c in needle {
-        let pos = (at..hay.len()).find(|&i| hay[i] == c)?;
-        score += 10;
-        if pos == 0 || !hay[pos - 1].is_alphanumeric() {
-            score += 12;
-        }
-        if prior == Some(pos.saturating_sub(1)) {
-            score += 16;
-        }
-        score -= if let Some(p) = prior {
-            (pos - p - 1) as i64
-        } else {
-            pos.min(30) as i64
-        };
-        prior = Some(pos);
-        at = pos + 1;
-    }
-    Some(score)
 }
 fn shift(index: usize, delta: isize, length: usize) -> usize {
     index
@@ -4393,9 +5267,9 @@ fn sidebar_actions(app: &App) -> Vec<(Action, &'static str)> {
         (Action::Work, "Sessions"),
         (Action::Files, "Files"),
         (Action::Network, "Network"),
+        (Action::Containers, "Containers"),
         (Action::Shell, "New shell"),
         (Action::Jobs, "Transfers"),
-        (Action::Terminal, "SSH terminal"),
     ];
     actions.retain(|(action, _)| {
         app.action_enabled(*action) && !(*action == Action::Files && app.view == View::Files)
@@ -4406,1722 +5280,6 @@ fn sidebar_actions(app: &App) -> Vec<(Action, &'static str)> {
     actions
 }
 
-#[cfg(test)]
-fn render(frame: &mut Frame<'_>, app: &App) {
-    render_with_native(frame, app, None)
-}
-fn render_with_native(
-    frame: &mut Frame<'_>,
-    app: &App,
-    native: Option<&mut crate::terminal_preview::NativePreview>,
-) {
-    let area = frame.area();
-    if area.width < 36 || area.height < 10 {
-        frame.render_widget(
-            Paragraph::new("cx · enlarge terminal\nCtrl+P actions · Ctrl+C quit")
-                .wrap(Wrap { trim: false }),
-            area,
-        );
-        return;
-    }
-    let query =
-        if app.browser.as_ref().is_some_and(|b| b.preview.is_some()) && app.view == View::Files {
-            app.browser.as_ref().unwrap().preview_find.query.as_str()
-        } else if app.input == Some(Input::Filter) {
-            app.browser
-                .as_ref()
-                .map(|b| b.filter.as_str())
-                .unwrap_or("")
-        } else if app.view == View::Files {
-            app.browser
-                .as_ref()
-                .map(|b| b.search.as_str())
-                .unwrap_or("")
-        } else {
-            app.search.as_str()
-        };
-    let show_search = matches!(
-        app.input,
-        Some(Input::Search | Input::PreviewSearch | Input::Filter)
-    ) || !query.is_empty();
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(5),
-            Constraint::Length(if show_search { 7 } else { 4 }),
-        ])
-        .split(area);
-    let label = match (app.view, area.width < 70) {
-        (View::Work, true) => "Sessions",
-        (View::Files, true) => "Files",
-        (View::Network, true) => "Network",
-        (View::Work, false) => "[Sessions]  Network",
-        (View::Files, false) => "Sessions / Files  Network",
-        (View::Network, false) => "Sessions  [Network]",
-    };
-    let viewer = app
-        .devices
-        .iter()
-        .find(|d| d.target.is_none())
-        .map(identity)
-        .unwrap_or_else(|| "local viewer".into());
-    let top = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Min(20),
-            Constraint::Length(viewer.len().min(40) as u16 + 8),
-        ])
-        .split(vertical[0]);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" cx ", accent().add_modifier(Modifier::BOLD)),
-            Span::raw("  "),
-            Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
-        ])),
-        top[0],
-    );
-    frame.render_widget(
-        Paragraph::new(format!("viewing {viewer}"))
-            .style(muted())
-            .alignment(ratatui::layout::Alignment::Right),
-        top[1],
-    );
-    let sidebar_width: u16 =
-        if area.width < 60 && app.view == View::Files && app.focus == Focus::Workspace {
-            14
-        } else if area.width < 70 {
-            17
-        } else {
-            21
-        };
-    let content = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(sidebar_width), Constraint::Min(15)])
-        .split(vertical[1]);
-    let mut device_items = vec![ListItem::new("All devices")];
-    for (i, d) in app.devices.iter().enumerate() {
-        let status = if app.work[i].loading {
-            "checking"
-        } else if app.work[i].error.is_some() {
-            "unavailable"
-        } else if app.work[i].fetched == 0
-            || transport::now().saturating_sub(app.work[i].fetched) > 60
-        {
-            "unknown"
-        } else {
-            "ready"
-        };
-        let indicator = match status {
-            "ready" => {
-                if ascii() {
-                    "+"
-                } else {
-                    "●"
-                }
-            }
-            "checking" => {
-                if ascii() {
-                    "~"
-                } else {
-                    "◌"
-                }
-            }
-            "unavailable" => {
-                if ascii() {
-                    "x"
-                } else {
-                    "○"
-                }
-            }
-            _ => "?",
-        };
-        let dot_style = if std::env::var_os("NO_COLOR").is_some() {
-            Style::default()
-        } else {
-            Style::default().fg(match status {
-                "ready" => Color::Green,
-                "checking" => Color::Cyan,
-                "unavailable" => Color::Yellow,
-                _ => Color::Reset,
-            })
-        };
-        device_items.push(ListItem::new(Line::from(vec![
-            Span::styled(format!("{indicator} "), dot_style),
-            Span::raw(fit_label(&d.name, sidebar_width.saturating_sub(8) as usize)),
-        ])));
-    }
-    let sidebar = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length((app.devices.len() as u16 + 3).min(content[0].height / 2)),
-            Constraint::Length(
-                (sidebar_actions(app).len() as u16 + 2)
-                    .min(content[0].height.saturating_sub(
-                        (app.devices.len() as u16 + 3).min(content[0].height / 2) + 4,
-                    ))
-                    .max(5),
-            ),
-            Constraint::Min(0),
-        ])
-        .split(content[0]);
-    *app.panels.borrow_mut() = vec![
-        (Focus::Devices, false, sidebar[0]),
-        (Focus::Actions, false, sidebar[1]),
-    ];
-    if app.view != View::Files || app.other_browser.is_none() {
-        app.panels
-            .borrow_mut()
-            .push((Focus::Workspace, app.destination_active, content[1]));
-    }
-    let mut state = ratatui::widgets::ListState::default().with_selected(Some(app.device));
-    frame.render_stateful_widget(
-        List::new(device_items)
-            .block(
-                block("Devices".into(), app.focus == Focus::Devices)
-                    .padding(Padding::horizontal(1)),
-            )
-            .highlight_style(if app.focus == Focus::Devices {
-                selected_style()
-            } else {
-                accent().add_modifier(Modifier::BOLD)
-            })
-            .highlight_symbol(if ascii() { "> " } else { "› " }),
-        sidebar[0],
-        &mut state,
-    );
-    let actions = sidebar_actions(app);
-    let items = actions
-        .iter()
-        .map(|(_, label)| ListItem::new(*label))
-        .collect::<Vec<_>>();
-    let mut state =
-        ratatui::widgets::ListState::default().with_selected(if app.focus == Focus::Actions {
-            Some(app.side_selected.min(actions.len().saturating_sub(1)))
-        } else {
-            None
-        });
-    frame.render_stateful_widget(
-        List::new(items)
-            .block(
-                block("Actions".into(), app.focus == Focus::Actions)
-                    .padding(Padding::horizontal(1)),
-            )
-            .highlight_style(selected_style()),
-        sidebar[1],
-        &mut state,
-    );
-    let details = if app.view == View::Network {
-        app.network_rows()
-            .get(app.network_selected)
-            .map(|row| {
-                let owner = row["_device"].as_u64().unwrap_or(0) as usize;
-                let observer = safe_label(&app.devices[owner].name);
-                let arrow = if ascii() { "->" } else { "→" };
-                let mut lines = vec!["Route".to_owned(), format!("viewer {arrow} {observer}")];
-                if !row["_peer"].is_u64() {
-                    lines.push(format!(
-                        "{arrow} {}",
-                        safe_label(row["address"].as_str().unwrap_or("unknown"))
-                    ));
-                    lines.push(format!(
-                        "Link {}",
-                        safe_label(row["interface"].as_str().unwrap_or("unknown"))
-                    ));
-                }
-                if let Some(Some(hops)) = app.network_jump_routes.get(&owner) {
-                    if !hops.is_empty() {
-                        lines.push("SSH hops (saved)".into());
-                        lines.extend(hops.iter().map(|hop| safe_label(hop)));
-                    }
-                }
-                lines.join("\n")
-            })
-            .unwrap_or_else(|| "No devices or LAN observations".into())
-    } else if app.view == View::Files {
-        String::new() // Render the selected file context as styled hierarchy below.
-    } else if let Some((i, s)) = app.selected_session() {
-        format!(
-            "Host {}\nFolder {}\nEnter open · n new",
-            identity(&app.devices[i]),
-            safe_label(&s.directory),
-        )
-    } else if let Some(i) = app.actual_device() {
-        format!(
-            "Host {}\n{} sessions\nn new · Ctrl+P actions",
-            identity(&app.devices[i]),
-            app.work[i].sessions.len()
-        )
-    } else {
-        "Choose a device\nn new · Ctrl+P actions".into()
-    };
-    if sidebar[2].height > 3 {
-        let details = if app.view == View::Network {
-            details
-        } else {
-            details
-                .lines()
-                .map(|line| fit_label(line, sidebar_width.saturating_sub(2) as usize))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let selected_content =
-            if let Some(b) = app.browser.as_ref().filter(|_| app.view == View::Files) {
-                let entries = app.visible_entries();
-                let mut lines = file_context_hierarchy(
-                    &app.devices[b.device].name,
-                    &b.display_path,
-                    entries.get(b.selected),
-                    sidebar_width.saturating_sub(2) as usize,
-                    sidebar[2].height.saturating_sub(1) as usize,
-                );
-                if b.marked.len() > 0 {
-                    lines.push(Line::styled(
-                        format!("{} marked · t send", b.marked.len()),
-                        muted(),
-                    ));
-                }
-                if let Some(other) = &app.other_browser {
-                    let destination = if app.destination_active { b } else { other };
-                    lines.push(Line::styled(
-                        format!("To {}", safe_label(&app.devices[destination.device].name)),
-                        muted(),
-                    ));
-                    lines.push(Line::raw(compact_path(
-                        &destination.display_path,
-                        sidebar_width.saturating_sub(2) as usize,
-                    )));
-                }
-                Paragraph::new(lines)
-            } else {
-                Paragraph::new(details)
-            };
-        frame.render_widget(
-            selected_content.wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .padding(Padding::horizontal(1))
-                    .title(Line::from(Span::styled(
-                        " Selected ",
-                        accent().add_modifier(Modifier::BOLD),
-                    )))
-                    .borders(Borders::TOP),
-            ),
-            sidebar[2],
-        );
-    }
-    let split_workspace = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(5),
-            Constraint::Length(
-                if app.view == View::Files && app.transfer_drawer && content[1].height >= 12 {
-                    4
-                } else {
-                    0
-                },
-            ),
-        ])
-        .split(content[1]);
-    let workspace = split_workspace[0];
-    match app.view {
-        View::Work => {
-            let rows = app.session_rows();
-            if rows.is_empty() {
-                let checking = app
-                    .work
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| app.device == 0 || app.device == i + 1)
-                    .any(|(_, w)| w.loading);
-                let errors: Vec<_> = app
-                    .work
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| app.device == 0 || app.device == i + 1)
-                    .filter_map(|(_, w)| w.error.as_deref())
-                    .collect();
-                let mut lines = vec![Line::from("")];
-                if checking {
-                    lines.push(Line::from(Span::styled("Checking sessions…", accent())));
-                    lines.push(Line::from("Waiting for device evidence"));
-                } else if !errors.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "Device unavailable",
-                        tint(Color::Yellow),
-                    )));
-                    for error in errors {
-                        lines.push(Line::from(safe_text(error)));
-                    }
-                    lines.push(Line::from("Ctrl+P → Refresh"));
-                } else if !app.search.is_empty() {
-                    lines.push(Line::from("No matching sessions"));
-                    lines.push(Line::from("Esc clears search"));
-                    lines.push(Line::from("n starts a new session"));
-                } else {
-                    lines.push(Line::from(Span::styled(
-                        "No live sessions",
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )));
-                    lines.push(Line::from("Start a shell in this device's home."));
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
-                        if app.creating {
-                            "Creating session…"
-                        } else {
-                            "[ Enter / n  New shell ]"
-                        },
-                        if app.focus == Focus::Workspace && !app.creating {
-                            selected_style()
-                        } else {
-                            accent().add_modifier(Modifier::BOLD)
-                        },
-                    )));
-                    if local_only(app) {
-                        lines.push(Line::from(""));
-                        lines.push(Line::from("Use this computer now."));
-                        lines.push(Line::from(Span::styled(
-                            "Network · discover reachable devices",
-                            accent().add_modifier(Modifier::BOLD),
-                        )));
-                        lines.push(Line::from("Ctrl+P · Add by SSH address"));
-                    }
-                }
-                frame.render_widget(
-                    Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                        block("Sessions".into(), app.focus == Focus::Workspace)
-                            .padding(Padding::horizontal(1)),
-                    ),
-                    workspace,
-                );
-            } else {
-                let selected_error = rows
-                    .get(app.selected)
-                    .and_then(|(device, _)| app.work[*device].error.as_deref());
-                let table_area = if let Some(error) = selected_error {
-                    let areas = Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([Constraint::Min(3), Constraint::Length(2)])
-                        .split(workspace);
-                    frame.render_widget(
-                        Paragraph::new(format!(
-                            "{}\nCtrl+P → Refresh · state unconfirmed",
-                            fit_label(&safe_text(error), usize::from(areas[1].width))
-                        ))
-                        .style(muted()),
-                        areas[1],
-                    );
-                    areas[0]
-                } else {
-                    workspace
-                };
-                let compact = workspace.width < 50;
-                let mut display_rows = Vec::new();
-                let mut selected_row = 0;
-                let mut last_project = None;
-                for (index, (i, s)) in rows.iter().enumerate() {
-                    if last_project != Some(s.directory.as_str()) {
-                        if last_project.is_some() {
-                            display_rows.push(Row::new(vec![Cell::from("")]).height(1));
-                        }
-                        display_rows.push(
-                            Row::new(if compact {
-                                vec![Cell::from(safe_label(&s.directory)), Cell::from("")]
-                            } else {
-                                vec![
-                                    Cell::from(""),
-                                    Cell::from(safe_label(&s.directory)),
-                                    Cell::from(""),
-                                    Cell::from(""),
-                                ]
-                            })
-                            .style(muted().add_modifier(Modifier::BOLD))
-                            .height(1),
-                        );
-                        last_project = Some(s.directory.as_str());
-                    }
-                    if index == app.selected {
-                        selected_row = display_rows.len();
-                    }
-                    let fresh = app.work[*i].fetched > 0
-                        && transport::now().saturating_sub(app.work[*i].fetched) <= 60
-                        && app.work[*i].error.is_none();
-                    let badge = format!("[{}]", safe_label(&s.provider));
-                    let cells = vec![
-                        Cell::from(badge).style(if std::env::var_os("NO_COLOR").is_some() {
-                            Style::default()
-                        } else {
-                            Style::default().fg(match s.provider.as_str() {
-                                "claude" => Color::Yellow,
-                                "codex" => Color::Cyan,
-                                _ => Color::Gray,
-                            })
-                        }),
-                        Cell::from(safe_label(&s.name)),
-                        Cell::from(identity(&app.devices[*i])),
-                        Cell::from(if !fresh {
-                            "? cached"
-                        } else if s.external {
-                            if ascii() {
-                                "+ ext"
-                            } else {
-                                "● ext"
-                            }
-                        } else {
-                            if ascii() {
-                                "+ live"
-                            } else {
-                                "● live"
-                            }
-                        })
-                        .style(if !fresh { muted() } else { accent() }),
-                    ];
-                    display_rows.push(Row::new(if compact {
-                        vec![cells[1].clone(), cells[3].clone()]
-                    } else {
-                        cells
-                    }));
-                }
-                let mut state = TableState::default().with_selected(Some(selected_row));
-                let table = Table::new(
-                    display_rows,
-                    if compact {
-                        vec![Constraint::Min(10), Constraint::Length(8)]
-                    } else {
-                        vec![
-                            Constraint::Length(9),
-                            Constraint::Min(10),
-                            Constraint::Length(if workspace.width > 65 { 24 } else { 18 }),
-                            Constraint::Length(8),
-                        ]
-                    },
-                )
-                .header(
-                    Row::new(if compact {
-                        vec!["SESSION", "STATE"]
-                    } else {
-                        vec!["AGENT", "SESSION", "EXECUTION", "STATE"]
-                    })
-                    .style(muted())
-                    .bottom_margin(1),
-                )
-                .column_spacing(if compact { 1 } else { 2 })
-                .block(block(
-                    format!("Sessions · {} sessions", rows.len()),
-                    app.focus == Focus::Workspace,
-                ))
-                .row_highlight_style(selected_style())
-                .highlight_symbol(if ascii() { "> " } else { "› " });
-                frame.render_stateful_widget(table, table_area, &mut state);
-            }
-        }
-        View::Files => {
-            if let Some(b) = &app.browser {
-                if b.preview.is_some()
-                    && b.preview_rich
-                        .as_ref()
-                        .is_some_and(|p| matches!(p.kind.as_str(), "image" | "pdf"))
-                {
-                    if app.other_browser.is_some() {
-                        app.panels.borrow_mut().push((
-                            Focus::Workspace,
-                            app.destination_active,
-                            workspace,
-                        ));
-                    }
-                    render_preview_with_native(
-                        frame,
-                        workspace,
-                        b,
-                        b.preview.as_deref().unwrap_or(""),
-                        app.focus == Focus::Workspace,
-                        native,
-                    );
-                } else if let Some(other) = &app.other_browser {
-                    let panes = Layout::default()
-                        .direction(if workspace.width >= 52 {
-                            Direction::Horizontal
-                        } else {
-                            Direction::Vertical
-                        })
-                        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                        .split(workspace);
-                    app.panels.borrow_mut().extend([
-                        (Focus::Workspace, false, panes[0]),
-                        (Focus::Workspace, true, panes[1]),
-                    ]);
-                    let (source, destination) = if app.destination_active {
-                        (other, b)
-                    } else {
-                        (b, other)
-                    };
-                    render_browser(
-                        frame,
-                        source,
-                        &app.devices[source.device],
-                        panes[0],
-                        !app.destination_active && app.focus == Focus::Workspace,
-                        "Source",
-                        app.clipboard.as_ref(),
-                    );
-                    render_browser(
-                        frame,
-                        destination,
-                        &app.devices[destination.device],
-                        panes[1],
-                        app.destination_active && app.focus == Focus::Workspace,
-                        &format!("Destination · {}", app.conflict_policy()),
-                        app.clipboard.as_ref(),
-                    );
-                } else {
-                    let label = app
-                        .launch_provider
-                        .as_ref()
-                        .map(|p| format!("Start {p} here · n"))
-                        .unwrap_or_else(|| "Files".into());
-                    render_browser(
-                        frame,
-                        b,
-                        &app.devices[b.device],
-                        workspace,
-                        app.focus == Focus::Workspace,
-                        &label,
-                        app.clipboard.as_ref(),
-                    );
-                }
-            }
-        }
-        View::Network => render_network(frame, app, workspace),
-    }
-    if split_workspace[1].height > 0 {
-        let rows = app.job_rows();
-        let mut lines = rows
-            .iter()
-            .take(2)
-            .map(|(_, j)| {
-                Line::from(vec![
-                    Span::styled(
-                        format!(" {} ", transfer_status(j)),
-                        tint(if j["status"] == "failed" {
-                            Color::Red
-                        } else if j["status"] == "complete" {
-                            Color::Green
-                        } else {
-                            Color::Yellow
-                        }),
-                    ),
-                    Span::raw(format!(
-                        "{} {}",
-                        if j["operation"] == "move" {
-                            "move"
-                        } else {
-                            "copy"
-                        },
-                        transfer_name(j)
-                    )),
-                    Span::styled(
-                        format!(
-                            " · {}",
-                            if j["source_host"] == j["destination_host"] {
-                                safe_label(j["source_host"].as_str().unwrap_or("?"))
-                            } else {
-                                format!(
-                                    "{} → {}",
-                                    safe_label(j["source_host"].as_str().unwrap_or("?")),
-                                    safe_label(j["destination_host"].as_str().unwrap_or("?"))
-                                )
-                            }
-                        ),
-                        muted(),
-                    ),
-                ])
-            })
-            .collect::<Vec<_>>();
-        if !app.file_errors.is_empty() {
-            lines.insert(
-                0,
-                Line::from(Span::styled(
-                    format!(
-                        " × {} actions rejected · {}",
-                        app.file_errors.len(),
-                        app.file_errors.last().unwrap()
-                    ),
-                    tint(Color::Red),
-                )),
-            );
-            lines.truncate(2);
-        }
-        frame.render_widget(
-            Paragraph::new(if lines.is_empty() {
-                vec![Line::from(" Submitting selected items…")]
-            } else {
-                lines
-            })
-            .block(block("Transfers · T details".into(), false)),
-            split_workspace[1],
-        );
-    }
-    let footer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(if show_search {
-            vec![
-                Constraint::Length(3),
-                Constraint::Length(1),
-                Constraint::Length(2),
-                Constraint::Length(1),
-            ]
-        } else {
-            vec![
-                Constraint::Length(1),
-                Constraint::Length(2),
-                Constraint::Length(1),
-            ]
-        })
-        .split(vertical[2]);
-    let status_row = if show_search { 1 } else { 0 };
-    let key_row = if show_search { 2 } else { 1 };
-    let mut unique_jobs = std::collections::BTreeMap::new();
-    for j in app
-        .jobs
-        .values()
-        .filter_map(|v| v["jobs"].as_array())
-        .flatten()
-    {
-        unique_jobs.insert(
-            (
-                j["key"].as_str().unwrap_or(""),
-                j["source_host"].as_str().unwrap_or(""),
-                j["destination_host"].as_str().unwrap_or(""),
-            ),
-            j,
-        );
-    }
-    let jobs = unique_jobs.values().copied().collect::<Vec<_>>();
-    let active = jobs
-        .iter()
-        .filter(|j| {
-            matches!(
-                j["status"].as_str(),
-                Some("running" | "queued" | "submitting")
-            )
-        })
-        .count();
-    let failed = jobs.iter().filter(|j| j["status"] == "failed").count();
-    let ready = app
-        .work
-        .iter()
-        .filter(|w| {
-            w.fetched > 0 && transport::now().saturating_sub(w.fetched) < 60 && w.error.is_none()
-        })
-        .count();
-    let errors = app.work.iter().filter(|w| w.error.is_some()).count();
-    let shown = if app.view == View::Network {
-        app.network_rows().len()
-    } else if app.view == View::Files {
-        app.visible_entries().len()
-    } else {
-        app.session_rows().len()
-    };
-    let total = if app.view == View::Network {
-        shown
-    } else if app.view == View::Files {
-        app.browser.as_ref().map(|b| b.entries.len()).unwrap_or(0)
-    } else {
-        app.work
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| app.device == 0 || app.device == i + 1)
-            .map(|(_, w)| w.sessions.len())
-            .sum()
-    };
-    let status_sections = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(if area.width < 60 {
-            vec![
-                Constraint::Length(0),
-                Constraint::Percentage(55),
-                Constraint::Percentage(45),
-            ]
-        } else {
-            vec![
-                Constraint::Percentage(30),
-                Constraint::Percentage(30),
-                Constraint::Percentage(40),
-            ]
-        })
-        .split(footer[status_row]);
-    let healthy = if std::env::var_os("NO_COLOR").is_some() {
-        Style::default()
-    } else {
-        Style::default().fg(Color::Green)
-    };
-    let warning = if std::env::var_os("NO_COLOR").is_some() {
-        Style::default()
-    } else {
-        Style::default().fg(Color::Yellow)
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled(
-            if errors > 0 {
-                format!(
-                    " {} {errors} unavailable  ",
-                    if ascii() { "!" } else { "◆" }
-                )
-            } else {
-                format!(
-                    " {} {ready}/{} devices  ",
-                    if ascii() { "+" } else { "●" },
-                    app.devices.len()
-                )
-            },
-            if errors > 0 {
-                warning
-            } else if ready == 0 {
-                muted()
-            } else {
-                healthy
-            },
-        )])),
-        status_sections[0],
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!("Focus: {}", app.focus_label()),
-                accent().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if app.dialog.is_some() || app.help {
-                    String::new()
-                } else {
-                    format!(" · {shown}/{total}")
-                },
-                muted(),
-            ),
-        ]))
-        .alignment(ratatui::layout::Alignment::Center),
-        status_sections[1],
-    );
-    let transfer = if active > 0 {
-        format!("{} {active} active", if ascii() { "~" } else { "↔" })
-    } else if failed > 0 {
-        format!("{} {failed} failed", if ascii() { "x" } else { "×" })
-    } else if !jobs.is_empty() {
-        let completed = jobs.iter().filter(|j| j["status"] == "complete").count();
-        let skipped = jobs
-            .iter()
-            .map(|j| j["skipped"].as_u64().unwrap_or(0))
-            .sum::<u64>();
-        if skipped > 0 {
-            format!(
-                "{} {completed} done · {skipped} skipped",
-                if ascii() { "+" } else { "●" }
-            )
-        } else {
-            format!("{} {completed} complete", if ascii() { "+" } else { "●" })
-        }
-    } else {
-        format!("{} idle", if ascii() { "~" } else { "↔" })
-    };
-    frame.render_widget(
-        Paragraph::new(transfer)
-            .style(if failed > 0 { warning } else { accent() })
-            .alignment(ratatui::layout::Alignment::Right),
-        status_sections[2],
-    );
-    if show_search {
-        let editing = matches!(
-            app.input,
-            Some(Input::Search | Input::PreviewSearch | Input::Filter)
-        );
-        let text = if editing { app.text.as_str() } else { query };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    if app.input == Some(Input::Filter) {
-                        " f  "
-                    } else {
-                        " /  "
-                    },
-                    accent().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(safe_label(text)),
-            ]))
-            .block(block(
-                if app.input == Some(Input::Filter) {
-                    "Filter".into()
-                } else if let Some(b) = app
-                    .browser
-                    .as_ref()
-                    .filter(|b| b.preview.is_some() && app.view == View::Files)
-                {
-                    let count = preview_matches(
-                        &preview_display_lines(b, b.preview.as_deref().unwrap_or("")),
-                        &b.preview_find.query,
-                    )
-                    .len();
-                    format!(
-                        "Search · {}/{}",
-                        if count == 0 {
-                            0
-                        } else {
-                            (b.preview_find.selected + 1).min(count)
-                        },
-                        count
-                    )
-                } else {
-                    "Search".into()
-                },
-                editing,
-            )),
-            footer[0],
-        );
-        if editing {
-            let width = Span::raw(safe_label(text)).width() as u16;
-            frame.set_cursor_position((
-                footer[0].x + 5 + width.min(footer[0].width.saturating_sub(7)),
-                footer[0].y + 1,
-            ));
-        }
-    } else {
-        frame.render_widget(
-            Paragraph::new(
-                if app.view == View::Network && app.notice == "Ctrl+P actions · ? help" {
-                    String::new()
-                } else {
-                    safe_text(&app.notice)
-                },
-            )
-            .style(muted()),
-            notice_area(footer[2]),
-        );
-    }
-    if show_search {
-        frame.render_widget(
-            Paragraph::new(
-                if app.view == View::Network && app.notice == "Ctrl+P actions · ? help" {
-                    String::new()
-                } else {
-                    safe_text(&app.notice)
-                },
-            )
-            .style(muted()),
-            notice_area(footer[3]),
-        );
-    }
-    let mut hints = if app.help {
-        vec![("↑↓", "Scroll"), ("PgUpDn", "Page"), ("Esc", "Close")]
-    } else if let Some(dialog) = &app.dialog {
-        if matches!(dialog, Dialog::Jobs) {
-            vec![
-                ("c", "Cancel job"),
-                ("r", "Retry job"),
-                ("Esc", "Back"),
-                ("Tab", "Details"),
-                ("PgUpDn", "Scroll"),
-                (
-                    "Enter",
-                    if app.dialog_detail_focus {
-                        "Back"
-                    } else {
-                        "Details"
-                    },
-                ),
-            ]
-        } else if matches!(dialog, Dialog::Delete(..) | Dialog::StopShell(..)) {
-            vec![
-                (
-                    "↑↓",
-                    if app.dialog_detail_focus {
-                        "Scroll"
-                    } else {
-                        "Choose"
-                    },
-                ),
-                (
-                    "Enter",
-                    if app.dialog_detail_focus {
-                        "Back"
-                    } else {
-                        "Confirm"
-                    },
-                ),
-                (
-                    "y / n",
-                    if matches!(dialog, Dialog::StopShell(..)) {
-                        "Stop / keep"
-                    } else {
-                        "Delete / cancel"
-                    },
-                ),
-                ("Tab", "Details"),
-                ("PgUpDn", "Scroll"),
-                ("Home", "Top"),
-            ]
-        } else {
-            vec![("↑↓", "Choose"), ("Enter", "Confirm"), ("Esc", "Cancel")]
-        }
-    } else if app.input == Some(Input::Add) {
-        vec![("Enter", "Connect"), ("Esc", "Cancel"), ("Ctrl U", "Clear")]
-    } else if matches!(
-        app.input,
-        Some(Input::Rename | Input::Mkdir | Input::Palette | Input::Command)
-    ) {
-        vec![
-            (
-                "Enter",
-                if app.input == Some(Input::Command) {
-                    "Run"
-                } else {
-                    "Confirm"
-                },
-            ),
-            ("Esc", "Cancel"),
-            ("Ctrl U", "Clear"),
-        ]
-    } else if app.input == Some(Input::PreviewSearch)
-        || (app.input == Some(Input::Search) && app.view == View::Files)
-    {
-        vec![("↑↓", "Match"), ("Enter", "Done"), ("Esc", "Done")]
-    } else if matches!(
-        app.input,
-        Some(Input::Search | Input::PreviewSearch | Input::Filter)
-    ) {
-        vec![
-            ("↑↓", "Select"),
-            (
-                "Enter",
-                if app.input == Some(Input::Filter) {
-                    "Done"
-                } else {
-                    "Open"
-                },
-            ),
-            ("Esc", "Done"),
-            ("Tab", "Focus"),
-        ]
-    } else if app.view == View::Files
-        && app.focus == Focus::Workspace
-        && app.browser.as_ref().is_some_and(|b| b.preview.is_some())
-    {
-        let mut hints = vec![
-            (
-                "j/k",
-                if app.pdf_preview_active() {
-                    "Pages"
-                } else {
-                    "Scroll"
-                },
-            ),
-            ("gg / G", "Top / bottom"),
-            ("Esc", "Back"),
-            ("?", "Help"),
-        ];
-        if app.text_preview_active() {
-            hints.insert(2, ("/", "Search"));
-            hints.insert(3, ("n / N", "Next / previous"));
-            if app.markdown_preview_active() {
-                hints[1] = ("o", "Links");
-            }
-        }
-        hints
-    } else if app.view == View::Network && app.focus == Focus::Workspace {
-        vec![
-            ("j/k", "Devices / LAN"),
-            ("Enter", "Open / connect"),
-            if app.device == 0 {
-                ("h / l", "Fold / expand")
-            } else {
-                ("Home", "Host details")
-            },
-            ("J / K", "Scroll details"),
-            ("Ctrl P", "Actions"),
-            ("?", "Help"),
-            ("Ctrl C", "Quit"),
-        ]
-    } else if app.view == View::Files && app.focus == Focus::Workspace {
-        vec![
-            ("Space", "Select"),
-            ("c / x", "Copy / cut"),
-            ("p / t", "Paste / transfer"),
-            (
-                if app.browser.as_ref().is_some_and(|b| !b.search.is_empty()) {
-                    "n / N"
-                } else {
-                    "n / :"
-                },
-                if app.browser.as_ref().is_some_and(|b| !b.search.is_empty()) {
-                    "Next / previous"
-                } else {
-                    "Session / command"
-                },
-            ),
-            ("r / d", "Rename / delete"),
-            ("?", "All keys"),
-        ]
-    } else if empty_work_can_create(app) && app.focus == Focus::Workspace {
-        vec![
-            ("Enter/n", "New shell"),
-            (
-                if local_only(app) { "a" } else { "/" },
-                if local_only(app) {
-                    "Add by SSH address"
-                } else {
-                    "Search"
-                },
-            ),
-            ("Tab", "Focus"),
-            ("Ctrl P", "Actions"),
-            ("Ctrl C", "Quit"),
-            ("?", "Help"),
-        ]
-    } else {
-        vec![
-            (
-                "Enter",
-                if app.focus == Focus::Actions {
-                    "Run"
-                } else {
-                    "Open"
-                },
-            ),
-            ("/", "Search"),
-            ("Tab", "Focus"),
-            ("Ctrl P", "Actions"),
-            ("?", "Help"),
-            ("Ctrl C", "Quit"),
-        ]
-    };
-    let columns = if footer[key_row].width >= 60 { 3 } else { 2 };
-    if columns == 2
-        && !matches!(
-            app.input,
-            Some(Input::Search | Input::PreviewSearch | Input::Filter)
-        )
-    {
-        hints.retain(|(_, label)| !matches!(*label, "Search" | "Focus"));
-        hints.truncate(4);
-        if app.dialog.is_none()
-            && app.input.is_none()
-            && !app.help
-            && app.view == View::Files
-            && app.browser.as_ref().is_some_and(|b| b.preview.is_none())
-        {
-            hints[3] = ("t / T", "Send / jobs");
-        }
-    }
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
-        .split(footer[key_row]);
-    for (i, (key, label)) in hints.into_iter().take(columns * 2).enumerate() {
-        let key = if ascii() && key == "↑↓" {
-            "j/k"
-        } else {
-            key
-        };
-        let cells = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(vec![Constraint::Ratio(1, columns as u32); columns])
-            .split(rows[i / columns]);
-        let key_style = if std::env::var_os("NO_COLOR").is_some() {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else {
-            accent().add_modifier(Modifier::BOLD)
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(format!(" {key} "), key_style),
-                Span::raw(label),
-            ])),
-            cells[i % columns],
-        );
-    }
-    if let Some(input) = app
-        .input
-        .filter(|i| !matches!(*i, Input::Search | Input::PreviewSearch | Input::Filter))
-    {
-        let rect = popup(
-            area,
-            if input == Input::Add { 64 } else { 76 },
-            if input == Input::Palette {
-                19
-            } else if matches!(input, Input::Rename | Input::Command | Input::Add) {
-                3
-            } else {
-                5
-            },
-        );
-        frame.render_widget(Clear, rect);
-        if input == Input::Palette {
-            let parts = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(3),
-                    Constraint::Min(1),
-                    Constraint::Length(3),
-                ])
-                .split(rect);
-            frame.render_widget(
-                Paragraph::new(format!("> {}", safe_text(&app.text)))
-                    .block(block("Actions · type to filter".into(), true)),
-                parts[0],
-            );
-            let items = app
-                .palette()
-                .iter()
-                .map(|(_, s)| ListItem::new(*s))
-                .collect::<Vec<_>>();
-            let mut state =
-                ratatui::widgets::ListState::default().with_selected(Some(app.palette_selected));
-            frame.render_stateful_widget(
-                List::new(items)
-                    .block(Block::default().borders(Borders::ALL))
-                    .highlight_style(selected_style()),
-                parts[1],
-                &mut state,
-            );
-            frame.render_widget(
-                Paragraph::new(app.palette_scope())
-                    .wrap(Wrap { trim: false })
-                    .block(Block::default().borders(Borders::ALL)),
-                parts[2],
-            );
-        } else {
-            let editing = matches!(input, Input::Rename | Input::Command | Input::Add);
-            let cursor_width = if editing {
-                Span::raw(safe_label(if input == Input::Add {
-                    &app.text
-                } else {
-                    &app.text[..app.rename_cursor]
-                }))
-                .width() as u16
-                    + 2
-            } else {
-                0
-            };
-            let scroll = cursor_width.saturating_sub(rect.width.saturating_sub(3));
-            frame.render_widget(
-                Paragraph::new(
-                    if matches!(input, Input::Rename | Input::Command | Input::Add) {
-                        format!("> {}", safe_label(&app.text))
-                    } else {
-                        format!("> {}\nEnter confirm · Escape cancel", safe_label(&app.text))
-                    },
-                )
-                .scroll((0, scroll))
-                .block(block(
-                    if input == Input::Command {
-                        app.command_target
-                            .as_ref()
-                            .map(|(d, path)| {
-                                format!(
-                                    "Run command · {} · {}",
-                                    identity(&app.devices[*d]),
-                                    safe_label(
-                                        app.browser
-                                            .as_ref()
-                                            .filter(|b| b.device == *d && b.path == *path)
-                                            .map(|b| b.display_path.as_str())
-                                            .unwrap_or(path)
-                                    )
-                                )
-                            })
-                            .unwrap_or_else(|| "Run command".into())
-                    } else if input == Input::Add && app.network_add_target.is_some() {
-                        let (d, address) = app.network_add_target.as_ref().unwrap();
-                        format!(
-                            "SSH account · {} via {}",
-                            safe_label(address),
-                            safe_label(&app.devices[*d].name)
-                        )
-                    } else if input == Input::Add && app.pending_add_via.is_some() {
-                        format!(
-                            "Add by SSH address via {} · user@host",
-                            safe_label(&app.pending_add_via.as_ref().unwrap().name)
-                        )
-                    } else {
-                        match input {
-                            Input::Search | Input::PreviewSearch => "Search",
-                            Input::Add => "Add by SSH address · alias or user@host",
-                            Input::Rename => "Rename",
-                            Input::Command => "Run command",
-                            _ => "Directory name",
-                        }
-                        .into()
-                    },
-                    true,
-                )),
-                rect,
-            );
-            if editing {
-                frame.set_cursor_position((rect.x + 1 + cursor_width - scroll, rect.y + 1));
-            }
-        }
-    }
-    if let Some(dialog) = &app.dialog {
-        let (title, labels, detail) = match dialog {
-            Dialog::Links(links) => (
-                "Links".into(),
-                links.iter().map(|l|safe_label(&l.label)).collect(),
-                links.get(app.dialog_selected).map(|l|{
-                    if crate::markdown_links::web_target(&l.target) {return format!("Viewer browser\n{}",safe_text(&l.target));}
-                    app.browser.as_ref().and_then(|b|b.preview_path.as_ref().map(|p|(b,p))).and_then(|(b,p)|crate::files::decode_path(p).ok().and_then(|p|crate::markdown_links::resolve_file_link(&p,&l.target).ok().flatten()).map(|(path,_)|format!("Files · {}\n{}",identity(&app.devices[b.device]),safe_label(&path.to_string_lossy())))).unwrap_or_else(||safe_text(&l.target))
-                }).unwrap_or_default(),
-            ),
-            Dialog::Device(purpose) => (
-                match purpose {
-                    ChooseDevice::Work => "Sessions · choose device or All devices",
-                    ChooseDevice::Network => "Network · choose device or All devices",
-                    ChooseDevice::AddGateway => "Add by SSH address · choose gateway",
-                    ChooseDevice::Shell => "New shell · choose device · starts in home",
-                    ChooseDevice::New => "New session · execution device",
-                    ChooseDevice::Terminal => "SSH terminal · choose device · exit returns",
-                    ChooseDevice::Files => "Files · choose device",
-                    ChooseDevice::Destination => "Transfer to · destination device",
-                }
-                .to_string(),
-                app.device_choices(*purpose).iter().map(|d| match d {
-                    Some(d) => format!("{} · {}", safe_label(&app.devices[*d].name), identity(&app.devices[*d])),
-                    None if *purpose == ChooseDevice::AddGateway => "Direct SSH from this viewer".into(),
-                    None => "All devices".into(),
-                }).collect::<Vec<_>>(),
-                if *purpose == ChooseDevice::Destination {
-                    app.clipboard
-                        .as_ref()
-                        .map(|c| {
-                            format!(
-                                "Source: {} · {}\nChoose device, browse folder, then p Paste here\nEnter choose · Escape cancel",
-                                identity(&app.devices[c.device]),
-                                format!("{} {} items", if c.cut { "cut" } else { "copy" }, c.entries.len())
-                            )
-                        })
-                        .unwrap_or_else(|| "Enter choose · Escape cancel".into())
-                } else {
-                    "Enter choose · Escape cancel".to_string()
-                },
-            ),
-            Dialog::Provider(d, path) => (
-                format!("New session · {}", identity(&app.devices[*d])),
-                app.provider_choices(*d)
-                    .iter()
-                    .map(|provider| match *provider {
-                        "claude" => "Claude · existing host profile".into(),
-                        "codex" => "Codex · existing host profile".into(),
-                        _ => "Shell · ordinary terminal".into(),
-                    })
-                    .collect(),
-                if app.provider_loading.contains(d) {
-                    "Checking installed agents… · Shell is available now".into()
-                } else if !app
-                    .providers
-                    .get(d)
-                    .is_some_and(|(_, checked)| transport::now().saturating_sub(*checked) < 60)
-                {
-                    "Agent availability unknown · Escape, then Refresh to retry".into()
-                } else if let Some(path) = path {
-                    let location = app
-                        .browser
-                        .as_ref()
-                        .filter(|b| b.device == *d && b.path == *path)
-                        .map(|b| b.display_path.as_str())
-                        .unwrap_or(path);
-                    format!(
-                        "Enter starts here: {} · Escape cancel",
-                        safe_label(location)
-                    )
-                } else {
-                    "Enter choose · next: browse folder, then n to start".into()
-                },
-            ),
-            Dialog::Permissions(d, path, provider) => (
-                format!("{} permissions · {}", provider, identity(&app.devices[*d])),
-                vec!["Default · existing host permissions".into(), "YOLO · bypass approvals".into()],
-                format!("{}\nApplies to this new session only.\nYOLO bypasses approval prompts; Codex also disables its sandbox.\nEnter starts · Escape cancels", safe_label(path)),
-            ),
-            Dialog::StopShell(d, session) => (
-                format!("Stop {} session?", session.provider), vec!["Keep session".into(), "Stop session".into()],
-                format!("Running work in this session will end.\n{}\n{}\n{}", identity(&app.devices[*d]), safe_label(&session.name), safe_label(&session.directory)),
-            ),
-            Dialog::Delete(d, entries) => (
-                format!("Delete {} {}?", entries.len(), if entries.len() == 1 { "item" } else { "items" }),
-                vec!["Cancel · keep files".into(), "Delete permanently".into()],
-                format!("{}\n{}\n{}",
-                    if entries.iter().any(|e| e.kind == "directory") { "No undo · folders include their contents." } else { "Deletion cannot be undone." }, identity(&app.devices[*d]),
-                    entries.iter().map(|e| format!("{} {}", if ascii() { "-" } else { "•" }, safe_label(&e.name))).collect::<Vec<_>>().join("\n")),
-            ),
-            Dialog::PendingExit(count) => (
-                "File actions are still being submitted".into(),
-                vec!["Stay · finish submitting".into(), "Quit · discard unsubmitted actions".into()],
-                format!("{count} actions have not been submitted.\nAlready detached transfers continue.\nEnter chooses · Escape stays"),
-            ),
-            Dialog::Matching(d, path, provider, s) => (
-                format!("Matching {provider} · {}", identity(&app.devices[*d])),
-                vec![
-                    format!("Open existing · {}", safe_label(&s.name)),
-                    "Create another session".into(),
-                ],
-                safe_label(path),
-            ),
-            Dialog::Peer(d) => (
-                format!("Device · {}", safe_label(&app.devices[*d].name)),
-                vec!["Open sessions".into(), "Browse files".into(), "New persistent shell · tmux".into(), "New session".into(), "SSH terminal · exit returns".into()],
-                format!("{}\n{}\nFrom viewer · helper evidence\nVia selected device: unknown", identity(&app.devices[*d]), app.peer_status(*d)),
-            ),
-            Dialog::Neighbor(d, candidate) => (
-                format!("Neighbor · {}", safe_label(candidate["address"].as_str().unwrap_or("unknown"))),
-                vec![if neighbor_connectable(candidate) { "Connect via this device".into() } else { "Connect unavailable · link-local scope".into() }],
-                format!("Via {}\n{}\nEnter chooses · Escape cancels", identity(&app.devices[*d]), neighbor_detail(candidate)),
-            ),
-            Dialog::Jobs => {
-                let jobs = app.job_rows();
-                let detail = jobs
-                    .get(app.dialog_selected)
-                    .map(|(_, j)| {
-                        format!(
-                            "{}\nRoute: {}\nSource: {} · {}\nDestination: {} · {}",
-                            j["error"].as_str().map(safe_label).unwrap_or_else(|| format!("{} · {}", transfer_status(j), if j["operation"] == "move" { "move" } else { "copy" })),
-                            safe_label(j["route"].as_str().unwrap_or("route unknown")),
-                            safe_label(j["source_host"].as_str().unwrap_or("unknown host")),
-                            safe_label(j["source_display"].as_str().or(j["source_path"].as_str()).unwrap_or("")),
-                            safe_label(j["destination_host"].as_str().unwrap_or("unknown host")),
-                            transfer_destination(j),
-                        )
-                    })
-                    .unwrap_or_else(|| "No transfers yet · c copy / x cut → folder → p paste".into());
-                (
-                    "Transfers".into(),
-                    jobs.iter()
-                        .map(|(_, j)| {
-                            format!(
-                                "{} {} · {} → {} · {} / {}",
-                                transfer_status(j),
-                                transfer_name(j),
-                                safe_label(j["source_host"].as_str().unwrap_or("?")),
-                                safe_label(j["destination_host"].as_str().unwrap_or("?")),
-                                human_size(j["bytes"].as_u64().unwrap_or(0)),
-                                human_size(j["total"].as_u64().unwrap_or(0))
-                            )
-                        })
-                        .collect(),
-                    detail,
-                )
-            }
-        };
-        if matches!(dialog, Dialog::Delete(..) | Dialog::StopShell(..)) {
-            let stop = matches!(dialog, Dialog::StopShell(..));
-            let rect = confirmation_popup(area, &detail);
-            frame.render_widget(Clear, rect);
-            frame.render_widget(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(if ascii() {
-                        ratatui::widgets::BorderType::Plain
-                    } else {
-                        ratatui::widgets::BorderType::Rounded
-                    })
-                    .border_style(tint(Color::Red))
-                    .title(Line::from(Span::styled(
-                        format!(" {title} "),
-                        tint(Color::Red).add_modifier(Modifier::BOLD),
-                    ))),
-                rect,
-            );
-            let inner = Rect::new(
-                rect.x + 2,
-                rect.y + 1,
-                rect.width.saturating_sub(4),
-                rect.height.saturating_sub(2),
-            );
-            let rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(2),
-                    Constraint::Length(1),
-                    Constraint::Length(3),
-                    Constraint::Length(1),
-                ])
-                .split(inner);
-            frame.render_widget(
-                Paragraph::new(detail)
-                    .wrap(Wrap { trim: false })
-                    .scroll((app.dialog_scroll, 0)),
-                rows[0],
-            );
-            confirmation_buttons(
-                frame,
-                rows[2],
-                stop,
-                app.dialog_selected,
-                app.dialog_detail_focus,
-                ConfirmationLayout::Separate,
-            );
-        } else {
-            let mut rect = popup(
-                area,
-                90,
-                if matches!(dialog, Dialog::Jobs) {
-                    area.height.saturating_sub(6)
-                } else {
-                    15
-                },
-            );
-            if matches!(dialog, Dialog::Jobs) {
-                rect.y = area.y + area.height.saturating_sub(rect.height + 5);
-            }
-            frame.render_widget(Clear, rect);
-            let parts = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints(if matches!(dialog, Dialog::Jobs) {
-                    vec![
-                        Constraint::Length((rect.height / 3).max(4)),
-                        Constraint::Min(5),
-                    ]
-                } else {
-                    vec![
-                        Constraint::Length((labels.len() as u16 + 2).min(6)),
-                        Constraint::Min(4),
-                    ]
-                })
-                .split(rect);
-            let selection_style = if app.dialog_detail_focus {
-                accent()
-            } else {
-                selected_style()
-            };
-            if matches!(dialog, Dialog::Jobs) {
-                let progress_width = if parts[0].width < 60 { 10 } else { 18 };
-                let file_width = parts[0].width.saturating_sub(progress_width + 15) as usize;
-                let rows = app
-                    .job_rows()
-                    .into_iter()
-                    .map(|(_, job)| {
-                        let status_color = match job["status"].as_str() {
-                            Some("failed" | "incomplete") => Color::Red,
-                            Some("complete") => Color::Green,
-                            _ => Color::Yellow,
-                        };
-                        let operation = if job["operation"] == "move" {
-                            "move"
-                        } else {
-                            "copy"
-                        };
-                        Row::new(vec![
-                            Cell::from(Span::styled(
-                                safe_label(job["status"].as_str().unwrap_or("unknown")),
-                                tint(status_color),
-                            )),
-                            Cell::from(Line::from(vec![
-                                Span::styled(
-                                    format!("{operation} "),
-                                    tint(if operation == "move" {
-                                        Color::Magenta
-                                    } else {
-                                        Color::Cyan
-                                    }),
-                                ),
-                                Span::raw(compact_path(
-                                    &transfer_name(&job),
-                                    file_width.saturating_sub(5),
-                                )),
-                            ])),
-                            Cell::from(format!(
-                                "{}/{}",
-                                human_size(job["bytes"].as_u64().unwrap_or(0)),
-                                human_size(job["total"].as_u64().unwrap_or(0))
-                            )),
-                        ])
-                    })
-                    .collect::<Vec<_>>();
-                let mut state = TableState::default().with_selected(Some(app.dialog_selected));
-                frame.render_stateful_widget(
-                    Table::new(
-                        rows,
-                        [
-                            Constraint::Length(10),
-                            Constraint::Min(8),
-                            Constraint::Length(progress_width),
-                        ],
-                    )
-                    .header(Row::new(["Status", "File", "Progress"]).style(muted()))
-                    .column_spacing(1)
-                    .block(block(title, true))
-                    .row_highlight_style(selection_style),
-                    parts[0],
-                    &mut state,
-                );
-            } else {
-                let mut state =
-                    ratatui::widgets::ListState::default().with_selected(Some(app.dialog_selected));
-                frame.render_stateful_widget(
-                    List::new(labels.into_iter().map(ListItem::new).collect::<Vec<_>>())
-                        .block(block(title, true))
-                        .highlight_style(selection_style),
-                    parts[0],
-                    &mut state,
-                );
-            }
-            frame.render_widget(
-                Paragraph::new(detail)
-                    .wrap(Wrap { trim: false })
-                    .scroll((app.dialog_scroll, 0))
-                    .block(block("Details · PgUp/PgDn".into(), app.dialog_detail_focus)),
-                parts[1],
-            );
-        }
-    }
-    if app.help {
-        let rect = popup(area, 76, 20);
-        frame.render_widget(Clear, rect);
-        let key_style = accent().add_modifier(Modifier::BOLD);
-        let key_row = |keys: &str, description: &str| {
-            Line::from(vec![
-                Span::styled(format!("{keys:<22} "), key_style),
-                Span::raw(description.to_owned()),
-            ])
-        };
-        let mut help = vec![
-            key_row("Arrows / h j k l", "Navigate"),
-            key_row("Ctrl+arrows / hjkl", "Move panel focus (hold Ctrl)"),
-            key_row("Enter", "Open / enter session with input"),
-            key_row("Escape", "Back / clear current mode"),
-            key_row("Tab / Shift+Tab", "Next / previous panel"),
-            key_row("/", "Search"),
-            key_row("Ctrl+P", "Actions"),
-            key_row(
-                "n",
-                if app.view == View::Files
-                    && app.browser.as_ref().is_some_and(|b| !b.search.is_empty())
-                {
-                    "Next matching file; clear search for New session"
-                } else {
-                    "New session in current folder"
-                },
-            ),
-            key_row(":", "Run command in current folder"),
-            key_row("Ctrl+C", "Quit cx; work keeps running"),
-        ];
-        if app.view == View::Work {
-            help.push(key_row("d", "Stop selected CX-managed session · confirm"));
-        }
-        if app.view == View::Files && app.browser.as_ref().is_some_and(|b| b.preview.is_some()) {
-            help.extend([
-                key_row("gg / G", "Preview top / bottom (first/last PDF page)"),
-                key_row("j/k · PgUp/PgDn", "Scroll preview / change PDF page"),
-                key_row(
-                    "Escape",
-                    "Finish search / clear highlights / return to files",
-                ),
-            ]);
-            if app.text_preview_active() {
-                help.extend([
-                    key_row("/", "Search preview text, live fuzzy matches"),
-                    key_row("n / N", "Next / previous match, wrap around"),
-                    key_row(
-                        "o / click link",
-                        "Inspect links; Enter opens viewer browser",
-                    ),
-                ]);
-            }
-        } else if app.view == View::Files {
-            help.push(Line::from(Span::styled("Files", key_style)));
-            for (keys, description) in [
-                ("Left/h · Right/l", "Parent / enter directory"),
-                ("Space", "Select and advance"),
-                ("v · u", "Visual range / clear selection"),
-                (".", "Show / hide hidden files"),
-                ("/ · n / N", "Highlight names / next / previous match"),
-                ("f", "Filter names"),
-                (
-                    "c/y · x",
-                    "Copy / cut, then choose another folder or device",
-                ),
-                ("p · Y", "Paste here / clear clipboard"),
-                ("t", "Transfer to… choose device, folder, then p"),
-                ("T", "Transfer jobs and results"),
-                ("r · d", "Rename / confirm permanent deletion"),
-                ("M · o", "New folder / cycle copy conflict policy"),
-                ("gg / G · 5j / 5k", "First/last file / counted movement"),
-            ] {
-                help.push(key_row(keys, description));
-            }
-        }
-        if matches!(app.dialog, Some(Dialog::Jobs)) {
-            help.push(Line::from(Span::styled("Transfer jobs", key_style)));
-            help.extend([
-                key_row("c · r", "Cancel / retry saved job"),
-                key_row("Enter / Tab", "Focus details"),
-                key_row("PgUp/PgDn", "Scroll details"),
-            ]);
-        }
-        help.push(Line::default());
-        if app.view == View::Work
-            && app
-                .selected_session()
-                .is_some_and(|(_, s)| !s.external && s.provider == "shell")
-        {
-            help.push(key_row(
-                "d",
-                "Stop selected CX-managed session · confirmation",
-            ));
-        }
-        help.push(Line::raw("Native terminals own their input."));
-        help.push(key_row("Ctrl+]", "Return from a managed session"));
-        help.push(Line::raw("External sessions keep their tmux bindings."));
-        help.push(Line::default());
-        help.push(Line::from(Span::styled(
-            "Available actions · Ctrl+P",
-            key_style,
-        )));
-        for (action, label) in ACTIONS
-            .iter()
-            .filter(|(a, _)| workspace_action(*a) && app.action_enabled(*a))
-        {
-            let keys = match action {
-                Action::TransferTo => "t",
-                Action::Jobs => "T",
-                Action::Copy => "c / y",
-                Action::Cut => "x",
-                Action::Rename => "r",
-                Action::Delete => "d",
-                Action::Hidden => ".",
-                Action::Filter => "f",
-                Action::Select => "Space",
-                Action::Visual => "v",
-                Action::Paste => "p",
-                Action::Help => "? / F1",
-                Action::Quit => "Ctrl+C",
-                _ => "",
-            };
-            let description = if matches!(
-                action,
-                Action::TransferTo
-                    | Action::Copy
-                    | Action::Cut
-                    | Action::Rename
-                    | Action::Delete
-                    | Action::Hidden
-                    | Action::Filter
-                    | Action::Select
-                    | Action::Visual
-            ) {
-                label
-                    .rsplit_once(" · ")
-                    .map(|(description, _)| description)
-                    .unwrap_or(label)
-            } else {
-                label
-            };
-            help.push(key_row(keys, description));
-        }
-        frame.render_widget(
-            Paragraph::new(help)
-                .wrap(Wrap { trim: false })
-                .scroll((app.help_scroll, 0))
-                .block(block("Help".into(), true)),
-            rect,
-        );
-    }
-}
 fn markdown_heading_slug(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)
@@ -7277,56 +6435,79 @@ fn render_browser(
         .split(area);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(format!(" {label}  "), accent().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(
+                    " {}  ",
+                    b.container
+                        .as_ref()
+                        .map(|c| format!("Container · {}", safe_label(&c.name)))
+                        .unwrap_or_else(|| label.into())
+                ),
+                accent().add_modifier(Modifier::BOLD),
+            ),
             Span::styled(identity(device), muted()),
         ])),
         parts[0],
     );
     frame.render_widget(
-        Paragraph::new(vec![Line::from(vec![
-            Span::styled(
-                format!(
-                    " {} ",
-                    if b.visual_anchor.is_some() {
-                        "VISUAL"
-                    } else {
-                        "NORMAL"
-                    }
+        Paragraph::new(if b.container.is_some() {
+            vec![Line::from(vec![
+                Span::styled(" READ-ONLY ", accent().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!(
+                        "hidden {}{}",
+                        if b.show_hidden { "shown" } else { "off" },
+                        if b.loading { " · loading" } else { "" }
+                    ),
+                    muted(),
                 ),
-                tint(if b.visual_anchor.is_some() {
-                    Color::Magenta
-                } else {
-                    Color::Green
-                })
-                .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{} selected{}", b.marked.len(), {
-                    let shown = browser_entries(b)
-                        .iter()
-                        .filter(|e| b.marked.contains(&e.path))
-                        .count();
-                    if shown < b.marked.len() {
-                        format!(" ({shown} shown)")
+            ])]
+        } else {
+            vec![Line::from(vec![
+                Span::styled(
+                    format!(
+                        " {} ",
+                        if b.visual_anchor.is_some() {
+                            "VISUAL"
+                        } else {
+                            "NORMAL"
+                        }
+                    ),
+                    tint(if b.visual_anchor.is_some() {
+                        Color::Magenta
                     } else {
-                        String::new()
-                    }
-                }),
-                if b.marked.is_empty() {
-                    muted()
-                } else {
-                    tint(Color::Yellow)
-                },
-            ),
-            Span::styled(
-                format!(
-                    " · hidden {}{}",
-                    if b.show_hidden { "shown" } else { "off" },
-                    if b.loading { " · loading" } else { "" }
+                        Color::Green
+                    })
+                    .add_modifier(Modifier::BOLD),
                 ),
-                muted(),
-            ),
-        ])]),
+                Span::styled(
+                    format!("{} selected{}", b.marked.len(), {
+                        let shown = browser_entries(b)
+                            .iter()
+                            .filter(|e| b.marked.contains(&e.path))
+                            .count();
+                        if shown < b.marked.len() {
+                            format!(" ({shown} shown)")
+                        } else {
+                            String::new()
+                        }
+                    }),
+                    if b.marked.is_empty() {
+                        muted()
+                    } else {
+                        tint(Color::Yellow)
+                    },
+                ),
+                Span::styled(
+                    format!(
+                        " · hidden {}{}",
+                        if b.show_hidden { "shown" } else { "off" },
+                        if b.loading { " · loading" } else { "" }
+                    ),
+                    muted(),
+                ),
+            ])]
+        }),
         parts[1],
     );
     if let Some(preview) = &b.preview {
@@ -7391,9 +6572,11 @@ fn render_browser(
                 .iter()
                 .enumerate()
                 .map(|(index, e)| {
-                    let clip = clipboard.filter(|c| {
-                        c.device == b.device && c.entries.iter().any(|x| x.path == e.path)
-                    });
+                    let clip = clipboard
+                        .filter(|c| c.container == b.container)
+                        .filter(|c| {
+                            c.device == b.device && c.entries.iter().any(|x| x.path == e.path)
+                        });
                     let (marker, style) = if b.marked.contains(&e.path) {
                         (if ascii() { "*" } else { "●" }, tint(Color::Yellow))
                     } else if let Some(c) = clip {
@@ -7476,6 +6659,8 @@ fn render_browser(
     }
     let bottom = if b.preview.is_some() {
         " Preview · j/k scroll · Escape back".into()
+    } else if label.starts_with("Destination") && clipboard.is_some() {
+        " Enter transfer here · h/l folders".into()
     } else if let Some(c) = clipboard {
         format!(
             " {} {} · {}{}",
@@ -7509,7 +6694,11 @@ fn render_browser(
     } else if !b.filter.is_empty() {
         format!(" f Filter: {}", safe_label(&b.filter))
     } else {
-        " Space select · v range · . hidden".into()
+        if b.container.is_some() {
+            " Read-only · . hidden · f filter · n shell".into()
+        } else {
+            " Space select · v range · . hidden".into()
+        }
     };
     frame.render_widget(
         Paragraph::new(bottom).style(if clipboard.is_some() {
@@ -7538,6 +6727,15 @@ fn human_size(size: u64) -> String {
         format!("{:.1} GiB", size as f64 / (1024.0 * 1024.0 * 1024.0))
     }
 }
+fn transfer_spinner(frame: usize, plain: bool) -> &'static str {
+    let frames: &[&str] = if plain {
+        &["|", "/", "-", "\\"]
+    } else {
+        &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    };
+    frames[frame % frames.len()]
+}
+
 fn transfer_name(job: &Value) -> String {
     let path = job["source_display"]
         .as_str()
@@ -8441,11 +7639,6 @@ fn can_restart(app: &App) -> bool {
 fn restart_ready(app: &App, idle: Duration, pending_input: bool) -> bool {
     !pending_input && idle >= Duration::from_secs(3) && can_restart(app)
 }
-// Align notices with the padded footer keys and sidebar text, including narrow
-// layouts. The notice remains on the terminal's default background.
-fn notice_area(area: Rect) -> Rect {
-    area.inner(ratatui::layout::Margin::new(2, 0))
-}
 fn version_notice(message: &str) -> String {
     format!(
         "cx v{} {} {}",
@@ -8466,6 +7659,17 @@ fn update_check_notice(result: &Result<crate::update::CheckOutcome>) -> String {
         }
         Err(_) => "update unavailable; version kept".into(),
     })
+}
+
+fn update_notice_kind(result: &Result<crate::update::CheckOutcome>) -> NoticeKind {
+    use crate::update::CheckOutcome;
+    match result {
+        Ok(CheckOutcome::Current | CheckOutcome::Ready(_)) => NoticeKind::Success,
+        Ok(CheckOutcome::Offline | CheckOutcome::Unavailable(_) | CheckOutcome::Skipped) => {
+            NoticeKind::Warning
+        }
+        Err(_) => NoticeKind::Error,
+    }
 }
 
 enum UpdatePhase {
@@ -8556,7 +7760,10 @@ fn start_task_workers(rx: mpsc::Receiver<Task>, replies: mpsc::Sender<Reply>) {
                 };
                 let result = transport::request(&task.execution, task.op.clone());
                 let preview = if matches!(
-                    task.op,
+                    match &task.op {
+                        Operation::ContainerFiles { operation, .. } => operation.as_ref(),
+                        other => other,
+                    },
                     Operation::Preview { .. } | Operation::PreviewPage { .. }
                 ) {
                     result.as_ref().ok().map(RichPreview::from_value)
@@ -8590,6 +7797,7 @@ fn native_preview_area(app: &App, area: Rect) -> Option<Rect> {
         || app.help
         || app.dialog.is_some()
         || app.input.is_some()
+        || notifications::visible(&app.notice)
     {
         return None;
     }
@@ -8688,7 +7896,9 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
     load_cache(&mut app);
     if let Some(name) = restore {
         if let Err(error) = restore_restart(&mut app, name) {
-            app.notice = safe_text(&format!("Update restored workspace defaults: {error:#}"));
+            app.set_notice(safe_text(&format!(
+                "Update restored workspace defaults: {error:#}"
+            )));
         }
     }
     if restore.is_some() && app.view == View::Files {
@@ -8712,6 +7922,8 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
     let mut wheel_reports = WheelReports::default();
     let mut last_refresh = Instant::now();
     let mut last_jobs = Instant::now();
+    let mut last_transfer_frame = Instant::now();
+    let mut notice_was_animating = false;
     while !app.quit && !stopping.load(std::sync::atomic::Ordering::Relaxed) {
         for update in transport::drain_host_updates() {
             app.host_updated(update);
@@ -8724,11 +7936,11 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                 start_update_check(&update_tx, true);
                 update_phase = UpdatePhase::Checking;
                 last_update_check = Instant::now();
-                app.notice = version_notice("checking verified releases...");
+                app.set_notice(version_notice("checking verified releases..."));
                 dirty = true;
             } else if matches!(update_phase, UpdatePhase::Checking) {
                 update_report_requested = true;
-                app.notice = version_notice("checking verified releases...");
+                app.set_notice(version_notice("checking verified releases..."));
                 dirty = true;
             }
         }
@@ -8738,16 +7950,22 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                     let force = force || std::mem::take(&mut update_report_requested);
                     update_phase = match result {
                         Ok(crate::update::CheckOutcome::Ready(plan)) => {
-                            app.notice = version_notice(&format!(
-                                "v{} ready; waiting for idle",
-                                safe_label(&plan.version)
-                            ));
+                            app.set_notice_as(
+                                NoticeKind::Success,
+                                version_notice(&format!(
+                                    "v{} ready; waiting for idle",
+                                    safe_label(&plan.version)
+                                )),
+                            );
                             dirty = true;
                             UpdatePhase::Ready(plan)
                         }
                         other => {
                             if force {
-                                app.notice = update_check_notice(&other);
+                                app.set_notice_as(
+                                    update_notice_kind(&other),
+                                    update_check_notice(&other),
+                                );
                                 dirty = true;
                             }
                             UpdatePhase::Idle
@@ -8758,7 +7976,10 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                     update_phase = match result {
                         Ok(path) => UpdatePhase::Installed(path),
                         Err(_) => {
-                            app.notice = version_notice("update could not install; version kept");
+                            app.set_notice_as(
+                                NoticeKind::Error,
+                                version_notice("update could not install; version kept"),
+                            );
                             dirty = true;
                             UpdatePhase::Idle
                         }
@@ -8782,7 +8003,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                     thread::spawn(move || {
                         let _ = tx.send(UpdateEvent::Installed(crate::update::install(&plan)));
                     });
-                    app.notice = version_notice("installing verified update...");
+                    app.set_notice(version_notice("installing verified update..."));
                     dirty = true;
                 }
             } else if let UpdatePhase::Installed(path) = &update_phase {
@@ -8803,13 +8024,15 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                             .exec();
                         let _ = std::fs::remove_file(store::state_dir().join(name));
                         screen.resume()?;
-                        app.notice =
-                            safe_text(&format!("Update installed; reopen cx to use it: {error}"));
+                        app.set_notice_as(
+                            NoticeKind::Warning,
+                            safe_text(&format!("Update installed; reopen cx to use it: {error}")),
+                        );
                         dirty = true;
                         update_phase = UpdatePhase::Idle;
                     }
                     Err(_) => {
-                        app.notice="Update installed · workspace too large to restore; reopen cx when convenient".into();
+                        app.set_notice_as(NoticeKind::Warning, "Update installed · workspace too large to restore; reopen cx when convenient".into());
                         dirty = true;
                         update_phase = UpdatePhase::Idle;
                     }
@@ -8829,7 +8052,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             cleanup_native_preview(&mut screen, &mut native_preview)?;
             let via = app.pending_add_via.take();
             let owned_target = target.clone();
-            app.notice = format!("Connecting to {}", safe_label(&target));
+            app.set_notice(format!("Connecting to {}", safe_label(&target)));
             screen
                 .terminal
                 .draw(|frame| render_with_native(frame, &app, None))?;
@@ -8865,10 +8088,16 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                         })
                         .collect();
                     app.devices = updated;
-                    app.notice = format!("Added {}", safe_label(&target));
+                    app.set_notice_as(
+                        NoticeKind::Success,
+                        format!("Added {}", safe_label(&target)),
+                    );
                     app.refresh_work();
                 }
-                Err(e) => app.notice = safe_text(&format!("Enrollment failed: {e:#}")),
+                Err(e) => app.set_notice_as(
+                    NoticeKind::Error,
+                    safe_text(&format!("Enrollment failed: {e:#}")),
+                ),
             }
             dirty = true;
         }
@@ -8878,10 +8107,17 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             let result = sessions::login_terminal(&device);
             screen.resume()?;
             last_interaction = Instant::now();
-            app.notice = match result {
-                Ok(()) => format!("Returned from {}", identity(&device)),
-                Err(e) => safe_text(&format!("Terminal failed: {e:#}")),
-            };
+            app.set_notice_as(
+                if result.is_err() {
+                    NoticeKind::Error
+                } else {
+                    NoticeKind::Info
+                },
+                match result {
+                    Ok(()) => format!("Returned from {}", identity(&device)),
+                    Err(e) => safe_text(&format!("Terminal failed: {e:#}")),
+                },
+            );
             dirty = true;
         }
         if let Some((device, command)) = app.pending_command.take() {
@@ -8890,10 +8126,17 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             let result = sessions::run_command(&device, &command);
             screen.resume()?;
             last_interaction = Instant::now();
-            app.notice = match result {
-                Ok(()) => format!("Returned from {}", identity(&device)),
-                Err(e) => safe_text(&format!("Command failed: {e:#}")),
-            };
+            app.set_notice_as(
+                if result.is_err() {
+                    NoticeKind::Error
+                } else {
+                    NoticeKind::Info
+                },
+                match result {
+                    Ok(()) => format!("Returned from {}", identity(&device)),
+                    Err(e) => safe_text(&format!("Command failed: {e:#}")),
+                },
+            );
             if app.view == View::Files {
                 app.refresh();
             }
@@ -8905,16 +8148,24 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             let result = sessions::attach(&app.devices[d], &session, observe);
             screen.resume()?;
             last_interaction = Instant::now();
-            app.notice = match result {
-                Ok(()) => format!(
-                    "Returned from {} · session remains on execution host",
-                    identity(&app.devices[d])
-                ),
-                Err(e) => safe_text(&format!("Attachment failed: {e:#}")),
-            };
+            app.set_notice_as(
+                if result.is_err() {
+                    NoticeKind::Error
+                } else {
+                    NoticeKind::Info
+                },
+                match result {
+                    Ok(()) => format!(
+                        "Returned from {} · session remains on execution host",
+                        identity(&app.devices[d])
+                    ),
+                    Err(e) => safe_text(&format!("Attachment failed: {e:#}")),
+                },
+            );
             app.refresh_work();
             dirty = true;
         }
+        dirty |= app.expire_notice(Instant::now());
         let was_encoding = native_preview.pending();
         let size = screen.terminal.size()?;
         prepare_native_preview(
@@ -8932,6 +8183,18 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             screen.terminal.clear()?;
             dirty = true;
         }
+        // Animate only while work is pending; idle keeps its existing bounded redraw.
+        if !app.active_transfer_keys().is_empty()
+            && last_transfer_frame.elapsed() >= Duration::from_millis(160)
+        {
+            app.transfer_frame = app.transfer_frame.wrapping_add(1);
+            last_transfer_frame = Instant::now();
+            dirty = true;
+        }
+        let notice_is_animating =
+            notifications::animating(app.notice_started, app.notice_deadline, Instant::now());
+        dirty |= notice_is_animating || notice_was_animating;
+        notice_was_animating = notice_is_animating;
         // Capture wheel reports throughout cx so the emulator does not replace
         // them with accelerated arrow-key bursts. suspend() releases this before
         // handing the terminal to SSH/tmux/native commands.
@@ -8942,7 +8205,11 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                 .draw(|frame| render_with_native(frame, &app, Some(&mut native_preview)))?;
             dirty = false;
         }
-        if event::poll(Duration::from_millis(100))? {
+        if event::poll(notifications::poll_interval(
+            app.notice_started,
+            app.notice_deadline,
+            Instant::now(),
+        ))? {
             for (input, observed) in read_input_batch()? {
                 if !wheel_reports.accepts(&input, observed) {
                     continue;
@@ -9000,12 +8267,14 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             if let Some(browser) = &app.browser {
                 app.check_providers(browser.device);
             }
-            if let Some(Dialog::Provider(device, _)) = app.dialog {
+            if let Some(Dialog::Provider(device, _) | Dialog::SessionChooser(device, _)) =
+                app.dialog
+            {
                 app.check_providers(device);
             }
             if app.view == View::Work {
                 app.refresh_work();
-            } else if app.view == View::Network {
+            } else if app.view == View::Network || app.view == View::Containers {
                 app.refresh();
             }
             if app.browser.is_some() {
@@ -9021,4173 +8290,18 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::backend::TestBackend;
-    fn app() -> App {
-        let (tx, _) = mpsc::sync_channel(32);
-        App::new(
-            vec![Device {
-                id: "local".into(),
-                name: "workstation".into(),
-                target: None,
-                account: "tester".into(),
-                host: "workstation".into(),
-                status: "unknown".into(),
-                observed_at: 0,
-            }],
-            tx,
-        )
-    }
-    fn queued_app() -> (App, mpsc::Receiver<Task>) {
-        let (tx, rx) = mpsc::sync_channel(64);
-        let mut devices = app().devices;
-        let mut remote = devices[0].clone();
-        remote.id = "remote".into();
-        remote.name = "laptop".into();
-        remote.account = "peace".into();
-        remote.host = "laptop".into();
-        remote.target = Some("laptop".into());
-        devices.push(remote);
-        let mut a = App::new(devices, tx);
-        for d in 0..a.devices.len() {
-            a.providers
-                .insert(d, (vec!["claude".into(), "codex".into()], transport::now()));
-        }
-        (a, rx)
-    }
-    fn file_app() -> (App, mpsc::Receiver<Task>) {
-        let (mut a, rx) = queued_app();
-        let mut b = Browser::new(0, "/files".into());
-        b.entries = ["alpha.txt", "beta.txt", "gamma.txt", ".secret"]
-            .iter()
-            .map(|name| Entry {
-                name: (*name).into(),
-                path: format!("/files/{name}"),
-                kind: "file".into(),
-                size: 15,
-                identity: Some(format!("identity-{name}")),
-                hidden: name.starts_with('.'),
-                rename_name: Some((*name).into()),
-            })
-            .collect();
-        a.browser = Some(b);
-        a.view = View::Files;
-        (a, rx)
-    }
-    fn press(a: &mut App, c: char) {
-        a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-    }
-    fn expand_network_observers(a: &mut App) {
-        for d in 0..a.devices.len() {
-            a.network_expanded.insert(a.peer_key(d));
-            a.network_expanded
-                .insert(App::network_key(serde_json::json!([
-                    "lan",
-                    a.devices[d].id
-                ])));
-        }
-    }
-    fn select_network_route(a: &mut App, d: usize, address: &str) {
-        expand_network_observers(a);
-        a.network_selected = a
-            .network_rows()
-            .iter()
-            .position(|r| r["_device"] == d && r["address"] == address)
-            .expect("visible route");
-    }
-    fn select_network_peer(a: &mut App, d: usize) {
-        a.network_selected = a
-            .network_rows()
-            .iter()
-            .position(|r| r["_peer"] == d)
-            .expect("visible peer");
-    }
-    fn network_fixture(a: &mut App) {
-        a.view = View::Network;
-        a.focus = Focus::Workspace;
-        a.network.insert(0, serde_json::json!({"internet":{"state":"unknown"}, "candidates":[
-            {"address":"192.0.2.2","interface":"eth0","source":"neighbor","link_state":"STALE","ssh":{"state":"unknown"}},
-            {"address":"192.0.2.1","interface":"eth0","source":"neighbor","link_state":"REACHABLE","observed_at":transport::now(),"ssh":{"state":"open"}}
-        ]}));
-        select_network_route(a, 0, "192.0.2.1");
-    }
-    fn observer_network_fixture(a: &mut App) {
-        a.view = View::Network;
-        a.focus = Focus::Workspace;
-        let mut candidates = vec![
-            serde_json::json!({"address":"192.0.2.20","interface":"eth0","lladdr":"02:11:22:33:44:55","link_state":"REACHABLE","source":"neighbor"}),
-            serde_json::json!({"address":"2001:db8::20","interface":"eth0","lladdr":"02:11:22:33:44:55","link_state":"STALE","source":"neighbor"}),
-            serde_json::json!({"address":"192.0.2.21","interface":"eth1","lladdr":"02:11:22:33:44:55","link_state":"STALE","source":"neighbor"}),
-            serde_json::json!({"address":"2001:db8::21","interface":"eth1","lladdr":"02:11:22:33:44:55","link_state":"STALE","source":"neighbor"}),
-            serde_json::json!({"address":"192.0.2.30","interface":"eth0","link_state":"STALE","source":"neighbor"}),
-            serde_json::json!({"address":"192.0.2.31","interface":"eth0","link_state":"STALE","source":"neighbor"}),
-        ];
-        candidates.extend((100..111).map(|i| serde_json::json!({"address":format!("192.0.2.{i}"),"interface":"eth0","link_state":"FAILED","source":"neighbor"})));
-        a.network.insert(0,serde_json::json!({"candidates_observed_at":transport::now(),"candidates":candidates,"internet":{"state":"unknown"}}));
-        a.network.insert(1,serde_json::json!({"candidates_observed_at":transport::now(),"candidates":[
-            {"address":"192.0.2.20","interface":"eth0","lladdr":"02:11:22:33:44:55","link_state":"STALE","source":"neighbor"},
-            {"address":"192.0.2.22","interface":"eth0","lladdr":"02:11:22:33:44:55","link_state":"STALE","source":"neighbor"}
-        ],"internet":{"state":"unknown"}}));
-    }
-    #[test]
-    fn relative_markdown_click_uses_document_host_and_restores_parent() {
-        let (mut a, rx) = file_app();
-        let source = "# Top\n[same](one.md) [same](../two%20file.md#section)\n\nOriginal document";
-        let b = a.browser.as_mut().unwrap();
-        b.device = 1;
-        b.selected = 2;
-        b.preview_path = Some("/remote/docs/index.md".into());
-        b.preview = Some(source.into());
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"markdown","text":source}),
-        ));
-        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        t.draw(|f| render(f, &a)).unwrap();
-        let target = "../two%20file.md#section";
-        let point = *a
-            .browser
-            .as_ref()
-            .unwrap()
-            .preview_link_cells
-            .borrow()
-            .iter()
-            .find(|(_, _, tag)| *tag == markdown_link_tag(target))
-            .unwrap();
-        assert_eq!(
-            t.backend().buffer()[(point.0, point.1)].bg,
-            Color::Reset,
-            "private hit-test tags never reach terminal"
-        );
-        let mouse = MouseEvent {
-            kind: MouseEventKind::Down(event::MouseButton::Left),
-            column: point.0,
-            row: point.1,
-            modifiers: KeyModifiers::NONE,
-        };
-        assert!(a.preview_mouse(mouse, Rect::new(0, 0, 80, 24)));
-        assert_eq!(a.dialog_selected, 1);
-        a.dialog = None;
-        assert!(a.preview_mouse(
-            MouseEvent {
-                modifiers: KeyModifiers::SHIFT,
-                ..mouse
-            },
-            Rect::new(0, 0, 80, 24)
-        ));
-        let task = rx.try_recv().unwrap();
-        assert_eq!(task.device, 1);
-        assert!(matches!(&task.op,Operation::Preview{path} if path=="/remote/docs/../two file.md"));
-        let linked = "# Section\nLinked destination\n\n# Section";
-        a.apply(Reply {
-            device: 1,
-            generation: a.generation,
-            op: task.op,
-            preview: None,
-            result: Ok(serde_json::json!({"kind":"markdown","text":linked})),
-        });
-        assert_eq!(a.browser.as_ref().unwrap().device, 1);
-        assert_eq!(
-            a.browser.as_ref().unwrap().preview_path.as_deref(),
-            Some("/remote/docs/../two file.md")
-        );
-        assert_eq!(a.browser.as_ref().unwrap().preview_history.len(), 1);
-        assert!(markdown_anchor_scroll(a.browser.as_ref().unwrap(), "section-1").is_some());
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        let back = rx.try_recv().unwrap();
-        assert_eq!(back.device, 1);
-        assert!(matches!(&back.op,Operation::Preview{path} if path=="/remote/docs/index.md"));
-        a.apply(Reply {
-            device: 1,
-            generation: a.generation,
-            op: back.op,
-            preview: None,
-            result: Ok(serde_json::json!({"kind":"markdown","text":source})),
-        });
-        assert_eq!(a.browser.as_ref().unwrap().selected, 2);
-        assert!(a
-            .browser
-            .as_ref()
-            .unwrap()
-            .preview
-            .as_deref()
-            .unwrap()
-            .contains("Original document"));
-        assert_eq!(a.browser.as_ref().unwrap().path, "/files");
-        t.draw(|f| render(f, &a)).unwrap();
-        let point = *a
-            .browser
-            .as_ref()
-            .unwrap()
-            .preview_link_cells
-            .borrow()
-            .iter()
-            .find(|(_, _, tag)| *tag == markdown_link_tag("one.md"))
-            .unwrap();
-        assert!(a.preview_mouse(
-            MouseEvent {
-                column: point.0,
-                row: point.1,
-                modifiers: KeyModifiers::CONTROL,
-                ..mouse
-            },
-            Rect::new(0, 0, 80, 24)
-        ));
-        assert!(
-            matches!(rx.try_recv().unwrap().op,Operation::Preview{path} if path=="/remote/docs/one.md")
-        );
-    }
+mod tests;
 
-    #[test]
-    fn leaving_linked_preview_discards_history_even_in_cached_locations() {
-        let (mut a, _rx) = file_app();
-        let b = a.browser.as_mut().unwrap();
-        b.preview_history
-            .push(("/old.md".into(), 5, PreviewFind::default()));
-        b.preview_restore = Some((5, PreviewFind::default()));
-        b.preview_anchor = Some("old".into());
-        a.open_browser(0, "/other".into());
-        let old = a.browser_cache.get(&(0, "/files".into())).unwrap();
-        assert!(old.preview_history.is_empty());
-        assert!(old.preview_restore.is_none());
-        assert!(old.preview_anchor.is_none());
-        a.open_browser(0, "/files".into());
-        let b = a.browser.as_mut().unwrap();
-        b.preview_history
-            .push(("/old.md".into(), 5, PreviewFind::default()));
-        a.refresh_browser();
-        assert!(a.browser.as_ref().unwrap().preview_history.is_empty());
-    }
+fn browser_scope_key(scope: Option<&ContainerScope>) -> String {
+    scope
+        .map(|s| format!("{}:{}:{}:{}", s.engine, s.id, s.started_at, s.user))
+        .unwrap_or_default()
+}
 
-    #[test]
-    fn markdown_links_math_and_click_picker_are_safe() {
-        let (mut a, _tasks) = file_app();
-        let source = "# [Docs](https://example.org/docs) [Bad](javascript:alert(1))\n\n- first second third fourth fifth sixth\n  continued bullet text\n\nInline $x^2 + \\alpha$ and `\\alpha`\n\n$$\n\\frac{a}{b} + \\sqrt{x}\n$$\n\n~~~text\n[code](https://ignored) $x^2$\n~~~";
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some(source.into());
-        b.preview_path = Some("/fixture/document.md".into());
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"markdown", "text":source}),
-        ));
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|f| render(f, &a)).unwrap();
-        let b = a.browser.as_ref().unwrap();
-        assert!(!b.preview_link_cells.borrow().is_empty());
-        let position = b.preview_link_cells.borrow()[0];
-        assert!(a.preview_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(event::MouseButton::Left),
-                column: position.0,
-                row: position.1,
-                modifiers: KeyModifiers::NONE
-            },
-            Rect::new(0, 0, 80, 24)
-        ));
-        assert!(
-            matches!(&a.dialog,Some(Dialog::Links(links)) if links.len()==2 && links[0].target=="https://example.org/docs")
-        );
-        a.dialog_selected = 1;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.notice.contains("unsupported URI scheme"));
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        let b = a.browser.as_ref().unwrap();
-        let display = preview_display_lines(b, source)
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !ascii() {
-            assert!(display.contains("x² + α"), "{display}");
-            assert!(display.contains("√"), "{display}");
-        }
-        assert!(display.contains("[code](https://ignored) $x^2$"));
-        assert!(!display.contains("[Docs]"));
-        assert!(a.browser.as_ref().unwrap().preview.is_some());
-        a.text = "Inline".into();
-        a.update_preview_search();
-        terminal.draw(|f| render(f, &a)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let mut nonlink = None;
-        for y in 0..24 {
-            for x in 0..80 {
-                if buffer[(x, y)].symbol() == "I"
-                    && buffer[(x, y)].modifier.contains(Modifier::UNDERLINED)
-                {
-                    nonlink = Some((x, y));
-                }
-            }
-        }
-        let (x, y) = nonlink.expect("highlighted ordinary search text");
-        assert!(!a.preview_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(event::MouseButton::Left),
-                column: x,
-                row: y,
-                modifiers: KeyModifiers::NONE
-            },
-            Rect::new(0, 0, 80, 24)
-        ));
-        assert!(a.dialog.is_none());
-    }
-    #[test]
-    fn markdown_lists_continuations_unicode_and_code_keep_layout() {
-        for width in [12, 20, 40] {
-            let mut b = Browser::new(0, "/fixture".into());
-            let source="1. 漢字 one two three four five six\n   continued words below\n  - nested words one two three four\n\n~~~sh\n- literal code bullet\n~~~";
-            b.preview_rich = Some(RichPreview::from_value(
-                &serde_json::json!({"kind":"markdown","text":source}),
-            ));
-            b.preview_viewport.set((width, 20));
-            let lines = preview_display_lines(&b, source);
-            let contents = lines
-                .iter()
-                .map(|l| {
-                    l.spans
-                        .iter()
-                        .map(|s| s.content.as_ref())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>();
-            assert!(
-                contents.iter().any(|l| l.starts_with("   continued")),
-                "{contents:?}"
-            );
-            assert!(contents.iter().any(|l| l.contains("literal code bullet")));
-            assert!(lines.iter().all(|l| l.width() <= usize::from(width)
-                || l.spans.iter().any(|s| s.content.contains("literal code"))));
-        }
-        let raw = preview_inline(
-            "Unsupported $\\begin{matrix}x_1\\end{matrix}$ and escaped \\$x^2\\$ and `x^2`",
-        );
-        let content = raw.iter().map(|s| s.content.as_ref()).collect::<String>();
-        assert!(content.contains("$\\begin{matrix}x_1\\end{matrix}$"));
-        assert!(content.contains("\\$x^2\\$"));
-        assert_eq!(
-            preview_inline("Costs $5 and $10")
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>(),
-            "Costs $5 and $10"
-        );
-    }
-
-    #[test]
-    fn markdown_bullet_wrap_has_hanging_indent() {
-        let mut b = Browser::new(0, "/fixture".into());
-        b.preview_viewport.set((16, 8));
-        let source = "- one two three four five six";
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"markdown", "text":source}),
-        ));
-        let lines = preview_display_lines(&b, source);
-        let mut terminal = Terminal::new(TestBackend::new(16, 8)).unwrap();
-        terminal
-            .draw(|f| f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), f.area()))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(0, 1)].symbol(), " ");
-        assert_eq!(buffer[(1, 1)].symbol(), " ");
-        assert_ne!(buffer[(2, 1)].symbol(), " ");
-    }
-
-    #[test]
-    fn network_observer_tree_preserves_every_distinct_route_without_merging() {
-        let (mut a, _rx) = queued_app();
-        observer_network_fixture(&mut a);
-        assert_eq!(a.network_rows().len(), 2, "observers start collapsed");
-        let before = a.network_candidates();
-        expand_network_observers(&mut a);
-        let rows = a.network_rows();
-        let routes: Vec<_> = rows.iter().filter(|r| r["address"].is_string()).collect();
-        assert_eq!(routes.len(), before.len());
-        assert_eq!(
-            routes
-                .iter()
-                .map(|r| r["_key"].to_string())
-                .collect::<BTreeSet<_>>()
-                .len(),
-            before.len()
-        );
-        assert_eq!(
-            routes
-                .iter()
-                .filter(|r| r["link_state"] == "FAILED")
-                .count(),
-            11
-        );
-        assert_eq!(
-            routes
-                .iter()
-                .filter(|r| r["address"] == "192.0.2.20")
-                .count(),
-            2,
-            "same address from separate observers stays separate"
-        );
-        assert!(routes.iter().all(|r| !r["_group"].is_string()));
-        assert_eq!(a.network_candidates(), before);
-        a.device = 2;
-        assert!(a
-            .network_rows()
-            .iter()
-            .filter(|r| !r["_peer"].is_u64())
-            .all(|r| r["_device"] == 1));
-    }
-    #[test]
-    fn network_friendly_names_require_unique_fresh_authenticated_mac_and_ip() {
-        let (mut a, _rx) = queued_app();
-        observer_network_fixture(&mut a);
-        let authenticated = serde_json::json!({"interfaces":{"data":[{"address":"02:11:22:33:44:55","addr_info":[{"local":"192.0.2.20"},{"local":"2001:db8::20"}]}]},"internet":{"state":"unknown"}});
-        a.apply(Reply {
-            device: 1,
-            generation: a.generation,
-            op: Operation::Network,
-            result: Ok(authenticated.clone()),
-            preview: None,
-        });
-        let c = a
-            .network_candidates()
-            .into_iter()
-            .find(|c| c["_device"] == 0 && c["address"] == "192.0.2.20")
-            .unwrap();
-        assert_eq!(a.known_neighbor(&c), Some(1));
-        let mut wrong_mac = c.clone();
-        wrong_mac["lladdr"] = serde_json::json!("02:aa:bb:cc:dd:ee");
-        assert_eq!(a.known_neighbor(&wrong_mac), None);
-        let mut absent_mac = c.clone();
-        absent_mac["lladdr"] = Value::Null;
-        assert_eq!(a.known_neighbor(&absent_mac), None);
-        expand_network_observers(&mut a);
-        assert!(a.network_rows().iter().any(|r| r["_known_peer"] == 1));
-        a.apply(Reply {
-            device: 0,
-            generation: a.generation,
-            op: Operation::Network,
-            result: Ok(authenticated),
-            preview: None,
-        });
-        assert_eq!(
-            a.known_neighbor(&c),
-            None,
-            "shared authenticated MAC+IP is ambiguous"
-        );
-        a.network.get_mut(&0).unwrap()["_authenticated_at"] = Value::Null;
-        a.network.get_mut(&1).unwrap()["_authenticated_at"] =
-            serde_json::json!(transport::now().saturating_sub(91));
-        assert_eq!(a.known_neighbor(&c), None);
-        a.network.get_mut(&1).unwrap()["_authenticated_at"] = serde_json::json!(transport::now());
-        let mut stale = c;
-        stale["_snapshot"] = serde_json::json!(transport::now().saturating_sub(91));
-        assert_eq!(a.known_neighbor(&stale), None);
-    }
-    #[test]
-    fn network_device_has_direct_terminal_without_creating_a_tmux_session() {
-        let (mut a, rx) = queued_app();
-        observer_network_fixture(&mut a);
-        a.dialog = Some(Dialog::Peer(1));
-        a.dialog_selected = 4;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(
-            a.pending_terminal.as_ref().map(|d| d.id.as_str()),
-            Some("remote")
-        );
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn named_neighbors_are_visible_and_manual_add_preserves_selected_observer() {
-        let (mut a, _rx) = queued_app();
-        observer_network_fixture(&mut a);
-        a.network.get_mut(&1).unwrap()["candidates"][0]["hostname"] =
-            serde_json::json!("blastoise-odroid.local");
-        expand_network_observers(&mut a);
-        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        terminal.draw(|f| render(f, &a)).unwrap();
-        let text = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|c| c.symbol())
-            .collect::<String>();
-        assert!(
-            text.contains("blastoise-odroid.local"),
-            "hostname missing from network rows"
-        );
-        a.device = 2;
-        select_network_peer(&mut a, 1);
-        a.execute(Action::Add);
-        for c in "roboboat@blastoise-odroid.local".chars() {
-            press(&mut a, c);
-        }
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(
-            a.pending_add_via.as_ref().map(|d| d.id.as_str()),
-            Some("remote")
-        );
-    }
-
-    #[test]
-    fn network_tree_keys_expand_collapse_and_capture_exact_child_route() {
-        let (mut a, rx) = queued_app();
-        observer_network_fixture(&mut a);
-        select_network_peer(&mut a, 1);
-        press(&mut a, 'l');
-        assert!(a.network_expanded.contains(&a.peer_key(1)));
-        press(&mut a, 'l');
-        assert_eq!(
-            a.network_rows()[a.network_selected]["address"],
-            "192.0.2.20"
-        );
-        press(&mut a, 'j');
-        assert_eq!(
-            a.network_rows()[a.network_selected]["address"],
-            "192.0.2.22"
-        );
-        let selected = a.network_selection();
-        press(&mut a, 'h');
-        assert_eq!(a.network_rows()[a.network_selected]["_peer"], 1);
-        press(&mut a, 'h');
-        assert!(!a.network_expanded.contains(&a.peer_key(1)));
-        a.restore_network_selection(selected);
-        assert_eq!(a.network_rows()[a.network_selected]["_peer"], 1);
-        press(&mut a, 'l');
-        select_network_route(&mut a, 1, "192.0.2.22");
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.network_add_target, Some((1, "192.0.2.22".into())));
-        a.device = 1;
-        for c in "alice".chars() {
-            press(&mut a, c);
-        }
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.pending_add.as_deref(), Some("alice@192.0.2.22"));
-        assert_eq!(a.pending_add_via.as_ref().unwrap().id, "remote");
-        assert!(rx.try_recv().is_err());
-    }
-    #[test]
-    fn network_refresh_preserves_observer_expansion_and_selection_identity() {
-        let (mut a, _rx) = queued_app();
-        observer_network_fixture(&mut a);
-        expand_network_observers(&mut a);
-        select_network_route(&mut a, 0, "2001:db8::20");
-        let mut candidates = a.network[&0]["candidates"].as_array().unwrap().clone();
-        candidates.reverse();
-        a.apply(Reply {
-            device: 0,
-            generation: a.generation,
-            op: Operation::NetworkCandidates,
-            result: Ok(serde_json::json!({"observed_at":transport::now(),"candidates":candidates})),
-            preview: None,
-        });
-        assert_eq!(
-            a.network_rows()[a.network_selected]["address"],
-            "2001:db8::20"
-        );
-        assert!(a.network_expanded.contains(&a.peer_key(0)));
-        a.view = View::Work;
-        a.view = View::Network;
-        assert!(a.network_expanded.contains(&a.peer_key(0)));
-        assert_eq!(
-            a.network_rows()[a.network_selected]["address"],
-            "2001:db8::20"
-        );
-        a.focus = Focus::Devices;
-        a.device = 1;
-        a.move_selection(1);
-        assert_eq!(
-            a.network_rows()[a.network_selected]["address"],
-            "192.0.2.22",
-            "new observer scope contains only its own neighbors"
-        );
-    }
-    #[test]
-    fn network_route_details_separate_discovery_from_saved_jump_hops() {
-        let (mut a, _rx) = queued_app();
-        observer_network_fixture(&mut a);
-        expand_network_observers(&mut a);
-        select_network_route(&mut a, 1, "192.0.2.22");
-        a.network_jump_routes
-            .insert(1, Some(vec!["saved-bastion".into()]));
-        let row = a.network_rows()[a.network_selected].clone();
-        let detail = a.network_detail(&row);
-        assert!(detail.contains("Route found: viewer"));
-        assert!(detail.contains("laptop"));
-        assert!(detail.contains("192.0.2.22 / eth0"));
-        assert!(detail.contains("SSH jumps to observer (saved): saved-bastion"));
-        assert!(detail.contains("authentication unknown"));
-        assert!(!detail.contains("authenticated transit"));
-        a.network_jump_routes.insert(
-            1,
-            Some((0..8).map(|i| format!("long-saved-gateway-{i}")).collect()),
-        );
-        let before = capture_app(&a, 48);
-        assert!(before.contains("Route"));
-        for _ in 0..30 {
-            press(&mut a, 'J');
-        }
-        let after = capture_app(&a, 48);
-        assert!(after.contains("authentication"));
-        assert!(after.contains("Internet unknown"));
-        press(&mut a, 'j');
-        assert_eq!(a.network_detail_scroll, 0);
-    }
-    #[test]
-    fn network_observer_capture_matrix_has_no_evidence_column() {
-        for width in [48, 80, 120] {
-            for height in [24, 40] {
-                for state in ["collapsed", "expanded", "route", "unresolved"] {
-                    let (mut a, _rx) = queued_app();
-                    observer_network_fixture(&mut a);
-                    if state != "collapsed" {
-                        expand_network_observers(&mut a);
-                    }
-                    if state == "route" {
-                        select_network_route(&mut a, 1, "192.0.2.22");
-                    }
-                    if state == "unresolved" {
-                        select_network_route(&mut a, 0, "192.0.2.100");
-                    }
-                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-                    terminal.draw(|f| render(f, &a)).unwrap();
-                    let text = terminal
-                        .backend()
-                        .buffer()
-                        .content
-                        .chunks(width as usize)
-                        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    assert!(!text.contains("Evidence"));
-                    assert!(text.contains("Network"));
-                    if let Some(directory) = std::env::var_os("CX_NETWORK_CAPTURE_DIR") {
-                        let directory = std::path::PathBuf::from(directory);
-                        std::fs::create_dir_all(&directory).unwrap();
-                        std::fs::write(
-                            directory.join(format!("tree-{width}x{height}-{state}.txt")),
-                            text,
-                        )
-                        .unwrap();
-                    }
-                }
-            }
-        }
-    }
-    #[test]
-    fn network_enrolled_peers_exist_without_lan_and_capture_execution_identity() {
-        let (mut a, rx) = queued_app();
-        a.view = View::Network;
-        a.device = 1;
-        assert!(a.network_candidates().is_empty());
-        let rows = a.network_rows();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["_peer"], 0);
-        a.device = 2;
-        assert_eq!(a.network_rows()[0]["_peer"], 1);
-        a.network_selected = 0;
-        a.open_neighbor();
-        assert!(matches!(a.dialog, Some(Dialog::Peer(1))));
-        a.device = 2; // Action identity was captured before scope changed.
-        a.dialog_selected = 1;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.browser.as_ref().unwrap().device, 1);
-        assert!(rx
-            .try_iter()
-            .any(|t| t.device == 1 && matches!(t.op, Operation::List { .. })));
-        assert!(a.pending_add.is_none());
-    }
-    #[test]
-    fn network_peer_checks_bounded_cached_offline_and_no_redraw_requests() {
-        let (mut a, rx) = queued_app();
-        a.view = View::Network;
-        a.device = 2;
-        a.providers.clear();
-        for index in 2..7 {
-            let mut d = a.devices[1].clone();
-            d.id = format!("peer-{index}");
-            a.devices.push(d);
-            a.work.push(Cached {
-                sessions: vec![],
-                loading: false,
-                error: None,
-                fetched: 0,
-            });
-        }
-        a.refresh();
-        let tasks: Vec<_> = rx.try_iter().collect();
-        assert_eq!(
-            tasks
-                .iter()
-                .filter(|t| matches!(t.op, Operation::Info))
-                .count(),
-            1
-        );
-        assert!(tasks
-            .iter()
-            .filter(|t| matches!(t.op, Operation::Network | Operation::NetworkCandidates))
-            .all(|t| t.device < a.devices.len()));
-        assert_eq!(a.peer_inflight.len(), 1);
-        a.apply(Reply {
-            device: 1,
-            generation: a.generation,
-            op: Operation::Info,
-            result: Err(anyhow::anyhow!("offline")),
-            preview: None,
-        });
-        assert_eq!(a.peer_inflight.len(), 0);
-        assert!(a.peer_status(1).contains("unavailable"));
-        let next: Vec<_> = rx.try_iter().collect();
-        assert!(next.is_empty());
-        a.peer_evidence
-            .insert(1, (transport::now().saturating_sub(100), true));
-        assert!(a.peer_status(1).contains("cached helper"));
-        a.network_selected = 0;
-        let text = capture_app(&a, 120);
-        assert!(text.contains("laptop"));
-        assert!(text.contains("helper evidence from viewer"));
-        assert!(text.contains("Via another observer: unknown"));
-        assert!(rx.try_recv().is_err());
-    }
-    #[test]
-    fn network_peer_selection_survives_lan_reordering_and_actions_target_peer() {
-        let (mut a, rx) = queued_app();
-        network_fixture(&mut a);
-        select_network_peer(&mut a, 1);
-        a.apply(Reply {
-            device: 0,
-            generation: a.generation,
-            op: Operation::NetworkCandidates,
-            result: Ok(
-                serde_json::json!({"candidates":[{"address":"192.0.2.0","interface":"eth0"}]}),
-            ),
-            preview: None,
-        });
-        assert_eq!(a.network_rows()[a.network_selected]["_peer"], 1);
-        assert_eq!(a.command_context(), Some((1, "~".into())));
-        a.execute(Action::New);
-        assert!(matches!(a.dialog, Some(Dialog::Provider(1, _))));
-        a.dialog = None;
-        a.execute(Action::Files);
-        assert_eq!(a.browser.as_ref().unwrap().device, 1);
-        assert!(rx
-            .try_iter()
-            .any(|t| t.device == 1 && matches!(t.op, Operation::List { .. })));
-    }
-    #[test]
-    fn add_device_modal_is_compact_and_keeps_contextual_keys() {
-        let (mut a, _rx) = queued_app();
-        a.execute(Action::Add);
-        let text = capture_app(&a, 100);
-        assert!(text.contains("Add by SSH address"));
-        assert!(!text.contains("Enter confirm"));
-        assert!(!text.contains("Escape cancel"));
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(a.input.is_none());
-        assert!(a.pending_add.is_none());
-    }
-    #[test]
-    fn network_numeric_order_stale_port_and_linklocal_enrollment() {
-        let (mut a, _rx) = queued_app();
-        network_fixture(&mut a);
-        let stale = serde_json::json!({"address":"fe80::1","interface":"eth0","observed_at":transport::now().saturating_sub(100),"ssh":{"state":"tcp_reachable"}});
-        assert_eq!(neighbor_ssh(&stale), "unknown");
-        assert!(!neighbor_connectable(&stale));
-        a.dialog = Some(Dialog::Neighbor(0, stale));
-        a.dialog_selected = 1;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.input.is_none());
-        assert!(a.pending_add.is_none());
-        a.network.insert(0, serde_json::json!({"candidates":[{"address":"192.0.2.100","interface":"eth0"},{"address":"192.0.2.2","interface":"eth0"}]}));
-        assert_eq!(a.network_candidates()[0]["address"], "192.0.2.2");
-    }
-    #[test]
-    fn network_browser_capture_matrix() {
-        for width in [48, 80, 120] {
-            for height in [24, 40] {
-                for state in ["all", "unknown", "menu", "account"] {
-                    let (mut a, _rx) = queued_app();
-                    network_fixture(&mut a);
-                    a.network.insert(1, serde_json::json!({"internet":{"state":"unknown"},"candidates":[{"address":"192.0.2.20","interface":"wlan0","source":"neighbor","link_state":"STALE","ssh":{"state":"unknown"}}]}));
-                    if state == "unknown" {
-                        a.device = 2;
-                    }
-                    if state == "menu" || state == "account" {
-                        select_network_route(&mut a, 1, "192.0.2.20");
-                        a.open_neighbor();
-                    }
-                    if state == "account" {
-                        press(&mut a, 'u');
-                    }
-                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-                    terminal.draw(|f| render(f, &a)).unwrap();
-                    let text = terminal
-                        .backend()
-                        .buffer()
-                        .content
-                        .chunks(width as usize)
-                        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    assert!(text.contains("Network"));
-                    if let Some(directory) = std::env::var_os("CX_NETWORK_CAPTURE_DIR") {
-                        let directory = std::path::PathBuf::from(directory);
-                        std::fs::create_dir_all(&directory).unwrap();
-                        std::fs::write(
-                            directory.join(format!("{width}x{height}-{state}.txt")),
-                            text,
-                        )
-                        .unwrap();
-                    }
-                }
-            }
-        }
-    }
-    #[test]
-    fn new_shell_shortcut_starts_at_home_without_opening_files() {
-        let (mut a, rx) = queued_app();
-        a.device = 2;
-        a.view = View::Work;
-        press(&mut a, 'n');
-        assert!(a.view == View::Work);
-        assert!(a.dialog.is_none());
-        assert!(a.browser.is_none());
-        assert!(rx.try_iter().any(|task| task.device == 1 && matches!(task.op, Operation::Create(ref c) if c.directory == "~" && c.provider == "shell")));
-    }
-    #[test]
-    fn palette_files_always_asks_for_execution_device() {
-        let (mut a, rx) = queued_app();
-        a.device = 2;
-        a.view = View::Work;
-        a.input = Some(Input::Palette);
-        a.text = "Files".into();
-        a.palette_selected = 0;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(
-            a.dialog,
-            Some(Dialog::Device(ChooseDevice::Files))
-        ));
-        assert!(a.browser.is_none());
-        assert!(rx.try_recv().is_err());
-    }
-    #[test]
-    fn palette_network_picker_includes_all_and_scopes_queries_after_choice() {
-        let (mut a, rx) = queued_app();
-        a.device = 1;
-        a.view = View::Network;
-        a.execute_palette(Action::Network);
-        assert!(matches!(
-            a.dialog,
-            Some(Dialog::Device(ChooseDevice::Network))
-        ));
-        assert_eq!(
-            a.device_choices(ChooseDevice::Network),
-            vec![None, Some(0), Some(1)]
-        );
-        assert!(rx.try_recv().is_err());
-        a.dialog_selected = 2;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.device, 2);
-        assert!(a.view == View::Network);
-        assert!(rx.try_iter().all(|task| task.device == 1));
-        a.execute_palette(Action::Network);
-        a.dialog_selected = 0;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.device, 0);
-    }
-    #[test]
-    fn palette_add_gateway_and_cancel_keep_the_selected_view() {
-        let (mut a, rx) = queued_app();
-        a.device = 1;
-        a.execute_palette(Action::Files);
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(a.device, 1);
-        assert!(a.browser.is_none());
-        assert!(rx.try_recv().is_err());
-        a.execute_palette(Action::Add);
-        assert_eq!(
-            a.device_choices(ChooseDevice::AddGateway),
-            vec![None, Some(1)]
-        );
-        a.dialog_selected = 1;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.pending_add_via.as_ref().unwrap().id, a.devices[1].id);
-        assert!(a.input == Some(Input::Add));
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        a.execute_palette(Action::Add);
-        a.dialog_selected = 0;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.pending_add_via.is_none());
-    }
-    #[test]
-    fn palette_scope_and_device_chooser_render_at_terminal_widths() {
-        for width in [48, 80, 120] {
-            let (mut a, _) = queued_app();
-            a.device = 2;
-            a.input = Some(Input::Palette);
-            a.text = "Network".into();
-            assert!(capture_app(&a, width).contains("Next: choose device"));
-            a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-            let text = capture_app(&a, width);
-            assert!(text.contains("All devices"));
-            assert!(text.contains("laptop"));
-        }
-    }
-    #[test]
-    fn focused_network_only_lists_and_refreshes_the_selected_observer() {
-        let (mut a, rx) = queued_app();
-        observer_network_fixture(&mut a);
-        a.device = 2;
-        let rows = a.network_rows();
-        assert!(
-            rows.iter().all(|r| r["_device"] == 1),
-            "focused view leaked other devices"
-        );
-        assert!(
-            rows.iter().any(|r| r["address"] == "192.0.2.22"),
-            "focused neighbors hidden behind collapsed host"
-        );
-        a.refresh();
-        let tasks: Vec<_> = rx.try_iter().collect();
-        assert!(!tasks.is_empty());
-        assert!(
-            tasks.iter().all(|task| task.device == 1),
-            "focused refresh queried another host"
-        );
-        assert!(a.peer_checks.iter().all(|d| *d == 1));
-        a.device = 0;
-        assert_eq!(
-            a.network_rows()
-                .iter()
-                .filter(|r| r["_peer"].is_u64())
-                .count(),
-            a.devices.len()
-        );
-    }
-
-    #[test]
-    fn network_all_scope_batches_every_host_and_captures_neighbor_owner() {
-        let (mut a, rx) = queued_app();
-        network_fixture(&mut a);
-        let template = a.devices[1].clone();
-        for i in 2..7 {
-            let mut d = template.clone();
-            d.id = format!("remote-{i}");
-            a.devices.push(d);
-        }
-        a.refresh();
-        let tasks: Vec<_> = rx.try_iter().collect();
-        assert_eq!(tasks.len(), 8);
-        assert_eq!(a.network_inflight.len(), 4);
-        assert_eq!(a.network_refresh_queue.len(), 3);
-        for op in [Operation::Network, Operation::NetworkCandidates] {
-            a.apply(Reply {
-                device: 0,
-                generation: a.generation,
-                op,
-                result: Err(anyhow::anyhow!("offline")),
-                preview: None,
-            });
-        }
-        let next: Vec<_> = rx.try_iter().collect();
-        assert_eq!(next.len(), 2);
-        assert!(next.iter().all(|t| t.device == 4));
-        assert_eq!(a.network_inflight.len(), 4);
-        a.network.insert(1, serde_json::json!({"candidates":[{"address":"192.0.2.1","interface":"eth0","source":"neighbor","ssh":{"state":"unknown"}}]}));
-        select_network_route(&mut a, 1, "192.0.2.1");
-        a.open_neighbor();
-        assert_eq!(a.network_add_target, Some((1, "192.0.2.1".into())));
-        a.device = 1;
-        press(&mut a, 'u');
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.pending_add.as_deref(), Some("u@192.0.2.1"));
-        assert_eq!(a.pending_add_via.as_ref().unwrap().id, "remote");
-        assert!(rx.try_recv().is_err());
-    }
-    #[test]
-    fn network_fleet_reply_preserves_selected_owner_at_duplicate_address() {
-        let (mut a, _rx) = queued_app();
-        network_fixture(&mut a);
-        a.network.insert(1, serde_json::json!({"candidates":[{"address":"192.0.2.1","interface":"eth0","source":"neighbor"}]}));
-        select_network_route(&mut a, 1, "192.0.2.1");
-        a.apply(Reply {device:0, generation:a.generation, op:Operation::NetworkCandidates, result:Ok(serde_json::json!({"candidates":[{"address":"192.0.2.0","interface":"eth0","source":"neighbor"}]})), preview:None});
-        assert_eq!(a.network_rows()[a.network_selected]["address"], "192.0.2.1");
-        assert_eq!(a.network_device(), Some(1));
-    }
-    #[test]
-    fn network_neighbors_sorted_and_unknown_is_honest() {
-        let mut a = app();
-        network_fixture(&mut a);
-        assert_eq!(a.network_candidates()[0]["address"], "192.0.2.1");
-        let text = capture_app(&a, 100);
-        assert!(text.contains("Internet unknown"));
-        assert!(text.contains("port open"));
-        assert!(text.contains("authentication unknown"));
-        assert!(text.contains("Internet unknown · source neighbor"));
-    }
-    #[test]
-    fn network_neighbor_enter_starts_account_without_manual_check() {
-        let (mut a, rx) = queued_app();
-        network_fixture(&mut a);
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(rx.try_recv().is_err());
-        assert!(a.input == Some(Input::Add));
-        assert!(a.dialog.is_none());
-        assert_eq!(a.network_add_target, Some((0, "192.0.2.1".into())));
-        assert!(!capture_app(&a, 100).contains("Check SSH"));
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(a.pending_add.is_none());
-    }
-    #[test]
-    fn network_auto_ssh_is_bounded_cached_and_scoped_without_redraw_work() {
-        let (mut a, rx) = queued_app();
-        a.view = View::Network;
-        a.device = 1;
-        let candidates: Vec<_> = (1..=50).map(|i| serde_json::json!({"address":format!("192.0.2.{i}"), "interface":"eth0", "ssh":{"state":"unknown"}})).collect();
-        let snapshot = serde_json::json!({"observed_at":transport::now(), "candidates":candidates});
-        a.apply(Reply {
-            device: 0,
-            generation: a.generation,
-            op: Operation::NetworkCandidates,
-            result: Ok(snapshot.clone()),
-            preview: None,
-        });
-        let tasks: Vec<_> = rx.try_iter().collect();
-        assert_eq!(tasks.len(), 4);
-        assert!(tasks
-            .iter()
-            .all(|t| t.device == 0 && matches!(t.op, Operation::ProbeCandidate { .. })));
-        assert_eq!(a.neighbor_queue.len(), 28);
-        assert_eq!(a.neighbor_budget, 0);
-        a.queue_neighbor_checks();
-        a.pump_neighbor_checks();
-        capture_app(&a, 120);
-        assert!(rx.try_recv().is_err());
-        let task = &tasks[0];
-        let Operation::ProbeCandidate { address, interface } = &task.op else {
-            panic!("probe");
-        };
-        let evidence = serde_json::json!({"address":address, "interface":interface, "observed_at":transport::now(), "ssh":{"state":"tcp_reachable"}});
-        a.apply(Reply {
-            device: 0,
-            generation: a.generation,
-            op: task.op.clone(),
-            result: Ok(evidence),
-            preview: None,
-        });
-        assert_eq!(rx.try_iter().count(), 1);
-        assert_eq!(a.neighbor_probes.len(), 4);
-        a.device = 2;
-        a.apply(Reply {
-            device: 0,
-            generation: a.generation + 1,
-            op: tasks[1].op.clone(),
-            result: Err(anyhow::anyhow!("offline")),
-            preview: None,
-        });
-        assert!(rx.try_recv().is_err());
-        assert!(a.input.is_none());
-        assert!(a.dialog.is_none());
-        assert!(a.neighbor_queue.is_empty());
-        a.device = 1;
-        a.neighbor_budget = 32;
-        a.apply(Reply {
-            device: 0,
-            generation: a.generation,
-            op: Operation::NetworkCandidates,
-            result: Ok(snapshot),
-            preview: None,
-        });
-        assert!(a
-            .network_candidates()
-            .iter()
-            .any(|c| c["address"] == *address && neighbor_ssh(c) == "port open"));
-        assert!(!rx.try_iter().any(
-            |t| matches!(t.op, Operation::ProbeCandidate {address:ref ip,..} if ip == address)
-        ));
-    }
-    #[test]
-    fn network_auto_ssh_ignores_stale_unnumeric_and_missing_interface() {
-        let (mut a, rx) = queued_app();
-        a.view = View::Network;
-        a.apply(Reply {device:0, generation:a.generation, op:Operation::NetworkCandidates, result:Ok(serde_json::json!({"observed_at":transport::now().saturating_sub(91),"candidates":[{"address":"192.0.2.1","interface":"eth0"}]})), preview:None});
-        a.apply(Reply {device:0, generation:a.generation, op:Operation::NetworkCandidates, result:Ok(serde_json::json!({"observed_at":transport::now(),"candidates":[{"address":"example.test","interface":"eth0"},{"address":"192.0.2.2"},{"address":"192.0.2.3","interface":"bad iface"}]})), preview:None});
-        assert!(rx.try_recv().is_err());
-        assert!(a.neighbor_probes.is_empty());
-    }
-    #[test]
-    fn queued_neighbor_check_does_not_outlive_snapshot() {
-        let (mut a, rx) = queued_app();
-        a.view = View::Network;
-        a.network.insert(0, serde_json::json!({"candidates_observed_at":transport::now().saturating_sub(91),"candidates":[{"address":"192.0.2.1","interface":"eth0"}]}));
-        let candidate = a.network_candidates()[0].clone();
-        a.neighbor_queue.push_back((0, candidate));
-        a.pump_neighbor_checks();
-        assert!(rx.try_recv().is_err());
-        assert!(a.neighbor_queue.is_empty());
-    }
-    #[test]
-    fn network_connect_account_input_owns_keys_and_scope() {
-        let (mut a, _rx) = queued_app();
-        network_fixture(&mut a);
-        a.open_neighbor();
-        for c in "root".chars() {
-            press(&mut a, c);
-        }
-        assert_eq!(a.text, "root");
-        assert!(a.dialog.is_none());
-        a.device = 2;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.pending_add.as_deref(), Some("root@192.0.2.1"));
-        assert_eq!(a.pending_add_via.as_ref().unwrap().id, "local");
-    }
-    #[test]
-    fn network_offline_invalidates_previous_evidence_and_scope_does_not_block() {
-        let (mut a, rx) = queued_app();
-        network_fixture(&mut a);
-        a.refresh();
-        a.device = 2;
-        a.refresh();
-        let tasks: Vec<_> = rx.try_iter().collect();
-        assert!(tasks
-            .iter()
-            .any(|t| t.device == 0 && matches!(t.op, Operation::Network)));
-        assert!(tasks
-            .iter()
-            .any(|t| t.device == 1 && matches!(t.op, Operation::Network)));
-        a.apply(Reply {
-            device: 0,
-            generation: a.generation + 1,
-            op: Operation::Network,
-            result: Err(anyhow::anyhow!("offline")),
-            preview: None,
-        });
-        assert_eq!(a.network[&0]["internet"]["state"], "unknown");
-        assert_eq!(a.network[&0]["candidates"][1]["ssh"]["state"], "unknown");
-        assert!(!a.network_inflight.contains(&0));
-        assert!(a.network_inflight.contains(&1));
-    }
-    #[test]
-    fn failed_cached_session_keeps_refresh_visible_at_small_widths() {
-        let (mut a, _) = queued_app();
-        a.view = View::Work;
-        a.device = 1;
-        a.focus = Focus::Workspace;
-        a.work[0].sessions.push(disposable_shell());
-        a.work[0].error = Some("account@execution-device: Device unreachable over SSH · check its connection, then Refresh: helper closed before response".into());
-        for width in [48, 80, 120] {
-            let text = capture_app(&a, width);
-            assert!(text.contains("Ctrl+P → Refresh"), "{width}: {text}");
-            if width >= 80 {
-                assert!(text.contains("cached"), "{width}: {text}");
-            }
-        }
-        a.apply(Reply {
-            device: 0,
-            op: Operation::Sessions,
-            generation: a.generation,
-            result: Ok(serde_json::json!([])),
-            preview: None,
-        });
-        assert!(a.work[0].sessions.is_empty() && a.work[0].error.is_none());
-    }
-    #[test]
-    fn shell_stop_requires_confirmation_and_rejects_external_and_agent_rows() {
-        let (mut a, rx) = queued_app();
-        let session: Session = serde_json::from_value(serde_json::json!({
-            "id":"cx-fixture","name":"shell · fixture","directory":"/fixture","provider":"shell",
-            "account":"tester","host":"workstation","pid":123,"started":"start","boot_id":"boot","external":false
-        })).unwrap();
-        a.work[0].sessions.push(session);
-        a.view = View::Work;
-        a.focus = Focus::Workspace;
-        press(&mut a, 'd');
-        assert!(matches!(a.dialog, Some(Dialog::StopShell(..))));
-        assert!(rx.try_recv().is_err());
-        press(&mut a, 'n');
-        assert!(a.dialog.is_none());
-        press(&mut a, 'd');
-        press(&mut a, 'y');
-        assert!(matches!(
-            rx.try_recv().unwrap().op,
-            Operation::StopSession { pid: 123, .. }
-        ));
-        a.work[0].sessions[0].external = true;
-        press(&mut a, 'd');
-        assert!(a.dialog.is_none());
-        assert!(rx.try_recv().is_err());
-        a.work[0].sessions[0].external = false;
-        a.work[0].sessions[0].provider = "codex".into();
-        press(&mut a, 'd');
-        assert!(matches!(a.dialog, Some(Dialog::StopShell(..))));
-        press(&mut a, 'n');
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn file_device_selection_retargets_only_the_focused_location() {
-        let (mut a, rx) = file_app();
-        a.device = 1;
-        a.focus = Focus::Devices;
-        a.other_browser = Some(Browser::new(0, "/destination".into()));
-        press(&mut a, 'j');
-        assert_eq!(a.device, 2);
-        assert_eq!(
-            a.browser.as_ref().unwrap().device,
-            1,
-            "Files must follow selected device"
-        );
-        assert_eq!(a.browser.as_ref().unwrap().path, "~");
-        assert_eq!(a.other_browser.as_ref().unwrap().path, "/destination");
-        assert!(a.focus == Focus::Devices);
-        assert!(rx
-            .try_iter()
-            .any(|t| t.device == 1 && matches!(t.op, Operation::List { .. })));
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.focus == Focus::Workspace);
-        assert_eq!(a.browser.as_ref().unwrap().device, 1);
-    }
-    #[test]
-    fn transfer_shortcut_captures_selection_and_opens_destination_picker() {
-        let (mut a, _rx) = file_app();
-        press(&mut a, ' ');
-        press(&mut a, 't');
-        assert!(matches!(
-            a.dialog,
-            Some(Dialog::Device(ChooseDevice::Destination))
-        ));
-        assert_eq!(a.clipboard.as_ref().unwrap().entries[0].name, "alpha.txt");
-        assert!(!a.clipboard.as_ref().unwrap().cut);
-        assert_eq!(a.browser.as_ref().unwrap().device, 0);
-        a.chosen_device(1, ChooseDevice::Destination);
-        assert_eq!(a.browser.as_ref().unwrap().device, 1);
-        assert_eq!(a.other_browser.as_ref().unwrap().device, 0);
-        assert_eq!(a.device, 2);
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        a.view = View::Files;
-        a.focus = Focus::Workspace;
-        press(&mut a, 'T');
-        assert!(matches!(a.dialog, Some(Dialog::Jobs)));
-    }
-    #[test]
-    fn device_switch_restores_folder_and_does_not_consume_cut_clipboard() {
-        let (mut a, _rx) = file_app();
-        press(&mut a, 'x');
-        a.device = 1;
-        a.focus = Focus::Devices;
-        a.browser.as_mut().unwrap().preview = Some("preview".into());
-        press(&mut a, 'j');
-        assert_eq!(a.browser.as_ref().unwrap().device, 1);
-        press(&mut a, 'k');
-        assert_eq!(a.browser.as_ref().unwrap().device, 0);
-        assert_eq!(a.browser.as_ref().unwrap().path, "/files");
-        assert!(a.clipboard.as_ref().unwrap().cut);
-        assert_eq!(a.clipboard.as_ref().unwrap().device, 0);
-        a.execute(Action::TransferTo);
-        assert!(a.clipboard.as_ref().unwrap().cut);
-        assert!(matches!(
-            a.dialog,
-            Some(Dialog::Device(ChooseDevice::Destination))
-        ));
-    }
-    #[test]
-    fn escape_clearing_selection_does_not_discard_inflight_directory_listing() {
-        let (mut a, _rx) = file_app();
-        let b = a.browser.as_mut().unwrap();
-        b.loading = true;
-        b.marked.insert("/files/alpha.txt".into());
-        let generation = a.generation;
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        a.apply(Reply { preview:None, device: 0, op: Operation::List { path: "/files".into() }, generation,
-            result: Ok(serde_json::json!({"path":"/files", "entries":[{"name":"fresh.txt","path":"/files/fresh.txt","kind":"file","size":1}]})) });
-        assert!(!a.browser.as_ref().unwrap().loading);
-        assert_eq!(a.visible_entries()[0].name, "fresh.txt");
-    }
-    #[test]
-    fn opening_remote_files_from_all_devices_keeps_execution_context_on_enter() {
-        let (mut a, rx) = queued_app();
-        a.device = 0;
-        a.open_browser(1, "/project".into());
-        assert_eq!(a.device, 2);
-        a.focus = Focus::Devices;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.browser.as_ref().unwrap().device, 1);
-        assert_eq!(a.browser.as_ref().unwrap().path, "/project");
-        assert!(!rx
-            .try_iter()
-            .any(|t| t.device == 0 && matches!(t.op, Operation::List { .. })));
-    }
-    #[test]
-    fn yazi_motion_counts_and_delete_yes_no_do_not_leak_into_inputs() {
-        let (mut a, rx) = file_app();
-        press(&mut a, '2');
-        press(&mut a, 'j');
-        assert_eq!(a.browser.as_ref().unwrap().selected, 2);
-        press(&mut a, 'g');
-        press(&mut a, 'g');
-        assert_eq!(a.browser.as_ref().unwrap().selected, 0);
-        press(&mut a, 'G');
-        assert_eq!(a.browser.as_ref().unwrap().selected, 2);
-        press(&mut a, 'd');
-        press(&mut a, 'n');
-        assert!(a.dialog.is_none() && rx.try_recv().is_err());
-        press(&mut a, 'd');
-        press(&mut a, 'y');
-        assert!(matches!(
-            rx.try_recv().unwrap().op,
-            Operation::Remove { .. }
-        ));
-        press(&mut a, 'f');
-        press(&mut a, '5');
-        press(&mut a, 'j');
-        assert_eq!(a.text, "5j");
-    }
-    #[test]
-    fn space_advances_range_shrinks_and_escape_preserves_then_clears_marks() {
-        let (mut a, _) = file_app();
-        press(&mut a, ' ');
-        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
-        press(&mut a, 'v');
-        press(&mut a, 'j');
-        assert_eq!(a.browser.as_ref().unwrap().marked.len(), 3);
-        press(&mut a, 'k');
-        assert_eq!(a.browser.as_ref().unwrap().marked.len(), 2);
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(a.browser.as_ref().unwrap().visual_anchor.is_none());
-        assert_eq!(a.browser.as_ref().unwrap().marked.len(), 2);
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(a.browser.as_ref().unwrap().marked.is_empty() && a.view == View::Files);
-    }
-    #[test]
-    fn hidden_and_filter_do_not_lose_selected_paths_or_turn_text_into_actions() {
-        let (mut a, _) = file_app();
-        assert_eq!(a.visible_entries().len(), 3);
-        press(&mut a, '.');
-        assert_eq!(a.visible_entries().len(), 4);
-        a.browser.as_mut().unwrap().selected = 3;
-        press(&mut a, ' ');
-        press(&mut a, '.');
-        assert_eq!(a.chosen_entries()[0].name, ".secret");
-        press(&mut a, 'f');
-        press(&mut a, 'b');
-        assert_eq!(a.visible_entries().len(), 1);
-        assert!(a
-            .browser
-            .as_ref()
-            .unwrap()
-            .marked
-            .contains("/files/.secret"));
-        press(&mut a, 'd');
-        assert!(a.dialog.is_none() && a.input == Some(Input::Filter));
-        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert_eq!(a.visible_entries().len(), 3);
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.input.is_none() && a.browser.as_ref().unwrap().preview.is_none());
-    }
-    #[test]
-    fn delete_defaults_to_cancel_and_uses_captured_identity() {
-        let (mut a, rx) = file_app();
-        press(&mut a, 'd');
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(rx.try_recv().is_err());
-        press(&mut a, 'd');
-        a.browser.as_mut().unwrap().entries[0].identity = Some("replacement".into());
-        press(&mut a, 'j');
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(
-            matches!(rx.try_recv().unwrap().op, Operation::Remove { path, expected_identity: Some(id) }
-            if path == "/files/alpha.txt" && id == "identity-alpha.txt")
-        );
-    }
-    #[test]
-    fn rename_is_one_component_and_input_owns_file_shortcuts() {
-        let (mut a, rx) = file_app();
-        press(&mut a, 'r');
-        assert_eq!(a.text, "alpha.txt");
-        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        for c in "../oops".chars() {
-            press(&mut a, c);
-        }
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.input == Some(Input::Rename) && rx.try_recv().is_err());
-        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        for c in "cxd.txt".chars() {
-            press(&mut a, c);
-        }
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(
-            matches!(rx.try_recv().unwrap().op, Operation::Rename { name, expected_identity: Some(_), .. } if name == "cxd.txt")
-        );
-        assert!(a.clipboard.is_none());
-    }
-    #[test]
-    fn copy_batch_stays_in_folder_and_paste_is_nonmodal_and_serialized() {
-        let (mut a, rx) = file_app();
-        press(&mut a, ' ');
-        press(&mut a, ' ');
-        press(&mut a, 'c');
-        assert!(a.dialog.is_none());
-        assert_eq!(a.clipboard.as_ref().unwrap().entries.len(), 2);
-        a.browser.as_mut().unwrap().path = "/destination".into();
-        press(&mut a, 'p');
-        let first = rx.try_recv().unwrap();
-        let Operation::Transfer(ref spec) = first.op else {
-            panic!()
-        };
-        assert_eq!(spec.source_path, "/files/alpha.txt");
-        assert!(!spec.cut);
-        assert_eq!(spec.destination_path, "/destination");
-        assert_eq!(spec.conflict, "rename");
-        assert_eq!(a.file_queue.len(), 1);
-        assert!(a.transfer_drawer && a.dialog.is_none());
-        a.apply(Reply {
-            preview: None,
-            device: 0,
-            op: first.op,
-            generation: a.generation,
-            result: Ok(serde_json::json!({"status":"queued"})),
-        });
-        assert!(
-            matches!(rx.try_recv().unwrap().op, Operation::Transfer(s) if s.source_path=="/files/beta.txt")
-        );
-    }
-    #[test]
-    fn cut_captures_identity_and_queued_quit_requires_intent() {
-        let (mut a, rx) = file_app();
-        press(&mut a, 'x');
-        a.browser.as_mut().unwrap().path = "/destination".into();
-        press(&mut a, 'p');
-        assert!(
-            matches!(rx.try_recv().unwrap().op, Operation::Transfer(s) if s.cut && s.source_identity.as_deref()==Some("identity-alpha.txt"))
-        );
-        a.request_quit();
-        assert!(!a.quit);
-        assert!(matches!(a.dialog, Some(Dialog::PendingExit(_))));
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(!a.quit);
-    }
-    #[test]
-    fn restart_restores_browser_host_search_focus_and_copy_without_preview_content() {
-        let fixture = tempfile::tempdir().unwrap();
-        let (mut a, _rx) = queued_app();
-        a.device = 2;
-        a.view = View::Files;
-        a.focus = Focus::Actions;
-        a.browser = Some(Browser::new(1, "/recordings/日本語".into()));
-        let browser = a.browser.as_mut().unwrap();
-        browser.search = "record".into();
-        browser.preview = Some("SYNTHETIC_PRIVATE_PREVIEW".into());
-        browser.entries.push(Entry {
-            name: "record.bin".into(),
-            path: "/recordings/日本語/record.bin".into(),
-            kind: "file".into(),
-            size: 5,
-            identity: None,
-            hidden: false,
-            rename_name: None,
-        });
-        a.clipboard = Some(Clipboard {
-            id: "fixture".into(),
-            device: 1,
-            entries: vec![browser.entries[0].clone()],
-            cut: false,
-            source_label: "fixture".into(),
-        });
-        let name = save_restart_at(&a, fixture.path()).unwrap();
-        let bytes = std::fs::read(fixture.path().join(&name)).unwrap();
-        assert!(!String::from_utf8_lossy(&bytes).contains("SYNTHETIC_PRIVATE_PREVIEW"));
-        let (mut restored, _) = queued_app();
-        restored.devices.swap(0, 1);
-        restore_restart_at(&mut restored, &name, fixture.path()).unwrap();
-        assert_eq!(restored.device, 1);
-        assert!(restored.view == View::Files && restored.focus == Focus::Actions);
-        let browser = restored.browser.as_ref().unwrap();
-        assert_eq!(browser.device, 0);
-        assert_eq!(browser.search, "record");
-        assert_eq!(browser.path, "/recordings/日本語");
-        assert!(browser.preview.is_none());
-        assert_eq!(restored.clipboard.as_ref().unwrap().device, 0);
-        assert!(!fixture.path().join(name).exists());
-    }
-    #[test]
-    fn rejected_cut_retains_clipboard_and_late_mutation_errors_remain_visible() {
-        let (mut a, rx) = file_app();
-        press(&mut a, 'x');
-        press(&mut a, 'p');
-        let task = rx.try_recv().unwrap();
-        a.generation += 1;
-        a.apply(Reply {
-            preview: None,
-            device: 0,
-            op: task.op,
-            generation: task.generation,
-            result: Err(anyhow::anyhow!(
-                "Unsupported directory move; source retained"
-            )),
-        });
-        assert!(a
-            .clipboard
-            .as_ref()
-            .is_some_and(|c| c.cut && c.entries.len() == 1));
-        assert!(a.notice.contains("source retained"));
-        let old = a.generation;
-        a.generation += 1;
-        a.apply(Reply {
-            preview: None,
-            device: 0,
-            op: Operation::Rename {
-                path: "/files/alpha.txt".into(),
-                name: "beta.txt".into(),
-                expected_identity: None,
-            },
-            generation: old,
-            result: Err(anyhow::anyhow!("destination exists")),
-        });
-        assert!(a.notice.contains("destination exists"));
-    }
-    fn capture_app(a: &App, width: u16) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-        terminal.draw(|f| render(f, a)).unwrap();
-        terminal
-            .backend()
-            .buffer()
-            .content
-            .chunks(width as usize)
-            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-    #[test]
-    fn update_menu_and_notices_identify_the_running_binary() {
-        let label = ACTIONS
-            .iter()
-            .find(|(action, _)| *action == Action::Update)
-            .unwrap()
-            .1;
-        assert!(label.contains(concat!("cx v", env!("CARGO_PKG_VERSION"))));
-        for width in [48, 80, 120] {
-            let (mut a, _rx) = file_app();
-            a.input = Some(Input::Palette);
-            a.text = "update".into();
-            let rendered = capture_app(&a, width);
-            assert!(
-                rendered.contains(concat!("Update cx v", env!("CARGO_PKG_VERSION"))),
-                "{rendered}"
-            );
-        }
-        for result in [
-            Ok(crate::update::CheckOutcome::Current),
-            Ok(crate::update::CheckOutcome::Offline),
-            Ok(crate::update::CheckOutcome::Skipped),
-            Err(anyhow::anyhow!(
-                "synthetic failure; no raw detail displayed"
-            )),
-        ] {
-            let text = update_check_notice(&result);
-            assert!(text.starts_with(concat!("cx v", env!("CARGO_PKG_VERSION"), " ")));
-            assert!(!text.contains("synthetic failure"));
-        }
-        assert!(update_check_notice(&Ok(crate::update::CheckOutcome::Offline)).contains("retry"));
-        assert!(
-            update_check_notice(&Ok(crate::update::CheckOutcome::Current)).contains("up to date")
-        );
-        assert_eq!(notice_area(Rect::new(0, 0, 2, 1)).width, 0);
-    }
-    #[test]
-    fn update_notice_capture_matrix_aligns_and_preserves_default_background() {
-        for width in [48, 80, 120] {
-            for search in [false, true] {
-                for (state, result) in [
-                    ("current", Ok(crate::update::CheckOutcome::Current)),
-                    ("offline", Ok(crate::update::CheckOutcome::Offline)),
-                ] {
-                    let (mut a, _rx) = file_app();
-                    a.view = View::Work;
-                    a.browser = None;
-                    a.search = if search {
-                        "no-match".into()
-                    } else {
-                        String::new()
-                    };
-                    a.notice = update_check_notice(&result);
-                    let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-                    terminal.draw(|frame| render(frame, &a)).unwrap();
-                    let buffer = terminal.backend().buffer();
-                    let row = (0..width)
-                        .map(|x| buffer.cell((x, 23)).unwrap().symbol())
-                        .collect::<String>();
-                    assert!(
-                        row.starts_with(&format!("  {}", a.notice)),
-                        "{width} {state}: {row}"
-                    );
-                    assert!(buffer.content.iter().all(|cell| cell.bg == Color::Reset));
-                    if let Some(directory) = std::env::var_os("CX_UPDATE_CAPTURE_DIR") {
-                        let directory = std::path::PathBuf::from(directory);
-                        std::fs::create_dir_all(&directory).unwrap();
-                        let text = buffer
-                            .content
-                            .chunks(width as usize)
-                            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        std::fs::write(
-                            directory.join(format!("{width}-{state}-search-{search}.txt")),
-                            text,
-                        )
-                        .unwrap();
-                    }
-                }
-            }
-        }
-    }
-    #[test]
-    fn long_failed_transfer_details_scroll_and_modal_keys_own_footer() {
-        let (mut a, _rx) = file_app();
-        let destination = format!("/output/{}/recording.copy-1", "long-path/".repeat(30));
-        a.jobs.insert(0, serde_json::json!({"jobs":[{"key":"fixture","status":"failed","error":"Disk full · free space then retry","route":"fixture route","source_host":"tester@workstation","destination_host":"peace@laptop","source_display":format!("/source/{}", "nested/".repeat(30)),"actual_destinations":[destination]}]}));
-        a.dialog = Some(Dialog::Jobs);
-        for width in [48, 80] {
-            let first = capture_app(&a, width);
-            assert!(first.contains("Disk full") && first.contains("Route:"));
-            assert!(!first
-                .lines()
-                .skip(21)
-                .collect::<String>()
-                .contains("Copy / cut"));
-            let mut reached = false;
-            for _ in 0..30 {
-                if capture_app(&a, width).contains("recording.copy-1") {
-                    reached = true;
-                    break;
-                }
-                a.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
-            }
-            assert!(
-                reached,
-                "actual renamed destination must be reachable by scrolling"
-            );
-            a.dialog_scroll = 0;
-        }
-    }
-    #[test]
-    fn recursive_delete_warning_is_visible_and_detail_scrolling_cannot_confirm() {
-        let (mut a, rx) = file_app();
-        let b = a.browser.as_mut().unwrap();
-        b.entries[0].kind = "directory".into();
-        b.marked
-            .extend(["/files/alpha.txt".into(), "/files/beta.txt".into()]);
-        press(&mut a, 'd');
-        let text = capture_app(&a, 48);
-        assert!(
-            text.contains("No undo")
-                && text.contains("folders include their contents.")
-                && text.contains("Cancel")
-        );
-        assert!(!text
-            .lines()
-            .skip(21)
-            .collect::<String>()
-            .contains("Copy / cut"));
-        a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        press(&mut a, 'j');
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.dialog.is_some() && !a.dialog_detail_focus && rx.try_recv().is_err());
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.dialog.is_none() && rx.try_recv().is_err());
-        press(&mut a, 'd');
-        a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(a.dialog.is_none() && !a.dialog_detail_focus && rx.try_recv().is_err());
-    }
-    #[test]
-    fn changing_session_labels_preserves_row_order_and_selection() {
-        let (mut a, _) = queued_app();
-        for (id, name) in [("one", "alpha"), ("two", "zeta")] {
-            a.work[0].sessions.push(
-                serde_json::from_value(serde_json::json!({
-                    "id":id,"name":name,"directory":"/tmp","provider":"shell",
-                    "account":a.devices[0].account,"host":a.devices[0].host,
-                    "pid":1,"started":"x","boot_id":"boot","external":false,"socket":null
-                }))
-                .unwrap(),
-            );
-        }
-        a.selected = 1;
-        let before: Vec<_> = a.session_rows().iter().map(|(_, s)| s.id.clone()).collect();
-        a.work[0].sessions[0].name = "running zsh".into();
-        a.work[0].sessions[1].name = "A native task name".into();
-        assert_eq!(
-            before,
-            a.session_rows()
-                .iter()
-                .map(|(_, s)| s.id.clone())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(a.selected_session().unwrap().1.id, "two");
-    }
-    #[test]
-    fn restart_preserves_selected_session_identity_when_devices_reorder() {
-        let fixture = tempfile::tempdir().unwrap();
-        let (mut a, _) = queued_app();
-        for d in 0..2 {
-            a.work[d].sessions.push(serde_json::from_value(serde_json::json!({"id":format!("session-{d}"),"name":format!("session-{d}"),"directory":"/tmp","provider":"shell","account":a.devices[d].account,"host":a.devices[d].host,"pid":1,"started":"x","boot_id":"boot","external":false,"socket":null})).unwrap());
-        }
-        a.search = "session-1".into();
-        a.selected = a
-            .session_rows()
-            .iter()
-            .position(|(_, s)| s.id == "session-1")
-            .unwrap();
-        let name = save_restart_at(&a, fixture.path()).unwrap();
-        let (mut restored, _) = queued_app();
-        restored.devices.swap(0, 1);
-        restored.work[0].sessions = a.work[1].sessions.clone();
-        restored.work[1].sessions = a.work[0].sessions.clone();
-        restore_restart_at(&mut restored, &name, fixture.path()).unwrap();
-        assert_eq!(restored.selected_session().unwrap().1.id, "session-1");
-    }
-    #[test]
-    fn restored_file_identity_survives_page_one_clamping() {
-        let fixture = tempfile::tempdir().unwrap();
-        let (mut a, _) = queued_app();
-        let mut browser = Browser::new(0, "/recordings".into());
-        browser.entries = (0..1200)
-            .map(|i| Entry {
-                name: format!("f{i:04}"),
-                path: format!("/recordings/f{i:04}"),
-                kind: "file".into(),
-                size: 1,
-                identity: None,
-                hidden: false,
-                rename_name: None,
-            })
-            .collect();
-        browser.selected = 1100;
-        a.browser = Some(browser);
-        a.view = View::Files;
-        let name = save_restart_at(&a, fixture.path()).unwrap();
-        let (mut restored, _rx) = queued_app();
-        restore_restart_at(&mut restored, &name, fixture.path()).unwrap();
-        for (offset, end, next) in [(0, 1000, Some(1000)), (1000, 1200, None)] {
-            let entries=(offset..end).map(|i|serde_json::json!({"name":format!("f{i:04}"),"path":format!("/recordings/f{i:04}"),"kind":"file","size":1})).collect::<Vec<_>>();
-            restored.apply(Reply {
-                preview: None,
-                device: 0,
-                op: Operation::ListPage {
-                    path: "/recordings".into(),
-                    offset,
-                    limit: 1000,
-                },
-                generation: 0,
-                result: Ok(
-                    serde_json::json!({"path":"/recordings","entries":entries,"next_offset":next}),
-                ),
-            });
-        }
-        let browser = restored.browser.as_ref().unwrap();
-        assert_eq!(browser.entries[browser.selected].path, "/recordings/f1100");
-    }
-    #[test]
-    fn restart_rejects_unsafe_names_symlinks_and_expires() {
-        let fixture = tempfile::tempdir().unwrap();
-        let (a, _) = queued_app();
-        let name = save_restart_at(&a, fixture.path()).unwrap();
-        let (mut restored, _) = queued_app();
-        assert!(restore_restart_at(&mut restored, "../anything", fixture.path()).is_err());
-        let link = "viewer-restart-123.json";
-        std::os::unix::fs::symlink(fixture.path().join(&name), fixture.path().join(link)).unwrap();
-        assert!(restore_restart_at(&mut restored, link, fixture.path()).is_err());
-        let mut value: Value =
-            serde_json::from_slice(&std::fs::read(fixture.path().join(&name)).unwrap()).unwrap();
-        value["expires_at"] = serde_json::json!(0);
-        std::fs::write(
-            fixture.path().join(&name),
-            serde_json::to_vec(&value).unwrap(),
-        )
-        .unwrap();
-        assert!(restore_restart_at(&mut restored, &name, fixture.path()).is_err());
-    }
-    #[test]
-    fn queued_palette_input_prevents_restart_before_and_after_dispatch() {
-        let (mut a, _) = queued_app();
-        assert!(restart_ready(&a, Duration::from_secs(4), false));
-        assert!(!restart_ready(&a, Duration::from_secs(4), true));
-        a.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
-        assert!(a.input == Some(Input::Palette));
-        assert!(!restart_ready(&a, Duration::from_secs(4), false));
-    }
-    #[test]
-    fn later_directory_pages_cannot_retarget_the_selected_file() {
-        let (mut a, _rx) = queued_app();
-        let mut browser = Browser::new(0, "/files".into());
-        browser.restore_selection = Some("/files/z".into());
-        a.browser = Some(browser);
-        a.view = View::Files;
-        for (offset, name, next) in [(0, "z", Some(1)), (1, "a", None)] {
-            a.apply(Reply{preview:None,device:0,op:Operation::ListPage{path:"/files".into(),offset,limit:1},generation:0,result:Ok(serde_json::json!({"path":"/files","entries":[{"name":name,"path":format!("/files/{name}"),"kind":"file","size":1}],"next_offset":next}))});
-        }
-        let browser = a.browser.as_ref().unwrap();
-        assert_eq!(browser.entries[browser.selected].path, "/files/z");
-    }
-    #[test]
-    fn restart_waits_for_inputs_dialogs_and_mutation_responses() {
-        let (mut a, _) = queued_app();
-        assert!(can_restart(&a));
-        a.input = Some(Input::Search);
-        assert!(!can_restart(&a));
-        a.input = None;
-        a.dialog = Some(Dialog::Provider(0, None));
-        assert!(!can_restart(&a));
-        a.dialog = None;
-        a.creating = true;
-        assert!(!can_restart(&a));
-        a.creating = false;
-        a.pending_requests.set(1);
-        assert!(!can_restart(&a));
-    }
-    #[test]
-    fn progress_reordering_preserves_job_cancellation_identity() {
-        let (mut a, rx) = queued_app();
-        a.dialog = Some(Dialog::Jobs);
-        a.jobs.insert(
-            0,
-            serde_json::json!({"jobs":[
-            {"key":"a", "status":"running", "updated":2},
-            {"key":"b", "status":"running", "updated":1}]}),
-        );
-        assert_eq!(a.job_rows()[a.dialog_selected].1["key"], "a");
-        a.apply(Reply {
-            preview: None,
-            device: 0,
-            op: Operation::TransferJobs,
-            generation: 0,
-            result: Ok(serde_json::json!({"jobs":[
-                {"key":"a", "status":"running", "updated":2},
-                {"key":"b", "status":"running", "updated":3}]})),
-        });
-        a.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-        assert!(matches!(rx.try_recv().unwrap().op, Operation::TransferCancel {key} if key == "a"));
-    }
-    #[test]
-    fn obsolete_network_reply_releases_loading_on_success_and_error() {
-        let (mut a, _rx) = queued_app();
-        a.generation = 5;
-        for result in [Ok(serde_json::json!({})), Err(anyhow::anyhow!("offline"))] {
-            a.network_loading = true;
-            a.apply(Reply {
-                preview: None,
-                device: 1,
-                op: Operation::Network,
-                generation: 0,
-                result,
-            });
-            assert!(!a.network_loading);
-        }
-    }
-    #[test]
-    fn expired_agent_selection_cannot_turn_into_shell_launch() {
-        let (mut a, rx) = queued_app();
-        a.dialog = Some(Dialog::Provider(1, None));
-        a.dialog_selected = 2;
-        a.providers.insert(
-            1,
-            (
-                vec!["claude".into(), "codex".into()],
-                transport::now().saturating_sub(61),
-            ),
-        );
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.launch_provider.is_none());
-        assert!(matches!(a.dialog, Some(Dialog::Provider(1, None))));
-        assert!(matches!(rx.try_recv().unwrap().op, Operation::Info));
-        a.apply(Reply {
-            preview: None,
-            device: 1,
-            op: Operation::Info,
-            generation: 0,
-            result: Ok(serde_json::json!({"capabilities":["claude", "codex"]})),
-        });
-        assert_eq!(a.dialog_selected, 2);
-    }
-    #[test]
-    fn launch_choices_follow_execution_device_and_unknown_hides_agents() {
-        let (mut a, _rx) = queued_app();
-        a.providers
-            .insert(1, (vec!["codex".into()], transport::now()));
-        assert_eq!(a.provider_choices(0), vec!["shell", "claude", "codex"]);
-        assert_eq!(a.provider_choices(1), vec!["shell", "codex"]);
-        a.open_browser(1, "~".into());
-        assert!(a.provider_choices(1).contains(&"codex"));
-        assert!(!a.provider_choices(1).contains(&"claude"));
-        a.dialog = Some(Dialog::Provider(1, None));
-        a.dialog_selected = 1;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.launch_provider.as_deref(), Some("codex"));
-        a.providers.insert(1, (vec![], transport::now()));
-        assert_eq!(a.provider_choices(1), vec!["shell"]);
-        assert!(!a.provider_choices(1).contains(&"codex"));
-        assert!(a.provider_choices(1).contains(&"shell"));
-        a.providers.remove(&1);
-        assert_eq!(a.provider_choices(1), vec!["shell"]);
-        a.providers.insert(
-            1,
-            (vec!["codex".into()], transport::now().saturating_sub(61)),
-        );
-        assert_eq!(a.provider_choices(1), vec!["shell"]);
-    }
-    #[test]
-    fn provider_results_survive_navigation_but_failed_checks_hide_agents() {
-        let (mut a, _rx) = queued_app();
-        a.generation = 8;
-        a.apply(Reply {
-            preview: None,
-            device: 1,
-            op: Operation::Info,
-            generation: 0,
-            result: Ok(serde_json::json!({"capabilities":["tmux", "codex"]})),
-        });
-        assert_eq!(a.provider_choices(1), vec!["shell", "codex"]);
-        a.apply(Reply {
-            preview: None,
-            device: 1,
-            op: Operation::Info,
-            generation: 1,
-            result: Err(anyhow::anyhow!("unreachable")),
-        });
-        assert_eq!(a.provider_choices(1), vec!["shell"]);
-    }
-    #[test]
-    fn new_from_files_starts_current_execution_location_and_attaches_on_reply() {
-        let (mut a, rx) = queued_app();
-        a.browser = Some(Browser::new(1, "/project/remote".into()));
-        a.browser.as_mut().unwrap().search = "recording".into();
-        a.view = View::Files;
-        a.focus = Focus::Actions;
-        a.execute(Action::New);
-        assert!(
-            matches!(&a.dialog, Some(Dialog::Provider(1, Some(path))) if path == "/project/remote")
-        );
-        a.dialog_selected = 2;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let task = rx.try_recv().unwrap();
-        assert_eq!(task.device, 1);
-        let Operation::Create(spec) = &task.op else {
-            panic!("expected direct create, not browser reset")
-        };
-        assert_eq!(spec.directory, "/project/remote");
-        assert_eq!(spec.provider, "codex");
-        let session = serde_json::json!({"id":"new","name":"Codex","directory":"/project/remote","provider":"codex","account":"peace","host":"laptop","pid":1,"started":"x","boot_id":"boot","external":false,"socket":null});
-        a.apply(Reply {
-            preview: None,
-            device: 1,
-            op: task.op,
-            generation: 0,
-            result: Ok(session),
-        });
-        assert!(a.pending_attach.is_some());
-        assert_eq!(a.browser.as_ref().unwrap().search, "recording");
-        assert!(a.view == View::Files);
-    }
-    #[test]
-    fn actions_are_workspace_only_and_do_not_duplicate_shell_launch() {
-        let (mut a, _) = queued_app();
-        a.view = View::Files;
-        a.browser = Some(Browser::new(0, "/project".into()));
-        for (action, _) in sidebar_actions(&a) {
-            assert!(workspace_action(action));
-        }
-        assert!(a
-            .palette()
-            .iter()
-            .any(|(action, _)| *action == Action::Command));
-        assert!(a
-            .palette()
-            .iter()
-            .any(|(action, _)| *action == Action::Mkdir));
-        assert!(sidebar_actions(&a)
-            .iter()
-            .any(|(_, label)| *label == "Sessions"));
-        assert_eq!(
-            a.palette()
-                .iter()
-                .filter(|(a, _)| *a == Action::New)
-                .count(),
-            1
-        );
-        assert!(!a
-            .palette()
-            .iter()
-            .any(|(_, label)| label.contains("Start here")));
-        assert!(a.palette_scope().contains("Next:") || a.palette_scope().contains("Current:"));
-        press(&mut a, ':');
-        assert!(a.input == Some(Input::Command));
-    }
-    #[test]
-    fn new_shortcut_uses_focused_folder_and_starts_shell() {
-        let (mut a, rx) = queued_app();
-        a.view = View::Files;
-        a.browser = Some(Browser::new(1, "/projects/robot".into()));
-        a.device = 1;
-        press(&mut a, 'n');
-        assert!(a.dialog.is_none());
-        assert!(rx.try_iter().any(|task| task.device == 1 && matches!(task.op, Operation::Create(ref c) if c.directory == "/projects/robot" && c.provider == "shell")));
-    }
-    #[test]
-    fn moving_to_client_only_host_drops_unavailable_launch_profile() {
-        let (mut a, rx) = queued_app();
-        a.view = View::Files;
-        a.browser = Some(Browser::new(1, "/server/files".into()));
-        a.launch_provider = Some("codex".into());
-        a.providers
-            .insert(1, (vec!["shell".into()], transport::now()));
-        press(&mut a, 'n');
-        assert!(
-            matches!(&a.dialog, Some(Dialog::Provider(1, Some(path))) if path == "/server/files")
-        );
-        assert!(a.launch_provider.is_none());
-        assert!(rx.try_recv().is_err());
-        assert_eq!(a.provider_choices(1), vec!["shell"]);
-    }
-    #[test]
-    fn command_input_pins_host_folder_and_owns_printable_shortcuts() {
-        let (mut a, _) = queued_app();
-        a.view = View::Files;
-        a.browser = Some(Browser::new(0, "/projects/quoted ' robot".into()));
-        press(&mut a, ':');
-        assert_eq!(
-            a.command_target,
-            Some((0, "/projects/quoted ' robot".into()))
-        );
-        for c in "printf n:hjl".chars() {
-            press(&mut a, c);
-        }
-        assert_eq!(a.text, "printf n:hjl");
-        a.browser = Some(Browser::new(1, "/elsewhere".into()));
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let (device, command) = a.pending_command.as_ref().unwrap();
-        assert_eq!(device.id, a.devices[0].id);
-        assert_eq!(command.directory, "/projects/quoted ' robot");
-        assert_eq!(command.command, "printf n:hjl");
-        assert!(a.input.is_none() && a.text.is_empty());
-        assert!(!can_restart(&a));
-    }
-    #[test]
-    fn long_command_scrolls_and_supports_cursor_edits() {
-        let (mut a, _) = queued_app();
-        a.view = View::Files;
-        a.browser = Some(Browser::new(0, "/files".into()));
-        press(&mut a, ':');
-        for c in "x".repeat(200).chars() {
-            press(&mut a, c);
-        }
-        for c in "TAIL".chars() {
-            press(&mut a, c);
-        }
-        let text = capture_app(&a, 80);
-        assert!(text.contains("TAIL"));
-        a.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-        a.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
-        assert!(a.text.ends_with("TAI"));
-        a.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
-        press(&mut a, '☃');
-        assert!(a.text.starts_with('☃'));
-        a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-        a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
-        assert!(a.text.starts_with("☃x"));
-    }
-    #[test]
-    fn real_info_response_retains_native_command_capability() {
-        let (mut a, _) = queued_app();
-        a.view = View::Files;
-        a.browser = Some(Browser::new(1, "/remote/folder".into()));
-        a.apply(Reply { preview:None, device: 1, op: Operation::Info, generation: a.generation,
-            result: Ok(serde_json::json!({"capabilities": ["shell", "tmux", "native-command-v1", "unrecognized"]})) });
-        assert_eq!(a.provider_choices(1), vec!["shell"]);
-        assert_eq!(a.providers[&1].0, vec!["native-command-v1"]);
-        press(&mut a, ':');
-        assert!(a.input == Some(Input::Command));
-        assert_eq!(a.command_target, Some((1, "/remote/folder".into())));
-    }
-    #[test]
-    fn command_cancel_and_unsupported_remote_never_dispatch() {
-        let (mut a, _) = queued_app();
-        a.view = View::Files;
-        a.browser = Some(Browser::new(0, "/files".into()));
-        press(&mut a, ':');
-        press(&mut a, 'n');
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(a.pending_command.is_none() && a.command_target.is_none());
-        a.browser = Some(Browser::new(1, "/remote".into()));
-        a.providers.remove(&1);
-        press(&mut a, ':');
-        assert!(a.input.is_none() && a.pending_command.is_none());
-        assert!(a.notice.contains("Checking"));
-        a.providers
-            .insert(1, (vec!["native-command-v1".into()], transport::now()));
-        press(&mut a, ':');
-        assert!(a.input == Some(Input::Command));
-    }
-    #[test]
-    fn new_session_from_all_explicitly_selects_execution_provider_directory() {
-        let (mut a, rx) = queued_app();
-        assert!(a.action_enabled(Action::New));
-        assert!(!a.action_enabled(Action::Work));
-        assert_eq!(
-            ACTIONS
-                .iter()
-                .filter(|(_, label)| label.starts_with("Files"))
-                .count(),
-            1
-        );
-        a.execute(Action::New);
-        assert!(matches!(a.dialog, Some(Dialog::Device(ChooseDevice::New))));
-        a.dialog_selected = 1;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(a.dialog, Some(Dialog::Provider(1, None))));
-        a.dialog_selected = 2;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.browser.as_ref().unwrap().device, 1);
-        assert_eq!(a.launch_provider.as_deref(), Some("codex"));
-        let sessions = rx.try_recv().unwrap();
-        assert!(matches!(sessions.op, Operation::Sessions));
-        let list = rx.try_recv().unwrap();
-        assert!(matches!(list.op, Operation::List { .. }));
-        a.browser.as_mut().unwrap().path = "/projects/test".into();
-        press(&mut a, 'n');
-        assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let task = rx.try_recv().unwrap();
-        assert_eq!(task.device, 1);
-        let Operation::Create(spec) = task.op else {
-            panic!("expected create")
-        };
-        assert_eq!(spec.provider, "codex");
-        assert_eq!(spec.directory, "/projects/test");
-    }
-    #[test]
-    fn agent_permissions_are_per_launch_cancelable_and_yolo_dispatches_distinct_operation() {
-        let (mut a, rx) = queued_app();
-        for provider in ["codex", "claude"] {
-            a.create_at(0, "/folder".into(), provider.into());
-            assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
-            assert_eq!(a.dialog_selected, 0);
-            a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-            assert!(rx.try_recv().is_err());
-            a.create_at(0, "/folder".into(), provider.into());
-            a.dialog_selected = 1;
-            a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-            assert!(
-                matches!(rx.try_recv().unwrap().op, Operation::CreateYolo(c) if c.provider == provider && c.directory == "/folder")
-            );
-            a.create_at(0, "/folder".into(), provider.into());
-            assert_eq!(a.dialog_selected, 0);
-            a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-            assert!(matches!(rx.try_recv().unwrap().op, Operation::Create(_)));
-        }
-    }
-    #[test]
-    fn permission_dialog_render_sizes_and_old_helper_refusal() {
-        let (mut a, rx) = queued_app();
-        for (width, height) in [(48, 24), (80, 24), (120, 40)] {
-            a.create_at(1, "/robot/networking".into(), "codex".into());
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal.draw(|f| render(f, &a)).unwrap();
-            let text = terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .map(|c| c.symbol())
-                .collect::<String>();
-            assert!(text.contains("Default") && text.contains("YOLO"));
-            assert!(text.contains("sandbox"));
-            if let Some(directory) = std::env::var_os("CX_PERMISSIONS_CAPTURE_DIR") {
-                let directory = std::path::PathBuf::from(directory);
-                std::fs::create_dir_all(&directory).unwrap();
-                let buffer = terminal.backend().buffer();
-                let rows = buffer
-                    .content
-                    .chunks(usize::from(width))
-                    .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                std::fs::write(directory.join(format!("{width}x{height}.txt")), rows).unwrap();
-            }
-        }
-        a.providers
-            .insert(1, (vec!["codex".into()], transport::now()));
-        a.dialog_selected = 1;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
-        assert!(!rx
-            .try_iter()
-            .any(|t| matches!(t.op, Operation::CreateYolo(_))));
-        a.providers.insert(
-            1,
-            (
-                vec!["codex".into(), "session-yolo-v1".into()],
-                transport::now(),
-            ),
-        );
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(
-            rx.try_recv().unwrap().op,
-            Operation::CreateYolo(_)
-        ));
-    }
-    #[test]
-    fn agent_stop_confirms_exact_provider_and_refuses_old_helper() {
-        let (mut a, rx) = queued_app();
-        a.view = View::Work;
-        a.focus = Focus::Workspace;
-        let mut session = disposable_shell();
-        session.provider = "claude".into();
-        a.work[1].sessions.push(session);
-        a.device = 2;
-        a.providers
-            .insert(1, (vec!["stop-session-v1".into()], transport::now()));
-        press(&mut a, 'd');
-        assert!(a.dialog.is_none());
-        let _ = rx.try_iter().collect::<Vec<_>>();
-        a.providers
-            .insert(1, (vec!["stop-agent-session-v1".into()], transport::now()));
-        press(&mut a, 'd');
-        assert!(matches!(a.dialog, Some(Dialog::StopShell(..))));
-        press(&mut a, 'y');
-        assert!(
-            matches!(rx.try_recv().unwrap().op, Operation::StopAgentSession {provider, ..} if provider == "claude")
-        );
-    }
-    #[test]
-    fn matching_live_session_offers_reuse_and_explicit_new() {
-        let (mut a, rx) = queued_app();
-        let session: Session=serde_json::from_value(serde_json::json!({"id":"same","name":"existing","directory":"/project","provider":"codex","account":"peace","host":"laptop","pid":1,"started":"x","boot_id":"boot","external":false,"socket":null})).unwrap();
-        a.work[1].sessions.push(session);
-        a.start_at(1, "/project".into(), "codex".into());
-        assert!(matches!(a.dialog, Some(Dialog::Matching(..))));
-        assert!(a.pending_attach.is_none());
-        a.dialog_selected = 1;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(rx.try_recv().unwrap().op, Operation::Create(_)));
-    }
-    #[test]
-    fn transfer_locations_stay_independent_and_submit_real_spec() {
-        let (mut a, rx) = queued_app();
-        a.view = View::Files;
-        let mut source = Browser::new(1, "/recordings".into());
-        source.entries.push(Entry {
-            name: "test.bin".into(),
-            path: "/recordings/test.bin".into(),
-            kind: "file".into(),
-            size: 3,
-            identity: None,
-            hidden: false,
-            rename_name: None,
-        });
-        a.browser = Some(source);
-        a.execute(Action::Copy);
-        assert!(a.dialog.is_none());
-        assert_eq!(a.browser.as_ref().unwrap().path, "/recordings");
-        a.execute(Action::Destination);
-        a.dialog_selected = 0;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.destination_active);
-        assert_eq!(a.other_browser.as_ref().unwrap().device, 1);
-        a.browser.as_mut().unwrap().path = "/receive".into();
-        while rx.try_recv().is_ok() {}
-        assert_eq!(a.conflict_policy(), "rename");
-        a.execute(Action::Conflict);
-        assert_eq!(a.conflict_policy(), "skip");
-        a.execute(Action::Conflict);
-        assert_eq!(a.conflict_policy(), "overwrite");
-        a.execute(Action::Paste);
-        let task = rx.try_recv().unwrap();
-        assert_eq!(task.device, 0);
-        let Operation::Transfer(spec) = task.op else {
-            panic!("expected durable transfer")
-        };
-        assert_eq!(spec.source.id, "remote");
-        assert_eq!(spec.destination.id, "local");
-        assert_eq!(spec.source_path, "/recordings/test.bin");
-        assert_eq!(spec.destination_path, "/receive");
-        assert_eq!(spec.conflict, "overwrite");
-        assert!(a.dialog.is_none() && a.transfer_drawer);
-        a.dialog = None;
-        a.focus = Focus::Workspace;
-        a.cycle_focus(true);
-        assert!(!a.destination_active);
-        assert_eq!(a.browser.as_ref().unwrap().path, "/recordings");
-        a.cycle_focus(false);
-        assert!(a.destination_active);
-        a.cycle_focus(false);
-        assert!(a.focus == Focus::Devices);
-    }
-    #[test]
-    fn jobs_cancel_owner_and_retry_same_idempotency_spec() {
-        let (mut a, rx) = queued_app();
-        let spec = crate::model::TransferSpec {
-            cut: false,
-            source_identity: None,
-            source: a.devices[1].clone(),
-            source_path: "/data/source".into(),
-            destination: a.devices[0].clone(),
-            destination_path: "/destination".into(),
-            conflict: "skip".into(),
-            key: "test-transfer".into(),
-        };
-        a.submitted.insert(spec.key.clone(), spec);
-        a.jobs.insert(0,serde_json::json!({"jobs":[{"key":"test-transfer","status":"running","source_host":"peace@laptop","destination_host":"tester@workstation","route":"direct on laptop","bytes":2,"total":10}]}));
-        a.dialog = Some(Dialog::Jobs);
-        a.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-        let task = rx.try_recv().unwrap();
-        assert_eq!(task.device, 0);
-        assert!(matches!(task.op,Operation::TransferCancel { key } if key=="test-transfer"));
-        a.jobs.get_mut(&0).unwrap()["jobs"][0]["status"] = serde_json::json!("failed");
-        a.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
-        let Operation::TransferRetry { key } = rx.try_recv().unwrap().op else {
-            panic!("real retry operation required")
-        };
-        assert_eq!(key, "test-transfer");
-    }
-    #[test]
-    fn directional_panel_focus_obeys_geometry_and_input_ownership() {
-        let (mut a, _rx) = queued_app();
-        a.panels.borrow_mut().extend([
-            (Focus::Devices, false, Rect::new(0, 0, 20, 8)),
-            (Focus::Actions, false, Rect::new(0, 8, 20, 8)),
-            (Focus::Workspace, false, Rect::new(20, 0, 60, 16)),
-        ]);
-        a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
-        assert!(a.focus == Focus::Devices);
-        a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
-        assert!(a.focus == Focus::Actions);
-        a.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-        assert!(a.focus == Focus::Workspace);
-        a.input = Some(Input::Search);
-        a.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
-        assert!(a.focus == Focus::Workspace);
-    }
-    #[test]
-    fn internet_evidence_is_not_https_or_stale_readiness() {
-        let value = serde_json::json!({"internet":{"state":"reachable","stale":false,"observed_at":transport::now()},"sharing":{"state":"unsupported"}});
-        let text = network_summary(&value);
-        assert!(text.contains("reachable (ICMP)"));
-        assert!(text.contains("DNS / HTTPS"));
-        let mut stale = value;
-        stale["internet"]["observed_at"] = serde_json::json!(transport::now() - 120);
-        assert!(network_summary(&stale).contains("not confirmed"));
-    }
-    #[test]
-    fn reverse_tab_cycles_focus_and_leaves_search() {
-        let mut a = app();
-        a.focus = Focus::Workspace;
-        a.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert!(a.focus == Focus::Actions);
-        a.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert!(a.focus == Focus::Devices);
-        a.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert!(a.focus == Focus::Workspace);
-        a.input = Some(Input::Search);
-        a.text = "abc".into();
-        a.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert!(a.input.is_none());
-        assert!(a.focus == Focus::Actions);
-    }
-    #[test]
-    fn horizontal_folder_keys_enter_and_leave_without_previewing_files() {
-        for (forward, backward) in [
-            (KeyCode::Right, KeyCode::Left),
-            (KeyCode::Char('l'), KeyCode::Char('h')),
-        ] {
-            let mut a = app();
-            a.view = View::Files;
-            a.focus = Focus::Workspace;
-            a.browser = Some(Browser::new(0, "/fixture".into()));
-            a.browser.as_mut().unwrap().entries = vec![Entry {
-                name: "child".into(),
-                path: "/fixture/child".into(),
-                kind: "directory".into(),
-                size: 0,
-                identity: None,
-                hidden: false,
-                rename_name: None,
-            }];
-            a.key(KeyEvent::new(forward, KeyModifiers::NONE));
-            assert_eq!(a.browser.as_ref().unwrap().path, "/fixture/child");
-            a.browser.as_mut().unwrap().parent = Some("/fixture".into());
-            a.key(KeyEvent::new(backward, KeyModifiers::NONE));
-            assert_eq!(a.browser.as_ref().unwrap().path, "/fixture");
-            a.browser.as_mut().unwrap().entries[0].kind = "file".into();
-            let generation = a.generation;
-            a.key(KeyEvent::new(forward, KeyModifiers::NONE));
-            assert_eq!(a.generation, generation);
-            assert!(a.browser.as_ref().unwrap().preview.is_none());
-        }
-    }
-    #[test]
-    fn clipped_directory_find_has_a_distinct_noncolor_modifier() {
-        let (mut a, _tasks) = file_app();
-        a.focus = Focus::Workspace;
-        let b = a.browser.as_mut().unwrap();
-        b.search = "needle".into();
-        b.entries.truncate(1);
-        let matching = b.entries[0].clone();
-        b.entries[0].name = "ordinary".into();
-        b.entries[0].kind = "directory".into();
-        let mut matching = matching;
-        matching.name = format!("visible-{}-needle", "élong".repeat(30));
-        matching.kind = "directory".into();
-        b.entries.push(matching);
-        b.selected = 0;
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|frame| render(frame, &a)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let found = (0..24).any(|y| {
-            (0..72).any(|x| {
-                (0..8)
-                    .map(|i| buffer[(x + i, y)].symbol())
-                    .collect::<String>()
-                    == "visible-"
-                    && (0..8).all(|i| buffer[(x + i, y)].modifier.contains(Modifier::UNDERLINED))
-            })
-        });
-        assert!(
-            found,
-            "clipped directory match must remain visibly distinct without color"
-        );
-    }
-
-    #[test]
-    fn long_unicode_file_find_keeps_visible_match_positions() {
-        let (mut a, _tasks) = file_app();
-        a.focus = Focus::Workspace;
-        let b = a.browser.as_mut().unwrap();
-        b.search = "needle".into();
-        b.entries.truncate(1);
-        b.entries[0].name = format!("needle-{}-終.txt", "élong".repeat(30));
-        b.selected = 0;
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|frame| render(frame, &a)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let found = (0..24).any(|y| {
-            (0..74).any(|x| {
-                (0..6)
-                    .map(|i| buffer[(x + i, y)].symbol())
-                    .collect::<String>()
-                    == "needle"
-                    && (0..6).all(|i| buffer[(x + i, y)].modifier.contains(Modifier::UNDERLINED))
-            })
-        });
-        assert!(
-            found,
-            "visible filename match lost its highlight after clipping"
-        );
-    }
-
-    #[test]
-    fn file_find_highlights_without_filtering_and_wraps_between_files() {
-        let (mut a, _tasks) = file_app();
-        a.focus = Focus::Workspace;
-        let b = a.browser.as_mut().unwrap();
-        b.entries = ["alpha-alpha.txt", "other.txt", "a-long-pha.txt", ".alpha"]
-            .iter()
-            .enumerate()
-            .map(|(i, name)| Entry {
-                name: (*name).into(),
-                path: format!("/fixture/{i}"),
-                kind: "file".into(),
-                size: 0,
-                identity: None,
-                hidden: name.starts_with('.'),
-                rename_name: None,
-            })
-            .collect();
-        b.marked.insert("/fixture/1".into());
-        let before: Vec<_> = a.visible_entries().iter().map(|e| e.path.clone()).collect();
-        a.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-        for c in "alpha".chars() {
-            a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-        }
-        assert_eq!(
-            a.visible_entries()
-                .iter()
-                .map(|e| e.path.clone())
-                .collect::<Vec<_>>(),
-            before
-        );
-        assert_eq!(file_search_matches(&a.visible_entries(), "alpha").len(), 2);
-        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        terminal.draw(|frame| render(frame, &a)).unwrap();
-        assert!(
-            terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
-                .count()
-                >= 10
-        );
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.input.is_none());
-        assert!(a.browser.as_ref().unwrap().preview.is_none());
-        for (key, expected) in [('n', 2), ('n', 0), ('N', 2), ('N', 0)] {
-            a.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
-            assert_eq!(a.browser.as_ref().unwrap().selected, expected);
-            assert!(!a.creating);
-        }
-        a.browser.as_mut().unwrap().search = "missing".into();
-        a.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
-        assert_eq!(a.visible_entries().len(), 3);
-        assert_eq!(a.browser.as_ref().unwrap().selected, 0);
-        assert!(a.browser.as_ref().unwrap().marked.contains("/fixture/1"));
-        a.browser.as_mut().unwrap().filter = "other".into();
-        assert_eq!(a.visible_entries().len(), 1);
-        a.browser.as_mut().unwrap().filter.clear();
-        a.browser.as_mut().unwrap().show_hidden = true;
-        assert_eq!(
-            file_search_matches(&a.visible_entries(), "missing").len(),
-            0
-        );
-        a.browser.as_mut().unwrap().search = "alpha".into();
-        assert_eq!(file_search_matches(&a.visible_entries(), "alpha").len(), 3);
-    }
-
-    #[test]
-    fn fuzzy_search_is_live_and_selection_survives_arrow_keys() {
-        let mut a = app();
-        a.view = View::Files;
-        a.browser = Some(Browser::new(0, "/fixture".into()));
-        a.browser.as_mut().unwrap().entries = vec![
-            Entry {
-                name: "recording-first.bin".into(),
-                path: "/fixture/a".into(),
-                kind: "file".into(),
-                size: 0,
-                identity: None,
-                hidden: false,
-                rename_name: None,
-            },
-            Entry {
-                name: "recording-second.bin".into(),
-                path: "/fixture/b".into(),
-                kind: "file".into(),
-                size: 0,
-                identity: None,
-                hidden: false,
-                rename_name: None,
-            },
-            Entry {
-                name: "other".into(),
-                path: "/fixture/c".into(),
-                kind: "file".into(),
-                size: 0,
-                identity: None,
-                hidden: false,
-                rename_name: None,
-            },
-        ];
-        a.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-        for c in "rcb".chars() {
-            a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-        }
-        assert_eq!(a.visible_entries().len(), 3);
-        assert_eq!(a.browser.as_ref().unwrap().search, "rcb");
-        a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
-        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        t.draw(|f| render(f, &a)).unwrap();
-        let bottom = t
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .skip(80 * 18)
-            .map(|c| c.symbol())
-            .collect::<String>();
-        assert!(bottom.contains("Search"));
-        assert!(bottom.contains("rcb"));
-    }
-    #[test]
-    fn ctrl_c_exits_from_every_modal() {
-        for input in [
-            None,
-            Some(Input::Search),
-            Some(Input::Palette),
-            Some(Input::Add),
-            Some(Input::Mkdir),
-        ] {
-            let mut a = app();
-            a.input = input;
-            a.help = true;
-            a.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-            assert!(a.quit);
-        }
-    }
-    #[test]
-    fn printable_navigation_is_text_in_inputs() {
-        let mut a = app();
-        a.input = Some(Input::Search);
-        for c in "hjkl?q/".chars() {
-            a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-        }
-        assert_eq!(a.text, "hjkl?q/");
-        assert!(!a.quit);
-        assert!(!a.help);
-    }
-    #[test]
-    fn enter_file_previews_never_launches() {
-        let mut a = app();
-        a.view = View::Files;
-        a.browser = Some(Browser::new(0, "/tmp".into()));
-        a.browser.as_mut().unwrap().entries = vec![Entry {
-            name: "file".into(),
-            path: "/tmp/file".into(),
-            kind: "file".into(),
-            size: 1,
-            identity: None,
-            hidden: false,
-            rename_name: None,
-        }];
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.pending_attach.is_none());
-    }
-    #[test]
-    fn hostile_controls_are_not_rendered() {
-        assert_eq!(safe_text("\x1b]52;secret\x07"), "�]52;secret�");
-    }
-    #[test]
-    fn stale_directory_reply_cannot_retarget_browser() {
-        let mut a = app();
-        a.browser = Some(Browser::new(0, "/new".into()));
-        a.generation = 2;
-        a.apply(Reply {
-            preview: None,
-            device: 0,
-            op: Operation::List {
-                path: "/old".into(),
-            },
-            generation: 1,
-            result: Ok(serde_json::json!({"path":"/old","entries":[]})),
-        });
-        assert_eq!(a.browser.unwrap().path, "/new");
-    }
-    #[test]
-    fn empty_session_action_respects_loading_errors_search_and_focus() {
-        let (mut a, _rx) = queued_app();
-        a.devices.truncate(1);
-        a.work.truncate(1);
-        a.device = 0;
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(
-            a.dialog,
-            Some(Dialog::Device(ChooseDevice::Shell))
-        ));
-        for state in ["loading", "error", "search", "creating"] {
-            let mut a = app();
-            match state {
-                "loading" => a.work[0].loading = true,
-                "error" => a.work[0].error = Some("offline".into()),
-                "search" => a.search = "missing".into(),
-                "creating" => a.creating = true,
-                _ => unreachable!(),
-            }
-            a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-            assert!(a.dialog.is_none(), "{state}");
-        }
-        let mut a = app();
-        press(&mut a, 'a');
-        assert!(a.input == Some(Input::Add));
-        a.text.clear();
-        press(&mut a, 'a');
-        assert_eq!(a.text, "a");
-        let (mut a, _rx) = queued_app();
-        press(&mut a, 'a');
-        assert!(a.input.is_none());
-    }
-    #[test]
-    fn selected_file_context_follows_focused_pane_and_keeps_destination() {
-        let (mut a, _rx) = file_app();
-        a.other_browser = Some(Browser::new(1, "/output".into()));
-        for (switch, host) in [(false, "workstation"), (true, "laptop")] {
-            if switch {
-                a.switch_pane();
-            }
-            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-            terminal.draw(|f| render(f, &a)).unwrap();
-            let text = terminal
-                .backend()
-                .buffer()
-                .content
-                .chunks(120)
-                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let sidebar = text
-                .lines()
-                .map(|line| line.chars().take(20).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(sidebar.contains(host), "{sidebar}");
-            assert!(sidebar.contains("To laptop"), "{sidebar}");
-        }
-    }
-    #[test]
-    fn project_headers_render_immediately_above_sessions_with_space_before_later_group() {
-        let (mut a, _rx) = queued_app();
-        a.device = 1;
-        for (id, name, directory) in [
-            ("a", "alpha-session", "/alpha"),
-            ("b", "beta-session", "/beta"),
-        ] {
-            let mut session = disposable_shell();
-            session.id = id.into();
-            session.name = name.into();
-            session.directory = directory.into();
-            a.work[0].sessions.push(session);
-        }
-        a.work[0].fetched = transport::now();
-        for width in [80, 120] {
-            let rendered = capture_app(&a, width);
-            let lines: Vec<_> = rendered.lines().collect();
-            let first = lines
-                .iter()
-                .position(|line| line.contains("alpha-session"))
-                .expect("first session");
-            let second = lines
-                .iter()
-                .position(|line| line.contains("beta-session"))
-                .expect("second session");
-            assert!(lines[first - 1].contains("/alpha"), "{rendered}");
-            assert!(lines[second - 1].contains("/beta"), "{rendered}");
-            // Ignore the sidebar; the workspace column must be blank before its later header.
-            let workspace_start = lines[second - 1][..lines[second - 1].find("/beta").unwrap()]
-                .chars()
-                .count();
-            assert!(
-                lines[second - 2]
-                    .chars()
-                    .skip(workspace_start)
-                    .all(|c| c.is_whitespace() || matches!(c, '│' | '┃' | '|')),
-                "{rendered}"
-            );
-        }
-    }
-    #[test]
-    fn workspace_polish_capture_matrix() {
-        for width in [48, 80, 120] {
-            for height in [24, 40] {
-                for state in [
-                    "first-run",
-                    "checking",
-                    "unavailable",
-                    "search",
-                    "sessions",
-                    "destination",
-                    "files",
-                    "files-inactive",
-                    "files-marked",
-                ] {
-                    let (mut a, _rx) = file_app();
-                    if !matches!(
-                        state,
-                        "destination" | "files" | "files-inactive" | "files-marked"
-                    ) {
-                        a.view = View::Work;
-                        a.browser = None;
-                        a.devices.truncate(1);
-                        a.work.truncate(1);
-                    }
-                    match state {
-                        "checking" => a.work[0].loading = true,
-                        "unavailable" => {
-                            a.work[0].error = Some("Device unreachable over SSH".into())
-                        }
-                        "search" => a.search = "no-match".into(),
-                        "sessions" => {
-                            a.work[0].sessions.push(disposable_shell());
-                            a.work[0].fetched = transport::now();
-                        }
-                        "destination" => a.other_browser = Some(Browser::new(1, "/output".into())),
-                        "files" | "files-inactive" | "files-marked" => {
-                            let b = a.browser.as_mut().unwrap();
-                            b.entries[0].name = "recordings".into();
-                            b.entries[0].kind = "directory".into();
-                            b.selected = 1;
-                            if state == "files-inactive" {
-                                a.focus = Focus::Devices;
-                            }
-                            if state == "files-marked" {
-                                b.marked.insert(b.entries[1].path.clone());
-                            }
-                        }
-                        _ => {}
-                    }
-                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-                    terminal.draw(|f| render(f, &a)).unwrap();
-                    let buffer = terminal.backend().buffer();
-                    let text = buffer
-                        .content
-                        .chunks(width as usize)
-                        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    assert!(
-                        buffer.content.iter().all(|c| c.bg == Color::Reset),
-                        "{state} {width}x{height}: opaque background"
-                    );
-                    if state == "sessions" {
-                        assert!(text.contains("STATE"), "{width}x{height}: {text}");
-                        assert!(text.contains("live"), "{width}x{height}: {text}");
-                    }
-                    if state == "first-run" {
-                        assert!(text.contains("New shell"), "{width}x{height}: {text}");
-                        assert!(
-                            text.contains("Add by SSH address"),
-                            "{width}x{height}: {text}"
-                        );
-                    }
-                    if let Some(directory) = std::env::var_os("CX_WORKSPACE_CAPTURE_DIR") {
-                        let directory = std::path::PathBuf::from(directory);
-                        std::fs::create_dir_all(&directory).unwrap();
-                        let file = format!("{width}x{height}-{state}");
-                        std::fs::write(directory.join(format!("{file}.txt")), text).unwrap();
-                        let cells = buffer.content.iter().map(|c| serde_json::json!({
-                            "text": c.symbol(), "fg": format!("{:?}", c.fg),
-                            "bg": format!("{:?}", c.bg), "modifier": format!("{:?}", c.modifier)
-                        })).collect::<Vec<_>>();
-                        std::fs::write(
-                            directory.join(format!("{file}.json")),
-                            serde_json::to_vec(&serde_json::json!({
-                                "width":width, "height":height, "cells":cells,
-                                "backend":"Ratatui TestBackend fixture; not a physical terminal"
-                            }))
-                            .unwrap(),
-                        )
-                        .unwrap();
-                    }
-                }
-            }
-        }
-    }
-    #[test]
-    fn stacked_path_is_only_in_sidebar_and_keeps_current_folder_visible() {
-        for (width, height) in [(48, 24), (80, 24), (120, 40)] {
-            for split in [false, true] {
-                let (mut a, _rx) = file_app();
-                a.browser.as_mut().unwrap().display_path =
-                    "/home/tester/projects/robotics/recordings".into();
-                if split {
-                    a.other_browser = Some(Browser::new(1, "/output".into()));
-                }
-                let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
-                t.draw(|f| render(f, &a)).unwrap();
-                let sidebar_width = if width < 60 { 14 } else { 21 };
-                let left = t
-                    .backend()
-                    .buffer()
-                    .content
-                    .chunks(width as usize)
-                    .map(|row| {
-                        row[..sidebar_width]
-                            .iter()
-                            .map(|c| c.symbol())
-                            .collect::<String>()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let right = t
-                    .backend()
-                    .buffer()
-                    .content
-                    .chunks(width as usize)
-                    .map(|row| {
-                        row[sidebar_width..]
-                            .iter()
-                            .map(|c| c.symbol())
-                            .collect::<String>()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                assert!(left.contains("recordings"), "{width}: {left}");
-                assert!(!right.contains("recordings"), "{right}");
-                assert!(right.contains("alpha.txt"), "file list obscured: {right}");
-                if let Some(dir) = std::env::var_os("CX_HIERARCHY_CAPTURE_DIR") {
-                    let dir = std::path::PathBuf::from(dir);
-                    std::fs::create_dir_all(&dir).unwrap();
-                    let text = t
-                        .backend()
-                        .buffer()
-                        .content
-                        .chunks(width as usize)
-                        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    std::fs::write(
-                        dir.join(format!(
-                            "{width}x{height}-{}.txt",
-                            if split { "split" } else { "single" }
-                        )),
-                        text,
-                    )
-                    .unwrap();
-                }
-            }
-        }
-    }
-    #[test]
-    fn selected_context_is_a_bounded_folder_and_item_hierarchy() {
-        let entry = Entry {
-            name: "log.bag".into(),
-            path: "/a/b/c/log.bag".into(),
-            kind: "file".into(),
-            size: 0,
-            hidden: false,
-            identity: None,
-            rename_name: None,
-        };
-        for height in [3, 4, 6, 12] {
-            let lines = file_context_hierarchy(
-                "robot",
-                "/home/roboboat/robotics/recordings",
-                Some(&entry),
-                22,
-                height,
-            );
-            let text = lines.iter().map(ToString::to_string).collect::<Vec<_>>();
-            assert!(text.len() <= height);
-            assert!(text[0].contains("robot"));
-            assert!(text[text.len() - 2].contains("recordings/"));
-            assert!(text.last().unwrap().contains("log.bag"));
-            assert!(text.iter().all(|line| Span::raw(line).width() <= 22));
-        }
-    }
-    #[test]
-    fn terminal_sizes_render_without_panic() {
-        for (w, h) in [(80, 24), (120, 40), (40, 15), (25, 8)] {
-            let a = app();
-            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-            t.draw(|f| render(f, &a)).unwrap();
-            let content = t
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .map(|c| c.symbol())
-                .collect::<String>();
-            assert!(content.contains("cx"));
-        }
-    }
-    #[test]
-    fn opaque_parent_and_browser_state_are_preserved() {
-        let mut a = app();
-        a.open_browser(0, "/recordings".into());
-        let b = a.browser.as_mut().unwrap();
-        b.selected = 7;
-        b.search = "robot".into();
-        b.parent = Some("cx-bytes:Lw==".into());
-        a.open_browser(0, "/other".into());
-        a.open_browser(0, "/recordings".into());
-        assert_eq!(a.browser.as_ref().unwrap().selected, 7);
-        assert_eq!(a.browser.as_ref().unwrap().search, "robot");
-        a.parent_directory();
-        assert_eq!(a.browser.as_ref().unwrap().path, "cx-bytes:Lw==");
-    }
-    #[test]
-    fn bounded_queue_never_blocks_or_leaves_checking() {
-        let (tx, _rx) = mpsc::sync_channel(1);
-        let mut a = app();
-        a.tx = tx;
-        assert!(a.send(0, Operation::Info));
-        a.refresh_work();
-        assert!(!a.work[0].loading);
-        assert!(a.notice.contains("busy"));
-    }
-    #[test]
-    fn network_observation_uses_real_shape_and_honest_sharing() {
-        let text = network_summary(
-            &serde_json::json!({"interfaces":{"state":"observed","data":[{"ifname":"eth0","operstate":"UP"}]},"sharing":{"state":"unsupported","reason":"No privileges requested"}}),
-        );
-        assert!(text.contains("eth0 · UP"));
-        assert!(text.contains("Sharing: unsupported"));
-        assert!(text.contains("unknown"));
-    }
-    #[test]
-    fn labels_cannot_spoof_rows_or_direction() {
-        assert_eq!(safe_label("name\n\t\u{202e}abc"), "name���abc");
-    }
-    #[test]
-    fn maximum_png_preview_is_visible() {
-        use base64::Engine;
-        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            1280,
-            960,
-            image::Rgba([220, 30, 20, 255]),
-        ));
-        let mut png = std::io::Cursor::new(Vec::new());
-        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let value = serde_json::json!({"kind":"image", "title":"PNG",
-            "image":{"width":1280,"height":960,"png":base64::engine::general_purpose::STANDARD.encode(png.into_inner())}});
-        assert!(
-            RichPreview::from_value(&value).raster.is_some(),
-            "valid maximum-size preview disappeared"
-        );
-    }
-    #[test]
-    fn preview_loading_does_not_search_placeholder() {
-        let (mut a, _rx) = file_app();
-        a.focus = Focus::Workspace;
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some("Loading preview…".into());
-        b.preview_pending_page = Some(1);
-        press(&mut a, '/');
-        assert!(a.input.is_none());
-        assert!(a.notice.contains("loading"));
-        assert!(a.browser.as_ref().unwrap().preview_find.query.is_empty());
-        a.browser.as_mut().unwrap().preview_pending_page = None;
-        press(&mut a, '/');
-        assert!(a.input == Some(Input::PreviewSearch));
-    }
-    #[test]
-    fn preview_search_owns_keys_and_preserves_browser_state() {
-        let (mut a, rx) = file_app();
-        a.focus = Focus::Workspace;
-        let b = a.browser.as_mut().unwrap();
-        b.search = "alpha".into();
-        b.preview = Some("opening\nneedle needle\nlast n e e d l e".into());
-        let _ = capture_app(&a, 80);
-        press(&mut a, '/');
-        for c in "needle".chars() {
-            press(&mut a, c);
-        }
-        let b = a.browser.as_ref().unwrap();
-        assert_eq!(b.preview_find.matches.len(), 3);
-        assert_eq!(b.search, "alpha");
-        assert!(capture_app(&a, 80).contains("Search"));
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.browser.as_ref().unwrap().preview.is_some());
-        press(&mut a, 'n');
-        assert_eq!(a.browser.as_ref().unwrap().preview_find.selected, 1);
-        press(&mut a, 'n');
-        press(&mut a, 'n');
-        assert_eq!(a.browser.as_ref().unwrap().preview_find.selected, 0);
-        press(&mut a, 'N');
-        assert_eq!(a.browser.as_ref().unwrap().preview_find.selected, 2);
-        assert!(
-            rx.try_recv().is_err(),
-            "preview n must not create a session or reopen a file"
-        );
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(a.browser.as_ref().unwrap().preview.is_some());
-        assert!(a.browser.as_ref().unwrap().preview_find.query.is_empty());
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(a.browser.as_ref().unwrap().preview.is_none());
-        assert_eq!(a.browser.as_ref().unwrap().search, "alpha");
-        assert_eq!(a.browser.as_ref().unwrap().selected, 0);
-    }
-    #[test]
-    fn preview_search_unicode_styles_and_missing_matches() {
-        let mut lines = vec![Line::from(vec![
-            Span::styled("東京 ", Style::default()),
-            Span::styled("Café café", Style::default().fg(Color::Green)),
-        ])];
-        let matches = preview_matches(&lines, "CAFÉ");
-        assert_eq!(
-            matches,
-            vec![(0, vec![3, 4, 5, 6]), (0, vec![8, 9, 10, 11])]
-        );
-        let find = PreviewFind {
-            query: "CAFÉ".into(),
-            matches,
-            selected: 1,
-            reveal: std::cell::Cell::new(false),
-        };
-        highlight_preview_matches(&mut lines, &find);
-        assert!(lines[0]
-            .spans
-            .iter()
-            .any(|span| span.style.add_modifier.contains(Modifier::UNDERLINED)));
-        assert!(lines[0].spans.iter().all(|span| span.style.bg.is_none()));
-        assert!(preview_matches(&lines, "unavailable").is_empty());
-        assert!(preview_matches(&lines, "").is_empty());
-        assert_eq!(
-            lines[0]
-                .spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>(),
-            "東京 Café café"
-        );
-    }
-    #[test]
-    fn preview_g_gg_clamp_wrapping_and_resize() {
-        for width in [48, 80, 120] {
-            let (mut a, _) = file_app();
-            a.focus = Focus::Workspace;
-            a.browser.as_mut().unwrap().preview = Some(
-                "FIRST WRAPPED LINE\n".to_owned()
-                    + &"東京 word ".repeat(300)
-                    + "\nWRAPPED LAST LINE",
-            );
-            let _ = capture_app(&a, width);
-            press(&mut a, 'G');
-            assert!(capture_app(&a, width).contains("WRAPPED LAST LINE"));
-            press(&mut a, 'j');
-            assert!(capture_app(&a, width).contains("WRAPPED LAST LINE"));
-            let _ = capture_app(&a, 120);
-            assert!(capture_app(&a, 120).contains("WRAPPED LAST LINE"));
-            press(&mut a, 'g');
-            press(&mut a, 'g');
-            assert_eq!(a.browser.as_ref().unwrap().preview_scroll.get(), 0);
-            assert!(capture_app(&a, width).contains("FIRST WRAPPED LINE"));
-        }
-    }
-    #[test]
-    fn preview_search_survives_refresh_and_reveals_on_resize() {
-        let (mut a, _) = file_app();
-        a.focus = Focus::Workspace;
-        let b = a.browser.as_mut().unwrap();
-        b.preview_path = Some("/files/alpha.txt".into());
-        b.preview = Some("word ".repeat(350) + "needle");
-        let _ = capture_app(&a, 120);
-        press(&mut a, '/');
-        for c in "needle".chars() {
-            press(&mut a, c);
-        }
-        assert!(capture_app(&a, 120).contains("needle"));
-        assert!(capture_app(&a, 48).contains("needle"));
-        a.browser.as_mut().unwrap().preview_pending_page = Some(1);
-        a.apply(Reply {
-            device: 0,
-            generation: a.generation,
-            op: Operation::Preview {
-                path: "/files/alpha.txt".into(),
-            },
-            preview: None,
-            result: Ok(serde_json::json!({"kind":"text","text":"new needle contents"})),
-        });
-        assert!(a.input == Some(Input::PreviewSearch));
-        assert_eq!(a.browser.as_ref().unwrap().preview_find.query, "needle");
-        assert_eq!(a.browser.as_ref().unwrap().preview_find.matches.len(), 1);
-        assert!(capture_app(&a, 80).contains("new needle contents"));
-    }
-    #[test]
-    fn preview_g_keeps_last_lines_visible() {
-        let (mut a, _) = file_app();
-        a.focus = Focus::Workspace;
-        a.browser.as_mut().unwrap().preview = Some(
-            (0..100)
-                .map(|i| format!("line {i:03}\n"))
-                .collect::<String>()
-                + "FINAL PREVIEW LINE",
-        );
-        assert!(capture_app(&a, 80).contains("line 000"));
-        press(&mut a, 'G');
-        assert!(
-            capture_app(&a, 80).contains("FINAL PREVIEW LINE"),
-            "G must reach visible content rather than a blank preview"
-        );
-        assert_eq!(a.browser.as_ref().unwrap().selected, 0);
-    }
-    #[test]
-    fn pdf_pages_coalesce_keys_and_preserve_last_page_on_failure() {
-        let (mut a, rx) = file_app();
-        let b = a.browser.as_mut().unwrap();
-        b.preview_path = Some("/files/book.pdf".into());
-        b.preview = Some("".into());
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"pdf","page":1,"pages":3,"image":{"width":1,"height":1,"rgba":"/////w=="}}),
-        ));
-        a.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
-        assert!(matches!(
-            rx.try_recv().unwrap().op,
-            Operation::PreviewPage { page: 2, .. }
-        ));
-        press(&mut a, 'j');
-        press(&mut a, 'j');
-        assert!(
-            rx.try_recv().is_err(),
-            "only one page render may be in flight"
-        );
-        assert_eq!(a.browser.as_ref().unwrap().preview_requested_page, 3);
-        a.apply(Reply {device:0,generation:a.generation,op:Operation::PreviewPage {path:"/files/book.pdf".into(),page:2},preview:None,result:Ok(serde_json::json!({"kind":"pdf","page":2,"pages":3,"text":"","image":{"width":1,"height":1,"rgba":"/////w=="}}))});
-        assert!(matches!(
-            rx.try_recv().unwrap().op,
-            Operation::PreviewPage { page: 3, .. }
-        ));
-        assert_eq!(
-            a.browser
-                .as_ref()
-                .unwrap()
-                .preview_rich
-                .as_ref()
-                .unwrap()
-                .page,
-            1
-        );
-        a.apply(Reply {
-            device: 0,
-            generation: a.generation,
-            op: Operation::PreviewPage {
-                path: "/files/book.pdf".into(),
-                page: 3,
-            },
-            preview: None,
-            result: Err(anyhow::anyhow!("renderer unavailable")),
-        });
-        assert_eq!(
-            a.browser
-                .as_ref()
-                .unwrap()
-                .preview_rich
-                .as_ref()
-                .unwrap()
-                .page,
-            1
-        );
-        assert!(a.browser.as_ref().unwrap().preview_pending_page.is_none());
-        let generation = a.generation;
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        a.apply(Reply {
-            device: 0,
-            generation,
-            op: Operation::PreviewPage {
-                path: "/files/book.pdf".into(),
-                page: 3,
-            },
-            preview: None,
-            result: Ok(serde_json::json!({"kind":"pdf","page":3,"pages":3})),
-        });
-        assert!(a.browser.as_ref().unwrap().preview.is_none());
-    }
-    #[test]
-    fn key_release_does_not_advance_selection_twice() {
-        let (mut a, _rx) = file_app();
-        a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
-        a.key(KeyEvent::new_with_kind(
-            KeyCode::Down,
-            KeyModifiers::NONE,
-            event::KeyEventKind::Release,
-        ));
-        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
-        a.key(KeyEvent::new_with_kind(
-            KeyCode::Down,
-            KeyModifiers::NONE,
-            event::KeyEventKind::Repeat,
-        ));
-        assert_eq!(a.browser.as_ref().unwrap().selected, 2);
-    }
-
-    #[test]
-    fn list_mouse_navigation_uses_panel_and_modal_ownership() {
-        let (mut a, _rx) = file_app();
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|f| render(f, &a)).unwrap();
-        let wheel = MouseEvent {
-            kind: MouseEventKind::ScrollDown,
-            column: 40,
-            row: 8,
-            modifiers: KeyModifiers::NONE,
-        };
-        assert!(a.mouse(wheel, Rect::new(0, 0, 80, 24)));
-        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
-        assert!(!a.mouse(MouseEvent { row: 0, ..wheel }, Rect::new(0, 0, 80, 24)));
-        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
-        assert!(!a.mouse(
-            MouseEvent {
-                modifiers: KeyModifiers::CONTROL,
-                ..wheel
-            },
-            Rect::new(0, 0, 80, 24)
-        ));
-        a.help = true;
-        assert!(a.mouse(wheel, Rect::new(0, 0, 80, 24)));
-        assert_eq!(a.help_scroll, 1);
-        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
-        a.help = false;
-        a.input = Some(Input::Rename);
-        a.text = "name".into();
-        assert!(a.mouse(wheel, Rect::new(0, 0, 80, 24)));
-        assert_eq!(a.text, "name");
-        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
-    }
-
-    #[test]
-    fn wheel_bursts_keep_direction_position_modifiers_and_keyboard_distinct() {
-        let mut reports = WheelReports::default();
-        let start = Instant::now();
-        let down = MouseEvent {
-            kind: MouseEventKind::ScrollDown,
-            column: 40,
-            row: 8,
-            modifiers: KeyModifiers::NONE,
-        };
-        assert!(reports.accepts(&Event::Mouse(down), start));
-        assert!(!reports.accepts(&Event::Mouse(down), start + Duration::from_micros(20)));
-        let up = MouseEvent {
-            kind: MouseEventKind::ScrollUp,
-            ..down
-        };
-        assert!(reports.accepts(&Event::Mouse(up), start + Duration::from_micros(30)));
-        let other = MouseEvent { row: 9, ..up };
-        assert!(reports.accepts(&Event::Mouse(other), start + Duration::from_micros(40)));
-        let modified = MouseEvent {
-            modifiers: KeyModifiers::SHIFT,
-            ..other
-        };
-        assert!(reports.accepts(&Event::Mouse(modified), start + Duration::from_micros(50)));
-        let key = Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert!(reports.accepts(&key, start + Duration::from_micros(60)));
-        assert!(reports.accepts(&Event::Mouse(modified), start + Duration::from_micros(70)));
-        assert!(reports.accepts(
-            &Event::Mouse(modified),
-            start + WHEEL_BURST + Duration::from_micros(70)
-        ));
-        // The cutoff is anchored to the accepted tick, not extended by duplicates.
-        assert!(!reports.accepts(
-            &Event::Mouse(modified),
-            start + WHEEL_BURST + Duration::from_micros(80)
-        ));
-        assert!(reports.accepts(
-            &Event::Mouse(modified),
-            start + 2 * WHEEL_BURST + Duration::from_micros(70)
-        ));
-    }
-
-    #[test]
-    fn physical_wheel_trace_selects_one_adjacent_row_per_tick_in_both_lists() {
-        // User capture: ten physical down ticks produced sixteen reports.
-        let milliseconds = [
-            2259.40, 3031.42, 3031.44, 3675.38, 3675.39, 4445.36, 5156.38, 5156.40, 5878.41,
-            5878.42, 6620.37, 7374.35, 7374.36, 7993.32, 7993.32, 8694.36,
-        ];
-        for view in [View::Files, View::Work] {
-            let (mut a, _rx) = file_app();
-            if view == View::Files {
-                let template = a.browser.as_ref().unwrap().entries[0].clone();
-                a.browser.as_mut().unwrap().entries = (0..24)
-                    .map(|i| {
-                        let mut entry = template.clone();
-                        entry.name = format!("file{i:02}");
-                        entry.path = format!("/files/file{i:02}");
-                        entry
-                    })
-                    .collect();
-            } else {
-                a.view = View::Work;
-                a.work[0].sessions = (0..24)
-                    .map(|i| {
-                        let mut session = disposable_shell();
-                        session.id = format!("wheel-{i:02}");
-                        session.name = session.id.clone();
-                        session
-                    })
-                    .collect();
-            }
-            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-            terminal.draw(|f| render(f, &a)).unwrap();
-            let mut reports = WheelReports::default();
-            let start = Instant::now();
-            let wheel = MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: 40,
-                row: 8,
-                modifiers: KeyModifiers::NONE,
-            };
-            for ms in milliseconds {
-                if reports.accepts(
-                    &Event::Mouse(wheel),
-                    start + Duration::from_secs_f64(ms / 1000.0),
-                ) {
-                    a.mouse(wheel, Rect::new(0, 0, 80, 24));
-                }
-            }
-            let selected = if view == View::Files {
-                a.browser.as_ref().unwrap().selected
-            } else {
-                a.selected
-            };
-            assert_eq!(selected, 10, "ten physical ticks must move ten rows");
-            let up_ms = [
-                9492.34, 10121.33, 10706.35, 10706.36, 11295.31, 11936.35, 11936.36, 12548.32,
-                12548.33, 13222.01, 14015.34, 14015.36, 14672.30, 14672.32, 14715.27, 14715.29,
-            ];
-            for ms in up_ms {
-                let up = MouseEvent {
-                    kind: MouseEventKind::ScrollUp,
-                    ..wheel
-                };
-                if reports.accepts(
-                    &Event::Mouse(up),
-                    start + Duration::from_secs_f64(ms / 1000.0),
-                ) {
-                    a.mouse(up, Rect::new(0, 0, 80, 24));
-                }
-            }
-            let selected = if view == View::Files {
-                a.browser.as_ref().unwrap().selected
-            } else {
-                a.selected
-            };
-            assert_eq!(
-                selected, 0,
-                "ten physical up ticks, including 43 ms apart, must return to the first row"
-            );
-        }
-    }
-
-    #[test]
-    fn file_search_wheel_moves_adjacent_rows_without_jumping_matches() {
-        let (mut a, _rx) = file_app();
-        let b = a.browser.as_mut().unwrap();
-        b.entries[2].name = "zalpha.txt".into();
-        b.search = "alpha".into();
-        a.input = Some(Input::Search);
-        a.text = "alpha".into();
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|f| render(f, &a)).unwrap();
-        let wheel = MouseEvent {
-            kind: MouseEventKind::ScrollDown,
-            column: 40,
-            row: 8,
-            modifiers: KeyModifiers::NONE,
-        };
-        assert!(a.mouse(wheel, Rect::new(0, 0, 80, 24)));
-        assert_eq!(
-            a.browser.as_ref().unwrap().selected,
-            1,
-            "one wheel tick must select beta, even between search matches"
-        );
-        assert_eq!(a.text, "alpha");
-        assert!(a.input == Some(Input::Search));
-        assert_eq!(a.browser.as_ref().unwrap().search, "alpha");
-        assert!(a.mouse(
-            MouseEvent {
-                kind: MouseEventKind::ScrollUp,
-                ..wheel
-            },
-            Rect::new(0, 0, 80, 24)
-        ));
-        assert_eq!(a.browser.as_ref().unwrap().selected, 0);
-        a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(
-            a.browser.as_ref().unwrap().selected,
-            2,
-            "search keyboard navigation still selects the next match"
-        );
-    }
-
-    #[test]
-    fn confirmation_wheel_does_not_arm_delete_or_navigate_files() {
-        let (mut a, rx) = file_app();
-        a.execute(Action::Delete);
-        assert_eq!(a.dialog_selected, 0);
-        assert!(a.mouse(
-            MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: 40,
-                row: 10,
-                modifiers: KeyModifiers::NONE
-            },
-            Rect::new(0, 0, 80, 24)
-        ));
-        assert_eq!(a.dialog_selected, 0);
-        assert_eq!(a.browser.as_ref().unwrap().selected, 0);
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.dialog.is_none());
-        assert!(
-            rx.try_recv().is_err(),
-            "wheel plus Enter must retain default Cancel"
-        );
-    }
-
-    #[test]
-    fn fullscreen_pdf_from_two_locations_has_mouse_target() {
-        let (mut a, rx) = file_app();
-        a.other_browser = Some(Browser::new(1, "/destination".into()));
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some("".into());
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"pdf","page":1,"pages":3,"image":{"width":1,"height":1,"rgba":"/////w=="}}),
-        ));
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|f| render(f, &a)).unwrap();
-        assert!(a.mouse(
-            MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: 40,
-                row: 10,
-                modifiers: KeyModifiers::NONE
-            },
-            Rect::new(0, 0, 80, 24)
-        ));
-        assert!(matches!(
-            rx.try_recv().unwrap().op,
-            Operation::PreviewPage { page: 2, .. }
-        ));
-    }
-
-    #[test]
-    fn preview_click_focus_and_wheel_keep_file_selection() {
-        let (mut a, _rx) = file_app();
-        a.browser.as_mut().unwrap().preview =
-            Some((0..100).map(|i| format!("line {i}\n")).collect());
-        capture_app(&a, 80);
-        let selected = a.browser.as_ref().unwrap().selected;
-        a.focus = Focus::Devices;
-        let mut mouse = MouseEvent {
-            kind: MouseEventKind::Down(event::MouseButton::Left),
-            column: 40,
-            row: 10,
-            modifiers: KeyModifiers::NONE,
-        };
-        assert!(a.mouse(mouse, Rect::new(0, 0, 80, 24)));
-        assert!(a.focus == Focus::Workspace);
-        mouse.kind = MouseEventKind::ScrollDown;
-        assert!(a.mouse(mouse, Rect::new(0, 0, 80, 24)));
-        assert_eq!(a.browser.as_ref().unwrap().preview_scroll.get(), 1);
-        assert_eq!(a.browser.as_ref().unwrap().selected, selected);
-        a.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
-        assert!(a.browser.as_ref().unwrap().preview_scroll.get() > 1);
-    }
-
-    #[test]
-    fn pending_pdf_keeps_full_workspace_panel() {
-        let (mut a, _rx) = file_app();
-        a.other_browser = Some(Browser::new(1, "/destination".into()));
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some("PDF".into());
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"pdf","page":1,"pages":3,"image":{"width":1,"height":1,"rgba":"/////w=="}}),
-        ));
-        let before = capture_app(&a, 80);
-        a.browser.as_mut().unwrap().preview_pending_page = Some(2);
-        let pending = capture_app(&a, 80);
-        assert!(!before.contains("NORMAL"));
-        assert!(!pending.contains("NORMAL"), "{pending}");
-        assert!(pending.contains("page 2"));
-    }
-
-    #[test]
-    fn pending_pdf_page_down_remains_single_page() {
-        let (mut a, rx) = file_app();
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some("PDF".into());
-        b.preview_path = Some("/book.pdf".into());
-        b.preview_requested_page = 2;
-        b.preview_pending_page = Some(2);
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"pdf","page":1,"pages":12,"image":{"width":1,"height":1,"rgba":"/////w=="}}),
-        ));
-        a.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
-        assert_eq!(a.browser.as_ref().unwrap().preview_requested_page, 3);
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn pdf_mouse_wheel_is_scoped_to_preview() {
-        let (mut a, rx) = file_app();
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some("".into());
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"pdf","page":1,"pages":3,"image":{"width":1,"height":1,"rgba":"/////w=="}}),
-        ));
-        let mut event = MouseEvent {
-            kind: MouseEventKind::ScrollDown,
-            column: 1,
-            row: 3,
-            modifiers: KeyModifiers::NONE,
-        };
-        assert!(!a.preview_mouse(event, Rect::new(0, 0, 80, 24)));
-        assert!(rx.try_recv().is_err());
-        event.column = 40;
-        event.row = 10;
-        assert!(a.preview_mouse(event, Rect::new(0, 0, 80, 24)));
-        assert!(matches!(
-            rx.try_recv().unwrap().op,
-            Operation::PreviewPage { page: 2, .. }
-        ));
-        a.help = true;
-        assert!(!a.preview_mouse(event, Rect::new(0, 0, 80, 24)));
-    }
-    #[test]
-    fn host_update_reloads_metadata_and_preview_without_replaying_work() {
-        let (mut a, rx) = file_app();
-        let mut b = Browser::new(1, "/remote".into());
-        b.preview = Some("".into());
-        b.preview_path = Some("/remote/book.pdf".into());
-        b.preview_requested_page = 2;
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"pdf","page":2,"pages":3}),
-        ));
-        a.browser = Some(b);
-        a.host_updated(transport::HostUpdate {
-            target: "laptop".into(),
-            version: "0.1.10".into(),
-        });
-        let tasks = rx.try_iter().collect::<Vec<_>>();
-        assert!(tasks.iter().all(|t| t.device == 1));
-        assert!(tasks.iter().any(|t| matches!(t.op, Operation::Info)));
-        assert!(tasks
-            .iter()
-            .any(|t| matches!(t.op, Operation::PreviewPage { page: 2, .. })));
-        assert!(tasks.iter().all(|t| matches!(
-            t.op,
-            Operation::Info
-                | Operation::Sessions
-                | Operation::TransferJobs
-                | Operation::PreviewPage { .. }
-        )));
-        assert_eq!(a.browser.as_ref().unwrap().path, "/remote");
-        assert!(a.pending_attach.is_none() && !a.creating);
-    }
-    #[test]
-    fn old_helper_page_check_does_not_loop() {
-        let (mut a, rx) = file_app();
-        a.browser = Some(Browser::new(1, "/remote".into()));
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some("".into());
-        b.preview_requested_page = 2;
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"pdf","page":1}),
-        ));
-        a.apply(Reply {
-            device: 1,
-            generation: a.generation,
-            op: Operation::Info,
-            preview: None,
-            result: Ok(serde_json::json!({"version":"0.1.9","capabilities":["codex"]})),
-        });
-        assert!(
-            rx.try_recv().is_err(),
-            "unsupported page capability must not create an Info retry loop"
-        );
-    }
-    #[test]
-    fn pdf_scroll_requests_the_next_page() {
-        let (mut a, rx) = file_app();
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some("PDF".into());
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"pdf","title":"PDF · page 1","page":1,"pages":3}),
-        ));
-        a.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
-        assert!(
-            rx.try_iter()
-                .any(|t| matches!(t.op, Operation::PreviewPage { page: 2, .. })),
-            "PDF scrolling never requests another page"
-        );
-    }
-    #[test]
-    fn rich_preview_rejects_bad_images_and_keeps_transparent_pixels_default() {
-        use base64::Engine;
-        let valid = serde_json::json!({"kind":"image","title":"PNG 2x2", "image":{"width":2,"height":2,"rgba":base64::engine::general_purpose::STANDARD.encode([255u8,0,0,255,0,0,0,0,0,255,0,255,0,0,255,255])}});
-        let rich = RichPreview::from_value(&valid);
-        let (w, h, bytes) = rich.raster.unwrap();
-        let lines = raster_lines(w, h, &bytes, Rect::new(0, 0, 2, 1));
-        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Rgb(255, 0, 0)));
-        assert_eq!(lines[0].spans[0].style.bg, Some(Color::Rgb(0, 255, 0)));
-        assert_eq!(lines[0].spans[1].content, "▄");
-        assert_eq!(lines[0].spans[1].style.bg, None);
-        for image in [
-            serde_json::json!({"width":0,"height":1,"rgba":""}),
-            serde_json::json!({"width":161,"height":1,"rgba":""}),
-            serde_json::json!({"width":1,"height":1,"rgba":"bad"}),
-            serde_json::json!({"width":1,"height":1,"rgba":"AA=="}),
-        ] {
-            assert!(RichPreview::from_value(&serde_json::json!({"image":image}))
-                .raster
-                .is_none());
-        }
-        assert!(raster_lines(w, h, &bytes, Rect::new(0, 0, 0, 0)).is_empty());
-    }
-    #[test]
-    fn markdown_table_search_clamps_stored_selection_after_resize() {
-        let (mut a, _tasks) = file_app();
-        let source = "| Key | Note |\n| --- | --- |\n| Key | A |\n| Key | B |";
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some(source.into());
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"markdown", "text":source}),
-        ));
-        b.preview_viewport.set((8, 20));
-        b.preview_find.query = "Key".into();
-        b.preview_find.matches = preview_matches(&preview_display_lines(b, source), "Key");
-        assert_eq!(b.preview_find.matches.len(), 5);
-        b.preview_find.selected = 4;
-        b.preview_viewport.set((80, 20));
-        a.next_preview_match(1);
-        assert_eq!(a.browser.as_ref().unwrap().preview_find.matches.len(), 3);
-        assert_eq!(a.browser.as_ref().unwrap().preview_find.selected, 0);
-        a.browser.as_mut().unwrap().preview_find.selected = 4;
-        a.next_preview_match(-1);
-        assert_eq!(a.browser.as_ref().unwrap().preview_find.selected, 1);
-    }
-
-    #[test]
-    fn table_body_stops_before_a_pipe_in_a_code_fence() {
-        let (mut a, _tasks) = file_app();
-        let source = "| A | B |\n| --- | --- |\n```python | extra\n| literal | value |\n```";
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some(source.into());
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"markdown", "text":source}),
-        ));
-        b.preview_viewport.set((80, 20));
-        let lines = preview_display_lines(b, source);
-        let opening = lines[2]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect::<String>();
-        let code = lines[3]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect::<String>();
-        assert!(opening.contains("python") && !opening.contains("```"));
-        assert!(code.contains("| literal | value |"));
-    }
-
-    #[test]
-    fn markdown_table_cells_keep_inline_emphasis_and_width() {
-        let (mut a, _tasks) = file_app();
-        let source = "| Name | Note |\n| --- | --- |\n| _italic_ | `a|b` |";
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some(source.into());
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"markdown", "text":source}),
-        ));
-        b.preview_viewport.set((80, 20));
-        let lines = preview_display_lines(b, source);
-        assert!(lines[2]
-            .spans
-            .iter()
-            .any(|s| s.content == "italic" && s.style.add_modifier.contains(Modifier::ITALIC)));
-        let text = lines[2]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect::<String>();
-        assert!(text.contains("a|b") && !text.contains('`') && !text.contains('_'));
-        b.preview_viewport.set((8, 20));
-        let narrow = preview_display_lines(b, source);
-        assert!(narrow[2]
-            .spans
-            .iter()
-            .any(|s| s.content == "italic" && s.style.add_modifier.contains(Modifier::ITALIC)));
-    }
-
-    #[test]
-    fn markdown_tables_resize_and_code_blocks_remain_literal() {
-        let (mut a, _tasks) = file_app();
-        let source = "| Device | Count |\n| :--- | ---: |\n| workstation | 42 |\n\n~~~python\nprint(\"hello\")\n| not | a table |\n| --- | --- |\n~~~";
-        let b = a.browser.as_mut().unwrap();
-        b.preview = Some(source.into());
-        b.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"markdown", "text":source}),
-        ));
-        b.preview_viewport.set((80, 20));
-        let wide = preview_display_lines(b, source);
-        assert_eq!(wide.len(), source.lines().count());
-        let rendered = wide
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>();
-        assert!(!rendered[0].starts_with('|'));
-        assert!(rendered[0].contains("Device") && rendered[2].contains("42"));
-        assert!(rendered[4].contains("python") && !rendered[4].contains("~~~"));
-        assert!(rendered[6].contains("| not | a table |"));
-        b.preview_viewport.set((12, 20));
-        let narrow = preview_display_lines(b, source);
-        let row = narrow[2]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect::<String>();
-        assert!(row.contains("Device: workstation") && row.contains("Count: 42"));
-        assert_eq!(narrow.len(), wide.len());
-        b.preview_find.query = "42".into();
-        b.preview_find.matches = preview_matches(&narrow, "42");
-        b.preview_viewport.set((80, 20));
-        a.next_preview_match(1);
-        assert_eq!(a.browser.as_ref().unwrap().preview_find.matches.len(), 1);
-        assert_eq!(a.browser.as_ref().unwrap().preview_find.matches[0].0, 2);
-    }
-
-    #[test]
-    fn markdown_underscore_emphasis_preserves_identifiers_and_code() {
-        let lines = preview_lines("_italic words_ and __strong words__\nfile_name_here and `_literal_`\n\\_escaped_ and _ unmatched\n_élégant_", "markdown");
-        assert!(lines[0].spans.iter().any(
-            |s| s.content == "italic words" && s.style.add_modifier.contains(Modifier::ITALIC)
-        ));
-        assert!(lines[0]
-            .spans
-            .iter()
-            .any(|s| s.content == "strong words" && s.style.add_modifier.contains(Modifier::BOLD)));
-        assert_eq!(
-            lines[1]
-                .spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>(),
-            "file_name_here and _literal_"
-        );
-        assert!(!lines[1]
-            .spans
-            .iter()
-            .any(|s| s.style.add_modifier.contains(Modifier::ITALIC)));
-        assert!(!lines[2]
-            .spans
-            .iter()
-            .any(|s| s.style.add_modifier.contains(Modifier::ITALIC)));
-        assert!(lines[3]
-            .spans
-            .iter()
-            .any(|s| s.content == "élégant" && s.style.add_modifier.contains(Modifier::ITALIC)));
-    }
-
-    #[test]
-    fn markdown_preview_styles_without_controls_or_active_content() {
-        let lines=preview_lines("# Heading\n- **strong** and `code`\n```rust\nfn main() {}\n```\n<img src='https://example.test'>\n\x1b[31m", "markdown");
-        assert!(lines[0].spans[0]
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD));
-        assert!(lines[1]
-            .spans
-            .iter()
-            .any(|s| s.content == "strong" && s.style.add_modifier.contains(Modifier::BOLD)));
-        let rendered = lines
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .map(|s| s.content.as_ref())
-            .collect::<String>();
-        assert!(!rendered.contains('\x1b'));
-        assert!(rendered.contains("https://example.test"));
-    }
-    #[test]
-    fn preview_reply_is_scoped_and_content_is_not_serialized() {
-        let (mut a, _rx) = file_app();
-        let reply = || serde_json::json!({"text":"# Safe","kind":"markdown","title":"Heading"});
-        a.apply(Reply {
-            preview: None,
-            device: 1,
-            op: Operation::Preview {
-                path: "/remote".into(),
-            },
-            generation: a.generation,
-            result: Ok(reply()),
-        });
-        assert!(a.browser.as_ref().unwrap().preview.is_none());
-        a.apply(Reply {
-            preview: None,
-            device: 0,
-            op: Operation::Preview {
-                path: "/files/a".into(),
-            },
-            generation: a.generation,
-            result: Ok(reply()),
-        });
-        assert!(a.browser.as_ref().unwrap().preview_rich.is_some());
-        let encoded = serde_json::to_string(a.browser.as_ref().unwrap()).unwrap();
-        assert!(!encoded.contains("Heading") && !encoded.contains("# Safe"));
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(a.browser.as_ref().unwrap().preview_rich.is_none());
-        a.apply(Reply {
-            preview: None,
-            device: 0,
-            op: Operation::Preview {
-                path: "/files/a".into(),
-            },
-            generation: a.generation - 1,
-            result: Ok(reply()),
-        });
-        assert!(a.browser.as_ref().unwrap().preview.is_none());
-    }
-    fn disposable_shell() -> Session {
-        serde_json::from_value(serde_json::json!({"id":"cx-disposable", "name":"Disposable shell", "directory":"/tmp/cx-disposable", "provider":"shell", "host":"workstation", "account":"tester", "pid":1234,"started":"100", "boot_id":"test-boot", "external":false,"socket":"cx"})).unwrap()
-    }
-    #[test]
-    fn stop_shell_confirmation_protects_agents_and_captures_runtime_identity() {
-        let (mut a, rx) = queued_app();
-        a.work[0].sessions = vec![disposable_shell()];
-        a.providers
-            .insert(0, (vec!["stop-session-v1".into()], transport::now()));
-        press(&mut a, 'd');
-        assert!(matches!(a.dialog, Some(Dialog::StopShell(..))) && a.dialog_selected == 0);
-        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(rx.try_recv().is_err());
-        press(&mut a, 'd');
-        a.work[0].sessions[0].pid = 9999;
-        press(&mut a, 'y');
-        assert!(
-            matches!(rx.try_recv().unwrap().op,Operation::StopSession{id,pid:1234,started,boot_id} if id=="cx-disposable" && started=="100" && boot_id=="test-boot")
-        );
-        assert!(a.pending_attach.is_none());
-        a.work[0].sessions[0].provider = "codex".into();
-        press(&mut a, 'd');
-        assert!(matches!(a.dialog, Some(Dialog::StopShell(..))));
-        press(&mut a, 'n');
-        a.work[0].sessions[0].provider = "shell".into();
-        a.work[0].sessions[0].external = true;
-        press(&mut a, 'd');
-        assert!(a.dialog.is_none());
-    }
-    #[test]
-    fn preview_and_confirmation_capture_sizes() {
-        use base64::Engine;
-        for (width, height) in [(120, 40), (80, 24), (48, 24)] {
-            let (mut a, _rx) = file_app();
-            a.browser.as_mut().unwrap().preview =
-                Some("# Recording\n- **Robot** capture\n```rust\nfn main() {}\n```".into());
-            a.browser.as_mut().unwrap().preview_rich = Some(RichPreview::from_value(
-                &serde_json::json!({"kind":"markdown","title":"README.md"}),
-            ));
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            let write = |terminal: &Terminal<TestBackend>, name: &str| {
-                if let Some(directory) = std::env::var_os("CX_PREVIEW_CAPTURE_DIR") {
-                    let directory = std::path::PathBuf::from(directory);
-                    std::fs::create_dir_all(&directory).unwrap();
-                    let buffer = terminal.backend().buffer();
-                    let text = buffer
-                        .content
-                        .chunks(usize::from(width))
-                        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    std::fs::write(directory.join(format!("{width}x{height}-{name}.txt")), text)
-                        .unwrap();
-                    let cells=buffer.content.iter().map(|cell|serde_json::json!({"text":cell.symbol(),"fg":format!("{:?}",cell.fg),"bg":format!("{:?}",cell.bg),"modifier":format!("{:?}",cell.modifier)})).collect::<Vec<_>>();
-                    std::fs::write(directory.join(format!("{width}x{height}-{name}.json")),serde_json::to_vec(&serde_json::json!({"width":width,"height":height,"cells":cells,"backend":"Ratatui TestBackend fixture; not physical emulator"})).unwrap()).unwrap();
-                }
-            };
-            terminal.draw(|f| render(f, &a)).unwrap();
-            write(&terminal, "markdown");
-            let rgba = (0..32 * 20)
-                .flat_map(|i| {
-                    [
-                        if i % 32 < 16 { 255 } else { 0 },
-                        if i / 32 < 10 { 180 } else { 0 },
-                        180,
-                        if i % 5 == 0 { 0 } else { 255 },
-                    ]
-                })
-                .collect::<Vec<u8>>();
-            a.browser.as_mut().unwrap().preview_rich = Some(RichPreview::from_value(
-                &serde_json::json!({"kind":"image","title":"PNG 32x20","image":{"width":32,"height":20,"rgba":base64::engine::general_purpose::STANDARD.encode(rgba)}}),
-            ));
-            terminal.draw(|f| render(f, &a)).unwrap();
-            write(&terminal, "image");
-            a.browser.as_mut().unwrap().preview = None;
-            a.dialog = Some(Dialog::Delete(
-                0,
-                vec![a.browser.as_ref().unwrap().entries[0].clone()],
-            ));
-            terminal.draw(|f| render(f, &a)).unwrap();
-            write(&terminal, "delete");
-            a.dialog = Some(Dialog::StopShell(0, disposable_shell()));
-            terminal.draw(|f| render(f, &a)).unwrap();
-            write(&terminal, "stop-shell");
-        }
-    }
-    #[test]
-    fn boxed_confirmation_variant_captures() {
-        for (width, height) in [(120, 40), (80, 24), (48, 24), (36, 24)] {
-            for (variant, name) in [
-                (ConfirmationLayout::Separate, "a-separate"),
-                (ConfirmationLayout::Joined, "b-joined"),
-                (ConfirmationLayout::Compact, "c-compact"),
-            ] {
-                for stop in [false, true] {
-                    for selected in [0, 1] {
-                        let (mut a, _rx) = file_app();
-                        a.dialog = Some(if stop {
-                            Dialog::StopShell(0, disposable_shell())
-                        } else {
-                            Dialog::Delete(0, vec![a.browser.as_ref().unwrap().entries[0].clone()])
-                        });
-                        a.dialog_selected = selected;
-                        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-                        terminal
-                            .draw(|frame| {
-                                render(frame, &a);
-                                let detail = if stop {"Running work in this session will end.\ntester@workstation\nDisposable shell\n/tmp/cx-disposable"} else {"Deletion cannot be undone.\ntester@workstation\n• alpha.txt"};
-                            let rect = confirmation_popup(frame.area(), detail);
-                                let inner = Rect::new(
-                                    rect.x + 2,
-                                    rect.y + 1,
-                                    rect.width.saturating_sub(4),
-                                    rect.height.saturating_sub(2),
-                                );
-                                let rows = Layout::default()
-                                    .direction(Direction::Vertical)
-                                    .constraints([
-                                        Constraint::Min(2),
-                                        Constraint::Length(1),
-                                        Constraint::Length(3),
-                                        Constraint::Length(1),
-                                    ])
-                                    .split(inner);
-                                confirmation_buttons(
-                                    frame, rows[2], stop, selected, false, variant,
-                                );
-                            })
-                            .unwrap();
-                        let buffer = terminal.backend().buffer();
-                        let text = buffer
-                            .content
-                            .chunks(usize::from(width))
-                            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        assert!(text.contains(if stop {
-                            "Running work"
-                        } else {
-                            "Deletion cannot be"
-                        }));
-                        assert!(text.contains("tester@workstation"));
-                        assert!(
-                            text.contains(if stop {
-                                if width < 48 {
-                                    "Keep"
-                                } else {
-                                    "Keep session"
-                                }
-                            } else {
-                                "Cancel"
-                            }) && text.contains(if stop { "Stop session" } else { "Delete" })
-                        );
-                        if let Some(directory) = std::env::var_os("CX_CONFIRMATION_CAPTURE_DIR") {
-                            let directory = std::path::PathBuf::from(directory);
-                            std::fs::create_dir_all(&directory).unwrap();
-                            let file = format!(
-                                "{width}x{height}-{name}-{}-{}",
-                                if stop { "stop-shell" } else { "delete" },
-                                if selected == 0 { "cancel" } else { "confirm" }
-                            );
-                            std::fs::write(directory.join(format!("{file}.txt")), text).unwrap();
-                            let cells=buffer.content.iter().map(|cell|serde_json::json!({"text":cell.symbol(),"fg":format!("{:?}",cell.fg),"bg":format!("{:?}",cell.bg),"modifier":format!("{:?}",cell.modifier)})).collect::<Vec<_>>();
-                            std::fs::write(directory.join(format!("{file}.json")),serde_json::to_vec(&serde_json::json!({"width":width,"height":height,"cells":cells,"backend":"TestBackend fixture; not physical emulator"})).unwrap()).unwrap();
-                        }
-                    }
-                }
-            }
-        }
-    }
-    #[test]
-    fn larger_image_preview_uses_workspace_without_changing_locations() {
-        use base64::Engine;
-        let (mut a, _rx) = file_app();
-        a.other_browser = Some(Browser::new(1, "/other-device".into()));
-        let browser = a.browser.as_mut().unwrap();
-        browser.selected = 1;
-        browser.preview = Some("Image preview".into());
-        browser.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"image","title":"Photo","image":{"width":2,"height":2,"rgba":base64::engine::general_purpose::STANDARD.encode([255u8;16])}}),
-        ));
-        let text = capture_app(&a, 80);
-        assert!(
-            text.contains("tester@workstation")
-                && text.contains("Photo")
-                && !text.contains("NORMAL")
-        );
-        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
-        assert_eq!(a.other_browser.as_ref().unwrap().path, "/other-device");
-        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(a.browser.as_ref().unwrap().preview.is_none());
-        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
-        assert_eq!(a.other_browser.as_ref().unwrap().device, 1);
-        let lines = raster_lines(2, 2, &[255u8; 16], Rect::new(0, 0, 20, 10));
-        assert_eq!(lines.len(), 10);
-        assert_eq!(lines[0].spans.len(), 20);
-    }
-    #[test]
-    fn native_bitmap_geometry_tracks_workspace_and_suppresses_overlays() {
-        use base64::Engine;
-        let (mut a, _rx) = file_app();
-        let browser = a.browser.as_mut().unwrap();
-        browser.preview = Some("Image".into());
-        browser.preview_rich = Some(RichPreview::from_value(
-            &serde_json::json!({"kind":"image","title":"PNG","image":{"width":2,"height":2,"rgba":base64::engine::general_purpose::STANDARD.encode([255u8;16])}}),
-        ));
-        let screen = Rect::new(0, 0, 80, 24);
-        assert_eq!(
-            native_preview_area(&a, screen),
-            Some(Rect::new(22, 3, 57, 16))
-        );
-        a.transfer_drawer = true;
-        assert_eq!(
-            native_preview_area(&a, screen),
-            Some(Rect::new(22, 3, 57, 12))
-        );
-        a.browser.as_mut().unwrap().search = "photo".into();
-        assert_eq!(
-            native_preview_area(&a, screen),
-            Some(Rect::new(22, 3, 57, 9))
-        );
-        a.transfer_drawer = false;
-        a.browser.as_mut().unwrap().search.clear();
-        assert_eq!(
-            native_preview_area(&a, Rect::new(0, 0, 48, 24)),
-            Some(Rect::new(15, 3, 32, 16))
-        );
-        a.help = true;
-        assert!(native_preview_area(&a, screen).is_none());
-        a.help = false;
-        for input in [Input::Palette, Input::Search, Input::Filter, Input::Rename] {
-            a.input = Some(input);
-            assert!(native_preview_area(&a, screen).is_none());
-        }
-        a.input = None;
-        a.dialog = Some(Dialog::Jobs);
-        assert!(native_preview_area(&a, screen).is_none());
-        a.dialog = None;
-        a.view = View::Work;
-        assert!(native_preview_area(&a, screen).is_none());
-        a.view = View::Files;
-        assert!(native_preview_area(&a, Rect::new(0, 0, 35, 24)).is_none());
-        assert!(native_preview_area(&a, Rect::new(0, 0, 80, 9)).is_none());
-    }
-    #[test]
-    fn accepted_preview_responses_change_native_identity_even_when_metadata_matches() {
-        let (mut a, _rx) = file_app();
-        for revision in [1, 2] {
-            a.apply(Reply {
-                device: 0,
-                op: Operation::Preview {
-                    path: "/files/alpha.txt".into(),
-                },
-                generation: a.generation,
-                preview: None,
-                result: Ok(serde_json::json!({"kind":"text","title":"same","text":"same"})),
-            });
-            assert_eq!(a.browser.as_ref().unwrap().preview_revision, revision);
-        }
-        let encoded = serde_json::to_string(a.browser.as_ref().unwrap()).unwrap();
-        assert!(!encoded.contains("preview_revision"));
-        let before = a.browser.as_ref().unwrap().preview_revision;
-        a.apply(Reply {
-            device: 1,
-            op: Operation::Preview {
-                path: "/remote".into(),
-            },
-            generation: a.generation,
-            preview: None,
-            result: Ok(serde_json::json!({"text":"stale"})),
-        });
-        assert_eq!(a.browser.as_ref().unwrap().preview_revision, before);
-    }
+fn file_endpoint_label(device: &Device, scope: &Option<ContainerScope>) -> String {
+    let host = identity(device);
+    scope
+        .as_ref()
+        .map(|c| format!("{host} / {}", safe_label(&c.name)))
+        .unwrap_or(host)
 }

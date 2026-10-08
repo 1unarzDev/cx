@@ -15,10 +15,30 @@ GitHub workers test builds and installer fixtures across distributions. Rocky Li
 
 Record changes in [CHANGELOG.md](../CHANGELOG.md). Before tagging a stable version, move its reviewed changes from Unreleased into an exact `vX.Y.Z` section; publication requires these notes.
 
+## UI maintenance
+
+`src/ui.rs` owns state, action dispatch, task replies and native attachment. Private modules under `src/ui/` keep changes local:
+
+| Module | Responsibility |
+|---|---|
+| `navigation.rs` | Counted key motions and the `Target` interface; no requests or rendering |
+| `panels.rs` | List, device and file adapters, including refresh/selection effects |
+| `filters.rs` | Scoped filter state, device identity mapping and fuzzy matching |
+| `menus.rs` | Session choices shared by labels/shortcuts/dispatch; container display labels |
+| `notifications.rs` | Typed floating panels, bounded layout and timed animation |
+| `rendering.rs` | Layout and rendering; no request dispatch |
+| `tests.rs` | Existing UI and cross-panel regression fixtures |
+
+Reuse a navigation target when adding a panel; keep panel-specific side effects in its adapter. Change session choices in `menus.rs` rather than maintaining parallel label/key/provider arrays. Rendering never changes the session provider: devcontainer identity is a display scope, while shell/agent behavior stays in the session runtime. Preserve typed-input ownership and the existing host/container scope guards. Verify UI changes with the capture matrices and native PTY fixtures in `tests/`.
+
+Emit notifications through `App::set_notice` (Info) or `App::set_notice_as` with an explicit type: it renews a five-second monotonic deadline with 260ms eased entry/exit transitions, and the event loop clears expired text and redraws while idle. Floating panels anchor inside the bottom-right workspace, above the footer and transfer drawer, with type-colored borders/titles and the default background. Modals stay above notifications. Native bitmaps temporarily use the existing raster fallback so terminal graphics cannot cover the panel. Positioning and timer renewal follow noice.nvim's [mini view configuration](https://github.com/folke/noice.nvim/blob/7bfd942445fb63089b59f97ca487d605e715f155/lua/noice/config/views.lua) and [mini backend](https://github.com/folke/noice.nvim/blob/7bfd942445fb63089b59f97ca487d605e715f155/lua/noice/view/backend/mini.lua). CX keeps its single floating notice rather than adding a notification stack. Device connection failures use typed transport evidence and a per-device notification latch; current-generation successful helper replies clear it. Ordinary operation errors remain visible.
+
 ## Architecture and current limits
 
 Network observation and SSH jump routes work. Internet sharing, full trust/revocation and full uninstall are not release-ready. No public hostnames or mesh provider are required. See [robot mesh sharing](robot-mesh-sharing.md) for access policy, sharing previews and their acceptance requirements, and [robot execution and updates](robot-tools.md) for platform-specific tooling.
 
 For session naming research, see [Codex session identity](../research/codex-session-names.md).
+
+Container transfers use optional source/destination `ContainerScope` fields on `TransferSpec`, dispatched with `scoped_transfer` whenever either field is present. The transfer adapter routes file I/O through `container_file_action`; ordinary `transfer` rejects scopes. Container I/O reuses private framed helper channels, with engine/user/lifecycle validation before and after each request. Container state/checkpoints stay under the selected user's private tools directory; queued UI mutations capture their scope at enqueue time. Rebuild uses the Node CLI with unique selected workspace labels and requires `devcontainer-rebuild-v1` on remote hosts.
 
 [Back to README](../README.md)

@@ -6,6 +6,79 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 No changes queued.
 
+## v0.1.47
+
+### Fixes
+- Keep routine file navigation quiet and shorten copy/cut confirmations. Keybind help stays in the existing hints and Help panel; notifications report outcomes, progress and errors.
+
+## v0.1.46
+
+### Features
+- Copy, paste and cut between device files and devcontainers, including container-to-container transfers. Chunks stream through existing authenticated helpers; resumable staging stays at the destination.
+- The transfer destination picker distinguishes host files from running containers. Container files support selection, mkdir, rename and guarded delete, with explicit device/container labels in progress.
+- Rebuild a devcontainer through its workspace configuration using an explicit confirmation or `devcontainer-rebuild --yes`. Workspace identity must match exactly one container; errors refresh discovery without replaying the rebuild.
+
+### Fixes
+- Pin queued file actions to their original host/container scope across navigation. Older helpers reject scoped transfer requests rather than applying container paths to host files.
+- Verify complete destination trees before cross-container cut cleanup. Cleanup removes only verified entries and empty directories, retaining new or changed source files.
+
+## v0.1.45
+
+### Improvements
+- Floating notifications ease in and out with a short slide and fade; fast redraws run only during transitions.
+
+### Fixes
+- Unreachable-device errors notify once per device until a fresh successful helper response, while status and retry behavior remain available.
+- Use lowercase `container` for unclassified container session labels, matching `devcontainer` and host session types.
+
+## v0.1.44
+
+### Improvements
+- Notices appear in a floating bottom-right panel with colored Info, Success, Warning and Error types. Panels wrap text, preserve search/footer/transfer controls and disappear after five seconds.
+
+### Fixes
+- Use lowercase `devcontainer` session labels alongside `shell`, `claude` and `codex`.
+
+## v0.1.43
+
+### Fixes
+- Footer notifications align to the bottom right and disappear after five seconds, including while idle. New messages restart the timeout.
+
+## v0.1.42
+
+### Features
+- Shared navigation, panel adapters, scoped filters, session menus and rendering live in focused UI modules. Menu labels, shortcuts and dispatch use one choice definition.
+- Devcontainer terminals have explicit labels in session rows, selected details and the shell chooser. Classification uses discovery evidence; ordinary Docker and unknown containers remain distinct.
+- Keep current status concise and archive historical milestone notes; add a short developer map of the UI modules.
+
+## v0.1.41
+
+### Features
+- Container menus offer only shells and read-only files, with no Claude/Codex or agent-permission choices.
+- Devices, sessions, containers, network, transfers and dialogs share `gg`, `G`, numbered row jumps and counted movement. Device and transfer lists support focused search/filter without starting work.
+
+### Fixes
+- Session chooser buttons use rounded, separated borders and a bold selection marker like the confirmation dialogs. Underlines no longer run through all three button rows; full labels remain visible at narrow and standard widths.
+
+## v0.1.40
+
+v0.1.39 was left unpublished after a final host/container resume-scope correction.
+
+### Features
+- Host launches do not offer to resume a container session with the same path/provider.
+- Enter in a transfer destination pane confirms sending into its displayed folder; h/l still navigates. Pending submissions are protected against duplicates, and the sidebar animates active transfer progress.
+- `w` on a highlighted session opens a read-only watch attachment.
+- Remove the redundant SSH terminal action from the sidebar and Ctrl+P; New shell remains the UI terminal entry point.
+- `n` opens a compact session chooser on the highlighted device, with c/x/s/d shortcuts and h/l or Left/Right navigation. Device launches use home; Files launches retain the current folder.
+- Containers tree for one device or All devices, with evidence-based devcontainer identification, clean Docker names and individual lifecycle actions. Ordinary service containers remain inspection-only until explicitly enabled.
+- Persistent container shells, Codex and Claude sessions with Default/YOLO permissions, native terminal passthrough and scoped process termination. Host tmux means containers do not need inner tmux.
+- Read-only container files reuse the browser and previews with explicit scope; host transfers and file mutations are disabled there.
+- Explicit Dev Containers CLI workspace startup with configuration/hooks confirmation; existing CLI exec honors environment probing and remoteEnv, with Docker fallback for existing containers.
+- Engine/start/user identity checks reject stale container scopes. Helpers use private versioned tooling without package/network changes.
+
+### Documentation
+- README focuses on getting started and everyday controls; installation, detailed user guidance, development and container details live in linked documents.
+
 ## v0.1.38
 
 ### Features

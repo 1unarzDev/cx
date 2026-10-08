@@ -6,6 +6,73 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 No changes queued.
 
+## v0.1.38
+
+### Features
+- New Codex and Claude sessions offer Default or YOLO permissions for that launch; CLI supports `cx new --yolo`. Codex YOLO bypasses approvals and sandboxing, while Claude bypasses permission prompts. Host provider settings remain unchanged.
+- `d` in Sessions now confirms and stops CX-managed Codex and Claude sessions as well as shells, preserving ownership, runtime and single-pane checks. Remote agent-stop and YOLO require updated helpers.
+
+## v0.1.37
+
+### Features
+- After authenticated connection, check Linux x86_64/ARM64 support and install the helper plus a signed, fully static portable tmux when absent; preserve existing tools without OS package or profile changes.
+- Mask passwords in a compact prompt with F2 and clickable Show/Hide controls.
+
+### Interface
+- Stack parent folders, the highlighted current folder and selected item in the Selected side panel; remove duplicate workspace path headers and follow the active split pane.
+
+### Fixes
+- Include the robot shell attachment, public-key-first authentication, viewer-mediated updates and device-aware Ctrl+P improvements from the unpublished v0.1.34 candidate.
+- Confirm completed command output through the owned tmux server before the single-key detach regression check, drain terminal cleanup output, and create the enrollment fixture directory on clean runners.
+
+### Limitations
+- Background robot updates require a connected viewer. Optional PDF converters and coding-agent runtimes remain separate. Internet sharing and full reverse SSH enforcement remain inactive.
+
+
+## v0.1.34
+
+### Features
+- Update enrolled SSH hosts through a viewer-verified, architecture-specific release when the host cannot download it; add `cx update --device NAME` for an explicit check and installation.
+- Make Ctrl+P a device chooser for Files, Network, Sessions, SSH terminal and session creation, with visible scope for contextual file/command actions.
+
+### Fixes
+- Start a shell directly with `n`, using home from Sessions/Network or the current folder from Files.
+- Prefer working public keys before GSSAPI, fixing slow robot authentication that exceeded the helper deadline while retaining authentication fallbacks.
+- Fall back to an installed standard terminal type when a robot lacks the viewer's vendor terminfo, preventing immediate shell-attachment failure.
+
+### Interface
+- Keep discovered-neighbor connection primary and retain manual **Add by SSH address** in Ctrl+P, with an explicit gateway choice.
+
+### Limitations
+- Background remote updates require a connected CX viewer; optional tmux/Poppler/agent runtimes are installed separately. Robot internet sharing remains inactive.
+
+## v0.1.33
+
+### Fixes
+- Recover update checks from GitHub API rate limits through the official stable-release page, retaining pinned signature verification and downgrade protection.
+- Focus each device's Network view on its own neighbors and interface/route details; All devices keeps the combined expandable hierarchy and refreshes all observers.
+
+## v0.1.32
+
+### Features
+- Resolve bounded neighbor hostname hints on each observing host and display names beside addresses in Network.
+- Add an ordinary SSH terminal from device actions and All devices, without requiring tmux; exit returns to CX.
+- Support minimal immutable-host enrollment and directed access/sharing previews. Sharing previews do not activate networking.
+
+### Fixes
+- Preserve the selected gateway for manual Add device; match `.local` names against the observer's discovered addresses before authenticated enrollment.
+- Label newly enrolled user@address devices with their authenticated hostname, and explain missing tmux when persistent sessions are unavailable.
+
+### Limitations
+- Discovered names are hints, not SSH identity evidence. Reverse lookup may be unavailable; IPv6 link-local name resolution/enrollment needs interface support.
+- Robot internet sharing and complete reverse SSH enforcement remain unfinished and inactive.
+
+## v0.1.31
+
+### Fixes
+- Normalize tightly duplicated physical wheel reports so a detent moves one row in Sessions and Files; preserve separate fast ticks and keyboard input.
+- Keep wheel navigation adjacent while typing file search: visit unmatched rows instead of jumping or wrapping between matches. Preserve the query and keyboard match navigation.
+
 ## v0.1.30
 
 ### Features

@@ -279,8 +279,10 @@ struct Reply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Add,
+    Terminal,
     Files,
     New,
+    Shell,
     Destination,
     TransferTo,
     Conflict,
@@ -305,14 +307,16 @@ enum Action {
     Quit,
 }
 const ACTIONS: &[(Action, &str)] = &[
-    (Action::Add, "Add device · existing SSH alias / user@host"),
+    (Action::Add, "Add by SSH address · alias / user@host"),
     (
-        Action::Files,
-        "Files · selected session directory / device home",
+        Action::Terminal,
+        "SSH terminal · ordinary login · exit returns",
     ),
+    (Action::Files, "Files · choose device · browse home"),
+    (Action::Shell, "New shell · choose device · start in home"),
     (
         Action::New,
-        "New session · current folder / choose workspace",
+        "New session · choose device, provider and folder",
     ),
     (
         Action::Destination,
@@ -345,8 +349,8 @@ const ACTIONS: &[(Action, &str)] = &[
     (Action::Visual, "Visual range selection · v"),
     (Action::Paste, "Paste here · copy into this directory"),
     (Action::Mkdir, "Create directory here"),
-    (Action::Network, "Network"),
-    (Action::Work, "Sessions"),
+    (Action::Network, "Network · choose device / All devices"),
+    (Action::Work, "Sessions · choose device / All devices"),
     (Action::Refresh, "Refresh"),
     (Action::Help, "Keyboard help"),
     (
@@ -357,6 +361,11 @@ const ACTIONS: &[(Action, &str)] = &[
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChooseDevice {
+    Work,
+    Network,
+    AddGateway,
+    Shell,
+    Terminal,
     New,
     Files,
     Destination,
@@ -365,6 +374,7 @@ enum ChooseDevice {
 enum Dialog {
     Device(ChooseDevice),
     Provider(usize, Option<String>),
+    Permissions(usize, String, String),
     Matching(usize, String, String, Session),
     Jobs,
     Links(Vec<crate::markdown_links::Link>),
@@ -439,6 +449,7 @@ struct App {
     pending_attach: Option<(usize, Session, bool)>,
     command_target: Option<(usize, String)>,
     pending_command: Option<(Device, RunCommand)>,
+    pending_terminal: Option<Device>,
     pending_add: Option<String>,
     quit: bool,
     force_update: bool,
@@ -521,6 +532,7 @@ impl App {
             pending_attach: None,
             command_target: None,
             pending_command: None,
+            pending_terminal: None,
             pending_add: None,
             quit: false,
             force_update: false,
@@ -538,6 +550,7 @@ impl App {
                 Dialog::Links(_) => "Links",
                 Dialog::Device(_) => "Device picker",
                 Dialog::Provider(..) => "Provider",
+                Dialog::Permissions(..) => "Session permissions",
                 Dialog::Matching(..) => "Session choice",
                 Dialog::Jobs => {
                     if self.dialog_detail_focus {
@@ -547,7 +560,7 @@ impl App {
                     }
                 }
                 Dialog::Delete(..) => "Delete",
-                Dialog::StopShell(..) => "Stop shell",
+                Dialog::StopShell(..) => "Stop session",
                 Dialog::PendingExit(_) => "Pending actions",
                 Dialog::Neighbor(..) => "Neighbor actions",
                 Dialog::Peer(_) => "Device actions",
@@ -558,7 +571,7 @@ impl App {
                 Input::Search | Input::PreviewSearch => "Search",
                 Input::Palette => "Actions",
                 Input::Command => "Run command",
-                Input::Add => "Add device",
+                Input::Add => "Add by SSH address",
                 Input::Mkdir => "New folder",
                 Input::Rename => "Rename",
                 Input::Filter => "Filter",
@@ -780,11 +793,46 @@ impl App {
             .iter()
             .copied()
             .filter(|(a, label)| {
-                workspace_action(*a)
-                    && self.action_enabled(*a)
+                (matches!(
+                    a,
+                    Action::Work | Action::Network | Action::Files | Action::Terminal | Action::Add
+                ) || self.action_enabled(*a))
                     && label.to_lowercase().contains(&self.text.to_lowercase())
             })
             .collect()
+    }
+    fn palette_scope(&self) -> String {
+        let Some((action, _)) = self.palette().get(self.palette_selected).copied() else {
+            return "No matching actions · type to filter · Esc cancel".into();
+        };
+        if matches!(
+            action,
+            Action::Work
+                | Action::Network
+                | Action::Files
+                | Action::Terminal
+                | Action::New
+                | Action::Shell
+                | Action::Add
+        ) {
+            return if action == Action::Add {
+                "Next: choose direct SSH or a gateway · Esc cancel".into()
+            } else {
+                "Next: choose device · Esc cancel".into()
+            };
+        }
+        if matches!(action, Action::Update | Action::Jobs | Action::Quit) {
+            return "Scope: this viewer · Enter run · Esc cancel".into();
+        }
+        self.command_context()
+            .map(|(d, path)| {
+                format!(
+                    "Current: {} · {}",
+                    safe_label(&self.devices[d].name),
+                    safe_label(&path)
+                )
+            })
+            .unwrap_or_else(|| "Scope: All devices · Enter run · Esc cancel".into())
     }
     fn provider_choices(&self, device: usize) -> Vec<&'static str> {
         let mut choices = vec!["shell"];
@@ -813,7 +861,11 @@ impl App {
     fn action_enabled(&self, action: Action) -> bool {
         match action {
             Action::Work => self.view != View::Work,
-            Action::New => !self.creating,
+            Action::Terminal if self.view == View::Network => self
+                .network_rows()
+                .get(self.network_selected)
+                .is_some_and(|r| r["_peer"].is_u64() || r["_known_peer"].is_u64()),
+            Action::New | Action::Shell => !self.creating,
             Action::Command => self.command_context().is_some(),
             Action::Network => self.view != View::Network,
             Action::Destination | Action::Conflict => self.clipboard.is_some(),
@@ -1027,6 +1079,9 @@ impl App {
         let candidates = self.network_candidates();
         let mut rows = Vec::new();
         for (d, device) in self.devices.iter().enumerate() {
+            if self.device > 0 && self.device != d + 1 {
+                continue;
+            }
             let key = self.peer_key(d);
             let owned: Vec<_> = candidates
                 .iter()
@@ -1039,10 +1094,14 @@ impl App {
             } else {
                 format!("{} · {} LAN", device.name, owned.len())
             };
-            rows.push(serde_json::json!({"_peer":d,"_device":d,"_key":key,"_depth":0,"_label":label,"_branch":in_scope && !owned.is_empty(),"_count":owned.len()}));
-            if in_scope && self.network_expanded.contains(&key) {
+            rows.push(serde_json::json!({"_peer":d,"_device":d,"_key":key,"_depth":0,"_label":label,"_branch":self.device == 0 && !owned.is_empty(),"_count":owned.len()}));
+            if in_scope && (self.device > 0 || self.network_expanded.contains(&key)) {
                 for candidate in owned {
-                    rows.push(self.network_route(candidate, &key, 1));
+                    rows.push(self.network_route(
+                        candidate,
+                        &key,
+                        if self.device == 0 { 1 } else { 0 },
+                    ));
                 }
             }
         }
@@ -1120,7 +1179,15 @@ impl App {
             _ => "not read".into(),
         };
         if row["_peer"].is_u64() {
-            return format!("{} · {}\nRoute found: viewer{arrow}{}\n{} · helper evidence from viewer\nSSH jumps (saved): {hops}\nVia another observer: unknown", safe_label(&observer.name), identity(observer), safe_label(&observer.name), self.peer_status(d));
+            let overview = if self.device > 0 {
+                self.network
+                    .get(&d)
+                    .map(|v| format!("\n\n{}", network_summary(v)))
+                    .unwrap_or_else(|| "\nNetwork observation unavailable · Refresh".into())
+            } else {
+                String::new()
+            };
+            return format!("{} · {}\nRoute found: viewer{arrow}{}\n{} · helper evidence from viewer\nSSH jumps (saved): {hops}\nVia another observer: unknown{overview}", safe_label(&observer.name), identity(observer), safe_label(&observer.name), self.peer_status(d));
         }
         let name = row["_known_peer"]
             .as_u64()
@@ -1146,7 +1213,16 @@ impl App {
                 }
             )
         };
-        format!("{name}Discovery: {} · {} · {age}\nRoute found: viewer{arrow}{}{arrow}{} / {}\nSSH jumps to observer (saved): {hops}\nSSH {} · authentication unknown\nInternet unknown · source {} · link {}", safe_label(&observer.name), safe_label(row["source"].as_str().unwrap_or("unknown")), safe_label(&observer.name), safe_label(row["address"].as_str().unwrap_or("unknown")), safe_label(row["interface"].as_str().unwrap_or("unknown")), neighbor_ssh(row), safe_label(row["source"].as_str().unwrap_or("unknown")), safe_label(row["link_state"].as_str().unwrap_or("unknown")))
+        let hostname = row["hostname"]
+            .as_str()
+            .map(|h| {
+                format!(
+                    "Host hint: {} · name lookup, SSH identity unchecked\n",
+                    safe_label(h)
+                )
+            })
+            .unwrap_or_default();
+        format!("{name}{hostname}Enter: connect via observer and add to All devices\nDiscovery: {} · {} · {age}\nRoute found: viewer{arrow}{}{arrow}{} / {}\nSSH jumps to observer (saved): {hops}\nSSH {} · authentication unknown\nInternet unknown · source {} · link {}", safe_label(&observer.name), safe_label(row["source"].as_str().unwrap_or("unknown")), safe_label(&observer.name), safe_label(row["address"].as_str().unwrap_or("unknown")), safe_label(row["interface"].as_str().unwrap_or("unknown")), neighbor_ssh(row), safe_label(row["source"].as_str().unwrap_or("unknown")), safe_label(row["link_state"].as_str().unwrap_or("unknown")))
     }
     fn network_action_device(&self) -> Option<usize> {
         self.network_rows()
@@ -1404,7 +1480,14 @@ impl App {
                 }
                 self.neighbor_budget = 32;
                 self.neighbor_queue.clear();
+                self.peer_checks
+                    .retain(|d| self.device == 0 || self.device == d + 1);
+                self.network_refresh_queue
+                    .retain(|d| self.device == 0 || self.device == d + 1);
                 for d in 0..self.devices.len() {
+                    if self.device > 0 && self.device != d + 1 {
+                        continue;
+                    }
                     if !self.peer_inflight.contains(&d)
                         && !self.peer_checks.contains(&d)
                         && self
@@ -1432,11 +1515,31 @@ impl App {
         self.input = None;
         self.text.clear();
         match action {
+            Action::Terminal => {
+                if self.view == View::Network {
+                    if let Some(d) = self
+                        .network_rows()
+                        .get(self.network_selected)
+                        .and_then(|r| r["_peer"].as_u64().or_else(|| r["_known_peer"].as_u64()))
+                    {
+                        self.pending_terminal = Some(self.devices[d as usize].clone());
+                    }
+                } else {
+                    self.choose_device(ChooseDevice::Terminal);
+                }
+            }
+            Action::Shell => self.start_shell(),
             Action::Update => self.force_update = true,
             Action::Quit => self.request_quit(),
             Action::Add => {
                 self.network_add_target = None;
-                self.pending_add_via = None;
+                self.pending_add_via = if self.view == View::Network {
+                    self.network_action_device()
+                        .map(|d| self.devices[d].clone())
+                } else {
+                    self.actual_device().map(|d| self.devices[d].clone())
+                }
+                .filter(|d| d.target.is_some());
                 self.input = Some(Input::Add);
                 self.text.clear();
             }
@@ -1668,6 +1771,71 @@ impl App {
             }
         }
     }
+    fn execute_palette(&mut self, action: Action) {
+        let purpose = match action {
+            Action::Work => Some(ChooseDevice::Work),
+            Action::Network => Some(ChooseDevice::Network),
+            Action::Files => Some(ChooseDevice::Files),
+            Action::Terminal => Some(ChooseDevice::Terminal),
+            Action::New => Some(ChooseDevice::New),
+            Action::Shell => Some(ChooseDevice::Shell),
+            Action::Add => Some(ChooseDevice::AddGateway),
+            _ => None,
+        };
+        if let Some(purpose) = purpose {
+            self.input = None;
+            self.text.clear();
+            self.launch_provider = None;
+            self.other_browser = None;
+            self.destination_active = false;
+            let choices = self.device_choices(purpose);
+            self.dialog_selected = choices
+                .iter()
+                .position(|d| *d == self.actual_device())
+                .unwrap_or(0);
+            self.dialog = Some(Dialog::Device(purpose));
+        } else {
+            self.execute(action);
+        }
+    }
+    fn device_choices(&self, purpose: ChooseDevice) -> Vec<Option<usize>> {
+        let mut choices = Vec::new();
+        if matches!(
+            purpose,
+            ChooseDevice::Work | ChooseDevice::Network | ChooseDevice::AddGateway
+        ) {
+            choices.push(None);
+        }
+        choices.extend(
+            (0..self.devices.len())
+                .filter(|d| {
+                    purpose != ChooseDevice::AddGateway || self.devices[*d].target.is_some()
+                })
+                .map(Some),
+        );
+        choices
+    }
+    fn start_shell(&mut self) {
+        if self.creating {
+            return;
+        }
+        let location = if self.view == View::Files {
+            self.browser.as_ref().map(|b| (b.device, b.path.clone()))
+        } else if self.view == View::Network {
+            self.network_action_device().map(|d| (d, "~".into()))
+        } else if self.device > 0 {
+            self.actual_device().map(|d| (d, "~".into()))
+        } else {
+            None
+        };
+        self.launch_provider = None;
+        if let Some((d, path)) = location {
+            self.create_at(d, path, "shell".into());
+        } else {
+            self.dialog = Some(Dialog::Device(ChooseDevice::Shell));
+            self.dialog_selected = 0;
+        }
+    }
     fn choose_device(&mut self, purpose: ChooseDevice) {
         if self.device > 0 && purpose != ChooseDevice::Destination {
             self.chosen_device(self.device - 1, purpose);
@@ -1679,6 +1847,32 @@ impl App {
     fn chosen_device(&mut self, d: usize, purpose: ChooseDevice) {
         self.dialog = None;
         match purpose {
+            ChooseDevice::Work | ChooseDevice::Network => {
+                self.device = d + 1;
+                self.view = if purpose == ChooseDevice::Work {
+                    View::Work
+                } else {
+                    View::Network
+                };
+                self.focus = Focus::Workspace;
+                self.network_selected = 0;
+                self.refresh();
+            }
+            ChooseDevice::AddGateway => {
+                self.pending_add_via = self.devices[d]
+                    .target
+                    .as_ref()
+                    .map(|_| self.devices[d].clone());
+                self.network_add_target = None;
+                self.input = Some(Input::Add);
+                self.text.clear();
+            }
+            ChooseDevice::Shell => {
+                self.device = d + 1;
+                self.view = View::Work;
+                self.create_at(d, "~".into(), "shell".into());
+            }
+            ChooseDevice::Terminal => self.pending_terminal = Some(self.devices[d].clone()),
             ChooseDevice::New => {
                 self.check_providers(d);
                 self.work[d].loading = self.send(d, Operation::Sessions);
@@ -1725,17 +1919,36 @@ impl App {
         }
     }
     fn create_at(&mut self, d: usize, directory: String, provider: String) {
+        if provider != "shell" {
+            self.dialog = Some(Dialog::Permissions(d, directory, provider));
+            self.dialog_selected = 0;
+            return;
+        }
+        self.create_permission_session(d, directory, provider, false);
+    }
+    fn create_permission_session(
+        &mut self,
+        d: usize,
+        directory: String,
+        provider: String,
+        yolo: bool,
+    ) {
         let key = unique_key();
         // Execution helper generates the label after resolving the directory.
         let name = String::new();
+        let spec = CreateSession {
+            key: key.clone(),
+            directory,
+            provider: provider.clone(),
+            name,
+        };
         self.creating = self.send(
             d,
-            Operation::Create(CreateSession {
-                key: key.clone(),
-                directory,
-                provider: provider.clone(),
-                name,
-            }),
+            if yolo {
+                Operation::CreateYolo(spec)
+            } else {
+                Operation::Create(spec)
+            },
         );
         self.notice = if self.creating {
             format!("Creating {provider} on {}…", identity(&self.devices[d]))
@@ -1900,14 +2113,14 @@ impl App {
         }
         let count = match &dialog {
             Dialog::Links(links) => links.len(),
-            Dialog::Device(_) => self.devices.len(),
+            Dialog::Device(purpose) => self.device_choices(*purpose).len(),
             Dialog::Provider(d, _) => self.provider_choices(*d).len(),
-            Dialog::Matching(..) => 2,
+            Dialog::Matching(..) | Dialog::Permissions(..) => 2,
             Dialog::Jobs => self.job_rows().len(),
             Dialog::Delete(..) | Dialog::StopShell(..) => 2,
             Dialog::PendingExit(_) => 2,
             Dialog::Neighbor(..) => 1,
-            Dialog::Peer(_) => 4,
+            Dialog::Peer(_) => 5,
         };
         if let Dialog::Provider(device, _) = dialog {
             if key.code == KeyCode::Enter && self.dialog_selected >= count {
@@ -1935,8 +2148,32 @@ impl App {
                 }
 
                 Dialog::Device(purpose) => {
-                    if self.dialog_selected < self.devices.len() {
-                        self.chosen_device(self.dialog_selected, purpose);
+                    let choice = self
+                        .device_choices(purpose)
+                        .get(self.dialog_selected)
+                        .copied();
+                    match choice {
+                        Some(Some(d)) => self.chosen_device(d, purpose),
+                        Some(None) if purpose == ChooseDevice::AddGateway => {
+                            self.dialog = None;
+                            self.pending_add_via = None;
+                            self.network_add_target = None;
+                            self.input = Some(Input::Add);
+                            self.text.clear();
+                        }
+                        Some(None) => {
+                            self.dialog = None;
+                            self.device = 0;
+                            self.view = if purpose == ChooseDevice::Network {
+                                View::Network
+                            } else {
+                                View::Work
+                            };
+                            self.focus = Focus::Workspace;
+                            self.network_selected = 0;
+                            self.refresh();
+                        }
+                        None => (),
                     }
                 }
                 Dialog::Provider(d, path) => {
@@ -1953,6 +2190,22 @@ impl App {
                     self.launch_provider = Some(provider);
                     self.open_browser(d, "~".into());
                     self.notice = "Browse to a folder · n starts here (Enter opens files)".into();
+                }
+                Dialog::Permissions(d, path, provider) => {
+                    let yolo = self.dialog_selected == 1;
+                    if yolo
+                        && self.devices[d].target.is_some()
+                        && !self.providers.get(&d).is_some_and(|(caps, checked)| {
+                            transport::now().saturating_sub(*checked) < 60
+                                && caps.iter().any(|c| c == "session-yolo-v1")
+                        })
+                    {
+                        self.check_providers(d);
+                        self.notice = "YOLO needs an updated execution helper · update this device, then retry".into();
+                        return;
+                    }
+                    self.dialog = None;
+                    self.create_permission_session(d, path, provider, yolo);
                 }
                 Dialog::Matching(d, path, provider, session) => {
                     self.dialog = None;
@@ -1990,14 +2243,24 @@ impl App {
                     if self.dialog_selected == 1 {
                         self.send(
                             d,
-                            Operation::StopSession {
-                                id: session.id,
-                                pid: session.pid,
-                                started: session.started,
-                                boot_id: session.boot_id,
+                            if session.provider == "shell" {
+                                Operation::StopSession {
+                                    id: session.id,
+                                    pid: session.pid,
+                                    started: session.started,
+                                    boot_id: session.boot_id,
+                                }
+                            } else {
+                                Operation::StopAgentSession {
+                                    id: session.id,
+                                    pid: session.pid,
+                                    started: session.started,
+                                    boot_id: session.boot_id,
+                                    provider: session.provider,
+                                }
                             },
                         );
-                        self.notice = "Stopping confirmed shell…".into();
+                        self.notice = "Stopping confirmed session…".into();
                     }
                 }
                 Dialog::Peer(d) => {
@@ -2011,6 +2274,7 @@ impl App {
                         }
                         1 => self.open_browser(d, "~".into()),
                         2 => self.start_at(d, "~".into(), "shell".into()),
+                        4 => self.pending_terminal = Some(self.devices[d].clone()),
                         _ => {
                             self.check_providers(d);
                             self.dialog = Some(Dialog::Provider(d, None));
@@ -2117,7 +2381,7 @@ impl App {
         if is_sessions {
             self.work[reply.device].loading = false;
         }
-        if matches!(reply.op, Operation::Create(_)) {
+        if matches!(reply.op, Operation::Create(_) | Operation::CreateYolo(_)) {
             self.creating = false;
         }
         let value = match reply.result {
@@ -2253,6 +2517,8 @@ impl App {
                                     "codex",
                                     "native-command-v1",
                                     "stop-session-v1",
+                                    "stop-agent-session-v1",
+                                    "session-yolo-v1",
                                     "pdf-pages-v1",
                                     "stable-update-v1",
                                 ]
@@ -2321,15 +2587,17 @@ impl App {
                     }
                 }
             }
-            Operation::Create(_) => match serde_json::from_value::<Session>(value) {
-                Ok(s) => {
-                    self.work[reply.device].sessions.push(s.clone());
-                    self.pending_attach = Some((reply.device, s, false));
+            Operation::Create(_) | Operation::CreateYolo(_) => {
+                match serde_json::from_value::<Session>(value) {
+                    Ok(s) => {
+                        self.work[reply.device].sessions.push(s.clone());
+                        self.pending_attach = Some((reply.device, s, false));
+                    }
+                    Err(_) => {
+                        self.notice = "Creation response invalid · refresh before retrying".into()
+                    }
                 }
-                Err(_) => {
-                    self.notice = "Creation response invalid · refresh before retrying".into()
-                }
-            },
+            }
             Operation::Jobs | Operation::TransferJobs => {
                 let newly_finished = value["jobs"]
                     .as_array()
@@ -2695,8 +2963,11 @@ impl App {
                     self.start_pdf_page_request();
                 }
             }
-            Operation::StopSession { .. } => {
-                self.notice = format!("Shell stopped · {}", identity(&self.devices[reply.device]));
+            Operation::StopSession { .. } | Operation::StopAgentSession { .. } => {
+                self.notice = format!(
+                    "Session stopped · {}",
+                    identity(&self.devices[reply.device])
+                );
                 self.work[reply.device].loading = self.send(reply.device, Operation::Sessions);
             }
             Operation::Mkdir { .. } if reply.generation == self.generation => {
@@ -2775,6 +3046,7 @@ impl App {
                     self.rename_target = None;
                     self.command_target = None;
                     self.network_add_target = None;
+                    self.pending_add_via = None;
                 }
                 KeyCode::Backspace => {
                     if matches!(mode, Input::Rename | Input::Command) {
@@ -2867,7 +3139,7 @@ impl App {
                         if let Some((action, _)) =
                             self.palette().get(self.palette_selected).copied()
                         {
-                            self.execute(action);
+                            self.execute_palette(action);
                         }
                     }
                     Input::Command => {
@@ -2936,7 +3208,8 @@ impl App {
                             self.pending_add_via = self
                                 .network_add_target
                                 .take()
-                                .map(|(d, _)| self.devices[d].clone());
+                                .map(|(d, _)| self.devices[d].clone())
+                                .or_else(|| self.pending_add_via.take());
                             self.pending_add = Some(target);
                             self.input = None;
                         } else {
@@ -3125,16 +3398,24 @@ impl App {
             && key.modifiers.is_empty()
         {
             if let Some((device, session)) = self.selected_session() {
-                if session.external || session.provider != "shell" {
-                    self.notice = "Only cx-managed shell sessions can be stopped here".into();
+                if session.external
+                    || !["shell", "codex", "claude"].contains(&session.provider.as_str())
+                {
+                    self.notice = "Only CX-managed sessions can be stopped here".into();
                 } else if self.devices[device].target.is_some()
                     && !self.providers.get(&device).is_some_and(|(caps, checked)| {
                         transport::now().saturating_sub(*checked) < 60
-                            && caps.iter().any(|c| c == "stop-session-v1")
+                            && caps.iter().any(|c| {
+                                c == if session.provider == "shell" {
+                                    "stop-session-v1"
+                                } else {
+                                    "stop-agent-session-v1"
+                                }
+                            })
                     })
                 {
                     self.check_providers(device);
-                    self.notice = "Checking shell-stop support · press d again when ready".into();
+                    self.notice = "Checking session-stop support · press d again when ready".into();
                 } else {
                     self.dialog_selected = 0;
                     self.dialog_scroll = 0;
@@ -3205,7 +3486,13 @@ impl App {
                     -1
                 });
             }
-            KeyCode::Char('n') => self.execute(Action::New),
+            KeyCode::Char('n') => {
+                if self.view == View::Files && self.launch_provider.is_some() {
+                    self.execute(Action::New);
+                } else {
+                    self.start_shell();
+                }
+            }
             KeyCode::Char('a') if self.view == View::Work && local_only(self) => {
                 self.execute(Action::Add)
             }
@@ -3283,7 +3570,7 @@ impl App {
                             if let Some((d, s)) = self.selected_session() {
                                 self.pending_attach = Some((d, s, false));
                             } else if empty_work_can_create(self) {
-                                self.execute(Action::New);
+                                self.start_shell();
                             }
                         }
                         View::Files => {
@@ -3733,8 +4020,16 @@ impl App {
             };
             return true;
         }
-        // An open editor/modal owns navigation; a wheel never acts behind it.
-        if self.help || self.dialog.is_some() || self.input.is_some() {
+        // Inline file search/filter keep the browser visible. Wheel motion uses
+        // adjacent rows/lines, not the keyboard's next-match navigation. Preserve
+        // the query without re-running live_search and snapping to a match.
+        let inline_file_input = self.view == View::Files
+            && matches!(
+                self.input,
+                Some(Input::Search | Input::Filter | Input::PreviewSearch)
+            );
+        // Other editors/modals own navigation; a wheel never acts behind them.
+        if self.help || self.dialog.is_some() || (self.input.is_some() && !inline_file_input) {
             self.key(KeyEvent::new(
                 if delta > 0 {
                     KeyCode::Down
@@ -4098,9 +4393,9 @@ fn sidebar_actions(app: &App) -> Vec<(Action, &'static str)> {
         (Action::Work, "Sessions"),
         (Action::Files, "Files"),
         (Action::Network, "Network"),
-        (Action::New, "New session"),
+        (Action::Shell, "New shell"),
         (Action::Jobs, "Transfers"),
-        (Action::Add, "Add device"),
+        (Action::Terminal, "SSH terminal"),
     ];
     actions.retain(|(action, _)| {
         app.action_enabled(*action) && !(*action == Action::Files && app.view == View::Files)
@@ -4343,28 +4638,8 @@ fn render_with_native(
                 lines.join("\n")
             })
             .unwrap_or_else(|| "No devices or LAN observations".into())
-    } else if let Some(b) = app.browser.as_ref().filter(|_| app.view == View::Files) {
-        let mut lines = vec![
-            format!("Host {}", identity(&app.devices[b.device])),
-            format!("Folder {}", safe_label(&b.display_path)),
-            format!("{} marked · t send", b.marked.len()),
-        ];
-        if let Some(entry) = app.visible_entries().get(b.selected) {
-            lines.insert(2, format!("File {}", safe_label(&entry.name)));
-        }
-        if let Some(other) = &app.other_browser {
-            let (destination, label) = if app.destination_active {
-                (b, "To")
-            } else {
-                (other, "To")
-            };
-            lines.push(format!(
-                "{label} {}",
-                identity(&app.devices[destination.device])
-            ));
-            lines.push(safe_label(&destination.display_path));
-        }
-        lines.join("\n")
+    } else if app.view == View::Files {
+        String::new() // Render the selected file context as styled hierarchy below.
     } else if let Some((i, s)) = app.selected_session() {
         format!(
             "Host {}\nFolder {}\nEnter open · n new",
@@ -4390,8 +4665,39 @@ fn render_with_native(
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let selected_content =
+            if let Some(b) = app.browser.as_ref().filter(|_| app.view == View::Files) {
+                let entries = app.visible_entries();
+                let mut lines = file_context_hierarchy(
+                    &app.devices[b.device].name,
+                    &b.display_path,
+                    entries.get(b.selected),
+                    sidebar_width.saturating_sub(2) as usize,
+                    sidebar[2].height.saturating_sub(1) as usize,
+                );
+                if b.marked.len() > 0 {
+                    lines.push(Line::styled(
+                        format!("{} marked · t send", b.marked.len()),
+                        muted(),
+                    ));
+                }
+                if let Some(other) = &app.other_browser {
+                    let destination = if app.destination_active { b } else { other };
+                    lines.push(Line::styled(
+                        format!("To {}", safe_label(&app.devices[destination.device].name)),
+                        muted(),
+                    ));
+                    lines.push(Line::raw(compact_path(
+                        &destination.display_path,
+                        sidebar_width.saturating_sub(2) as usize,
+                    )));
+                }
+                Paragraph::new(lines)
+            } else {
+                Paragraph::new(details)
+            };
         frame.render_widget(
-            Paragraph::new(details).wrap(Wrap { trim: false }).block(
+            selected_content.wrap(Wrap { trim: false }).block(
                 Block::default()
                     .padding(Padding::horizontal(1))
                     .title(Line::from(Span::styled(
@@ -4456,13 +4762,13 @@ fn render_with_native(
                         "No live sessions",
                         Style::default().add_modifier(Modifier::BOLD),
                     )));
-                    lines.push(Line::from("Choose a provider and folder."));
+                    lines.push(Line::from("Start a shell in this device's home."));
                     lines.push(Line::from(""));
                     lines.push(Line::from(Span::styled(
                         if app.creating {
                             "Creating session…"
                         } else {
-                            "[ Enter / n  New session ]"
+                            "[ Enter / n  New shell ]"
                         },
                         if app.focus == Focus::Workspace && !app.creating {
                             selected_style()
@@ -4474,10 +4780,10 @@ fn render_with_native(
                         lines.push(Line::from(""));
                         lines.push(Line::from("Use this computer now."));
                         lines.push(Line::from(Span::styled(
-                            "a  Add device",
+                            "Network · discover reachable devices",
                             accent().add_modifier(Modifier::BOLD),
                         )));
-                        lines.push(Line::from("Connect an existing SSH target."));
+                        lines.push(Line::from("Ctrl+P · Add by SSH address"));
                     }
                 }
                 frame.render_widget(
@@ -4622,29 +4928,9 @@ fn render_with_native(
                             workspace,
                         ));
                     }
-                    let rows = Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([Constraint::Length(1), Constraint::Min(1)])
-                        .split(workspace);
-                    frame.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled(
-                                format!(" {} ", identity(&app.devices[b.device])),
-                                accent().add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                fit_label(
-                                    &b.display_path,
-                                    usize::from(rows[0].width.saturating_sub(24)),
-                                ),
-                                muted(),
-                            ),
-                        ])),
-                        rows[0],
-                    );
                     render_preview_with_native(
                         frame,
-                        rows[1],
+                        workspace,
                         b,
                         b.preview.as_deref().unwrap_or(""),
                         app.focus == Focus::Workspace,
@@ -5075,7 +5361,7 @@ fn render_with_native(
             vec![("↑↓", "Choose"), ("Enter", "Confirm"), ("Esc", "Cancel")]
         }
     } else if app.input == Some(Input::Add) {
-        vec![("Ctrl U", "Clear")]
+        vec![("Enter", "Connect"), ("Esc", "Cancel"), ("Ctrl U", "Clear")]
     } else if matches!(
         app.input,
         Some(Input::Rename | Input::Mkdir | Input::Palette | Input::Command)
@@ -5142,7 +5428,11 @@ fn render_with_native(
         vec![
             ("j/k", "Devices / LAN"),
             ("Enter", "Open / connect"),
-            ("h / l", "Fold / expand"),
+            if app.device == 0 {
+                ("h / l", "Fold / expand")
+            } else {
+                ("Home", "Host details")
+            },
             ("J / K", "Scroll details"),
             ("Ctrl P", "Actions"),
             ("?", "Help"),
@@ -5170,11 +5460,11 @@ fn render_with_native(
         ]
     } else if empty_work_can_create(app) && app.focus == Focus::Workspace {
         vec![
-            ("Enter/n", "New session"),
+            ("Enter/n", "New shell"),
             (
                 if local_only(app) { "a" } else { "/" },
                 if local_only(app) {
-                    "Add device"
+                    "Add by SSH address"
                 } else {
                     "Search"
                 },
@@ -5254,7 +5544,7 @@ fn render_with_native(
             area,
             if input == Input::Add { 64 } else { 76 },
             if input == Input::Palette {
-                16
+                19
             } else if matches!(input, Input::Rename | Input::Command | Input::Add) {
                 3
             } else {
@@ -5265,7 +5555,11 @@ fn render_with_native(
         if input == Input::Palette {
             let parts = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(3), Constraint::Min(1)])
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Min(1),
+                    Constraint::Length(3),
+                ])
                 .split(rect);
             frame.render_widget(
                 Paragraph::new(format!("> {}", safe_text(&app.text)))
@@ -5285,6 +5579,12 @@ fn render_with_native(
                     .highlight_style(selected_style()),
                 parts[1],
                 &mut state,
+            );
+            frame.render_widget(
+                Paragraph::new(app.palette_scope())
+                    .wrap(Wrap { trim: false })
+                    .block(Block::default().borders(Borders::ALL)),
+                parts[2],
             );
         } else {
             let editing = matches!(input, Input::Rename | Input::Command | Input::Add);
@@ -5334,10 +5634,15 @@ fn render_with_native(
                             safe_label(address),
                             safe_label(&app.devices[*d].name)
                         )
+                    } else if input == Input::Add && app.pending_add_via.is_some() {
+                        format!(
+                            "Add by SSH address via {} · user@host",
+                            safe_label(&app.pending_add_via.as_ref().unwrap().name)
+                        )
                     } else {
                         match input {
                             Input::Search | Input::PreviewSearch => "Search",
-                            Input::Add => "Add device · SSH alias or user@host",
+                            Input::Add => "Add by SSH address · alias or user@host",
                             Input::Rename => "Rename",
                             Input::Command => "Run command",
                             _ => "Directory name",
@@ -5365,15 +5670,21 @@ fn render_with_native(
             ),
             Dialog::Device(purpose) => (
                 match purpose {
+                    ChooseDevice::Work => "Sessions · choose device or All devices",
+                    ChooseDevice::Network => "Network · choose device or All devices",
+                    ChooseDevice::AddGateway => "Add by SSH address · choose gateway",
+                    ChooseDevice::Shell => "New shell · choose device · starts in home",
                     ChooseDevice::New => "New session · execution device",
+                    ChooseDevice::Terminal => "SSH terminal · choose device · exit returns",
                     ChooseDevice::Files => "Files · choose device",
                     ChooseDevice::Destination => "Transfer to · destination device",
                 }
                 .to_string(),
-                app.devices
-                    .iter()
-                    .map(|d| format!("{} · {}", safe_label(&d.name), identity(d)))
-                    .collect::<Vec<_>>(),
+                app.device_choices(*purpose).iter().map(|d| match d {
+                    Some(d) => format!("{} · {}", safe_label(&app.devices[*d].name), identity(&app.devices[*d])),
+                    None if *purpose == ChooseDevice::AddGateway => "Direct SSH from this viewer".into(),
+                    None => "All devices".into(),
+                }).collect::<Vec<_>>(),
                 if *purpose == ChooseDevice::Destination {
                     app.clipboard
                         .as_ref()
@@ -5422,9 +5733,14 @@ fn render_with_native(
                     "Enter choose · next: browse folder, then n to start".into()
                 },
             ),
+            Dialog::Permissions(d, path, provider) => (
+                format!("{} permissions · {}", provider, identity(&app.devices[*d])),
+                vec!["Default · existing host permissions".into(), "YOLO · bypass approvals".into()],
+                format!("{}\nApplies to this new session only.\nYOLO bypasses approval prompts; Codex also disables its sandbox.\nEnter starts · Escape cancels", safe_label(path)),
+            ),
             Dialog::StopShell(d, session) => (
-                "Stop shell?".into(), vec!["Keep shell".into(), "Stop shell".into()],
-                format!("Running commands in this shell will end.\n{}\n{}\n{}", identity(&app.devices[*d]), safe_label(&session.name), safe_label(&session.directory)),
+                format!("Stop {} session?", session.provider), vec!["Keep session".into(), "Stop session".into()],
+                format!("Running work in this session will end.\n{}\n{}\n{}", identity(&app.devices[*d]), safe_label(&session.name), safe_label(&session.directory)),
             ),
             Dialog::Delete(d, entries) => (
                 format!("Delete {} {}?", entries.len(), if entries.len() == 1 { "item" } else { "items" }),
@@ -5448,7 +5764,7 @@ fn render_with_native(
             ),
             Dialog::Peer(d) => (
                 format!("Device · {}", safe_label(&app.devices[*d].name)),
-                vec!["Open sessions".into(), "Browse files".into(), "New shell".into(), "New session".into()],
+                vec!["Open sessions".into(), "Browse files".into(), "New persistent shell · tmux".into(), "New session".into(), "SSH terminal · exit returns".into()],
                 format!("{}\n{}\nFrom viewer · helper evidence\nVia selected device: unknown", identity(&app.devices[*d]), app.peer_status(*d)),
             ),
             Dialog::Neighbor(d, candidate) => (
@@ -5685,7 +6001,7 @@ fn render_with_native(
             key_row("Ctrl+C", "Quit cx; work keeps running"),
         ];
         if app.view == View::Work {
-            help.push(key_row("d", "Stop selected cx-managed shell · confirm"));
+            help.push(key_row("d", "Stop selected CX-managed session · confirm"));
         }
         if app.view == View::Files && app.browser.as_ref().is_some_and(|b| b.preview.is_some()) {
             help.extend([
@@ -5745,7 +6061,7 @@ fn render_with_native(
         {
             help.push(key_row(
                 "d",
-                "Stop selected cx-managed shell · confirmation",
+                "Stop selected CX-managed session · confirmation",
             ));
         }
         help.push(Line::raw("Native terminals own their input."));
@@ -6277,7 +6593,7 @@ fn confirmation_buttons(
         if area.width < 38 {
             ["Keep", "Stop"]
         } else {
-            ["Keep shell", "Stop shell"]
+            ["Keep session", "Stop session"]
         }
     } else {
         ["Cancel", "Delete"]
@@ -6866,6 +7182,81 @@ fn compact_path(path: &str, width: usize) -> String {
     }
     format!("…{tail}")
 }
+// Keep the selected context in traversal order; reserve the deepest two rows
+// before showing ancestors so narrow/short panels never hide the selected item.
+fn file_context_hierarchy(
+    device: &str,
+    path: &str,
+    entry: Option<&Entry>,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let safe = safe_label(path);
+    let mut parts: Vec<&str> = safe.split('/').filter(|p| !p.is_empty()).collect();
+    let folder = parts.pop().unwrap_or("/");
+    let required = 2 + usize::from(entry.is_some());
+    let parent_count = height.saturating_sub(required).min(parts.len());
+    let skipped = parts.len().saturating_sub(parent_count);
+    let mut lines = vec![Line::styled(
+        fit_label(device, width),
+        accent().add_modifier(Modifier::BOLD),
+    )];
+    let branch = if width < 16 {
+        if ascii() {
+            ">"
+        } else {
+            "›"
+        }
+    } else if ascii() {
+        "+- "
+    } else {
+        "└─ "
+    };
+    if parent_count > 0 {
+        for (depth, parent) in parts.iter().skip(skipped).enumerate() {
+            let prefix = if depth == 0 && skipped > 0 {
+                if ascii() {
+                    ".../"
+                } else {
+                    "…/"
+                }
+            } else {
+                ""
+            };
+            let indent = " ".repeat(depth.min(if width < 16 { 1 } else { 3 }));
+            lines.push(Line::styled(
+                fit_label(&format!("{indent}{prefix}{parent}/"), width),
+                muted(),
+            ));
+        }
+    }
+    let indent = " ".repeat(if width < 16 { 0 } else { parent_count.min(3) });
+    lines.push(Line::styled(
+        fit_label(
+            &format!(
+                "{indent}{branch}{folder}{}",
+                if folder == "/" { "" } else { "/" }
+            ),
+            width,
+        ),
+        accent().add_modifier(Modifier::BOLD | Modifier::REVERSED),
+    ));
+    if let Some(entry) = entry {
+        lines.push(Line::styled(
+            fit_label(
+                &format!(
+                    "{indent}{}{branch}{}{}",
+                    if width < 16 { " " } else { "  " },
+                    safe_label(&entry.name),
+                    if entry.kind == "directory" { "/" } else { "" }
+                ),
+                width,
+            ),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    }
+    lines
+}
 fn render_browser(
     frame: &mut Frame<'_>,
     b: &Browser,
@@ -6878,73 +7269,68 @@ fn render_browser(
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
         .split(area);
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(format!(" {label}  "), accent().add_modifier(Modifier::BOLD)),
-                Span::styled(identity(device), muted()),
-            ]),
-            Line::from(Span::styled(
-                format!(
-                    " {}",
-                    compact_path(&b.display_path, area.width.saturating_sub(2) as usize)
-                ),
-                accent(),
-            )),
-            Line::from(vec![
-                Span::styled(
-                    format!(
-                        " {} ",
-                        if b.visual_anchor.is_some() {
-                            "VISUAL"
-                        } else {
-                            "NORMAL"
-                        }
-                    ),
-                    tint(if b.visual_anchor.is_some() {
-                        Color::Magenta
-                    } else {
-                        Color::Green
-                    })
-                    .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{} selected{}", b.marked.len(), {
-                        let shown = browser_entries(b)
-                            .iter()
-                            .filter(|e| b.marked.contains(&e.path))
-                            .count();
-                        if shown < b.marked.len() {
-                            format!(" ({shown} shown)")
-                        } else {
-                            String::new()
-                        }
-                    }),
-                    if b.marked.is_empty() {
-                        muted()
-                    } else {
-                        tint(Color::Yellow)
-                    },
-                ),
-                Span::styled(
-                    format!(
-                        " · hidden {}{}",
-                        if b.show_hidden { "shown" } else { "off" },
-                        if b.loading { " · loading" } else { "" }
-                    ),
-                    muted(),
-                ),
-            ]),
-        ]),
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!(" {label}  "), accent().add_modifier(Modifier::BOLD)),
+            Span::styled(identity(device), muted()),
+        ])),
         parts[0],
     );
+    frame.render_widget(
+        Paragraph::new(vec![Line::from(vec![
+            Span::styled(
+                format!(
+                    " {} ",
+                    if b.visual_anchor.is_some() {
+                        "VISUAL"
+                    } else {
+                        "NORMAL"
+                    }
+                ),
+                tint(if b.visual_anchor.is_some() {
+                    Color::Magenta
+                } else {
+                    Color::Green
+                })
+                .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} selected{}", b.marked.len(), {
+                    let shown = browser_entries(b)
+                        .iter()
+                        .filter(|e| b.marked.contains(&e.path))
+                        .count();
+                    if shown < b.marked.len() {
+                        format!(" ({shown} shown)")
+                    } else {
+                        String::new()
+                    }
+                }),
+                if b.marked.is_empty() {
+                    muted()
+                } else {
+                    tint(Color::Yellow)
+                },
+            ),
+            Span::styled(
+                format!(
+                    " · hidden {}{}",
+                    if b.show_hidden { "shown" } else { "off" },
+                    if b.loading { " · loading" } else { "" }
+                ),
+                muted(),
+            ),
+        ])]),
+        parts[1],
+    );
     if let Some(preview) = &b.preview {
-        render_preview(frame, parts[1], b, preview, focused);
+        render_preview(frame, parts[2], b, preview, focused);
     } else {
         let rows = browser_entries(b);
         if rows.is_empty() {
@@ -6958,7 +7344,7 @@ fn render_browser(
                 })
                 .style(muted())
                 .block(block("Files".into(), focused)),
-                parts[1],
+                parts[2],
             );
         } else {
             let matches = file_search_matches(&rows, &b.search);
@@ -7083,7 +7469,7 @@ fn render_browser(
                 .column_spacing(1)
                 .block(block(format!("{} items", rows.len()), focused))
                 .row_highlight_style(Style::default()),
-                parts[1],
+                parts[2],
                 &mut state,
             );
         }
@@ -7131,7 +7517,7 @@ fn render_browser(
         } else {
             muted()
         }),
-        parts[2],
+        parts[3],
     );
 }
 fn tint(color: Color) -> Style {
@@ -7330,6 +7716,12 @@ fn render_network(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 safe_label(&app.devices[d as usize].name),
                 safe_label(row["address"].as_str().unwrap_or("unknown"))
             )
+        } else if let Some(name) = row["hostname"].as_str() {
+            format!(
+                "{} · {}",
+                safe_label(name),
+                safe_label(row["address"].as_str().unwrap_or("unknown"))
+            )
         } else {
             safe_label(row["address"].as_str().unwrap_or("unknown"))
         };
@@ -7433,7 +7825,43 @@ fn network_summary(value: &Value) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             lines.push(format!("  {} · {}", safe_label(name), safe_label(state)));
+            if let Some(addresses) = interface["addr_info"].as_array() {
+                for address in addresses.iter().take(8) {
+                    if let Some(ip) = address["local"].as_str() {
+                        lines.push(format!(
+                            "    {}/{}",
+                            safe_label(ip),
+                            address["prefixlen"]
+                                .as_u64()
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "?".into())
+                        ));
+                    }
+                }
+            }
         }
+    }
+    if let Some(routes) = value["routes"]
+        .as_array()
+        .or_else(|| value["routes"]["data"].as_array())
+    {
+        lines.push("\nRoutes (observed table)".into());
+        for route in routes.iter().take(16) {
+            lines.push(format!(
+                "  {} via {} · {}{}",
+                safe_label(route["dst"].as_str().unwrap_or("default")),
+                safe_label(route["gateway"].as_str().unwrap_or("direct")),
+                safe_label(route["dev"].as_str().unwrap_or("unknown")),
+                route["metric"]
+                    .as_u64()
+                    .map(|m| format!(" · metric {m}"))
+                    .unwrap_or_default()
+            ));
+        }
+        if routes.len() > 16 {
+            lines.push(format!("  +{} more routes", routes.len() - 16));
+        }
+        lines.push("Policy routing / forwarded egress: unverified".into());
     }
     let sharing = value.get("sharing");
     let state = sharing
@@ -7523,12 +7951,18 @@ fn authentication_modal(
     let started = Instant::now();
     let mut scroll = 0u16;
     let mut reviewed = false;
+    let mut show_secret = false;
+    let mut toggle_hit = None;
     loop {
         if started.elapsed() > Duration::from_secs(240) {
             return Ok(Answer::Cancel);
         }
         screen.terminal.draw(|f| {
-            let area = popup(f.area(), 76, if trust { 13 } else { 7 });
+            let area = popup(
+                f.area(),
+                if trust { 76 } else { 64 },
+                if trust { 13 } else { 7 },
+            );
             f.render_widget(Clear, area);
             let panel = block(title.into(), true).padding(Padding::horizontal(1));
             let inner = panel.inner(area);
@@ -7575,18 +8009,59 @@ fn authentication_modal(
                     footer,
                 );
             } else {
-                let mut lines: Vec<Line> = prompt
-                    .text
-                    .lines()
-                    .take(2)
-                    .map(|line| Line::from(safe_label(line)))
-                    .collect();
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "*".repeat(secret.0.chars().count().min(inner.width as usize)),
-                    Style::default().fg(Color::Cyan),
-                )));
-                f.render_widget(Paragraph::new(lines), inner);
+                let prompt_area = Rect { height: 1, ..inner };
+                f.render_widget(
+                    Paragraph::new(safe_label(
+                        prompt.text.lines().next().unwrap_or("SSH authentication"),
+                    )),
+                    prompt_area,
+                );
+                let field = Rect {
+                    y: inner.y + 2,
+                    height: 1,
+                    ..inner
+                };
+                let shown = if show_secret {
+                    safe_label(&secret.0)
+                } else {
+                    (if ascii() { "*" } else { "•" }).repeat(
+                        secret
+                            .0
+                            .chars()
+                            .count()
+                            .min(inner.width.saturating_sub(2) as usize),
+                    )
+                };
+                let width = Span::raw(shown.as_str()).width() as u16;
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::raw("> "),
+                        Span::styled(shown, Style::default().fg(Color::Cyan)),
+                    ])),
+                    field,
+                );
+                f.set_cursor_position((
+                    field.x + (width + 2).min(field.width.saturating_sub(1)),
+                    field.y,
+                ));
+                let footer = Rect {
+                    y: inner.y + inner.height.saturating_sub(1),
+                    height: 1,
+                    ..inner
+                };
+                let controls = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Min(1), Constraint::Length(9)])
+                    .split(footer);
+                f.render_widget(
+                    Paragraph::new("Enter OK · Esc Back").style(muted()),
+                    controls[0],
+                );
+                f.render_widget(
+                    Paragraph::new(if show_secret { "F2 Hide" } else { "F2 Show" }).style(accent()),
+                    controls[1],
+                );
+                toggle_hit = Some(controls[1]);
             }
         })?;
         if !event::poll(Duration::from_millis(100))? {
@@ -7611,6 +8086,7 @@ fn authentication_modal(
                 } else {
                     match key.code {
                         KeyCode::Enter => return Ok(Answer::Submit(std::mem::take(&mut secret.0))),
+                        KeyCode::F(2) => show_secret = !show_secret,
                         KeyCode::Backspace => {
                             if let Some((index, _)) = secret.0.char_indices().last() {
                                 unsafe {
@@ -7634,9 +8110,80 @@ fn authentication_modal(
                     }
                 }
             }
+            Event::Mouse(mouse)
+                if !trust
+                    && mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left) =>
+            {
+                if toggle_hit
+                    .is_some_and(|rect: Rect| rect.contains((mouse.column, mouse.row).into()))
+                {
+                    show_secret = !show_secret;
+                }
+            }
             _ => {}
         }
     }
+}
+
+// A physical detent can arrive as identical wheel reports a few microseconds
+// apart (verified by a physical input trace). Normalize only that short burst;
+// direction, coordinates and modifiers distinguish separate input contexts.
+const WHEEL_BURST: Duration = Duration::from_millis(2);
+#[derive(Default)]
+struct WheelReports {
+    last: Option<(MouseEvent, Instant)>,
+}
+fn wheel_report(input: &Event) -> Option<MouseEvent> {
+    match input {
+        Event::Mouse(mouse)
+            if matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) =>
+        {
+            Some(*mouse)
+        }
+        _ => None,
+    }
+}
+impl WheelReports {
+    fn accepts(&mut self, input: &Event, observed: Instant) -> bool {
+        let Some(mouse) = wheel_report(input) else {
+            self.last = None;
+            return true;
+        };
+        if self.last.is_some_and(|(previous, at)| {
+            previous == mouse && observed.saturating_duration_since(at) < WHEEL_BURST
+        }) {
+            return false;
+        }
+        self.last = Some((mouse, observed));
+        true
+    }
+}
+// Timestamp a bounded wheel burst before rendering/backend replies can separate
+// duplicate reports. Stop after the first non-wheel event: never pre-read input
+// intended for a native terminal that an Enter key is about to open.
+fn read_input_batch() -> Result<Vec<(Event, Instant)>> {
+    let first = event::read()?;
+    let wheel = wheel_report(&first).is_some();
+    let mut batch = vec![(first, Instant::now())];
+    if wheel {
+        let deadline = Instant::now() + WHEEL_BURST;
+        for _ in 0..63 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !event::poll(remaining)? {
+                break;
+            }
+            let input = event::read()?;
+            let wheel = wheel_report(&input).is_some();
+            batch.push((input, Instant::now()));
+            if !wheel {
+                break;
+            }
+        }
+    }
+    Ok(batch)
 }
 
 struct Screen {
@@ -8082,11 +8629,7 @@ fn native_preview_area(app: &App, area: Rect) -> Option<Rect> {
             }),
         ])
         .split(content[1]);
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(workspace[0]);
-    let inner = Block::default().borders(Borders::ALL).inner(rows[1]);
+    let inner = Block::default().borders(Borders::ALL).inner(workspace[0]);
     (inner.width > 0 && inner.height > 0).then_some(inner)
 }
 fn prepare_native_preview(
@@ -8166,6 +8709,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
     let mut update_report_requested = false;
     let mut last_update_check = Instant::now();
     let mut last_interaction = Instant::now();
+    let mut wheel_reports = WheelReports::default();
     let mut last_refresh = Instant::now();
     let mut last_jobs = Instant::now();
     while !app.quit && !stopping.load(std::sync::atomic::Ordering::Relaxed) {
@@ -8328,6 +8872,18 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             }
             dirty = true;
         }
+        if let Some(device) = app.pending_terminal.take() {
+            cleanup_native_preview(&mut screen, &mut native_preview)?;
+            screen.suspend()?;
+            let result = sessions::login_terminal(&device);
+            screen.resume()?;
+            last_interaction = Instant::now();
+            app.notice = match result {
+                Ok(()) => format!("Returned from {}", identity(&device)),
+                Err(e) => safe_text(&format!("Terminal failed: {e:#}")),
+            };
+            dirty = true;
+        }
         if let Some((device, command)) = app.pending_command.take() {
             cleanup_native_preview(&mut screen, &mut native_preview)?;
             screen.suspend()?;
@@ -8387,25 +8943,30 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             dirty = false;
         }
         if event::poll(Duration::from_millis(100))? {
-            match event::read()? {
-                Event::Key(k) => {
-                    last_interaction = Instant::now();
-                    app.key(k);
-                    dirty = true;
+            for (input, observed) in read_input_batch()? {
+                if !wheel_reports.accepts(&input, observed) {
+                    continue;
                 }
-                Event::Resize(_, _) => {
-                    native_preview.hide();
-                    dirty = true;
-                }
-                Event::Mouse(mouse) => {
-                    let size = screen.terminal.size()?;
-                    let handled = app.mouse(mouse, Rect::new(0, 0, size.width, size.height));
-                    if handled {
+                match input {
+                    Event::Key(k) => {
                         last_interaction = Instant::now();
+                        app.key(k);
                         dirty = true;
                     }
+                    Event::Resize(_, _) => {
+                        native_preview.hide();
+                        dirty = true;
+                    }
+                    Event::Mouse(mouse) => {
+                        let size = screen.terminal.size()?;
+                        let handled = app.mouse(mouse, Rect::new(0, 0, size.width, size.height));
+                        if handled {
+                            last_interaction = Instant::now();
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         if last_jobs.elapsed() >= Duration::from_secs(2) {
@@ -8924,6 +9485,53 @@ mod tests {
         assert_eq!(a.known_neighbor(&stale), None);
     }
     #[test]
+    fn network_device_has_direct_terminal_without_creating_a_tmux_session() {
+        let (mut a, rx) = queued_app();
+        observer_network_fixture(&mut a);
+        a.dialog = Some(Dialog::Peer(1));
+        a.dialog_selected = 4;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            a.pending_terminal.as_ref().map(|d| d.id.as_str()),
+            Some("remote")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn named_neighbors_are_visible_and_manual_add_preserves_selected_observer() {
+        let (mut a, _rx) = queued_app();
+        observer_network_fixture(&mut a);
+        a.network.get_mut(&1).unwrap()["candidates"][0]["hostname"] =
+            serde_json::json!("blastoise-odroid.local");
+        expand_network_observers(&mut a);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, &a)).unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(
+            text.contains("blastoise-odroid.local"),
+            "hostname missing from network rows"
+        );
+        a.device = 2;
+        select_network_peer(&mut a, 1);
+        a.execute(Action::Add);
+        for c in "roboboat@blastoise-odroid.local".chars() {
+            press(&mut a, c);
+        }
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            a.pending_add_via.as_ref().map(|d| d.id.as_str()),
+            Some("remote")
+        );
+    }
+
+    #[test]
     fn network_tree_keys_expand_collapse_and_capture_exact_child_route() {
         let (mut a, rx) = queued_app();
         observer_network_fixture(&mut a);
@@ -8991,9 +9599,9 @@ mod tests {
         a.device = 1;
         a.move_selection(1);
         assert_eq!(
-            a.network_rows()[a.network_selected]["_peer"],
-            0,
-            "scope hides a child and returns to its observer node"
+            a.network_rows()[a.network_selected]["address"],
+            "192.0.2.22",
+            "new observer scope contains only its own neighbors"
         );
     }
     #[test]
@@ -9075,9 +9683,11 @@ mod tests {
         a.device = 1;
         assert!(a.network_candidates().is_empty());
         let rows = a.network_rows();
-        assert_eq!(rows.len(), a.devices.len());
-        assert_eq!(rows[1]["_peer"], 1);
-        a.network_selected = 1;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["_peer"], 0);
+        a.device = 2;
+        assert_eq!(a.network_rows()[0]["_peer"], 1);
+        a.network_selected = 0;
         a.open_neighbor();
         assert!(matches!(a.dialog, Some(Dialog::Peer(1))));
         a.device = 2; // Action identity was captured before scope changed.
@@ -9093,7 +9703,7 @@ mod tests {
     fn network_peer_checks_bounded_cached_offline_and_no_redraw_requests() {
         let (mut a, rx) = queued_app();
         a.view = View::Network;
-        a.device = 1;
+        a.device = 2;
         a.providers.clear();
         for index in 2..7 {
             let mut d = a.devices[1].clone();
@@ -9113,13 +9723,13 @@ mod tests {
                 .iter()
                 .filter(|t| matches!(t.op, Operation::Info))
                 .count(),
-            3
+            1
         );
         assert!(tasks
             .iter()
             .filter(|t| matches!(t.op, Operation::Network | Operation::NetworkCandidates))
-            .all(|t| t.device == 0));
-        assert_eq!(a.peer_inflight.len(), 3);
+            .all(|t| t.device < a.devices.len()));
+        assert_eq!(a.peer_inflight.len(), 1);
         a.apply(Reply {
             device: 1,
             generation: a.generation,
@@ -9127,16 +9737,14 @@ mod tests {
             result: Err(anyhow::anyhow!("offline")),
             preview: None,
         });
-        assert_eq!(a.peer_inflight.len(), 3);
+        assert_eq!(a.peer_inflight.len(), 0);
         assert!(a.peer_status(1).contains("unavailable"));
         let next: Vec<_> = rx.try_iter().collect();
-        assert!(next
-            .iter()
-            .any(|t| t.device == 3 && matches!(t.op, Operation::Info)));
+        assert!(next.is_empty());
         a.peer_evidence
             .insert(1, (transport::now().saturating_sub(100), true));
         assert!(a.peer_status(1).contains("cached helper"));
-        a.network_selected = 1;
+        a.network_selected = 0;
         let text = capture_app(&a, 120);
         assert!(text.contains("laptop"));
         assert!(text.contains("helper evidence from viewer"));
@@ -9173,7 +9781,7 @@ mod tests {
         let (mut a, _rx) = queued_app();
         a.execute(Action::Add);
         let text = capture_app(&a, 100);
-        assert!(text.contains("Add device"));
+        assert!(text.contains("Add by SSH address"));
         assert!(!text.contains("Enter confirm"));
         assert!(!text.contains("Escape cancel"));
         a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -9237,6 +9845,128 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn new_shell_shortcut_starts_at_home_without_opening_files() {
+        let (mut a, rx) = queued_app();
+        a.device = 2;
+        a.view = View::Work;
+        press(&mut a, 'n');
+        assert!(a.view == View::Work);
+        assert!(a.dialog.is_none());
+        assert!(a.browser.is_none());
+        assert!(rx.try_iter().any(|task| task.device == 1 && matches!(task.op, Operation::Create(ref c) if c.directory == "~" && c.provider == "shell")));
+    }
+    #[test]
+    fn palette_files_always_asks_for_execution_device() {
+        let (mut a, rx) = queued_app();
+        a.device = 2;
+        a.view = View::Work;
+        a.input = Some(Input::Palette);
+        a.text = "Files".into();
+        a.palette_selected = 0;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            a.dialog,
+            Some(Dialog::Device(ChooseDevice::Files))
+        ));
+        assert!(a.browser.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn palette_network_picker_includes_all_and_scopes_queries_after_choice() {
+        let (mut a, rx) = queued_app();
+        a.device = 1;
+        a.view = View::Network;
+        a.execute_palette(Action::Network);
+        assert!(matches!(
+            a.dialog,
+            Some(Dialog::Device(ChooseDevice::Network))
+        ));
+        assert_eq!(
+            a.device_choices(ChooseDevice::Network),
+            vec![None, Some(0), Some(1)]
+        );
+        assert!(rx.try_recv().is_err());
+        a.dialog_selected = 2;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(a.device, 2);
+        assert!(a.view == View::Network);
+        assert!(rx.try_iter().all(|task| task.device == 1));
+        a.execute_palette(Action::Network);
+        a.dialog_selected = 0;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(a.device, 0);
+    }
+    #[test]
+    fn palette_add_gateway_and_cancel_keep_the_selected_view() {
+        let (mut a, rx) = queued_app();
+        a.device = 1;
+        a.execute_palette(Action::Files);
+        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(a.device, 1);
+        assert!(a.browser.is_none());
+        assert!(rx.try_recv().is_err());
+        a.execute_palette(Action::Add);
+        assert_eq!(
+            a.device_choices(ChooseDevice::AddGateway),
+            vec![None, Some(1)]
+        );
+        a.dialog_selected = 1;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(a.pending_add_via.as_ref().unwrap().id, a.devices[1].id);
+        assert!(a.input == Some(Input::Add));
+        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        a.execute_palette(Action::Add);
+        a.dialog_selected = 0;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(a.pending_add_via.is_none());
+    }
+    #[test]
+    fn palette_scope_and_device_chooser_render_at_terminal_widths() {
+        for width in [48, 80, 120] {
+            let (mut a, _) = queued_app();
+            a.device = 2;
+            a.input = Some(Input::Palette);
+            a.text = "Network".into();
+            assert!(capture_app(&a, width).contains("Next: choose device"));
+            a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let text = capture_app(&a, width);
+            assert!(text.contains("All devices"));
+            assert!(text.contains("laptop"));
+        }
+    }
+    #[test]
+    fn focused_network_only_lists_and_refreshes_the_selected_observer() {
+        let (mut a, rx) = queued_app();
+        observer_network_fixture(&mut a);
+        a.device = 2;
+        let rows = a.network_rows();
+        assert!(
+            rows.iter().all(|r| r["_device"] == 1),
+            "focused view leaked other devices"
+        );
+        assert!(
+            rows.iter().any(|r| r["address"] == "192.0.2.22"),
+            "focused neighbors hidden behind collapsed host"
+        );
+        a.refresh();
+        let tasks: Vec<_> = rx.try_iter().collect();
+        assert!(!tasks.is_empty());
+        assert!(
+            tasks.iter().all(|task| task.device == 1),
+            "focused refresh queried another host"
+        );
+        assert!(a.peer_checks.iter().all(|d| *d == 1));
+        a.device = 0;
+        assert_eq!(
+            a.network_rows()
+                .iter()
+                .filter(|r| r["_peer"].is_u64())
+                .count(),
+            a.devices.len()
+        );
+    }
+
     #[test]
     fn network_all_scope_batches_every_host_and_captures_neighbor_owner() {
         let (mut a, rx) = queued_app();
@@ -9491,7 +10221,8 @@ mod tests {
         a.work[0].sessions[0].external = false;
         a.work[0].sessions[0].provider = "codex".into();
         press(&mut a, 'd');
-        assert!(a.dialog.is_none());
+        assert!(matches!(a.dialog, Some(Dialog::StopShell(..))));
+        press(&mut a, 'n');
         assert!(rx.try_recv().is_err());
     }
 
@@ -10240,6 +10971,8 @@ mod tests {
         );
         a.dialog_selected = 2;
         a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let task = rx.try_recv().unwrap();
         assert_eq!(task.device, 1);
         let Operation::Create(spec) = &task.op else {
@@ -10264,9 +10997,17 @@ mod tests {
         let (mut a, _) = queued_app();
         a.view = View::Files;
         a.browser = Some(Browser::new(0, "/project".into()));
-        for (action, _) in sidebar_actions(&a).into_iter().chain(a.palette()) {
+        for (action, _) in sidebar_actions(&a) {
             assert!(workspace_action(action));
         }
+        assert!(a
+            .palette()
+            .iter()
+            .any(|(action, _)| *action == Action::Command));
+        assert!(a
+            .palette()
+            .iter()
+            .any(|(action, _)| *action == Action::Mkdir));
         assert!(sidebar_actions(&a)
             .iter()
             .any(|(_, label)| *label == "Sessions"));
@@ -10281,23 +11022,19 @@ mod tests {
             .palette()
             .iter()
             .any(|(_, label)| label.contains("Start here")));
-        assert!(!a
-            .palette()
-            .iter()
-            .any(|(action, _)| *action == Action::Command));
+        assert!(a.palette_scope().contains("Next:") || a.palette_scope().contains("Current:"));
         press(&mut a, ':');
         assert!(a.input == Some(Input::Command));
     }
     #[test]
-    fn new_shortcut_uses_focused_folder_and_available_providers() {
-        let (mut a, _) = queued_app();
+    fn new_shortcut_uses_focused_folder_and_starts_shell() {
+        let (mut a, rx) = queued_app();
         a.view = View::Files;
         a.browser = Some(Browser::new(1, "/projects/robot".into()));
-        a.device = 1; // deliberately different selector: browser owns execution location
+        a.device = 1;
         press(&mut a, 'n');
-        assert!(
-            matches!(&a.dialog, Some(Dialog::Provider(1, Some(path))) if path == "/projects/robot")
-        );
+        assert!(a.dialog.is_none());
+        assert!(rx.try_iter().any(|task| task.device == 1 && matches!(task.op, Operation::Create(ref c) if c.directory == "/projects/robot" && c.provider == "shell")));
     }
     #[test]
     fn moving_to_client_only_host_drops_unavailable_launch_profile() {
@@ -10421,6 +11158,8 @@ mod tests {
         assert!(matches!(list.op, Operation::List { .. }));
         a.browser.as_mut().unwrap().path = "/projects/test".into();
         press(&mut a, 'n');
+        assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let task = rx.try_recv().unwrap();
         assert_eq!(task.device, 1);
         let Operation::Create(spec) = task.op else {
@@ -10428,6 +11167,100 @@ mod tests {
         };
         assert_eq!(spec.provider, "codex");
         assert_eq!(spec.directory, "/projects/test");
+    }
+    #[test]
+    fn agent_permissions_are_per_launch_cancelable_and_yolo_dispatches_distinct_operation() {
+        let (mut a, rx) = queued_app();
+        for provider in ["codex", "claude"] {
+            a.create_at(0, "/folder".into(), provider.into());
+            assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
+            assert_eq!(a.dialog_selected, 0);
+            a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(rx.try_recv().is_err());
+            a.create_at(0, "/folder".into(), provider.into());
+            a.dialog_selected = 1;
+            a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(
+                matches!(rx.try_recv().unwrap().op, Operation::CreateYolo(c) if c.provider == provider && c.directory == "/folder")
+            );
+            a.create_at(0, "/folder".into(), provider.into());
+            assert_eq!(a.dialog_selected, 0);
+            a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(matches!(rx.try_recv().unwrap().op, Operation::Create(_)));
+        }
+    }
+    #[test]
+    fn permission_dialog_render_sizes_and_old_helper_refusal() {
+        let (mut a, rx) = queued_app();
+        for (width, height) in [(48, 24), (80, 24), (120, 40)] {
+            a.create_at(1, "/robot/networking".into(), "codex".into());
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|f| render(f, &a)).unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(text.contains("Default") && text.contains("YOLO"));
+            assert!(text.contains("sandbox"));
+            if let Some(directory) = std::env::var_os("CX_PERMISSIONS_CAPTURE_DIR") {
+                let directory = std::path::PathBuf::from(directory);
+                std::fs::create_dir_all(&directory).unwrap();
+                let buffer = terminal.backend().buffer();
+                let rows = buffer
+                    .content
+                    .chunks(usize::from(width))
+                    .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                std::fs::write(directory.join(format!("{width}x{height}.txt")), rows).unwrap();
+            }
+        }
+        a.providers
+            .insert(1, (vec!["codex".into()], transport::now()));
+        a.dialog_selected = 1;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
+        assert!(!rx
+            .try_iter()
+            .any(|t| matches!(t.op, Operation::CreateYolo(_))));
+        a.providers.insert(
+            1,
+            (
+                vec!["codex".into(), "session-yolo-v1".into()],
+                transport::now(),
+            ),
+        );
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            rx.try_recv().unwrap().op,
+            Operation::CreateYolo(_)
+        ));
+    }
+    #[test]
+    fn agent_stop_confirms_exact_provider_and_refuses_old_helper() {
+        let (mut a, rx) = queued_app();
+        a.view = View::Work;
+        a.focus = Focus::Workspace;
+        let mut session = disposable_shell();
+        session.provider = "claude".into();
+        a.work[1].sessions.push(session);
+        a.device = 2;
+        a.providers
+            .insert(1, (vec!["stop-session-v1".into()], transport::now()));
+        press(&mut a, 'd');
+        assert!(a.dialog.is_none());
+        let _ = rx.try_iter().collect::<Vec<_>>();
+        a.providers
+            .insert(1, (vec!["stop-agent-session-v1".into()], transport::now()));
+        press(&mut a, 'd');
+        assert!(matches!(a.dialog, Some(Dialog::StopShell(..))));
+        press(&mut a, 'y');
+        assert!(
+            matches!(rx.try_recv().unwrap().op, Operation::StopAgentSession {provider, ..} if provider == "claude")
+        );
     }
     #[test]
     fn matching_live_session_offers_reuse_and_explicit_new() {
@@ -10438,6 +11271,8 @@ mod tests {
         assert!(matches!(a.dialog, Some(Dialog::Matching(..))));
         assert!(a.pending_attach.is_none());
         a.dialog_selected = 1;
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
         a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(rx.try_recv().unwrap().op, Operation::Create(_)));
     }
@@ -10848,8 +11683,12 @@ mod tests {
         let (mut a, _rx) = queued_app();
         a.devices.truncate(1);
         a.work.truncate(1);
+        a.device = 0;
         a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(a.dialog, Some(Dialog::Device(ChooseDevice::New))));
+        assert!(matches!(
+            a.dialog,
+            Some(Dialog::Device(ChooseDevice::Shell))
+        ));
         for state in ["loading", "error", "search", "creating"] {
             let mut a = app();
             match state {
@@ -10876,7 +11715,7 @@ mod tests {
     fn selected_file_context_follows_focused_pane_and_keeps_destination() {
         let (mut a, _rx) = file_app();
         a.other_browser = Some(Browser::new(1, "/output".into()));
-        for (switch, host) in [(false, "tester"), (true, "peace")] {
+        for (switch, host) in [(false, "workstation"), (true, "laptop")] {
             if switch {
                 a.switch_pane();
             }
@@ -10890,8 +11729,13 @@ mod tests {
                 .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n");
-            assert!(text.contains(&format!("Host {host}@")), "{text}");
-            assert!(text.contains("To peace@"), "{text}");
+            let sidebar = text
+                .lines()
+                .map(|line| line.chars().take(20).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(sidebar.contains(host), "{sidebar}");
+            assert!(sidebar.contains("To laptop"), "{sidebar}");
         }
     }
     #[test]
@@ -11003,8 +11847,11 @@ mod tests {
                         assert!(text.contains("live"), "{width}x{height}: {text}");
                     }
                     if state == "first-run" {
-                        assert!(text.contains("New session"), "{width}x{height}: {text}");
-                        assert!(text.contains("Add device"), "{width}x{height}: {text}");
+                        assert!(text.contains("New shell"), "{width}x{height}: {text}");
+                        assert!(
+                            text.contains("Add by SSH address"),
+                            "{width}x{height}: {text}"
+                        );
                     }
                     if let Some(directory) = std::env::var_os("CX_WORKSPACE_CAPTURE_DIR") {
                         let directory = std::path::PathBuf::from(directory);
@@ -11027,6 +11874,98 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn stacked_path_is_only_in_sidebar_and_keeps_current_folder_visible() {
+        for (width, height) in [(48, 24), (80, 24), (120, 40)] {
+            for split in [false, true] {
+                let (mut a, _rx) = file_app();
+                a.browser.as_mut().unwrap().display_path =
+                    "/home/tester/projects/robotics/recordings".into();
+                if split {
+                    a.other_browser = Some(Browser::new(1, "/output".into()));
+                }
+                let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
+                t.draw(|f| render(f, &a)).unwrap();
+                let sidebar_width = if width < 60 { 14 } else { 21 };
+                let left = t
+                    .backend()
+                    .buffer()
+                    .content
+                    .chunks(width as usize)
+                    .map(|row| {
+                        row[..sidebar_width]
+                            .iter()
+                            .map(|c| c.symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let right = t
+                    .backend()
+                    .buffer()
+                    .content
+                    .chunks(width as usize)
+                    .map(|row| {
+                        row[sidebar_width..]
+                            .iter()
+                            .map(|c| c.symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(left.contains("recordings"), "{width}: {left}");
+                assert!(!right.contains("recordings"), "{right}");
+                assert!(right.contains("alpha.txt"), "file list obscured: {right}");
+                if let Some(dir) = std::env::var_os("CX_HIERARCHY_CAPTURE_DIR") {
+                    let dir = std::path::PathBuf::from(dir);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let text = t
+                        .backend()
+                        .buffer()
+                        .content
+                        .chunks(width as usize)
+                        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    std::fs::write(
+                        dir.join(format!(
+                            "{width}x{height}-{}.txt",
+                            if split { "split" } else { "single" }
+                        )),
+                        text,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    #[test]
+    fn selected_context_is_a_bounded_folder_and_item_hierarchy() {
+        let entry = Entry {
+            name: "log.bag".into(),
+            path: "/a/b/c/log.bag".into(),
+            kind: "file".into(),
+            size: 0,
+            hidden: false,
+            identity: None,
+            rename_name: None,
+        };
+        for height in [3, 4, 6, 12] {
+            let lines = file_context_hierarchy(
+                "robot",
+                "/home/roboboat/robotics/recordings",
+                Some(&entry),
+                22,
+                height,
+            );
+            let text = lines.iter().map(ToString::to_string).collect::<Vec<_>>();
+            assert!(text.len() <= height);
+            assert!(text[0].contains("robot"));
+            assert!(text[text.len() - 2].contains("recordings/"));
+            assert!(text.last().unwrap().contains("log.bag"));
+            assert!(text.iter().all(|line| Span::raw(line).width() <= 22));
         }
     }
     #[test]
@@ -11378,6 +12317,171 @@ mod tests {
         assert!(a.mouse(wheel, Rect::new(0, 0, 80, 24)));
         assert_eq!(a.text, "name");
         assert_eq!(a.browser.as_ref().unwrap().selected, 1);
+    }
+
+    #[test]
+    fn wheel_bursts_keep_direction_position_modifiers_and_keyboard_distinct() {
+        let mut reports = WheelReports::default();
+        let start = Instant::now();
+        let down = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 40,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(reports.accepts(&Event::Mouse(down), start));
+        assert!(!reports.accepts(&Event::Mouse(down), start + Duration::from_micros(20)));
+        let up = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            ..down
+        };
+        assert!(reports.accepts(&Event::Mouse(up), start + Duration::from_micros(30)));
+        let other = MouseEvent { row: 9, ..up };
+        assert!(reports.accepts(&Event::Mouse(other), start + Duration::from_micros(40)));
+        let modified = MouseEvent {
+            modifiers: KeyModifiers::SHIFT,
+            ..other
+        };
+        assert!(reports.accepts(&Event::Mouse(modified), start + Duration::from_micros(50)));
+        let key = Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(reports.accepts(&key, start + Duration::from_micros(60)));
+        assert!(reports.accepts(&Event::Mouse(modified), start + Duration::from_micros(70)));
+        assert!(reports.accepts(
+            &Event::Mouse(modified),
+            start + WHEEL_BURST + Duration::from_micros(70)
+        ));
+        // The cutoff is anchored to the accepted tick, not extended by duplicates.
+        assert!(!reports.accepts(
+            &Event::Mouse(modified),
+            start + WHEEL_BURST + Duration::from_micros(80)
+        ));
+        assert!(reports.accepts(
+            &Event::Mouse(modified),
+            start + 2 * WHEEL_BURST + Duration::from_micros(70)
+        ));
+    }
+
+    #[test]
+    fn physical_wheel_trace_selects_one_adjacent_row_per_tick_in_both_lists() {
+        // User capture: ten physical down ticks produced sixteen reports.
+        let milliseconds = [
+            2259.40, 3031.42, 3031.44, 3675.38, 3675.39, 4445.36, 5156.38, 5156.40, 5878.41,
+            5878.42, 6620.37, 7374.35, 7374.36, 7993.32, 7993.32, 8694.36,
+        ];
+        for view in [View::Files, View::Work] {
+            let (mut a, _rx) = file_app();
+            if view == View::Files {
+                let template = a.browser.as_ref().unwrap().entries[0].clone();
+                a.browser.as_mut().unwrap().entries = (0..24)
+                    .map(|i| {
+                        let mut entry = template.clone();
+                        entry.name = format!("file{i:02}");
+                        entry.path = format!("/files/file{i:02}");
+                        entry
+                    })
+                    .collect();
+            } else {
+                a.view = View::Work;
+                a.work[0].sessions = (0..24)
+                    .map(|i| {
+                        let mut session = disposable_shell();
+                        session.id = format!("wheel-{i:02}");
+                        session.name = session.id.clone();
+                        session
+                    })
+                    .collect();
+            }
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|f| render(f, &a)).unwrap();
+            let mut reports = WheelReports::default();
+            let start = Instant::now();
+            let wheel = MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 40,
+                row: 8,
+                modifiers: KeyModifiers::NONE,
+            };
+            for ms in milliseconds {
+                if reports.accepts(
+                    &Event::Mouse(wheel),
+                    start + Duration::from_secs_f64(ms / 1000.0),
+                ) {
+                    a.mouse(wheel, Rect::new(0, 0, 80, 24));
+                }
+            }
+            let selected = if view == View::Files {
+                a.browser.as_ref().unwrap().selected
+            } else {
+                a.selected
+            };
+            assert_eq!(selected, 10, "ten physical ticks must move ten rows");
+            let up_ms = [
+                9492.34, 10121.33, 10706.35, 10706.36, 11295.31, 11936.35, 11936.36, 12548.32,
+                12548.33, 13222.01, 14015.34, 14015.36, 14672.30, 14672.32, 14715.27, 14715.29,
+            ];
+            for ms in up_ms {
+                let up = MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    ..wheel
+                };
+                if reports.accepts(
+                    &Event::Mouse(up),
+                    start + Duration::from_secs_f64(ms / 1000.0),
+                ) {
+                    a.mouse(up, Rect::new(0, 0, 80, 24));
+                }
+            }
+            let selected = if view == View::Files {
+                a.browser.as_ref().unwrap().selected
+            } else {
+                a.selected
+            };
+            assert_eq!(
+                selected, 0,
+                "ten physical up ticks, including 43 ms apart, must return to the first row"
+            );
+        }
+    }
+
+    #[test]
+    fn file_search_wheel_moves_adjacent_rows_without_jumping_matches() {
+        let (mut a, _rx) = file_app();
+        let b = a.browser.as_mut().unwrap();
+        b.entries[2].name = "zalpha.txt".into();
+        b.search = "alpha".into();
+        a.input = Some(Input::Search);
+        a.text = "alpha".into();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| render(f, &a)).unwrap();
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 40,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(a.mouse(wheel, Rect::new(0, 0, 80, 24)));
+        assert_eq!(
+            a.browser.as_ref().unwrap().selected,
+            1,
+            "one wheel tick must select beta, even between search matches"
+        );
+        assert_eq!(a.text, "alpha");
+        assert!(a.input == Some(Input::Search));
+        assert_eq!(a.browser.as_ref().unwrap().search, "alpha");
+        assert!(a.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                ..wheel
+            },
+            Rect::new(0, 0, 80, 24)
+        ));
+        assert_eq!(a.browser.as_ref().unwrap().selected, 0);
+        a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            a.browser.as_ref().unwrap().selected,
+            2,
+            "search keyboard navigation still selects the next match"
+        );
     }
 
     #[test]
@@ -11835,7 +12939,8 @@ mod tests {
         assert!(a.pending_attach.is_none());
         a.work[0].sessions[0].provider = "codex".into();
         press(&mut a, 'd');
-        assert!(a.dialog.is_none());
+        assert!(matches!(a.dialog, Some(Dialog::StopShell(..))));
+        press(&mut a, 'n');
         a.work[0].sessions[0].provider = "shell".into();
         a.work[0].sessions[0].external = true;
         press(&mut a, 'd');
@@ -11919,7 +13024,7 @@ mod tests {
                         terminal
                             .draw(|frame| {
                                 render(frame, &a);
-                                let detail = if stop {"Running commands in this shell will end.\ntester@workstation\nDisposable shell\n/tmp/cx-disposable"} else {"Deletion cannot be undone.\ntester@workstation\n• alpha.txt"};
+                                let detail = if stop {"Running work in this session will end.\ntester@workstation\nDisposable shell\n/tmp/cx-disposable"} else {"Deletion cannot be undone.\ntester@workstation\n• alpha.txt"};
                             let rect = confirmation_popup(frame.area(), detail);
                                 let inner = Rect::new(
                                     rect.x + 2,
@@ -11949,7 +13054,7 @@ mod tests {
                             .collect::<Vec<_>>()
                             .join("\n");
                         assert!(text.contains(if stop {
-                            "Running commands"
+                            "Running work"
                         } else {
                             "Deletion cannot be"
                         }));
@@ -11959,11 +13064,11 @@ mod tests {
                                 if width < 48 {
                                     "Keep"
                                 } else {
-                                    "Keep shell"
+                                    "Keep session"
                                 }
                             } else {
                                 "Cancel"
-                            }) && text.contains(if stop { "Stop shell" } else { "Delete" })
+                            }) && text.contains(if stop { "Stop session" } else { "Delete" })
                         );
                         if let Some(directory) = std::env::var_os("CX_CONFIRMATION_CAPTURE_DIR") {
                             let directory = std::path::PathBuf::from(directory);
@@ -12021,23 +13126,23 @@ mod tests {
         let screen = Rect::new(0, 0, 80, 24);
         assert_eq!(
             native_preview_area(&a, screen),
-            Some(Rect::new(22, 4, 57, 15))
+            Some(Rect::new(22, 3, 57, 16))
         );
         a.transfer_drawer = true;
         assert_eq!(
             native_preview_area(&a, screen),
-            Some(Rect::new(22, 4, 57, 11))
+            Some(Rect::new(22, 3, 57, 12))
         );
         a.browser.as_mut().unwrap().search = "photo".into();
         assert_eq!(
             native_preview_area(&a, screen),
-            Some(Rect::new(22, 4, 57, 8))
+            Some(Rect::new(22, 3, 57, 9))
         );
         a.transfer_drawer = false;
         a.browser.as_mut().unwrap().search.clear();
         assert_eq!(
             native_preview_area(&a, Rect::new(0, 0, 48, 24)),
-            Some(Rect::new(15, 4, 32, 15))
+            Some(Rect::new(15, 3, 32, 16))
         );
         a.help = true;
         assert!(native_preview_area(&a, screen).is_none());

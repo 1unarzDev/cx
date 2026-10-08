@@ -199,6 +199,7 @@ impl Drop for Stage {
             "signature",
             "release-key.pem",
             "cx",
+            "tmux",
             "metadata",
             "cache.tmp",
         ] {
@@ -499,6 +500,89 @@ fn curl_args(url: &str) -> Vec<String> {
     .map(|v| v.to_string())
     .collect()
 }
+enum ReleaseLookup {
+    Found(String, String),
+    Current,
+    Offline,
+    Unavailable(String),
+}
+fn latest_release(arch: &str, current: Option<&str>, backend: &Backend) -> Result<ReleaseLookup> {
+    supported_arch(arch)?;
+    let out = match backend.run(Tool::Curl, &curl_args(API), None) {
+        Ok(out) => out,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(ReleaseLookup::Unavailable(
+                "Install system curl to check releases".into(),
+            ))
+        }
+        Err(_) => return Ok(ReleaseLookup::Offline),
+    };
+    let (status, bytes) = match http(out) {
+        Ok(value) => value,
+        Err(_) => return Ok(ReleaseLookup::Offline),
+    };
+    if matches!(status, 403 | 429) {
+        // Shared public egress often exhausts GitHub's unauthenticated REST quota.
+        // Only an official stable-tag redirect may select the signed artifact.
+        let page = format!("https://github.com/{REPO}/releases/latest");
+        let mut args = curl_args(&page);
+        let at = args.iter().position(|a| a == "--write-out").unwrap() + 1;
+        args[at] = "\n%{http_code}\n%{url_effective}".into();
+        args.extend([
+            "--location".into(),
+            "--head".into(),
+            "--output".into(),
+            "/dev/null".into(),
+        ]);
+        let response = backend.run(Tool::Curl, &args, None);
+        let version = response.ok().and_then(|out| release_redirect(&out).ok());
+        let Some(version) = version else {
+            return Ok(ReleaseLookup::Unavailable(format!("GitHub API rejected the check (HTTP {status}); official release-page lookup unavailable. Keeping current cx")));
+        };
+        if let Some(old) = current {
+            if numeric(&version)? <= numeric(old)? {
+                return Ok(ReleaseLookup::Current);
+            }
+        }
+        let url = format!("https://github.com/{REPO}/releases/download/v{version}/cx-v{version}-linux-{arch}.tar.gz");
+        return Ok(ReleaseLookup::Found(version, url));
+    }
+    if status == 404 {
+        return Ok(ReleaseLookup::Unavailable(
+            "No public tagged release is published".into(),
+        ));
+    }
+    if status != 200 {
+        return Ok(ReleaseLookup::Unavailable(format!(
+            "GitHub release metadata returned HTTP {status}; keeping current cx"
+        )));
+    }
+    Ok(match release_for_arch(&bytes, current, arch)? {
+        Some((version, url)) => ReleaseLookup::Found(version, url),
+        None => ReleaseLookup::Current,
+    })
+}
+fn release_redirect(out: &Output) -> Result<String> {
+    ensure!(
+        out.code == 0 && out.bytes.len() <= 4096,
+        "release-page request failed"
+    );
+    let text = std::str::from_utf8(&out.bytes)?;
+    let fields: Vec<_> = text.lines().filter(|line| !line.is_empty()).collect();
+    ensure!(
+        fields.len() == 2 && fields[0] == "200",
+        "release-page request rejected"
+    );
+    let prefix = format!("https://github.com/{REPO}/releases/tag/v");
+    let version = fields[1]
+        .strip_prefix(&prefix)
+        .context("release redirect left the official stable tag path")?;
+    numeric(version)?;
+    Ok(version.into())
+}
 fn http(out: Output) -> Result<(u16, Vec<u8>)> {
     ensure!(out.code == 0, "offline");
     let split = out
@@ -594,32 +678,11 @@ fn prepare(
     root: &Dir,
     backend: &Backend,
 ) -> Result<CheckOutcome> {
-    let out = match backend.run(Tool::Curl, &curl_args(API), None) {
-        Ok(v) => v,
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(CheckOutcome::Unavailable(
-                "Install system curl to check releases".into(),
-            ))
-        }
-        Err(_) => return Ok(CheckOutcome::Offline),
-    };
-    let (status, bytes) = match http(out) {
-        Ok(v) => v,
-        Err(_) => return Ok(CheckOutcome::Offline),
-    };
-    if status == 404 {
-        return Ok(CheckOutcome::Unavailable(
-            "No public tagged release is published".into(),
-        ));
-    }
-    if status != 200 {
-        return Ok(CheckOutcome::Offline);
-    }
-    let Some((version, url)) = release(&bytes, current)? else {
-        return Ok(CheckOutcome::Current);
+    let (version, url) = match latest_release(ARCH, Some(current), backend)? {
+        ReleaseLookup::Found(version, url) => (version, url),
+        ReleaseLookup::Current => return Ok(CheckOutcome::Current),
+        ReleaseLookup::Offline => return Ok(CheckOutcome::Offline),
+        ReleaseLookup::Unavailable(message) => return Ok(CheckOutcome::Unavailable(message)),
     };
     let (s, binary) = match download_verified(root.child("update", true)?, &url, backend)? {
         ArtifactOutcome::Offline => return Ok(CheckOutcome::Offline),
@@ -674,6 +737,18 @@ enum ArtifactOutcome {
 }
 // Both updater and enrollment share the exact download, pinned signature and bounded extraction path.
 fn download_verified(parent: Dir, url: &str, backend: &Backend) -> Result<ArtifactOutcome> {
+    download_verified_member(parent, url, backend, "cx")
+}
+fn download_verified_member(
+    parent: Dir,
+    url: &str,
+    backend: &Backend,
+    member: &str,
+) -> Result<ArtifactOutcome> {
+    ensure!(
+        matches!(member, "cx" | "tmux"),
+        "unsupported artifact member"
+    );
     let s = stage(parent)?;
     let archive = new_file(&s.dir.path("archive"))?;
     let archive_path = PathBuf::from(format!(
@@ -759,7 +834,7 @@ fn download_verified(parent: Dir, url: &str, backend: &Backend) -> Result<Artifa
     // Hash before/after verification and extraction prevents changing the verified subject.
     // Archive is never executed. Extract only after the exact pinned public key signature passes.
     let archive_copy = archive.try_clone()?;
-    let binary = extract(archive, &s.dir)?;
+    let binary = extract_member(archive, &s.dir, member)?;
     ensure!(
         self::digest(&archive_copy)? == archive_digest,
         "verified archive changed during extraction"
@@ -799,14 +874,28 @@ fn obtain_enrollment_with(
     state: &Path,
     backend: &Backend,
 ) -> Result<EnrollmentBinary> {
+    obtain_remote_with(arch, None, home, state, backend)?
+        .context("Official stable release unavailable")
+}
+/// No archive is downloaded when the authenticated remote version is already current.
+pub fn obtain_remote_update_binary(arch: &str, current: &str) -> Result<Option<EnrollmentBinary>> {
+    let (home, state) = paths()?;
+    obtain_remote_with(arch, Some(current), &home, &state, &Backend::system())
+}
+fn obtain_remote_with(
+    arch: &str,
+    current: Option<&str>,
+    home: &Path,
+    state: &Path,
+    backend: &Backend,
+) -> Result<Option<EnrollmentBinary>> {
     supported_arch(arch)?;
-    let (status, bytes) = http(backend.run(Tool::Curl, &curl_args(API), None)?)?;
-    ensure!(
-        status == 200,
-        "Official stable release unavailable (HTTP {status})"
-    );
-    let (version, url) =
-        release_for_arch(&bytes, None, arch)?.context("Official stable release unavailable")?;
+    let (version, url) = match latest_release(arch, current, backend)? {
+        ReleaseLookup::Found(version, url) => (version, url),
+        ReleaseLookup::Current => return Ok(None),
+        ReleaseLookup::Offline => bail!("Official stable release request failed"),
+        ReleaseLookup::Unavailable(message) => bail!("{message}"),
+    };
     let root = state_dir(home, state)?;
     let (stage, binary) = match download_verified(root.child("enrollment", true)?, &url, backend)? {
         ArtifactOutcome::Offline => bail!("Enrollment artifact download unavailable"),
@@ -818,8 +907,33 @@ fn obtain_enrollment_with(
         "Enrollment artifact must not execute locally"
     );
     binary.sync_all()?;
-    Ok(EnrollmentBinary {
+    Ok(Some(EnrollmentBinary {
         version,
+        arch: arch.into(),
+        binary,
+        _stage: stage,
+    }))
+}
+
+/// Separate signed portable tmux artifact. It is never executed on the viewer.
+pub fn obtain_tmux_binary(arch: &str, version: &str) -> Result<EnrollmentBinary> {
+    supported_arch(arch)?;
+    numeric(version)?;
+    let (home, state) = paths()?;
+    let root = state_dir(&home, &state)?;
+    let url = format!("https://github.com/{REPO}/releases/download/v{version}/cx-tmux-v{version}-linux-{arch}.tar.gz");
+    let (stage, binary) = match download_verified_member(root.child("tools", true)?, &url, &Backend::system(), "tmux")? {
+        ArtifactOutcome::Ready(stage, binary) => (stage, binary),
+        ArtifactOutcome::Offline => bail!("Portable tmux download unavailable; retry Add by SSH address when this viewer is online"),
+        ArtifactOutcome::Unavailable(message) => bail!("Portable tmux artifact unavailable: {message}"),
+    };
+    ensure!(
+        binary.metadata()?.mode() & 0o111 == 0,
+        "tool must not execute on the viewer"
+    );
+    binary.sync_all()?;
+    Ok(EnrollmentBinary {
+        version: version.into(),
         arch: arch.into(),
         binary,
         _stage: stage,
@@ -842,12 +956,20 @@ fn digest(f: &File) -> Result<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
-fn extract(mut compressed: File, dir: &Dir) -> Result<File> {
+#[cfg(test)]
+fn extract(compressed: File, dir: &Dir) -> Result<File> {
+    extract_member(compressed, dir, "cx")
+}
+fn extract_member(mut compressed: File, dir: &Dir, member: &str) -> Result<File> {
+    ensure!(
+        matches!(member, "cx" | "tmux"),
+        "unsupported artifact member"
+    );
     use std::io::{Seek, SeekFrom};
     compressed.seek(SeekFrom::Start(0))?;
     let decoder = flate2::bufread::GzDecoder::new(std::io::BufReader::new(compressed));
     let mut archive = tar::Archive::new(decoder.take(TAR_LIMIT + 1));
-    let binary = new_file(&dir.path("cx"))?;
+    let binary = new_file(&dir.path(member))?;
     let mut writer = binary.try_clone()?;
     let mut count = 0;
     let mut expected_tar_size = 0;
@@ -857,7 +979,7 @@ fn extract(mut compressed: File, dir: &Dir) -> Result<File> {
         ensure!(
             count == 1
                 && entry.header().entry_type().is_file()
-                && entry.path_bytes().as_ref() == b"cx",
+                && entry.path_bytes().as_ref() == member.as_bytes(),
             "unsafe archive member"
         );
         let size = entry.size();
@@ -894,7 +1016,7 @@ fn extract(mut compressed: File, dir: &Dir) -> Result<File> {
     let expected_digest = digest(&binary)?;
     drop(writer);
     drop(binary);
-    let reopened = private_file(&dir.path("cx"), false)?;
+    let reopened = private_file(&dir.path(member), false)?;
     let m = reopened.metadata()?;
     ensure!(
         m.dev() == original.dev()
@@ -1161,6 +1283,23 @@ mod enrollment_tests {
         )
     }
     #[test]
+    fn current_remote_checks_never_download_or_execute_artifacts() {
+        let home = tempfile::tempdir().unwrap();
+        for current in ["0.1.0", "0.2.0"] {
+            let fixture = SignedFixture::new();
+            assert!(obtain_remote_with(
+                "aarch64",
+                Some(current),
+                home.path(),
+                &home.path().join(".local/state/cx"),
+                &Backend::fixture(&fixture)
+            )
+            .unwrap()
+            .is_none());
+            assert_eq!(*fixture.calls.borrow(), vec!["metadata"]);
+        }
+    }
+    #[test]
     fn latest_both_architectures_are_fd_pinned_nonexecutable_and_cleaned() {
         for arch in ["x86_64", "aarch64"] {
             let home = tempfile::tempdir().unwrap();
@@ -1202,6 +1341,36 @@ mod enrollment_tests {
         }
         assert!(fixture.calls.borrow().is_empty());
         assert!(!home.path().join(".local").exists());
+    }
+    #[test]
+    fn portable_tool_keeps_signature_and_archive_member_boundaries() {
+        for (member, kind, signature, succeeds) in [
+            ("tmux", tar::EntryType::Regular, 0, true),
+            ("cx", tar::EntryType::Regular, 0, false),
+            ("nested/tmux", tar::EntryType::Regular, 0, false),
+            ("tmux", tar::EntryType::Symlink, 0, false),
+            ("tmux", tar::EntryType::Regular, 1, false),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let mut fixture = SignedFixture::new();
+            fixture.archive = archive(member, kind);
+            fixture.verification = signature;
+            let root = state_dir(home.path(), &home.path().join(".local/state/cx")).unwrap();
+            let result = download_verified_member(root.child("tool-fixture", true).unwrap(),
+                "https://github.com/1unarzDev/cx/releases/download/v0.1.0/cx-tmux-v0.1.0-linux-aarch64.tar.gz",
+                &Backend::fixture(&fixture), "tmux");
+            assert_eq!(
+                matches!(&result, Ok(ArtifactOutcome::Ready(_, _))),
+                succeeds
+            );
+            drop(result);
+            assert_eq!(
+                fs::read_dir(home.path().join(".local/state/cx/tool-fixture"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
     }
     #[test]
     fn signature_rejection_tampering_and_archive_paths_cleanup() {

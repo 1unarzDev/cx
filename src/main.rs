@@ -1,3 +1,4 @@
+mod access;
 mod auth;
 mod files;
 mod markdown_links;
@@ -8,6 +9,7 @@ mod network;
 mod session_titles;
 mod sessions;
 mod sharing;
+mod sharing_lan;
 mod store;
 mod syntax_preview;
 mod terminal_preview;
@@ -43,6 +45,9 @@ enum Cmd {
         payload: String,
     },
     Update {
+        /// Update an enrolled SSH device, using this viewer's internet if needed.
+        #[arg(long, conflicts_with_all = ["check", "automatic"])]
+        device: Option<String>,
         #[arg(long)]
         check: bool,
         #[arg(long, hide = true)]
@@ -61,8 +66,34 @@ enum Cmd {
             help = "Connect through an enrolled device using OpenSSH ProxyJump"
         )]
         via: Option<String>,
+        #[arg(
+            long,
+            help = "Enroll an immutable/minimal Linux host without requiring optional terminal/PDF utilities"
+        )]
+        minimal: bool,
     },
     Devices,
+    /// Open an ordinary login terminal; exit returns without requiring tmux.
+    Terminal {
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Preview preserving robot-LAN sharing; never applies networking changes.
+    SharePlan {
+        id: String,
+        #[arg(long)]
+        observation: std::path::PathBuf,
+    },
+    /// Review directed access policy and an approved recursive SSH path.
+    Access {
+        from: String,
+        to: String,
+        #[arg(long)]
+        graph: std::path::PathBuf,
+        /// Install this approved path for an already enrolled destination.
+        #[arg(long)]
+        install_route: bool,
+    },
     LaunchShell {
         shell: String,
         #[arg(long)]
@@ -83,6 +114,9 @@ enum Cmd {
         key: Option<String>,
         #[arg(long)]
         name: Option<String>,
+        /// Bypass agent approvals (and Codex sandbox) for this new session.
+        #[arg(long)]
+        yolo: bool,
     },
     Attach {
         id: String,
@@ -158,6 +192,8 @@ fn info() -> Result<serde_json::Value> {
     caps.extend(sessions::available_providers()?);
     caps.push("native-command-v1");
     caps.push("stop-session-v1");
+    caps.push("stop-agent-session-v1");
+    caps.push("session-yolo-v1");
     caps.push("stable-update-v1");
     caps.push("pdf-pages-v1");
     caps.push("network-candidates-v1");
@@ -178,6 +214,14 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
         Operation::TransferRetry { key } => transfers::retry(&key),
         Operation::Sessions => Ok(serde_json::to_value(sessions::list()?)?),
         Operation::Create(ref c) => Ok(serde_json::to_value(sessions::create(c)?)?),
+        Operation::CreateYolo(ref c) => Ok(serde_json::to_value(sessions::create_yolo(c)?)?),
+        Operation::StopAgentSession {
+            id,
+            pid,
+            started,
+            boot_id,
+            provider,
+        } => sessions::stop_agent(&id, pid, &started, &boot_id, &provider),
         Operation::StopSession {
             ref id,
             pid,
@@ -254,9 +298,26 @@ fn add(target: &str) -> Result<()> {
     add_via(target, None)
 }
 fn add_via(target: &str, via: Option<&Device>) -> Result<()> {
+    add_via_mode(target, via, true)
+}
+fn add_via_mode(target: &str, via: Option<&Device>, minimal: bool) -> Result<()> {
     if !transport::valid_target(target) {
         bail!("invalid SSH target")
     };
+    let resolved = if let Some(gateway) = via {
+        if target
+            .rsplit_once('@')
+            .is_some_and(|(_, host)| host.parse::<std::net::IpAddr>().is_err())
+        {
+            let candidates = transport::request(gateway, Operation::NetworkCandidates)?;
+            candidate_target(target, &candidates)?.unwrap_or_else(|| target.into())
+        } else {
+            target.into()
+        }
+    } else {
+        target.into()
+    };
+    let target = resolved.as_str();
     let _maintenance = update::maintenance_lock()?;
     let previous = store::route(target)?;
     let next = if let Some(via) = via {
@@ -269,11 +330,76 @@ fn add_via(target: &str, via: Option<&Device>) -> Result<()> {
         "This target is already enrolled through another route. Use distinct SSH aliases for devices on overlapping networks; the existing device was not changed."
     );
     store::set_route(target, &next)?;
-    let result = enroll_target(target);
+    let result = enroll_target(target, minimal);
     if result.is_err() {
         store::set_route(target, &previous)?;
     }
     result
+}
+// A name is a routing hint on the selected observer, not SSH identity evidence.
+fn candidate_target(target: &str, snapshot: &serde_json::Value) -> Result<Option<String>> {
+    let Some((account, host)) = target.rsplit_once('@') else {
+        return Ok(None);
+    };
+    let normalized = |name: &str| {
+        name.trim_end_matches('.')
+            .trim_end_matches(".local")
+            .to_ascii_lowercase()
+    };
+    let Some(rows) = snapshot["candidates"].as_array() else {
+        return Ok(None);
+    };
+    let mut matches: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row["hostname"]
+                .as_str()
+                .is_some_and(|name| normalized(name) == normalized(host))
+        })
+        .filter_map(|row| {
+            let address = row["address"].as_str()?.parse::<std::net::IpAddr>().ok()?;
+            if matches!(address, std::net::IpAddr::V6(ip) if ip.is_unicast_link_local()) {
+                return None;
+            }
+            Some((address, row["lladdr"].as_str()))
+        })
+        .collect();
+    matches.sort_by_key(|(ip, _)| (!ip.is_ipv4(), *ip));
+    matches.dedup_by_key(|(ip, _)| *ip);
+    if matches.len() > 1 {
+        let mac = matches[0].1;
+        anyhow::ensure!(mac.is_some() && matches.iter().all(|(_, other)| *other == mac),
+            "This hostname matches multiple devices. Select its address under the gateway in Network.");
+    }
+    Ok(matches.first().map(|(ip, _)| format!("{account}@{ip}")))
+}
+#[cfg(test)]
+mod robot_target_tests {
+    use super::*;
+    #[test]
+    fn observer_names_choose_numeric_ipv4_without_granting_ssh_identity() {
+        let mut rows = serde_json::json!({"candidates":[
+            {"hostname":"blastoise-odroid.local","address":"192.168.0.152","lladdr":"same"},
+            {"hostname":"blastoise-odroid.local","address":"192.168.0.147","lladdr":"same"}
+        ]});
+        assert_eq!(
+            candidate_target("roboboat@blastoise-odroid.local", &rows)
+                .unwrap()
+                .as_deref(),
+            Some("roboboat@192.168.0.147")
+        );
+        assert_eq!(
+            candidate_target("roboboat@blastoise-odroid", &rows)
+                .unwrap()
+                .as_deref(),
+            Some("roboboat@192.168.0.147")
+        );
+        rows["candidates"][1]["lladdr"] = serde_json::json!("different");
+        assert!(candidate_target("roboboat@blastoise-odroid.local", &rows).is_err());
+        assert!(candidate_target("roboboat@unknown", &rows)
+            .unwrap()
+            .is_none());
+    }
 }
 // Bound enrollment I/O even if a remote host stops consuming the binary.
 fn enrollment_command(
@@ -347,7 +473,7 @@ fn enrollment_command(
     })
 }
 
-fn enroll_target(target: &str) -> Result<()> {
+fn enroll_target(target: &str, _minimal: bool) -> Result<()> {
     let mut c = transport::ssh(target, true)?;
     c.arg("uname -sm; id -un");
     let out = enrollment_command(c, None)?;
@@ -379,13 +505,40 @@ fn enroll_target(target: &str) -> Result<()> {
     let bytes = std::fs::read(binary)?;
     let mut c = transport::ssh(target, true)?;
     let script = include_str!("../scripts/enroll-helper.sh").replace('\'', "'\"'\"'");
-    c.arg(format!("sh -c '{script}'")).stdin(Stdio::piped());
+    c.arg(format!("CX_ENROLL_MINIMAL=1 sh -c '{script}'"))
+        .stdin(Stdio::piped());
     if auth::active() {
         c.stdout(Stdio::null()).stderr(Stdio::null());
     }
     if !enrollment_command(c, Some(bytes))?.status.success() {
         bail!("helper installation failed")
     };
+    // Existing system or user tmux is retained; provision only when absent.
+    let mut probe = transport::ssh(target, true)?;
+    probe.arg("PATH=\"$HOME/.local/bin:$PATH\"; export PATH; if command -v tmux >/dev/null 2>&1; then timeout 10 tmux -V; else exit 77; fi");
+    let available = enrollment_command(probe, None)?;
+    if available.status.code() == Some(77) {
+        let version = enrollment
+            .as_ref()
+            .map(|a| a.version.as_str())
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        let tool = update::obtain_tmux_binary(remote_arch, version).context(
+            "Helper installed, but portable tmux is unavailable; retry adding this device",
+        )?;
+        let script = include_str!("../scripts/enroll-tmux.sh").replace('\'', "'\"'\"'");
+        let mut install = transport::ssh(target, true)?;
+        install
+            .arg(format!("sh -c '{script}'"))
+            .stdin(Stdio::piped());
+        if !enrollment_command(install, Some(std::fs::read(tool.path())?))?
+            .status
+            .success()
+        {
+            bail!("Helper installed, but tmux installation failed; existing tools were preserved. Retry adding this device")
+        }
+    } else if !available.status.success() || !available.stdout.starts_with(b"tmux ") {
+        bail!("Helper installed, but the existing remote tmux could not run; repair it and retry adding this device")
+    }
     let mut d = Device {
         id: target.into(),
         name: target.into(),
@@ -398,6 +551,9 @@ fn enroll_target(target: &str) -> Result<()> {
     let value = transport::request(&d, Operation::Info)?;
     d.account = value["account"].as_str().unwrap_or("unknown").into();
     d.host = value["host"].as_str().unwrap_or(target).into();
+    if target.contains('@') {
+        d.name = d.host.clone();
+    }
     d.id = format!(
         "{}:{}",
         value["machine_id"].as_str().unwrap_or(&d.host),
@@ -436,10 +592,26 @@ fn run() -> Result<()> {
         Some(Cmd::Helper) => helper(),
         Some(Cmd::Restart { state }) => ui::run_restored(Some(&state)),
         Some(Cmd::Update {
+            device: selected,
             check,
             automatic,
             json,
         }) => {
+            if let Some(selected) = selected {
+                let host = device(Some(selected))?;
+                let outcome = transport::update_device(&host)?;
+                if json {
+                    println!("{}", outcome);
+                } else {
+                    println!(
+                        "{} · {} · cx {}",
+                        host.name,
+                        outcome["state"].as_str().unwrap_or("unavailable"),
+                        outcome["version"].as_str().unwrap_or("unknown")
+                    );
+                }
+                return Ok(());
+            }
             let mut version = env!("CARGO_PKG_VERSION").to_string();
             let (state, message, launch) = match update::check(!automatic)? {
                 update::CheckOutcome::Ready(plan) if !check => {
@@ -543,6 +715,9 @@ fn run() -> Result<()> {
                 std::path::PathBuf::from("tmux")
             });
             c.arg("-u");
+            if let Some(terminal) = sessions::attach_terminal()? {
+                c.env("TERM", terminal);
+            }
             if external {
                 c.env_remove("TMUX").env_remove("TMUX_PANE");
             }
@@ -562,9 +737,13 @@ fn run() -> Result<()> {
             };
             Ok(())
         }
-        Some(Cmd::Add { target, via }) => {
+        Some(Cmd::Add {
+            target,
+            via,
+            minimal,
+        }) => {
             let gateway = via.map(|name| device(Some(name))).transpose()?;
-            add_via(&target, gateway.as_ref())
+            add_via_mode(&target, gateway.as_ref(), minimal)
         }
         Some(Cmd::LaunchShell { shell, device: d }) => {
             println!(
@@ -573,6 +752,55 @@ fn run() -> Result<()> {
             );
             Ok(())
         }
+        Some(Cmd::SharePlan { id, observation }) => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(observation)?
+                .take(256 * 1024 + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(
+                bytes.len() <= 256 * 1024,
+                "sharing observation exceeds limit"
+            );
+            let observation: sharing_lan::Observation = serde_json::from_slice(&bytes)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&sharing_lan::preview(
+                    &id,
+                    observation,
+                    transport::now()
+                )?)?
+            );
+            Ok(())
+        }
+        Some(Cmd::Access {
+            from,
+            to,
+            graph,
+            install_route,
+        }) => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(graph)?
+                .take(256 * 1024 + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() <= 256 * 1024, "access policy exceeds limit");
+            let graph: access::Graph = serde_json::from_slice(&bytes)?;
+            let connection = graph.connection(&from, &to, transport::now())?;
+            if install_route {
+                let _maintenance = update::maintenance_lock()?;
+                anyhow::ensure!(
+                    store::devices()?
+                        .iter()
+                        .any(|d| d.target.as_deref() == Some(&connection.target)),
+                    "enroll and verify destination identity before installing its route"
+                );
+                store::set_route(&connection.target, &connection.jumps)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&connection)?);
+            Ok(())
+        }
+        Some(Cmd::Terminal { device: d }) => sessions::login_terminal(&device(d)?),
         Some(Cmd::Devices) => {
             println!("{}", serde_json::to_string_pretty(&store::devices()?)?);
             Ok(())
@@ -587,21 +815,26 @@ fn run() -> Result<()> {
             directory,
             key,
             name,
+            yolo,
         }) => {
             let key = key.unwrap_or_else(|| format!("{}-{}", std::process::id(), transport::now()));
             let name = name.unwrap_or_default();
-            println!(
-                "{}",
-                transport::request(
-                    &device(d)?,
-                    Operation::Create(CreateSession {
-                        key,
-                        directory,
-                        provider,
-                        name
-                    })
-                )?
+            anyhow::ensure!(
+                !yolo || provider != "shell",
+                "YOLO applies only to Codex or Claude sessions"
             );
+            let spec = CreateSession {
+                key,
+                directory,
+                provider,
+                name,
+            };
+            let op = if yolo {
+                Operation::CreateYolo(spec)
+            } else {
+                Operation::Create(spec)
+            };
+            println!("{}", transport::request(&device(d)?, op)?);
             Ok(())
         }
         Some(Cmd::Attach {

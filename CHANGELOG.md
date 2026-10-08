@@ -6,7 +6,29 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 No changes queued.
 
+## v0.1.30
+
+### Features
+- Click a file preview to focus it for keyboard scrolling. Text previews show a compact scroll percentage on the frame; wheel scrolling follows the panel under the pointer.
+
+### Fixes
+- Keep PDF previews in the full workspace while another page loads, preserving panel geometry and mouse targets. Page Up/Down continues to move one page during loading rather than jumping ten pages; rapid navigation coalesces without extra concurrent requests.
+
+## v0.1.29
+
+### Fixes
+- Handle mouse-wheel navigation directly throughout the workspace, moving one item per reported step in session and file lists. Avoid terminal fallback that turns a wheel step into accelerated arrow-key bursts. Scroll the panel under the pointer, retain modal/input ownership, and release mouse handling when entering native shells and agents.
+
+## v0.1.28
+
+### Fixes
+- Keep external tmux discovery and attachment on the default personal server, even when cx is started inside a managed terminal. Prevent duplicate managed rows with external identities and broken remote attachment paths. Preserve real personal sessions and running processes.
+
 ## v0.1.27
+
+### Features
+- Follow relative Markdown file links on the document’s device, including percent-encoded filenames and heading anchors. Escape returns through a bounded preview history without losing the file-tree selection. Links ending in / open the linked directory.
+- Open links directly with Shift+click where the terminal forwards it, or Ctrl+click. Ordinary click and o inspect the exact destination, including repeated labels and table links. Foot reserves Shift for selection by default.
 
 ### Fixes
 - Show fresh unnamed shells as New shell rather than a generated identifier or directory label. Switch to the observed running/last-command label as work starts. Recognize older generated shell names by their creation-key hash; preserve custom names and the same running terminal.

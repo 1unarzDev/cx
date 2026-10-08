@@ -25,7 +25,7 @@ use ratatui::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
     sync::mpsc,
     thread,
@@ -205,9 +205,19 @@ struct Browser {
     #[serde(skip)]
     preview_viewport: std::cell::Cell<(u16, u16)>,
     #[serde(skip)]
-    preview_link_cells: std::cell::RefCell<Vec<(u16, u16)>>,
+    preview_link_cells: std::cell::RefCell<Vec<(u16, u16, Color)>>,
+    #[serde(skip)]
+    markdown_hit_lines: std::cell::RefCell<Vec<Line<'static>>>,
+    #[serde(skip)]
+    markdown_anchor_rows: std::cell::RefCell<BTreeMap<String, usize>>,
     #[serde(skip)]
     preview_find: PreviewFind,
+    #[serde(skip)]
+    preview_history: Vec<(String, u16, PreviewFind)>,
+    #[serde(skip)]
+    preview_restore: Option<(u16, PreviewFind)>,
+    #[serde(skip)]
+    preview_anchor: Option<String>,
     #[serde(default)]
     restore_selection: Option<String>,
 }
@@ -237,7 +247,12 @@ impl Browser {
             preview_scroll: std::cell::Cell::new(0),
             preview_viewport: std::cell::Cell::new((0, 0)),
             preview_link_cells: std::cell::RefCell::new(Vec::new()),
+            markdown_hit_lines: std::cell::RefCell::new(Vec::new()),
+            markdown_anchor_rows: std::cell::RefCell::new(BTreeMap::new()),
             preview_find: PreviewFind::default(),
+            preview_history: Vec::new(),
+            preview_restore: None,
+            preview_anchor: None,
             restore_selection: None,
         }
     }
@@ -845,6 +860,10 @@ impl App {
         if let Some(mut old) = self.browser.take() {
             old.preview = None;
             old.preview_rich = None;
+            old.preview_history.clear();
+            old.preview_restore = None;
+            old.preview_anchor = None;
+            old.preview_link_cells.borrow_mut().clear();
             self.file_locations.insert(old.device, old.path.clone());
             if self.browser_cache.len() >= 8 {
                 if let Some(key) = self.browser_cache.keys().next().cloned() {
@@ -896,6 +915,10 @@ impl App {
             b.loading = true;
             b.preview = None;
             b.preview_rich = None;
+            b.preview_history.clear();
+            b.preview_restore = None;
+            b.preview_anchor = None;
+            b.preview_link_cells.borrow_mut().clear();
             let device = b.device;
             let path = b.path.clone();
             if !self.send(device, Operation::List { path }) {
@@ -1907,36 +1930,7 @@ impl App {
             KeyCode::Enter => match dialog {
                 Dialog::Links(links) => {
                     if let Some(link) = links.get(self.dialog_selected) {
-                        if !crate::markdown_links::web_target(&link.target) {
-                            self.notice =
-                                "Only HTTP/HTTPS links can open in the viewer browser".into();
-                            return;
-                        }
-                        if std::env::var_os("DISPLAY").is_none()
-                            && std::env::var_os("WAYLAND_DISPLAY").is_none()
-                        {
-                            self.notice =
-                                "No graphical browser on this viewer · URL shown below".into();
-                            return;
-                        }
-                        match std::process::Command::new("xdg-open")
-                            .arg(&link.target)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn()
-                        {
-                            Ok(mut child) => {
-                                std::thread::spawn(move || {
-                                    let _ = child.wait();
-                                });
-                                self.notice = "Link sent to viewer browser".into();
-                                self.dialog = None;
-                            }
-                            Err(_) => {
-                                self.notice = "Viewer browser unavailable · URL shown below".into()
-                            }
-                        }
+                        self.open_markdown_link(link);
                     }
                 }
 
@@ -2672,6 +2666,12 @@ impl App {
                             safe_text(value["text"].as_str().unwrap_or("Preview unavailable"))
                         });
                         b.preview_rich = Some(rich);
+                        let restored = b.preview_restore.take();
+                        let restoring = restored.is_some();
+                        if let Some((scroll, find)) = restored {
+                            b.preview_scroll.set(scroll);
+                            b.preview_find = find;
+                        }
                         b.preview_find.matches = preview_matches(
                             &preview_display_lines(b, b.preview.as_deref().unwrap_or("")),
                             &b.preview_find.query,
@@ -2680,7 +2680,15 @@ impl App {
                             .preview_find
                             .selected
                             .min(b.preview_find.matches.len().saturating_sub(1));
-                        b.preview_find.reveal.set(true);
+                        b.preview_find.reveal.set(!restoring);
+                        if let Some(anchor) = b.preview_anchor.take() {
+                            if let Some(scroll) = markdown_anchor_scroll(b, &anchor) {
+                                b.preview_scroll.set(scroll);
+                                b.preview_find.reveal.set(false);
+                            } else {
+                                self.notice = "Linked file opened · heading not found".into();
+                            }
+                        }
                     }
                 }
                 if next {
@@ -3023,6 +3031,19 @@ impl App {
                         .is_some_and(|b| !b.preview_find.query.is_empty()) =>
                 {
                     self.browser.as_mut().unwrap().preview_find = PreviewFind::default();
+                    return;
+                }
+                KeyCode::Esc
+                    if self
+                        .browser
+                        .as_ref()
+                        .is_some_and(|b| !b.preview_history.is_empty()) =>
+                {
+                    let b = self.browser.as_mut().unwrap();
+                    let device = b.device;
+                    let (path, scroll, find) = b.preview_history.pop().unwrap();
+                    self.open_preview(device, path);
+                    self.browser.as_mut().unwrap().preview_restore = Some((scroll, find));
                     return;
                 }
                 _ => {}
@@ -3437,7 +3458,6 @@ impl App {
             && self.focus == Focus::Workspace
             && self.browser.as_ref().is_some_and(|b| {
                 b.preview.is_some()
-                    && b.preview_pending_page.is_none()
                     && b.preview_rich
                         .as_ref()
                         .is_some_and(|p| p.kind == "pdf" && p.raster.is_some())
@@ -3447,6 +3467,9 @@ impl App {
         self.generation += 1;
         if let Some(b) = &mut self.browser {
             b.preview_path = Some(path.clone());
+            b.preview_restore = None;
+            b.preview_anchor = None;
+            b.preview_link_cells.borrow_mut().clear();
             b.preview_requested_page = 1;
             b.preview_pending_page = Some(1);
             b.preview_rich = None;
@@ -3551,6 +3574,90 @@ impl App {
                     .is_some_and(|p| p.kind == "markdown")
             })
     }
+    fn open_markdown_link(&mut self, link: &crate::markdown_links::Link) {
+        if crate::markdown_links::web_target(&link.target) {
+            if std::env::var_os("DISPLAY").is_none()
+                && std::env::var_os("WAYLAND_DISPLAY").is_none()
+            {
+                self.notice = "No graphical browser on this viewer · inspect the URL with o".into();
+                return;
+            }
+            match std::process::Command::new("xdg-open")
+                .arg(&link.target)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    self.notice = "Link sent to viewer browser".into();
+                    self.dialog = None;
+                }
+                Err(_) => {
+                    self.notice = "Viewer browser unavailable · inspect the URL with o".into()
+                }
+            }
+            return;
+        }
+        let Some(b) = self.browser.as_ref() else {
+            return;
+        };
+        let Some(document) = b.preview_path.as_ref() else {
+            self.notice = "Document path unavailable · reopen this file".into();
+            return;
+        };
+        let resolved = crate::files::decode_path(document)
+            .and_then(|p| crate::markdown_links::resolve_file_link(&p, &link.target));
+        let (path, anchor) = match resolved {
+            Ok(Some(destination)) => destination,
+            Ok(None) => {
+                self.notice = "Only web URLs and file links can open".into();
+                return;
+            }
+            Err(error) => {
+                self.notice = safe_text(&error.to_string());
+                return;
+            }
+        };
+        let device = b.device;
+        let same = crate::files::decode_path(document).ok().as_ref() == Some(&path);
+        if same && anchor.is_some() {
+            self.dialog = None;
+            let b = self.browser.as_mut().unwrap();
+            if let Some(scroll) = markdown_anchor_scroll(b, anchor.as_deref().unwrap()) {
+                b.preview_scroll.set(scroll);
+                b.preview_find.reveal.set(false);
+            } else {
+                self.notice = "Heading not found in this preview".into();
+            }
+            return;
+        }
+        self.dialog = None;
+        if link
+            .target
+            .split('#')
+            .next()
+            .is_some_and(|p| p.ends_with('/'))
+        {
+            self.open_browser(device, crate::files::encode_path(&path));
+            self.notice = "Browsing linked directory on the document's device".into();
+            return;
+        }
+        let b = self.browser.as_mut().unwrap();
+        if let Some(previous) = b.preview_path.clone() {
+            if b.preview_history.len() >= 16 {
+                b.preview_history.remove(0);
+            }
+            b.preview_history
+                .push((previous, b.preview_scroll.get(), b.preview_find.clone()));
+        }
+        self.open_preview(device, crate::files::encode_path(&path));
+        self.browser.as_mut().unwrap().preview_anchor = anchor;
+        self.notice = format!("Opening linked file · {}", identity(&self.devices[device]));
+    }
     fn show_preview_links(&mut self) {
         let links = self
             .browser
@@ -3567,20 +3674,154 @@ impl App {
         self.dialog_detail_focus = false;
         self.dialog = Some(Dialog::Links(links));
     }
+    fn mouse(&mut self, mouse: MouseEvent, area: Rect) -> bool {
+        let delta = match mouse.kind {
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::Down(event::MouseButton::Left)
+                if self.view == View::Files
+                    && !self.help
+                    && self.dialog.is_none()
+                    && self.input.is_none() =>
+            {
+                let target = self
+                    .panels
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(focus, _, rect)| {
+                        *focus == Focus::Workspace
+                            && rect
+                                .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                    })
+                    .map(|(_, destination, _)| *destination);
+                let Some(destination) = target else {
+                    return false;
+                };
+                // Click-to-focus applies only to previews, never opens or selects files.
+                let browser =
+                    if self.other_browser.is_some() && destination != self.destination_active {
+                        self.other_browser.as_ref()
+                    } else {
+                        self.browser.as_ref()
+                    };
+                if !browser.is_some_and(|b| b.preview.is_some()) {
+                    return false;
+                }
+                if self.other_browser.is_some() && destination != self.destination_active {
+                    self.switch_pane();
+                }
+                self.focus = Focus::Workspace;
+                self.preview_mouse(mouse, area);
+                return true;
+            }
+            _ => return self.preview_mouse(mouse, area),
+        };
+        if mouse.modifiers != KeyModifiers::NONE {
+            return false;
+        }
+        // Wheel motion reviews confirmation details; it cannot select the
+        // destructive/exit choice and leave a subsequent Enter armed.
+        if matches!(
+            self.dialog,
+            Some(Dialog::Delete(..) | Dialog::StopShell(..) | Dialog::PendingExit(..))
+        ) {
+            self.dialog_scroll = if delta > 0 {
+                self.dialog_scroll.saturating_add(1).min(4096)
+            } else {
+                self.dialog_scroll.saturating_sub(1)
+            };
+            return true;
+        }
+        // An open editor/modal owns navigation; a wheel never acts behind it.
+        if self.help || self.dialog.is_some() || self.input.is_some() {
+            self.key(KeyEvent::new(
+                if delta > 0 {
+                    KeyCode::Down
+                } else {
+                    KeyCode::Up
+                },
+                KeyModifiers::NONE,
+            ));
+            return true;
+        }
+        if area.width < 36 || area.height < 10 {
+            return false;
+        }
+        let target = self
+            .panels
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(_, _, rect)| {
+                rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+            })
+            .map(|(focus, destination, _)| (*focus, *destination));
+        let Some((focus, destination)) = target else {
+            return false;
+        };
+        if focus == Focus::Workspace
+            && self.other_browser.is_some()
+            && destination != self.destination_active
+        {
+            self.switch_pane();
+        }
+        self.focus = focus;
+        if focus == Focus::Workspace && self.preview_mouse(mouse, area) {
+            return true;
+        }
+        self.move_selection(delta);
+        true
+    }
+
     fn preview_mouse(&mut self, mouse: MouseEvent, area: Rect) -> bool {
         if self.help || self.dialog.is_some() || self.input.is_some() {
             return false;
         }
         if self.markdown_preview_active() {
-            if matches!(mouse.kind, MouseEventKind::Down(event::MouseButton::Left))
-                && self.browser.as_ref().is_some_and(|b| {
+            if matches!(mouse.kind, MouseEventKind::Down(event::MouseButton::Left)) {
+                let tag = self.browser.as_ref().and_then(|b| {
                     b.preview_link_cells
                         .borrow()
-                        .contains(&(mouse.column, mouse.row))
-                })
-            {
-                self.show_preview_links();
-                return true;
+                        .iter()
+                        .find(|(x, y, _)| *x == mouse.column && *y == mouse.row)
+                        .map(|(_, _, tag)| *tag)
+                });
+                if let Some(tag) = tag {
+                    let links = self
+                        .browser
+                        .as_ref()
+                        .and_then(|b| b.preview.as_ref())
+                        .map(|s| markdown_preview_links(s))
+                        .unwrap_or_default();
+                    let matches: Vec<_> = links
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| markdown_link_tag(&l.target) == tag)
+                        .collect();
+                    if matches.is_empty() {
+                        return false;
+                    }
+                    let target = matches.first().map(|(_, l)| l.target.as_str());
+                    let unique = target.is_some()
+                        && matches
+                            .iter()
+                            .all(|(_, l)| Some(l.target.as_str()) == target);
+                    if unique
+                        && mouse
+                            .modifiers
+                            .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL)
+                    {
+                        let link = matches[0].1.clone();
+                        self.open_markdown_link(&link);
+                    } else {
+                        self.show_preview_links();
+                        if unique {
+                            self.dialog_selected = matches[0].0;
+                        }
+                    }
+                    return true;
+                }
             }
             return false;
         }
@@ -4370,11 +4611,17 @@ fn render_with_native(
         View::Files => {
             if let Some(b) = &app.browser {
                 if b.preview.is_some()
-                    && b.preview_pending_page.is_none()
                     && b.preview_rich
                         .as_ref()
                         .is_some_and(|p| matches!(p.kind.as_str(), "image" | "pdf"))
                 {
+                    if app.other_browser.is_some() {
+                        app.panels.borrow_mut().push((
+                            Focus::Workspace,
+                            app.destination_active,
+                            workspace,
+                        ));
+                    }
                     let rows = Layout::default()
                         .direction(Direction::Vertical)
                         .constraints([Constraint::Length(1), Constraint::Min(1)])
@@ -5109,9 +5356,12 @@ fn render_with_native(
     if let Some(dialog) = &app.dialog {
         let (title, labels, detail) = match dialog {
             Dialog::Links(links) => (
-                "Links · viewer browser".into(),
+                "Links".into(),
                 links.iter().map(|l|safe_label(&l.label)).collect(),
-                links.get(app.dialog_selected).map(|l|safe_text(&l.target)).unwrap_or_default(),
+                links.get(app.dialog_selected).map(|l|{
+                    if crate::markdown_links::web_target(&l.target) {return format!("Viewer browser\n{}",safe_text(&l.target));}
+                    app.browser.as_ref().and_then(|b|b.preview_path.as_ref().map(|p|(b,p))).and_then(|(b,p)|crate::files::decode_path(p).ok().and_then(|p|crate::markdown_links::resolve_file_link(&p,&l.target).ok().flatten()).map(|(path,_)|format!("Files · {}\n{}",identity(&app.devices[b.device]),safe_label(&path.to_string_lossy())))).unwrap_or_else(||safe_text(&l.target))
+                }).unwrap_or_default(),
             ),
             Dialog::Device(purpose) => (
                 match purpose {
@@ -5556,6 +5806,34 @@ fn render_with_native(
         );
     }
 }
+fn markdown_heading_slug(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .filter_map(|c| {
+            if c.is_whitespace() {
+                Some('-')
+            } else if c.is_alphanumeric() || c == '_' || c == '-' {
+                Some(c)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+fn markdown_anchor_scroll(browser: &Browser, anchor: &str) -> Option<u16> {
+    let lines = preview_display_lines(browser, browser.preview.as_deref()?);
+    let row = *browser
+        .markdown_anchor_rows
+        .borrow()
+        .get(&markdown_heading_slug(anchor))?;
+    Some(
+        Paragraph::new(lines[..row].to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(browser.preview_viewport.get().0.max(1))
+            .min(u16::MAX as usize) as u16,
+    )
+}
+
 fn markdown_preview_links(source: &str) -> Vec<crate::markdown_links::Link> {
     let safe = safe_text(source);
     let fences = crate::syntax_preview::fenced_blocks(&safe);
@@ -5576,12 +5854,24 @@ fn markdown_preview_links(source: &str) -> Vec<crate::markdown_links::Link> {
     links
 }
 
+fn markdown_link_tag(target: &str) -> Color {
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(target.as_bytes());
+    Color::Rgb(hash[0], hash[1], hash[2])
+}
 fn preview_inline(text: &str) -> Vec<Span<'static>> {
+    preview_inline_tagged(text, false)
+}
+fn preview_inline_tagged(text: &str, tagged: bool) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut at = 0;
     for link in crate::markdown_links::links(text) {
         spans.extend(preview_emphasis(&text[at..link.start]));
-        let style = tint(Color::Cyan).add_modifier(Modifier::UNDERLINED);
+        let mut style = tint(Color::Cyan).add_modifier(Modifier::UNDERLINED);
+        // Tags exist only in a private hit-test layout, never the visible frame.
+        if tagged {
+            style.bg = Some(markdown_link_tag(&link.target));
+        }
         for mut span in preview_emphasis(&link.label) {
             span.style = span.style.patch(style);
             spans.push(span);
@@ -5831,6 +6121,9 @@ fn preview_emphasis_only(text: &str) -> Vec<Span<'static>> {
     spans
 }
 fn preview_lines(text: &str, kind: &str) -> Vec<Line<'static>> {
+    preview_lines_tagged(text, kind, false)
+}
+fn preview_lines_tagged(text: &str, kind: &str, tagged: bool) -> Vec<Line<'static>> {
     let safe = safe_text(text);
     let code = if kind == "markdown" {
         crate::syntax_preview::fenced_lines(&safe)
@@ -5872,7 +6165,7 @@ fn preview_lines(text: &str, kind: &str) -> Vec<Line<'static>> {
                 let hashes = line.chars().take_while(|c| *c == '#').count();
                 if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
                     let style = accent().add_modifier(Modifier::BOLD);
-                    let mut spans = preview_inline(&line[hashes + 1..]);
+                    let mut spans = preview_inline_tagged(&line[hashes + 1..], tagged);
                     for span in &mut spans {
                         span.style = style.patch(span.style);
                     }
@@ -5887,10 +6180,10 @@ fn preview_lines(text: &str, kind: &str) -> Vec<Line<'static>> {
                         format!("{}{} ", " ".repeat(prefix), if ascii() { "-" } else { "•" }),
                         accent(),
                     )];
-                    spans.extend(preview_inline(&line.trim_start()[2..]));
+                    spans.extend(preview_inline_tagged(&line.trim_start()[2..], tagged));
                     return Line::from(spans);
                 }
-                return Line::from(preview_inline(line));
+                return Line::from(preview_inline_tagged(line, tagged));
             }
             if kind == "code" {
                 let trimmed = line.trim_start();
@@ -6109,11 +6402,27 @@ fn markdown_display_lines(browser: &Browser, text: &str) -> Vec<Line<'static>> {
             return lines.clone();
         }
     }
-    let mut lines = browser
-        .preview_rich
-        .as_ref()
-        .and_then(|p| p.styled.clone())
-        .unwrap_or_else(|| preview_lines(text, "markdown"));
+    let lines = markdown_layout_lines(browser, text, false);
+    *browser.markdown_hit_lines.borrow_mut() = markdown_layout_lines(browser, text, true);
+    *browser.markdown_cache.borrow_mut() = Some((
+        browser.preview_revision,
+        width,
+        text.to_owned(),
+        lines.clone(),
+    ));
+    lines
+}
+fn markdown_layout_lines(browser: &Browser, text: &str, tagged: bool) -> Vec<Line<'static>> {
+    let width = browser.preview_viewport.get().0;
+    let mut lines = if tagged {
+        preview_lines_tagged(text, "markdown", true)
+    } else {
+        browser
+            .preview_rich
+            .as_ref()
+            .and_then(|p| p.styled.clone())
+            .unwrap_or_else(|| preview_lines(text, "markdown"))
+    };
     let safe = safe_text(text);
     let source: Vec<_> = safe.lines().collect();
     let fences = crate::syntax_preview::fenced_blocks(&safe);
@@ -6138,7 +6447,7 @@ fn markdown_display_lines(browser: &Browser, text: &str) -> Vec<Line<'static>> {
             at,
             if width == 0 { 80 } else { usize::from(width) },
             ascii(),
-            preview_inline,
+            |text| preview_inline_tagged(text, tagged),
         ) {
             if consumed > 0 && rendered.len() == consumed && at + consumed <= lines.len() {
                 protected.extend(at..at + consumed);
@@ -6198,9 +6507,32 @@ fn markdown_display_lines(browser: &Browser, text: &str) -> Vec<Line<'static>> {
         row += 1;
     }
     let mut wrapped = Vec::new();
+    let mut anchors = BTreeMap::new();
+    let mut duplicates = HashMap::<String, usize>::new();
     let mut indent = 0;
     for (index, mut line) in lines.into_iter().enumerate() {
         let raw = source.get(index).copied().unwrap_or("");
+        let header = raw.trim_start();
+        let hashes = header.chars().take_while(|c| *c == '#').count();
+        if !protected.contains(&index)
+            && (1..=6).contains(&hashes)
+            && header.as_bytes().get(hashes) == Some(&b' ')
+        {
+            let text = line
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>();
+            let base = markdown_heading_slug(text.trim_end_matches('#').trim());
+            let count = duplicates.entry(base.clone()).or_default();
+            let slug = if *count == 0 {
+                base.clone()
+            } else {
+                format!("{base}-{count}")
+            };
+            anchors.insert(slug, wrapped.len());
+            *count += 1;
+        }
         if protected.contains(&index)
             || raw.trim().is_empty()
             || raw.trim_start().starts_with(['#', '>'])
@@ -6223,14 +6555,10 @@ fn markdown_display_lines(browser: &Browser, text: &str) -> Vec<Line<'static>> {
             if width == 0 { 80 } else { width },
         ));
     }
-    let lines = wrapped;
-    *browser.markdown_cache.borrow_mut() = Some((
-        browser.preview_revision,
-        width,
-        text.to_owned(),
-        lines.clone(),
-    ));
-    lines
+    if !tagged {
+        *browser.markdown_anchor_rows.borrow_mut() = anchors;
+    }
+    wrapped
 }
 fn preview_display_lines(browser: &Browser, text: &str) -> Vec<Line<'static>> {
     let rich = browser.preview_rich.as_ref();
@@ -6446,12 +6774,27 @@ fn render_preview_with_native(
         }
     }
     browser.preview_scroll.set(scroll);
+    if max > 0 {
+        let position = format!(" {}% ", u32::from(scroll) * 100 / u32::from(max));
+        let width = (position.len() as u16).min(area.width.saturating_sub(2));
+        if width > 0 && area.height > 0 {
+            frame.render_widget(
+                Paragraph::new(Span::styled(position, muted())),
+                Rect::new(
+                    area.right().saturating_sub(width + 1),
+                    area.bottom() - 1,
+                    width,
+                    1,
+                ),
+            );
+        }
+    }
     browser.preview_link_cells.borrow_mut().clear();
     if rich.is_some_and(|p| p.kind == "markdown") && !markdown_preview_links(text).is_empty() {
         // Hit-test the unhighlighted presentation. Search underlines are not links.
         let mut buffer = ratatui::buffer::Buffer::empty(inner);
         ratatui::widgets::Widget::render(
-            Paragraph::new(lines.clone())
+            Paragraph::new(browser.markdown_hit_lines.borrow().clone())
                 .wrap(Wrap { trim: false })
                 .scroll((scroll, 0)),
             inner,
@@ -6460,8 +6803,9 @@ fn render_preview_with_native(
         let mut cells = browser.preview_link_cells.borrow_mut();
         for y in inner.y..inner.bottom() {
             for x in inner.x..inner.right() {
-                if buffer[(x, y)].modifier.contains(Modifier::UNDERLINED) {
-                    cells.push((x, y));
+                let cell = &buffer[(x, y)];
+                if cell.modifier.contains(Modifier::UNDERLINED) {
+                    cells.push((x, y, cell.bg));
                 }
             }
         }
@@ -7321,7 +7665,7 @@ impl Screen {
             mouse: false,
         })
     }
-    fn preview_mouse(&mut self, enabled: bool) -> Result<()> {
+    fn mouse_capture(&mut self, enabled: bool) -> Result<()> {
         if enabled != self.mouse {
             if enabled {
                 execute!(self.terminal.backend_mut(), EnableMouseCapture)?;
@@ -7334,7 +7678,7 @@ impl Screen {
     }
     fn suspend(&mut self) -> Result<()> {
         if self.active {
-            let mouse = self.preview_mouse(false);
+            let mouse = self.mouse_capture(false);
             self.active = false;
             let raw = terminal::disable_raw_mode();
             let leave = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
@@ -8032,12 +8376,10 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             screen.terminal.clear()?;
             dirty = true;
         }
-        screen.preview_mouse(
-            (app.pdf_preview_active() || app.markdown_preview_active())
-                && !app.help
-                && app.dialog.is_none()
-                && app.input.is_none(),
-        )?;
+        // Capture wheel reports throughout cx so the emulator does not replace
+        // them with accelerated arrow-key bursts. suspend() releases this before
+        // handing the terminal to SSH/tmux/native commands.
+        screen.mouse_capture(true)?;
         if dirty {
             screen
                 .terminal
@@ -8057,7 +8399,11 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                 }
                 Event::Mouse(mouse) => {
                     let size = screen.terminal.size()?;
-                    dirty |= app.preview_mouse(mouse, Rect::new(0, 0, size.width, size.height));
+                    let handled = app.mouse(mouse, Rect::new(0, 0, size.width, size.height));
+                    if handled {
+                        last_interaction = Instant::now();
+                        dirty = true;
+                    }
                 }
                 _ => {}
             }
@@ -8224,11 +8570,141 @@ mod tests {
         ],"internet":{"state":"unknown"}}));
     }
     #[test]
+    fn relative_markdown_click_uses_document_host_and_restores_parent() {
+        let (mut a, rx) = file_app();
+        let source = "# Top\n[same](one.md) [same](../two%20file.md#section)\n\nOriginal document";
+        let b = a.browser.as_mut().unwrap();
+        b.device = 1;
+        b.selected = 2;
+        b.preview_path = Some("/remote/docs/index.md".into());
+        b.preview = Some(source.into());
+        b.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"markdown","text":source}),
+        ));
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| render(f, &a)).unwrap();
+        let target = "../two%20file.md#section";
+        let point = *a
+            .browser
+            .as_ref()
+            .unwrap()
+            .preview_link_cells
+            .borrow()
+            .iter()
+            .find(|(_, _, tag)| *tag == markdown_link_tag(target))
+            .unwrap();
+        assert_eq!(
+            t.backend().buffer()[(point.0, point.1)].bg,
+            Color::Reset,
+            "private hit-test tags never reach terminal"
+        );
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(event::MouseButton::Left),
+            column: point.0,
+            row: point.1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(a.preview_mouse(mouse, Rect::new(0, 0, 80, 24)));
+        assert_eq!(a.dialog_selected, 1);
+        a.dialog = None;
+        assert!(a.preview_mouse(
+            MouseEvent {
+                modifiers: KeyModifiers::SHIFT,
+                ..mouse
+            },
+            Rect::new(0, 0, 80, 24)
+        ));
+        let task = rx.try_recv().unwrap();
+        assert_eq!(task.device, 1);
+        assert!(matches!(&task.op,Operation::Preview{path} if path=="/remote/docs/../two file.md"));
+        let linked = "# Section\nLinked destination\n\n# Section";
+        a.apply(Reply {
+            device: 1,
+            generation: a.generation,
+            op: task.op,
+            preview: None,
+            result: Ok(serde_json::json!({"kind":"markdown","text":linked})),
+        });
+        assert_eq!(a.browser.as_ref().unwrap().device, 1);
+        assert_eq!(
+            a.browser.as_ref().unwrap().preview_path.as_deref(),
+            Some("/remote/docs/../two file.md")
+        );
+        assert_eq!(a.browser.as_ref().unwrap().preview_history.len(), 1);
+        assert!(markdown_anchor_scroll(a.browser.as_ref().unwrap(), "section-1").is_some());
+        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let back = rx.try_recv().unwrap();
+        assert_eq!(back.device, 1);
+        assert!(matches!(&back.op,Operation::Preview{path} if path=="/remote/docs/index.md"));
+        a.apply(Reply {
+            device: 1,
+            generation: a.generation,
+            op: back.op,
+            preview: None,
+            result: Ok(serde_json::json!({"kind":"markdown","text":source})),
+        });
+        assert_eq!(a.browser.as_ref().unwrap().selected, 2);
+        assert!(a
+            .browser
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_deref()
+            .unwrap()
+            .contains("Original document"));
+        assert_eq!(a.browser.as_ref().unwrap().path, "/files");
+        t.draw(|f| render(f, &a)).unwrap();
+        let point = *a
+            .browser
+            .as_ref()
+            .unwrap()
+            .preview_link_cells
+            .borrow()
+            .iter()
+            .find(|(_, _, tag)| *tag == markdown_link_tag("one.md"))
+            .unwrap();
+        assert!(a.preview_mouse(
+            MouseEvent {
+                column: point.0,
+                row: point.1,
+                modifiers: KeyModifiers::CONTROL,
+                ..mouse
+            },
+            Rect::new(0, 0, 80, 24)
+        ));
+        assert!(
+            matches!(rx.try_recv().unwrap().op,Operation::Preview{path} if path=="/remote/docs/one.md")
+        );
+    }
+
+    #[test]
+    fn leaving_linked_preview_discards_history_even_in_cached_locations() {
+        let (mut a, _rx) = file_app();
+        let b = a.browser.as_mut().unwrap();
+        b.preview_history
+            .push(("/old.md".into(), 5, PreviewFind::default()));
+        b.preview_restore = Some((5, PreviewFind::default()));
+        b.preview_anchor = Some("old".into());
+        a.open_browser(0, "/other".into());
+        let old = a.browser_cache.get(&(0, "/files".into())).unwrap();
+        assert!(old.preview_history.is_empty());
+        assert!(old.preview_restore.is_none());
+        assert!(old.preview_anchor.is_none());
+        a.open_browser(0, "/files".into());
+        let b = a.browser.as_mut().unwrap();
+        b.preview_history
+            .push(("/old.md".into(), 5, PreviewFind::default()));
+        a.refresh_browser();
+        assert!(a.browser.as_ref().unwrap().preview_history.is_empty());
+    }
+
+    #[test]
     fn markdown_links_math_and_click_picker_are_safe() {
         let (mut a, _tasks) = file_app();
         let source = "# [Docs](https://example.org/docs) [Bad](javascript:alert(1))\n\n- first second third fourth fifth sixth\n  continued bullet text\n\nInline $x^2 + \\alpha$ and `\\alpha`\n\n$$\n\\frac{a}{b} + \\sqrt{x}\n$$\n\n~~~text\n[code](https://ignored) $x^2$\n~~~";
         let b = a.browser.as_mut().unwrap();
         b.preview = Some(source.into());
+        b.preview_path = Some("/fixture/document.md".into());
         b.preview_rich = Some(RichPreview::from_value(
             &serde_json::json!({"kind":"markdown", "text":source}),
         ));
@@ -8251,7 +8727,7 @@ mod tests {
         );
         a.dialog_selected = 1;
         a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(a.notice.contains("Only HTTP/HTTPS"));
+        assert!(a.notice.contains("unsupported URI scheme"));
         a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         let b = a.browser.as_ref().unwrap();
         let display = preview_display_lines(b, source)
@@ -10851,6 +11327,166 @@ mod tests {
         });
         assert!(a.browser.as_ref().unwrap().preview.is_none());
     }
+    #[test]
+    fn key_release_does_not_advance_selection_twice() {
+        let (mut a, _rx) = file_app();
+        a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
+        a.key(KeyEvent::new_with_kind(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+            event::KeyEventKind::Release,
+        ));
+        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
+        a.key(KeyEvent::new_with_kind(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+            event::KeyEventKind::Repeat,
+        ));
+        assert_eq!(a.browser.as_ref().unwrap().selected, 2);
+    }
+
+    #[test]
+    fn list_mouse_navigation_uses_panel_and_modal_ownership() {
+        let (mut a, _rx) = file_app();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| render(f, &a)).unwrap();
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 40,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(a.mouse(wheel, Rect::new(0, 0, 80, 24)));
+        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
+        assert!(!a.mouse(MouseEvent { row: 0, ..wheel }, Rect::new(0, 0, 80, 24)));
+        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
+        assert!(!a.mouse(
+            MouseEvent {
+                modifiers: KeyModifiers::CONTROL,
+                ..wheel
+            },
+            Rect::new(0, 0, 80, 24)
+        ));
+        a.help = true;
+        assert!(a.mouse(wheel, Rect::new(0, 0, 80, 24)));
+        assert_eq!(a.help_scroll, 1);
+        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
+        a.help = false;
+        a.input = Some(Input::Rename);
+        a.text = "name".into();
+        assert!(a.mouse(wheel, Rect::new(0, 0, 80, 24)));
+        assert_eq!(a.text, "name");
+        assert_eq!(a.browser.as_ref().unwrap().selected, 1);
+    }
+
+    #[test]
+    fn confirmation_wheel_does_not_arm_delete_or_navigate_files() {
+        let (mut a, rx) = file_app();
+        a.execute(Action::Delete);
+        assert_eq!(a.dialog_selected, 0);
+        assert!(a.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 40,
+                row: 10,
+                modifiers: KeyModifiers::NONE
+            },
+            Rect::new(0, 0, 80, 24)
+        ));
+        assert_eq!(a.dialog_selected, 0);
+        assert_eq!(a.browser.as_ref().unwrap().selected, 0);
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(a.dialog.is_none());
+        assert!(
+            rx.try_recv().is_err(),
+            "wheel plus Enter must retain default Cancel"
+        );
+    }
+
+    #[test]
+    fn fullscreen_pdf_from_two_locations_has_mouse_target() {
+        let (mut a, rx) = file_app();
+        a.other_browser = Some(Browser::new(1, "/destination".into()));
+        let b = a.browser.as_mut().unwrap();
+        b.preview = Some("".into());
+        b.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"pdf","page":1,"pages":3,"image":{"width":1,"height":1,"rgba":"/////w=="}}),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| render(f, &a)).unwrap();
+        assert!(a.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 40,
+                row: 10,
+                modifiers: KeyModifiers::NONE
+            },
+            Rect::new(0, 0, 80, 24)
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap().op,
+            Operation::PreviewPage { page: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn preview_click_focus_and_wheel_keep_file_selection() {
+        let (mut a, _rx) = file_app();
+        a.browser.as_mut().unwrap().preview =
+            Some((0..100).map(|i| format!("line {i}\n")).collect());
+        capture_app(&a, 80);
+        let selected = a.browser.as_ref().unwrap().selected;
+        a.focus = Focus::Devices;
+        let mut mouse = MouseEvent {
+            kind: MouseEventKind::Down(event::MouseButton::Left),
+            column: 40,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(a.mouse(mouse, Rect::new(0, 0, 80, 24)));
+        assert!(a.focus == Focus::Workspace);
+        mouse.kind = MouseEventKind::ScrollDown;
+        assert!(a.mouse(mouse, Rect::new(0, 0, 80, 24)));
+        assert_eq!(a.browser.as_ref().unwrap().preview_scroll.get(), 1);
+        assert_eq!(a.browser.as_ref().unwrap().selected, selected);
+        a.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert!(a.browser.as_ref().unwrap().preview_scroll.get() > 1);
+    }
+
+    #[test]
+    fn pending_pdf_keeps_full_workspace_panel() {
+        let (mut a, _rx) = file_app();
+        a.other_browser = Some(Browser::new(1, "/destination".into()));
+        let b = a.browser.as_mut().unwrap();
+        b.preview = Some("PDF".into());
+        b.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"pdf","page":1,"pages":3,"image":{"width":1,"height":1,"rgba":"/////w=="}}),
+        ));
+        let before = capture_app(&a, 80);
+        a.browser.as_mut().unwrap().preview_pending_page = Some(2);
+        let pending = capture_app(&a, 80);
+        assert!(!before.contains("NORMAL"));
+        assert!(!pending.contains("NORMAL"), "{pending}");
+        assert!(pending.contains("page 2"));
+    }
+
+    #[test]
+    fn pending_pdf_page_down_remains_single_page() {
+        let (mut a, rx) = file_app();
+        let b = a.browser.as_mut().unwrap();
+        b.preview = Some("PDF".into());
+        b.preview_path = Some("/book.pdf".into());
+        b.preview_requested_page = 2;
+        b.preview_pending_page = Some(2);
+        b.preview_rich = Some(RichPreview::from_value(
+            &serde_json::json!({"kind":"pdf","page":1,"pages":12,"image":{"width":1,"height":1,"rgba":"/////w=="}}),
+        ));
+        a.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(a.browser.as_ref().unwrap().preview_requested_page, 3);
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn pdf_mouse_wheel_is_scoped_to_preview() {
         let (mut a, rx) = file_app();

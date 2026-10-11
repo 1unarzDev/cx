@@ -54,6 +54,49 @@ fn file_app() -> (App, mpsc::Receiver<Task>) {
 fn press(a: &mut App, c: char) {
     a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
 }
+
+#[test]
+fn device_access_marker_and_toggle_guard_are_clear() {
+    let (mut a, _) = queued_app();
+    a.policies[1].access = store::AccessMode::Core;
+    let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| render(frame, &a)).unwrap();
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("laptop"));
+    assert!(!rendered.contains("* laptop"));
+    a.policies[1].access = store::AccessMode::Directed;
+    assert!(capture_app(&a, 80).contains("* laptop"));
+    a.devices[1].name = "blastoise-odroid-with-a-very-long-hostname".into();
+    assert!(capture_app(&a, 40).contains("* "));
+    a.focus = Focus::Devices;
+    press(&mut a, 'b');
+    assert!(a.notice.contains("Select one remote device"));
+}
+
+#[test]
+fn device_edit_menu_is_remote_only_and_offers_address_or_remove() {
+    let (mut app, _) = queued_app();
+    app.policies[1].access = store::AccessMode::Core;
+    app.focus = Focus::Devices;
+    app.device = 2;
+    press(&mut app, 'e');
+    assert!(matches!(app.dialog, Some(Dialog::EditDevice(1))));
+    assert!(capture_app(&app, 120).contains("Access: bidirectional"));
+    app.policies[1].access = store::AccessMode::Directed;
+    assert!(capture_app(&app, 120).contains("Access: single-direction"));
+    press(&mut app, 'G');
+    assert_eq!(app.dialog_selected, 3);
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.device = 0;
+    press(&mut app, 'e');
+    assert!(app.dialog.is_none());
+}
 fn expand_network_observers(a: &mut App) {
     for d in 0..a.devices.len() {
         a.network_expanded.insert(a.peer_key(d));
@@ -1359,6 +1402,13 @@ fn menu_navigation_counts_edges_and_text_ownership() {
     press(&mut a, '2');
     press(&mut a, 'j');
     assert_eq!(a.network_selected, 2.min(a.network_rows().len() - 1));
+    a.providers.insert(
+        0,
+        (
+            vec!["claude".into(), "codex".into(), "containers-v1".into()],
+            transport::now(),
+        ),
+    );
     a.dialog = Some(Dialog::SessionChooser(0, "~".into()));
     a.dialog_selected = 0;
     press(&mut a, '2');
@@ -2099,6 +2149,8 @@ fn new_from_files_starts_current_execution_location_and_attaches_on_reply() {
     );
     a.dialog_selected = 2;
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(a.dialog, Some(Dialog::AgentStart(..))));
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let task = rx.try_recv().unwrap();
@@ -2427,8 +2479,10 @@ fn session_chooser_device_focus_never_inherits_other_browser_or_search() {
     press(&mut a, 'h');
     assert_eq!(a.dialog_selected, 0);
     press(&mut a, 'x');
+    assert!(matches!(a.dialog, Some(Dialog::AgentStart(..))));
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
-        matches!(&a.dialog,Some(Dialog::Permissions(1,path,provider)) if path=="~" && provider=="codex")
+        matches!(&a.dialog,Some(Dialog::Permissions(1,path,provider, _)) if path=="~" && provider=="codex")
     );
 }
 #[test]
@@ -2447,6 +2501,36 @@ fn session_chooser_missing_provider_stays_open_and_devcontainer_routes_to_tree()
     assert!(rx
         .try_iter()
         .any(|t| t.device == 1 && matches!(t.op, Operation::Containers)));
+}
+#[test]
+fn session_chooser_hides_unavailable_profiles_and_preserves_selection_on_check() {
+    let (mut a, rx) = queued_app();
+    a.device = 2;
+    a.focus = Focus::Devices;
+    a.providers.remove(&1);
+    press(&mut a, 'n');
+    assert!(matches!(rx.try_recv().unwrap().op, Operation::Info));
+    let text = capture_app(&a, 100);
+    assert!(text.contains("[s] Shell"));
+    assert!(!text.contains("[c] Claude") && !text.contains("[x] Codex"));
+    a.apply(Reply {
+        device: 1,
+        generation: a.generation,
+        preview: None,
+        op: Operation::Info,
+        result: Ok(serde_json::json!({"capabilities":["codex","containers-v1"]})),
+    });
+    assert_eq!(
+        a.host_session_choices(1)[a.dialog_selected].provider,
+        "shell"
+    );
+    let text = capture_app(&a, 100);
+    assert!(text.contains("[x] Codex") && text.contains("[d] Devcontainer"));
+    assert!(!text.contains("[c] Claude"));
+    press(&mut a, 'c');
+    assert!(matches!(a.dialog, Some(Dialog::SessionChooser(..))));
+    press(&mut a, 'x');
+    assert!(matches!(a.dialog, Some(Dialog::AgentStart(_, _, ref p)) if p == "codex"));
 }
 #[test]
 fn watch_key_attaches_highlighted_session_read_only_and_is_contextual() {
@@ -2503,6 +2587,11 @@ fn containers_ui_capture_matrix_and_default_background() {
                 ));
                 a.dialog_selected = 0;
             } else if mode == "chooser" {
+                a.providers
+                    .get_mut(&0)
+                    .unwrap()
+                    .0
+                    .push("containers-v1".into());
                 a.dialog = Some(Dialog::SessionChooser(0, "~/robot/workspace".into()));
                 a.dialog_selected = 2;
             } else if mode == "actions" {
@@ -2651,6 +2740,8 @@ fn new_session_from_all_explicitly_selects_execution_provider_directory() {
     press(&mut a, 'n');
     assert!(matches!(a.dialog, Some(Dialog::SessionChooser(..))));
     press(&mut a, 'x');
+    assert!(matches!(a.dialog, Some(Dialog::AgentStart(..))));
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let task = rx.try_recv().unwrap();
@@ -2765,9 +2856,25 @@ fn matching_live_session_offers_reuse_and_explicit_new() {
     assert!(a.pending_attach.is_none());
     a.dialog_selected = 1;
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
+    assert!(matches!(a.dialog, Some(Dialog::Permissions(_, _, _, true))));
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(matches!(rx.try_recv().unwrap().op, Operation::Create(_)));
+    let Operation::Create(resume) = rx.try_recv().unwrap().op else {
+        panic!("expected native resume create")
+    };
+    assert!(resume.resume);
+
+    a.start_at(1, "/project".into(), "codex".into());
+    a.dialog_selected = 2;
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        a.dialog,
+        Some(Dialog::Permissions(_, _, _, false))
+    ));
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let Operation::Create(fresh) = rx.try_recv().unwrap().op else {
+        panic!("expected fresh create")
+    };
+    assert!(!fresh.resume);
 }
 fn destination_transfer_fixture() -> (App, mpsc::Receiver<Task>) {
     let (mut a, rx) = queued_app();
@@ -5080,12 +5187,10 @@ fn unreachable_notices_are_once_per_device_until_successful_contact() {
         )),
     };
     app.apply(failure(Operation::Sessions, 1, app.generation));
-    assert!(app.notice.contains("unreachable"));
+    assert!(app.notice.is_empty());
     assert!(app.work[1].error.is_some());
-    let end = app.notice_deadline.unwrap();
     app.apply(failure(Operation::Info, 1, app.generation));
-    assert_eq!(app.notice_deadline, Some(end));
-    assert!(app.expire_notice(end));
+    assert!(app.notice.is_empty());
     for op in [
         Operation::Info,
         Operation::Sessions,
@@ -5097,7 +5202,7 @@ fn unreachable_notices_are_once_per_device_until_successful_contact() {
     }
     assert!(app.container_errors.contains_key(&1));
     app.apply(failure(Operation::Sessions, 0, app.generation));
-    assert!(app.notice.contains("unreachable"));
+    assert!(app.notice.is_empty());
     app.apply(Reply {
         op: Operation::List {
             path: "/files".into(),
@@ -5108,8 +5213,8 @@ fn unreachable_notices_are_once_per_device_until_successful_contact() {
         result: Err(anyhow::anyhow!("Permission denied for this file operation")),
     });
     assert!(app.notice.contains("Permission denied"));
-    assert!(app.unavailable_notified.contains(&app.devices[1].id));
-    // A genuinely successful helper response re-arms future outages.
+    assert!(app.unavailable_notified.is_empty());
+    // A genuinely successful helper response clears the cached passive error.
     app.apply(Reply {
         op: Operation::Sessions,
         device: 1,
@@ -5120,7 +5225,7 @@ fn unreachable_notices_are_once_per_device_until_successful_contact() {
     assert!(!app.unavailable_notified.contains(&app.devices[1].id));
     app.set_notice(String::new());
     app.apply(failure(Operation::Sessions, 1, app.generation));
-    assert!(app.notice.contains("unreachable"));
+    assert!(app.notice.is_empty());
 }
 
 #[test]
@@ -5159,7 +5264,7 @@ fn stale_errors_and_quiet_neighbor_checks_do_not_consume_the_first_device_notice
         preview: None,
         result: Err(anyhow::Error::new(transport::ConnectionFailure::Timeout)),
     });
-    assert!(app.notice.contains("timed out"));
+    assert!(app.notice.is_empty());
     let deadline = app.notice_deadline;
     app.apply(Reply {
         op: Operation::Sessions,
@@ -5168,7 +5273,7 @@ fn stale_errors_and_quiet_neighbor_checks_do_not_consume_the_first_device_notice
         preview: None,
         result: Ok(serde_json::json!([])),
     });
-    assert!(app.unavailable_notified.contains(&app.devices[1].id));
+    assert!(app.unavailable_notified.is_empty());
     app.apply(Reply {
         op: Operation::Sessions,
         device: 1,

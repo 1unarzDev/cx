@@ -102,7 +102,9 @@ pub(super) fn render_at(
         .enumerate()
         .filter(|(i, _)| app.device_matches(*i))
     {
-        let status = if app.work[i].loading {
+        let status = if app.device_policy(i).availability == store::Availability::UsuallyDown {
+            "down"
+        } else if app.work[i].loading {
             "checking"
         } else if app.work[i].error.is_some() {
             "unavailable"
@@ -135,6 +137,13 @@ pub(super) fn render_at(
                     "○"
                 }
             }
+            "down" => {
+                if ascii() {
+                    "o"
+                } else {
+                    "○"
+                }
+            }
             _ => "?",
         };
         let dot_style = if std::env::var_os("NO_COLOR").is_some() {
@@ -144,12 +153,20 @@ pub(super) fn render_at(
                 "ready" => Color::Green,
                 "checking" => Color::Cyan,
                 "unavailable" => Color::Yellow,
+                "down" => Color::DarkGray,
                 _ => Color::Reset,
             })
         };
+        let access_marker = match app.device_policy(i).access {
+            store::AccessMode::Core => "",
+            store::AccessMode::Directed => " *",
+        };
         device_items.push(ListItem::new(Line::from(vec![
             Span::styled(format!("{indicator} "), dot_style),
-            Span::raw(fit_label(&d.name, sidebar_width.saturating_sub(8) as usize)),
+            Span::raw(fit_label(
+                &format!("{access_marker} {}", d.name),
+                sidebar_width.saturating_sub(8) as usize,
+            )),
         ])));
     }
     let sidebar = Layout::default()
@@ -883,18 +900,11 @@ pub(super) fn render_at(
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled(
-            if errors > 0 {
-                format!(
-                    " {} {errors} unavailable  ",
-                    if ascii() { "!" } else { "◆" }
-                )
-            } else {
-                format!(
-                    " {} {ready}/{} devices  ",
-                    if ascii() { "+" } else { "●" },
-                    app.devices.len()
-                )
-            },
+            format!(
+                " {} {ready}/{} devices  ",
+                if ascii() { "+" } else { "●" },
+                app.devices.len()
+            ),
             if errors > 0 {
                 warning
             } else if ready == 0 {
@@ -1452,7 +1462,7 @@ pub(super) fn render_at(
             ),
             Dialog::SessionChooser(d,path) => (
                 format!("New session · {}",safe_label(&app.devices[*d].name)),
-                menus::HOST.iter().map(|choice|choice.label.into()).collect(),
+                app.host_session_choices(*d).iter().map(|choice|choice.label.into()).collect(),
                 format!("{}\n{}", safe_label(path), if app.provider_loading.contains(d) { "Checking installed agents…" } else { "Agent permissions are chosen next; devcontainer opens its tree." }),
             ),
             Dialog::Provider(d, path) => (
@@ -1489,10 +1499,15 @@ pub(super) fn render_at(
                     "Enter choose · next: browse folder, then n to start".into()
                 },
             ),
-            Dialog::Permissions(d, path, provider) => (
+            Dialog::Permissions(d, path, provider, resume) => (
                 format!("{} permissions · {}", provider, identity(&app.devices[*d])),
                 vec!["Default · existing host permissions".into(), "YOLO · bypass approvals".into()],
-                format!("{}\nApplies to this new session only.\nYOLO bypasses approval prompts; Codex also disables its sandbox.\nEnter starts · Escape cancels", safe_label(path)),
+                format!("{}\n{}Applies to this session only.\nYOLO bypasses approval prompts; Codex also disables its sandbox.\nEnter starts · Escape cancels", safe_label(path), if *resume { "Native resume: " } else { "Fresh session: " }),
+            ),
+            Dialog::AgentStart(d, path, provider) => (
+                format!("{} session · {}", provider, identity(&app.devices[*d])),
+                vec!["Fresh session".into(), "Resume latest session".into()],
+                format!("{}\nFresh starts a new conversation. Resume uses the provider's native {} resume command in this folder.\nEnter chooses · Escape cancels", safe_label(path), if provider == "codex" { "Codex" } else { "Claude" }),
             ),
             Dialog::StopShell(d, session) => (
                 format!("Stop {} session?", session.provider), vec!["Keep session".into(), "Stop session".into()],
@@ -1514,14 +1529,28 @@ pub(super) fn render_at(
                 format!("Matching {provider} · {}", identity(&app.devices[*d])),
                 vec![
                     format!("Open existing · {}", safe_label(&s.name)),
-                    "Create another session".into(),
+                    "Resume latest session".into(),
+                    "Create fresh session".into(),
                 ],
-                safe_label(path),
+                format!("{}\nResume uses the provider's native command in this folder; fresh starts a new conversation.", safe_label(path)),
             ),
             Dialog::Peer(d) => (
                 format!("Device · {}", safe_label(&app.devices[*d].name)),
                 vec!["Open sessions".into(), "Browse files".into(), "New persistent shell · tmux".into(), "New session".into(), "SSH terminal · exit returns".into()],
                 format!("{}\n{}\nFrom viewer · helper evidence\nVia selected device: unknown", identity(&app.devices[*d]), app.peer_status(*d)),
+            ),
+            Dialog::RemoveDevice(d) => (
+                format!("Remove {}?", safe_label(&app.devices[*d].name)),
+                vec!["Keep device".into(), "Remove from CX".into()],
+                format!("This removes the device from this viewer's registry and clears its local policy and saved route.\n{}\nRemote files and sessions are not changed.", identity(&app.devices[*d])),
+            ),
+            Dialog::EditDevice(d) => (
+                format!("Edit {}", safe_label(&app.devices[*d].name)),
+                vec!["SSH address".into(), match app.device_policy(*d).access {
+                    store::AccessMode::Core => "Access: bidirectional · switch to single-direction".into(),
+                    store::AccessMode::Directed => "Access: single-direction · switch to bidirectional".into(),
+                }, "Remove device".into(), "Cancel".into()],
+                format!("Current target: {}\nEdit the SSH alias or user@host. The device identity and posture stay unchanged.", safe_label(app.devices[*d].target.as_deref().unwrap_or("unknown"))),
             ),
             Dialog::Neighbor(d, candidate) => (
                 format!("Neighbor · {}", safe_label(candidate["address"].as_str().unwrap_or("unknown"))),
@@ -1568,7 +1597,10 @@ pub(super) fn render_at(
             Dialog::SessionChooser(..) | Dialog::ContainerProvider(..)
         ) {
             render_session_chooser(frame, app, area, dialog, &title, &detail);
-        } else if matches!(dialog, Dialog::Delete(..) | Dialog::StopShell(..)) {
+        } else if matches!(
+            dialog,
+            Dialog::Delete(..) | Dialog::StopShell(..) | Dialog::RemoveDevice(..)
+        ) {
             let stop = matches!(dialog, Dialog::StopShell(..));
             let rect = confirmation_popup(area, &detail);
             frame.render_widget(Clear, rect);
@@ -1776,6 +1808,12 @@ pub(super) fn render_at(
         if app.view == View::Work {
             help.push(key_row("d", "Stop selected CX-managed session · confirm"));
             help.push(key_row("w", "Watch selected session · read-only"));
+        }
+        if app.focus == Focus::Devices {
+            help.push(key_row(
+                "b",
+                "Toggle selected remote device access · * means single-direction",
+            ));
         }
         if app.view == View::Files && app.browser.as_ref().is_some_and(|b| b.preview.is_some()) {
             help.extend([

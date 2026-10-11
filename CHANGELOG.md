@@ -4,6 +4,79 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 ## Unreleased
 
+## v0.1.59
+
+### Fixes
+- Keep the single-direction marker visible by placing it before long device names.
+
+## v0.1.58
+
+### Fixes
+- Update the PTY session chooser fixture to follow capability-aware profile filtering, preventing stale expectations from failing push checks.
+
+## v0.1.57
+
+### Changes
+- Replace device access arrows with a subtle `*` only on single-direction devices.
+- Add the access toggle to the device edit menu with its current state and next action.
+
+## v0.1.56
+
+### Fixes
+- Use subtle `↔` / `→` device access markers with ASCII fallbacks.
+- Show only available session profiles in the new-session panel, with matching navigation and shortcuts.
+
+## v0.1.55
+
+### Fixes
+- Keep SSH target validation local to the store so the full integration-test fixtures and portable builds compile correctly.
+
+## v0.1.54
+
+### Fixes
+- Use the single-cell stacked opposing-arrow glyph `⇄` for bidirectional device posture, retaining `<->` in ASCII mode.
+
+## v0.1.53
+
+### Features
+- Add an `e` device edit menu for changing an enrolled SSH alias/address or opening the existing removal confirmation. Address edits preserve machine identity and posture while clearing stale reachability state and old saved routes.
+- Quiet all connection failures for devices explicitly marked down, including direct actions, so a powered-off robot cannot produce repeated error notices.
+
+## v0.1.52
+
+### Fixes
+- Use the empty-circle down marker again and widen the bidirectional posture marker to `←→` so both states remain legible.
+- Passive reachability failures now update the device state without producing an error notification; actionable operation failures still use notifications.
+- Document the posture controls and keep the local device protected from access or availability changes.
+
+## v0.1.51
+
+### Fixes
+- Widen and space device access arrows so bidirectional and viewer-only posture markers remain legible in the sidebar.
+- Remove the persistent unavailable-device count from the footer; connection failures continue through the floating typed notification panel.
+
+## v0.1.50
+
+### Improvements
+- Remote devices can be removed from the local CX registry with confirmation (`x` in the Devices panel or `cx device remove NAME`). Removal also clears the saved local policy and SSH jump route.
+- Mark a device down with `d` or up with `u`. Down devices show a muted marker, skip background helper/network/provider checks, and do not generate repeated unreachable notices.
+- Newly enrolled devices are recorded as bidirectional mesh peers; `b` still toggles an enrolled device back to viewer-only access.
+
+## v0.1.49
+
+### Improvements
+- Codex and Claude session launchers now offer a fresh session or the provider-native latest-session resume flow. Resume keeps the selected Default/YOLO permission mode and invokes `codex resume --last` or `claude --continue` directly.
+- Existing live CX sessions can still be attached separately, while choosing a fresh session always starts a new conversation.
+
+## v0.1.48
+
+### Features
+- Device list rows show clear `↔` (bidirectional) and `→` (viewer-to-device) access markers. Press `b` while a remote device is selected to toggle its local access posture; the local device is protected.
+
+### Fixes
+- Integrated the bounded device policy store and CLI promotion/demotion commands into the current release line.
+
+
 No changes queued.
 
 ## v0.1.47

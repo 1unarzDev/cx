@@ -408,7 +408,8 @@ enum Dialog {
     ContainerConfirm(usize, crate::containers::Container, String),
     Device(ChooseDevice),
     Provider(usize, Option<String>),
-    Permissions(usize, String, String),
+    Permissions(usize, String, String, bool),
+    AgentStart(usize, String, String),
     Matching(usize, String, String, Session),
     Jobs,
     Links(Vec<crate::markdown_links::Link>),
@@ -417,10 +418,13 @@ enum Dialog {
     PendingExit(usize),
     Neighbor(usize, Value),
     Peer(usize),
+    RemoveDevice(usize),
+    EditDevice(usize),
 }
 
 struct App {
     devices: Vec<Device>,
+    policies: Vec<store::DevicePolicy>,
     device: usize,
     focus: Focus,
     view: View,
@@ -487,6 +491,7 @@ struct App {
     neighbor_budget: usize,
     network_add_target: Option<(usize, String)>,
     pending_add_via: Option<Device>,
+    pending_edit: Option<usize>,
     clipboard: Option<Clipboard>,
     rename_target: Option<(usize, Entry)>,
     rename_cursor: usize,
@@ -530,6 +535,10 @@ impl App {
     }
 
     fn new(devices: Vec<Device>, tx: mpsc::SyncSender<Task>) -> Self {
+        let policies = devices
+            .iter()
+            .map(|device| store::policy(device).unwrap_or_default())
+            .collect();
         let work = devices
             .iter()
             .map(|_| Cached {
@@ -541,6 +550,7 @@ impl App {
             .collect();
         Self {
             devices,
+            policies,
             device: 0,
             focus: Focus::Workspace,
             view: View::Work,
@@ -607,6 +617,7 @@ impl App {
             neighbor_budget: 32,
             network_add_target: None,
             pending_add_via: None,
+            pending_edit: None,
             clipboard: None,
             rename_target: None,
             rename_cursor: 0,
@@ -627,6 +638,111 @@ impl App {
             tx,
         }
     }
+    fn device_policy(&self, device: usize) -> store::DevicePolicy {
+        self.policies.get(device).copied().unwrap_or_default()
+    }
+    fn background_checks_enabled(&self, device: usize) -> bool {
+        device < self.devices.len()
+            && (self.devices[device].target.is_none()
+                || self.device_policy(device).availability == store::Availability::UsuallyUp)
+    }
+    fn toggle_access(&mut self) {
+        let Some(device) = self.device.checked_sub(1) else {
+            self.set_notice_as(
+                NoticeKind::Warning,
+                "Select one remote device before changing its access posture".into(),
+            );
+            return;
+        };
+        let current = self.device_policy(device);
+        let next = match current.access {
+            store::AccessMode::Core => store::AccessMode::Directed,
+            store::AccessMode::Directed => store::AccessMode::Core,
+        };
+        match store::set_access(&self.devices[device], next) {
+            Ok(policy) => {
+                if let Some(slot) = self.policies.get_mut(device) {
+                    *slot = policy;
+                }
+                let message = match next {
+                    store::AccessMode::Core => "Bidirectional access enabled",
+                    store::AccessMode::Directed => "Viewer-to-device access only",
+                };
+                self.set_notice_as(
+                    NoticeKind::Success,
+                    format!("{message} · {}", identity(&self.devices[device])),
+                );
+            }
+            Err(error) => self.set_notice_as(
+                NoticeKind::Error,
+                safe_text(&format!("Access posture unchanged: {error:#}")),
+            ),
+        }
+    }
+    fn set_availability(&mut self, availability: store::Availability) {
+        let Some(device) = self.device.checked_sub(1) else {
+            self.set_notice_as(
+                NoticeKind::Warning,
+                "The local device is always available".into(),
+            );
+            return;
+        };
+        match store::set_availability(&self.devices[device], availability) {
+            Ok(policy) => {
+                if let Some(slot) = self.policies.get_mut(device) {
+                    *slot = policy;
+                }
+                let message = if availability == store::Availability::UsuallyDown {
+                    "Device marked down · background checks paused"
+                } else {
+                    "Device marked up · background checks enabled"
+                };
+                self.set_notice_as(
+                    NoticeKind::Success,
+                    format!("{message} · {}", identity(&self.devices[device])),
+                );
+            }
+            Err(error) => self.set_notice_as(
+                NoticeKind::Error,
+                safe_text(&format!("Availability unchanged: {error:#}")),
+            ),
+        }
+    }
+    fn remove_selected_device(&mut self) {
+        let Some(index) = self.device.checked_sub(1) else {
+            self.set_notice_as(
+                NoticeKind::Warning,
+                "The local device cannot be removed".into(),
+            );
+            return;
+        };
+        let device = self.devices[index].clone();
+        match store::remove_device(&device.id) {
+            Ok(_) => {
+                self.browser = None;
+                self.other_browser = None;
+                self.destination_active = false;
+                self.devices.remove(index);
+                self.policies.remove(index);
+                self.work.remove(index);
+                self.providers.clear();
+                self.network.clear();
+                self.peer_evidence.clear();
+                self.peer_checks.clear();
+                self.device = self.device.min(self.devices.len());
+                self.view = View::Work;
+                self.focus = Focus::Devices;
+                self.set_notice_as(
+                    NoticeKind::Success,
+                    format!("Removed {} from this CX viewer", safe_label(&device.name)),
+                );
+            }
+            Err(error) => self.set_notice_as(
+                NoticeKind::Error,
+                safe_text(&format!("Device was not removed: {error:#}")),
+            ),
+        }
+    }
     fn focus_label(&self) -> &'static str {
         if self.help {
             return "Help";
@@ -643,6 +759,7 @@ impl App {
                 Dialog::SessionChooser(..) => "New session",
                 Dialog::Provider(..) => "Provider",
                 Dialog::Permissions(..) => "Session permissions",
+                Dialog::AgentStart(..) => "Agent session",
                 Dialog::Matching(..) => "Session choice",
                 Dialog::Jobs => {
                     if self.dialog_detail_focus {
@@ -656,6 +773,8 @@ impl App {
                 Dialog::PendingExit(_) => "Pending actions",
                 Dialog::Neighbor(..) => "Neighbor actions",
                 Dialog::Peer(_) => "Device actions",
+                Dialog::RemoveDevice(_) => "Remove device",
+                Dialog::EditDevice(_) => "Edit device",
             };
         }
         if let Some(input) = self.input {
@@ -663,7 +782,13 @@ impl App {
                 Input::Search | Input::PreviewSearch => "Search",
                 Input::Palette => "Actions",
                 Input::Command => "Run command",
-                Input::Add => "Add by SSH address",
+                Input::Add => {
+                    if self.pending_edit.is_some() {
+                        "Edit SSH address"
+                    } else {
+                        "Add by SSH address"
+                    }
+                }
                 Input::Mkdir => "New folder",
                 Input::Rename => "Rename",
                 Input::Filter => "Filter",
@@ -743,7 +868,10 @@ impl App {
     }
     fn refresh_work(&mut self) {
         for index in 0..self.devices.len() {
-            if (self.device == 0 || self.device == index + 1) && !self.work[index].loading {
+            if self.background_checks_enabled(index)
+                && (self.device == 0 || self.device == index + 1)
+                && !self.work[index].loading
+            {
                 self.work[index].loading = self.send(index, Operation::Sessions);
                 if !self.work[index].loading {
                     self.set_notice_as(
@@ -754,7 +882,9 @@ impl App {
             }
         }
         for index in 0..self.devices.len() {
-            self.check_providers(index);
+            if self.background_checks_enabled(index) {
+                self.check_providers(index);
+            }
         }
     }
     fn actual_device(&self) -> Option<usize> {
@@ -1007,7 +1137,17 @@ impl App {
         }
         choices
     }
+    pub(super) fn host_session_choices(&self, device: usize) -> Vec<&'static menus::SessionChoice> {
+        let available = self.provider_choices(device);
+        menus::HOST
+            .iter()
+            .filter(|choice| available.contains(&choice.provider))
+            .collect()
+    }
     fn check_providers(&mut self, device: usize) {
+        if !self.background_checks_enabled(device) {
+            return;
+        }
         if !self.provider_loading.contains(&device)
             && self
                 .providers
@@ -1207,7 +1347,8 @@ impl App {
     }
     fn refresh_containers(&mut self) {
         for d in 0..self.devices.len() {
-            if (self.device == 0 || self.device == d + 1)
+            if self.background_checks_enabled(d)
+                && (self.device == 0 || self.device == d + 1)
                 && !self.containers_loading.contains(&d)
                 && self.send(d, Operation::Containers)
             {
@@ -1296,6 +1437,7 @@ impl App {
             directory: scope.folder.clone(),
             provider,
             name: String::new(),
+            resume: false,
         };
         self.creating = self.send(
             d,
@@ -1597,6 +1739,9 @@ impl App {
             let Some(d) = self.peer_checks.pop_front() else {
                 break;
             };
+            if !self.background_checks_enabled(d) {
+                continue;
+            }
             if self.provider_loading.contains(&d) {
                 continue;
             }
@@ -1817,6 +1962,9 @@ impl App {
                 self.network_refresh_queue
                     .retain(|d| self.device == 0 || self.device == d + 1);
                 for d in 0..self.devices.len() {
+                    if !self.background_checks_enabled(d) {
+                        continue;
+                    }
                     if self.device > 0 && self.device != d + 1 {
                         continue;
                     }
@@ -1831,7 +1979,8 @@ impl App {
                     }
                 }
                 for d in 0..self.devices.len() {
-                    if (self.device == 0 || self.device == d + 1)
+                    if self.background_checks_enabled(d)
+                        && (self.device == 0 || self.device == d + 1)
                         && !self.network_inflight.contains(&d)
                         && !self.network_candidates_inflight.contains(&d)
                         && !self.network_refresh_queue.contains(&d)
@@ -2425,17 +2574,24 @@ impl App {
         {
             self.dialog = Some(Dialog::Matching(d, directory, provider, s));
             self.dialog_selected = 0;
+        } else if provider == "codex" || provider == "claude" {
+            self.dialog = Some(Dialog::AgentStart(d, directory, provider));
+            self.dialog_selected = 0;
         } else {
             self.create_at(d, directory, provider);
         }
     }
+    fn resume_at(&mut self, d: usize, directory: String, provider: String) {
+        self.dialog = Some(Dialog::Permissions(d, directory, provider, true));
+        self.dialog_selected = 0;
+    }
     fn create_at(&mut self, d: usize, directory: String, provider: String) {
         if provider != "shell" {
-            self.dialog = Some(Dialog::Permissions(d, directory, provider));
+            self.dialog = Some(Dialog::Permissions(d, directory, provider, false));
             self.dialog_selected = 0;
             return;
         }
-        self.create_permission_session(d, directory, provider, false);
+        self.create_permission_session(d, directory, provider, false, false);
     }
     fn create_permission_session(
         &mut self,
@@ -2443,6 +2599,7 @@ impl App {
         directory: String,
         provider: String,
         yolo: bool,
+        resume: bool,
     ) {
         let key = unique_key();
         // Execution helper generates the label after resolving the directory.
@@ -2452,6 +2609,7 @@ impl App {
             directory,
             provider: provider.clone(),
             name,
+            resume,
         };
         self.creating = self.send(
             d,
@@ -2616,7 +2774,7 @@ impl App {
             return;
         }
         let count = match &dialog {
-            Dialog::SessionChooser(..) => menus::HOST.len(),
+            Dialog::SessionChooser(d, _) => self.host_session_choices(*d).len(),
             Dialog::DevcontainerUp(..) => 2,
             Dialog::ContainerActions(_, c) => container_action_labels(c).len(),
             Dialog::ContainerProvider(..) => menus::CONTAINER.len(),
@@ -2625,12 +2783,15 @@ impl App {
             Dialog::Links(links) => links.len(),
             Dialog::Device(purpose) => self.device_choices(*purpose).len(),
             Dialog::Provider(d, _) => self.provider_choices(*d).len(),
-            Dialog::Matching(..) | Dialog::Permissions(..) => 2,
+            Dialog::AgentStart(..) | Dialog::Permissions(..) => 2,
+            Dialog::Matching(..) => 3,
             Dialog::Jobs => self.job_rows().len(),
             Dialog::Delete(..) | Dialog::StopShell(..) => 2,
             Dialog::PendingExit(_) => 2,
             Dialog::Neighbor(..) => 1,
             Dialog::Peer(_) => 5,
+            Dialog::RemoveDevice(_) => 2,
+            Dialog::EditDevice(_) => 4,
         };
         let horizontal = matches!(
             dialog,
@@ -2656,7 +2817,11 @@ impl App {
             }
             return;
         }
-        if let Some(choices) = menus::session_choices(&dialog) {
+        let session_choices = match &dialog {
+            Dialog::SessionChooser(d, _) => Some(self.host_session_choices(*d)),
+            _ => menus::session_choices(&dialog).map(|choices| choices.iter().collect()),
+        };
+        if let Some(choices) = session_choices {
             if !key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -2773,7 +2938,14 @@ impl App {
             KeyCode::Enter => {
                 match dialog {
                     Dialog::SessionChooser(d, path) => {
-                        let provider = menus::HOST[self.dialog_selected].provider;
+                        let Some(choice) = self
+                            .host_session_choices(d)
+                            .get(self.dialog_selected)
+                            .copied()
+                        else {
+                            return;
+                        };
+                        let provider = choice.provider;
                         if !self.provider_choices(d).contains(&provider) {
                             self.check_providers(d);
                             self.set_notice_as(NoticeKind::Warning, if self.provider_loading.contains(&d) {
@@ -2949,7 +3121,15 @@ impl App {
                         self.launch_provider = Some(provider);
                         self.open_browser(d, "~".into());
                     }
-                    Dialog::Permissions(d, path, provider) => {
+                    Dialog::AgentStart(d, path, provider) => {
+                        self.dialog = None;
+                        if self.dialog_selected == 0 {
+                            self.create_at(d, path, provider);
+                        } else {
+                            self.resume_at(d, path, provider);
+                        }
+                    }
+                    Dialog::Permissions(d, path, provider, resume) => {
                         let yolo = self.dialog_selected == 1;
                         if yolo
                             && self.devices[d].target.is_some()
@@ -2963,12 +3143,14 @@ impl App {
                             return;
                         }
                         self.dialog = None;
-                        self.create_permission_session(d, path, provider, yolo);
+                        self.create_permission_session(d, path, provider, yolo, resume);
                     }
                     Dialog::Matching(d, path, provider, session) => {
                         self.dialog = None;
                         if self.dialog_selected == 0 {
                             self.pending_attach = Some((d, session, false));
+                        } else if self.dialog_selected == 1 {
+                            self.resume_at(d, path, provider);
                         } else {
                             self.create_at(d, path, provider);
                         }
@@ -3040,6 +3222,31 @@ impl App {
                             }
                         }
                     }
+                    Dialog::RemoveDevice(_) => {
+                        if self.dialog_selected == 1 {
+                            self.dialog = None;
+                            self.remove_selected_device();
+                        } else {
+                            self.dialog = None;
+                        }
+                    }
+                    Dialog::EditDevice(d) => match self.dialog_selected {
+                        0 => {
+                            self.dialog = None;
+                            self.pending_edit = Some(d);
+                            self.input = Some(Input::Add);
+                            self.text = self.devices[d].target.clone().unwrap_or_default();
+                        }
+                        1 => {
+                            self.device = d + 1;
+                            self.toggle_access();
+                        }
+                        2 => {
+                            self.dialog = Some(Dialog::RemoveDevice(d));
+                            self.dialog_selected = 0;
+                        }
+                        _ => self.dialog = None,
+                    },
                     Dialog::Neighbor(d, candidate) => {
                         self.dialog = None;
                         self.connect_neighbor(d, candidate);
@@ -3120,16 +3327,30 @@ impl App {
             .as_ref()
             .err()
             .is_some_and(transport::is_connection_failure);
+        let passive_connection_check = matches!(
+            reply.op,
+            Operation::Info
+                | Operation::Sessions
+                | Operation::Network
+                | Operation::NetworkCandidates
+                | Operation::Containers
+                | Operation::ProbeCandidate { .. }
+        );
+        let known_down = self
+            .devices
+            .get(reply.device)
+            .is_some_and(|_| !self.background_checks_enabled(reply.device));
         let notify_error = if reply.result.is_ok() {
             if reply.generation == self.generation {
                 self.unavailable_notified
                     .remove(&self.devices[reply.device].id);
             }
             true
+        } else if connection_failure && (passive_connection_check || known_down) {
+            // The sidebar's empty-circle state is the passive reachability signal.
+            false
         } else if connection_failure {
-            // Quiet neighbor probes and obsolete file replies must not consume the first notice.
-            !matches!(reply.op, Operation::ProbeCandidate { .. })
-                && (reply.generation == self.generation || file_action)
+            (reply.generation == self.generation || file_action)
                 && self
                     .unavailable_notified
                     .insert(self.devices[reply.device].id.clone())
@@ -3396,8 +3617,12 @@ impl App {
         // Session caches remain useful across view changes; navigation responses do not.
         match reply.op {
             Operation::Info => {
-                let previous = if matches!(self.dialog, Some(Dialog::Provider(d, _)) if d == reply.device)
+                let previous = if matches!(self.dialog, Some(Dialog::SessionChooser(d, _)) if d == reply.device)
                 {
+                    self.host_session_choices(reply.device)
+                        .get(self.dialog_selected)
+                        .map(|choice| choice.provider.to_string())
+                } else if matches!(self.dialog, Some(Dialog::Provider(d, _)) if d == reply.device) {
                     let mut choices = vec!["shell".to_string()];
                     if let Some((available, _)) = self.providers.get(&reply.device) {
                         choices.extend(
@@ -3436,6 +3661,16 @@ impl App {
                     .unwrap_or_default();
                 self.providers
                     .insert(reply.device, (available, transport::now()));
+                if matches!(self.dialog, Some(Dialog::SessionChooser(d, _)) if d == reply.device) {
+                    self.dialog_selected = previous
+                        .as_ref()
+                        .and_then(|provider| {
+                            self.host_session_choices(reply.device)
+                                .iter()
+                                .position(|choice| choice.provider == provider)
+                        })
+                        .unwrap_or(0);
+                }
                 if matches!(self.dialog, Some(Dialog::Provider(d, _)) if d == reply.device) {
                     self.dialog_selected = previous
                         .and_then(|provider| {
@@ -3990,6 +4225,7 @@ impl App {
                     self.command_target = None;
                     self.network_add_target = None;
                     self.pending_add_via = None;
+                    self.pending_edit = None;
                 }
                 KeyCode::Backspace => {
                     if matches!(mode, Input::Rename | Input::Command) {
@@ -4161,6 +4397,26 @@ impl App {
                             self.text.clone()
                         };
                         if transport::valid_target(&target) {
+                            if let Some(device) = self.pending_edit.take() {
+                                match store::update_target(&self.devices[device], &target) {
+                                    Ok(updated) => {
+                                        self.devices[device] = updated;
+                                        self.providers.remove(&device);
+                                        self.work[device].error = None;
+                                        self.work[device].fetched = 0;
+                                        self.set_notice_as(
+                                            NoticeKind::Success,
+                                            "SSH address updated · refresh to verify the connection".into(),
+                                        );
+                                    }
+                                    Err(error) => self.set_notice_as(
+                                        NoticeKind::Error,
+                                        safe_text(&format!("SSH address unchanged: {error:#}")),
+                                    ),
+                                }
+                                self.input = None;
+                                return;
+                            }
                             self.pending_add_via = self
                                 .network_add_target
                                 .take()
@@ -4428,6 +4684,21 @@ impl App {
                 } else {
                     -1
                 });
+            }
+            KeyCode::Char('b' | 'B') if self.focus == Focus::Devices => self.toggle_access(),
+            KeyCode::Char('d') if self.focus == Focus::Devices && self.device > 0 => {
+                self.set_availability(store::Availability::UsuallyDown)
+            }
+            KeyCode::Char('u') if self.focus == Focus::Devices && self.device > 0 => {
+                self.set_availability(store::Availability::UsuallyUp)
+            }
+            KeyCode::Char('x' | 'X') if self.focus == Focus::Devices && self.device > 0 => {
+                self.dialog_selected = 0;
+                self.dialog = Some(Dialog::RemoveDevice(self.device - 1));
+            }
+            KeyCode::Char('e' | 'E') if self.focus == Focus::Devices && self.device > 0 => {
+                self.dialog_selected = 0;
+                self.dialog = Some(Dialog::EditDevice(self.device - 1));
             }
             KeyCode::Char('n') => self.session_shortcut(),
             KeyCode::Char('w') if self.view == View::Work && self.focus == Focus::Workspace => {
@@ -8088,6 +8359,11 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                         })
                         .collect();
                     app.devices = updated;
+                    app.policies = app
+                        .devices
+                        .iter()
+                        .map(|device| store::policy(device).unwrap_or_default())
+                        .collect();
                     app.set_notice_as(
                         NoticeKind::Success,
                         format!("Added {}", safe_label(&target)),

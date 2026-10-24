@@ -6,6 +6,7 @@ use crate::{
 mod container_agents;
 mod filters;
 mod rendering;
+mod session_preview;
 mod workspaces;
 #[cfg(test)]
 use rendering::render;
@@ -349,7 +350,6 @@ const ACTIONS: &[(Action, &str)] = &[
     ),
     (Action::Add, "Add by SSH address · alias / user@host"),
     (Action::Files, "Files · choose device · browse home"),
-    (Action::Shell, "New shell · choose device · start in home"),
     (
         Action::New,
         "New session · choose device, provider and folder",
@@ -456,6 +456,7 @@ struct CommandPanel {
     label: String,
 }
 struct App {
+    session_preview: session_preview::Snapshot,
     devices: Vec<Device>,
     policies: Vec<store::DevicePolicy>,
     device: usize,
@@ -547,12 +548,14 @@ struct App {
     pending_panel_expand: Option<(usize, Session)>,
     command_panel_label: Option<String>,
     pending_ptrace: Option<usize>,
+    pending_adoption: Option<(Device, Session, Instant)>,
     pending_terminal: Option<Device>,
     pending_add: Option<String>,
     quit: bool,
     force_update: bool,
     pending_requests: std::cell::Cell<usize>,
     panels: std::cell::RefCell<Vec<(Focus, bool, Rect)>>,
+    session_hits: std::cell::RefCell<Vec<(Rect, usize)>>,
     tx: mpsc::SyncSender<Task>,
 }
 impl App {
@@ -593,6 +596,7 @@ impl App {
             })
             .collect();
         let mut app = Self {
+            session_preview: session_preview::Snapshot::default(),
             devices,
             policies,
             device: 0,
@@ -683,12 +687,14 @@ impl App {
             pending_panel_expand: None,
             command_panel_label: None,
             pending_ptrace: None,
+            pending_adoption: None,
             pending_terminal: None,
             pending_add: None,
             quit: false,
             force_update: false,
             pending_requests: std::cell::Cell::new(0),
             panels: std::cell::RefCell::new(Vec::new()),
+            session_hits: std::cell::RefCell::new(Vec::new()),
             tx,
         };
         if let Ok(message) = std::env::var("CX_STARTUP_NOTICE") {
@@ -798,6 +804,7 @@ impl App {
         self.jobs.clear();
         self.pending_attach = None;
         self.attach_check = None;
+        self.pending_adoption = None;
         self.container_profiles.clear();
         self.container_profile_loading.clear();
         self.pending_command = None;
@@ -1420,10 +1427,12 @@ impl App {
             .filter(|(_, checked)| transport::now().saturating_sub(*checked) < 60)
             .map(|(caps, _)| caps.clone())
         else {
+            self.pending_adoption = Some((self.devices[device].clone(), session, Instant::now()));
             self.check_providers(device);
-            self.set_notice("Checking whether this terminal can move · press Enter again".into());
+            self.set_notice("Checking terminal availability… · Esc cancels".into());
             return;
         };
+        self.pending_adoption = None;
         if caps.iter().any(|c| c == "adopt-reptyr-v1") {
             if origin.holder.is_none() {
                 self.set_notice_as(
@@ -3763,6 +3772,30 @@ impl App {
         if reply.device >= self.devices.len() || reply.device >= self.work.len() {
             return;
         }
+        if let Operation::SessionPaneInput {
+            pane_id, session, ..
+        } = &reply.op
+        {
+            if reply.result.is_err()
+                && self
+                    .session_preview
+                    .focused
+                    .as_ref()
+                    .is_some_and(|(device, focused, pane)| {
+                        device.id == self.devices[reply.device].id
+                            && pane == pane_id
+                            && focused.terminal == session.terminal
+                    })
+            {
+                self.session_preview.focused = None;
+                self.set_notice("Terminal input failed; focus released".into());
+            }
+            return;
+        }
+        if matches!(reply.op, Operation::SessionPreview { .. }) {
+            self.apply_session_preview(reply);
+            return;
+        }
         if reply.generation < self.device_generation_floor {
             return;
         }
@@ -4043,6 +4076,20 @@ impl App {
                 }
                 if matches!(reply.op, Operation::Info) {
                     self.providers.remove(&reply.device);
+                    if self
+                        .pending_adoption
+                        .as_ref()
+                        .is_some_and(|(d, _, _)| d.id == self.devices[reply.device].id)
+                    {
+                        self.pending_adoption = None;
+                        self.set_notice_as(
+                            NoticeKind::Error,
+                            format!(
+                                "Terminal availability check failed: {}",
+                                safe_text(&e.to_string())
+                            ),
+                        );
+                    }
                 }
                 if is_sessions {
                     // Failed contact is not evidence that a cached terminal is attachable.
@@ -4157,6 +4204,8 @@ impl App {
                                     "claude",
                                     "codex",
                                     "native-command-v1",
+                                    "session-preview-v1",
+                                    "live-session-pane-v1",
                                     "stop-session-v1",
                                     "stop-agent-session-v1",
                                     "session-yolo-v1",
@@ -4175,6 +4224,21 @@ impl App {
                     .unwrap_or_default();
                 self.providers
                     .insert(reply.device, (available, transport::now()));
+                if self
+                    .pending_adoption
+                    .as_ref()
+                    .is_some_and(|(d, _, _)| d.id == self.devices[reply.device].id)
+                {
+                    let (device, session, started) = self.pending_adoption.take().unwrap();
+                    if device.target == self.devices[reply.device].target
+                        && started.elapsed() < Duration::from_secs(12)
+                        && self.work[reply.device].sessions.iter().any(|s| {
+                            workspaces::runtime_key(s) == workspaces::runtime_key(&session)
+                        })
+                    {
+                        self.adopt_external_session(reply.device, session);
+                    }
+                }
                 if let Some(Dialog::ContainerProvider(d, scope)) = self.dialog.clone() {
                     if d == reply.device {
                         self.check_container_profiles(d, &scope);
@@ -4847,6 +4911,13 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if key.code != KeyCode::Enter {
+            self.pending_adoption = None;
+        }
+        if self.pane_focused() {
+            self.session_pane_key(key);
+            return;
+        }
         // A command panel captures input (including Ctrl+C) while it is open.
         if self.command_panel.is_some() {
             self.command_panel_key(key);
@@ -5470,9 +5541,11 @@ impl App {
                         View::Containers => self.open_container_actions(),
                         View::Work => {
                             if let Some((d, s)) = self.selected_session() {
-                                self.open_session(d, s, false);
+                                if !self.focus_session_pane() {
+                                    self.open_session(d, s, false);
+                                }
                             } else if empty_work_can_create(self) {
-                                self.start_shell();
+                                self.session_shortcut();
                             }
                         }
                         View::Files => {
@@ -5888,6 +5961,37 @@ impl App {
         self.dialog = Some(Dialog::Links(links));
     }
     fn mouse(&mut self, mouse: MouseEvent, area: Rect) -> bool {
+        if self.pane_focused() {
+            return true;
+        }
+        if self.view == View::Work
+            && !self.help
+            && self.dialog.is_none()
+            && self.input.is_none()
+            && matches!(
+                mouse.kind,
+                MouseEventKind::Moved | MouseEventKind::Down(event::MouseButton::Left)
+            )
+        {
+            let target = self
+                .session_hits
+                .borrow()
+                .iter()
+                .find(|(rect, _)| {
+                    rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                })
+                .map(|(_, index)| *index);
+            if let Some(index) = target {
+                if self.selected != index {
+                    self.attach_check = None;
+                    self.pending_attach = None;
+                    self.pending_adoption = None;
+                    self.selected = index;
+                }
+                self.focus = Focus::Workspace;
+                return true;
+            }
+        }
         if matches!(
             mouse.kind,
             MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -6237,7 +6341,6 @@ fn sidebar_actions(app: &App) -> Vec<(Action, &'static str)> {
         (Action::Files, "Files"),
         (Action::Network, "Network"),
         (Action::Containers, "Containers"),
-        (Action::Shell, "New shell"),
         (Action::Jobs, "Transfers"),
     ];
     actions.retain(|(action, _)| {
@@ -8348,6 +8451,7 @@ struct Screen {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
     active: bool,
     mouse: bool,
+    paste: bool,
 }
 impl Screen {
     fn new() -> Result<Self> {
@@ -8368,7 +8472,19 @@ impl Screen {
             terminal,
             active: true,
             mouse: false,
+            paste: false,
         })
+    }
+    fn bracketed_paste(&mut self, enabled: bool) -> Result<()> {
+        if enabled != self.paste {
+            if enabled {
+                execute!(self.terminal.backend_mut(), event::EnableBracketedPaste)?;
+            } else {
+                execute!(self.terminal.backend_mut(), event::DisableBracketedPaste)?;
+            }
+            self.paste = enabled;
+        }
+        Ok(())
     }
     fn mouse_capture(&mut self, enabled: bool) -> Result<()> {
         if enabled != self.mouse {
@@ -8388,6 +8504,7 @@ impl Screen {
     /// Final teardown (Drop) passes `false` so the user's own terminal is kept.
     fn suspend(&mut self, clear: bool) -> Result<()> {
         if self.active {
+            let paste = self.bracketed_paste(false);
             let mouse = self.mouse_capture(false);
             self.active = false;
             let raw = terminal::disable_raw_mode();
@@ -8402,6 +8519,7 @@ impl Screen {
                 Ok(())
             };
             let cursor = self.terminal.show_cursor();
+            paste?;
             mouse?;
             raw?;
             leave?;
@@ -8686,10 +8804,18 @@ fn start_task_workers(rx: mpsc::Receiver<Task>, replies: mpsc::Sender<Reply>) {
         let panel = matches!(
             task.op,
             Operation::CommandPanel { .. }
+                | Operation::SessionPreview { .. }
+                | Operation::SessionPaneInput { .. }
                 | Operation::CapturePane { .. }
                 | Operation::PaneInput { .. }
                 | Operation::PaneClose { .. }
         );
+        if matches!(task.op, Operation::Info) {
+            return format!(
+                "capabilities:{}",
+                task.execution.target.as_deref().unwrap_or("<local>")
+            );
+        }
         match &task.execution.target {
             Some(target) if panel => format!("panel:{target}"),
             Some(target) => target.clone(),
@@ -8989,6 +9115,18 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         }
         for update in transport::drain_host_updates() {
             app.host_updated(update);
+            dirty = true;
+        }
+        if app
+            .pending_adoption
+            .as_ref()
+            .is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(12))
+        {
+            app.pending_adoption = None;
+            app.set_notice_as(
+                NoticeKind::Warning,
+                "Terminal availability timed out · no move was started".into(),
+            );
             dirty = true;
         }
         app.start_next_file_action();
@@ -9358,7 +9496,9 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         // Capture wheel reports throughout cx so the emulator does not replace
         // them with accelerated arrow-key bursts. suspend() releases this before
         // handing the terminal to SSH/tmux/native commands.
+        screen.bracketed_paste(app.pane_focused())?;
         screen.mouse_capture(true)?;
+        dirty |= app.refresh_session_preview(screen.terminal.size()?.width);
         if dirty {
             screen
                 .terminal
@@ -9367,6 +9507,9 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         }
         let mut wait =
             notifications::poll_interval(app.notice_started, app.notice_deadline, Instant::now());
+        if app.view == View::Work {
+            wait = wait.min(Duration::from_millis(250));
+        }
         if app.command_panel.as_ref().is_some_and(|p| p.alive) {
             wait = wait.min(Duration::from_millis(80));
         }
@@ -9379,6 +9522,10 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                     Event::Key(k) => {
                         last_interaction = Instant::now();
                         app.key(k);
+                        dirty = true;
+                    }
+                    Event::Paste(text) if app.pane_focused() => {
+                        app.session_pane_paste(&text);
                         dirty = true;
                     }
                     Event::Resize(_, _) => {
@@ -9491,7 +9638,7 @@ fn file_endpoint_label(device: &Device, scope: &Option<ContainerScope>) -> Strin
 /// Encode a key for delivery to a command pane, or None if it has no bytes.
 fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    Some(match key.code {
+    let mut bytes = match key.code {
         KeyCode::Char(c) => {
             if ctrl {
                 let b = (c.to_ascii_uppercase() as u8).wrapping_sub(0x40);
@@ -9505,6 +9652,7 @@ fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
                 c.encode_utf8(&mut buf).as_bytes().to_vec()
             }
         }
+        KeyCode::Esc => vec![0x1b],
         KeyCode::Enter => vec![b'\r'],
         KeyCode::Backspace => vec![0x7f],
         KeyCode::Tab => vec![b'\t'],
@@ -9518,7 +9666,11 @@ fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::PageDown => b"\x1b[6~".to_vec(),
         KeyCode::Delete => b"\x1b[3~".to_vec(),
         _ => return None,
-    })
+    };
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        bytes.insert(0, 0x1b);
+    }
+    Some(bytes)
 }
 /// Inner panel size for a command panel, bounded for readability.
 fn command_panel_size(area: ratatui::layout::Size) -> (u16, u16) {

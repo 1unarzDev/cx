@@ -235,7 +235,18 @@ fn request_once(d: &Device, op: Operation) -> Result<serde_json::Value> {
         let mut all = CONNECTIONS
             .lock()
             .map_err(|_| anyhow!("transport lock unavailable"))?;
-        all.entry(target.clone())
+        // Screen reads must not queue behind inventory on the metadata channel.
+        let channel = if matches!(
+            &op,
+            Operation::SessionPreview { .. } | Operation::SessionPaneInput { .. }
+        ) {
+            format!("session-preview:{target}")
+        } else if matches!(&op, Operation::Info) {
+            format!("capabilities:{target}")
+        } else {
+            target.clone()
+        };
+        all.entry(channel)
             .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(None)))
             .clone()
     };
@@ -258,6 +269,11 @@ fn request_once(d: &Device, op: Operation) -> Result<serde_json::Value> {
         *slot = Some(Connection::open(target)?);
     }
     let response_timeout = if matches!(
+        &op,
+        Operation::SessionPreview { .. } | Operation::SessionPaneInput { .. }
+    ) {
+        3
+    } else if matches!(
         &op,
         Operation::DevcontainerUp { .. } | Operation::DevcontainerRebuild { .. }
     ) {

@@ -181,6 +181,7 @@ pub(super) fn render_at(
             Constraint::Min(0),
         ])
         .split(content[0]);
+    app.session_hits.borrow_mut().clear();
     *app.panels.borrow_mut() = vec![
         (Focus::Devices, false, sidebar[0]),
         (Focus::Actions, false, sidebar[1]),
@@ -420,6 +421,15 @@ pub(super) fn render_at(
     let workspace = split_workspace[0];
     match app.view {
         View::Work => {
+            let workspace = session_preview::render(frame, app, workspace);
+            // Only the list owns wheel navigation; the snapshot and metadata
+            // footer must never move the selected session behind the pointer.
+            app.panels
+                .borrow_mut()
+                .retain(|(focus, _, _)| *focus != Focus::Workspace);
+            app.panels
+                .borrow_mut()
+                .push((Focus::Workspace, false, workspace));
             let rows = app.session_rows();
             if rows.is_empty() {
                 let checking = app
@@ -463,7 +473,7 @@ pub(super) fn render_at(
                         if app.creating {
                             "Creating session…"
                         } else {
-                            "[ Enter / n  New shell ]"
+                            "[ Enter / n  New session ]"
                         },
                         if app.focus == Focus::Workspace && !app.creating {
                             selected_style()
@@ -509,13 +519,14 @@ pub(super) fn render_at(
                 } else {
                     workspace
                 };
-                let compact = workspace.width < 50;
+                let compact = workspace.width < 70;
                 let state_width = if rows.iter().any(|(_, s)| s.activity.is_some()) {
                     10
                 } else {
                     8
                 };
                 let mut display_rows = Vec::new();
+                let mut session_display_rows = Vec::new();
                 let mut selected_row = 0;
                 let mut last_project = None;
                 for (index, (i, s)) in rows.iter().enumerate() {
@@ -542,6 +553,7 @@ pub(super) fn render_at(
                         );
                         last_project = Some(s.directory.as_str());
                     }
+                    session_display_rows.push((display_rows.len(), index));
                     if index == app.selected {
                         selected_row = display_rows.len();
                     }
@@ -549,9 +561,13 @@ pub(super) fn render_at(
                     let fresh = status.starts_with('+');
                     let badge = format!("[{}]", safe_label(menus::session_label(app, *i, s)));
                     let name = if s.agent_tasks.is_empty() {
-                        safe_label(&s.name)
+                        session_preview::label(s)
                     } else {
-                        format!("{} · {} tasks", safe_label(&s.name), s.agent_tasks.len())
+                        format!(
+                            "{} · {} tasks",
+                            session_preview::label(s),
+                            s.agent_tasks.len()
+                        )
                     };
                     let name = format!("{}{}", if app.pinned(*i, s) { "* " } else { "" }, name);
                     let name = match s.origin.as_ref().filter(|_| s.id.starts_with("ext-")) {
@@ -657,6 +673,23 @@ pub(super) fn render_at(
                 .row_highlight_style(selected_style())
                 .highlight_symbol(if ascii() { "> " } else { "› " });
                 frame.render_stateful_widget(table, table_area, &mut state);
+                // Table offset includes group headers/spacers. Hit boxes must use
+                // the rendered rows, not index arithmetic over logical sessions.
+                let body_y = table_area.y.saturating_add(3); // border + header + margin
+                let bottom = table_area.bottom().saturating_sub(1);
+                let mut hits = app.session_hits.borrow_mut();
+                for (row, index) in session_display_rows {
+                    if row < state.offset() {
+                        continue;
+                    }
+                    let y = body_y.saturating_add((row - state.offset()) as u16);
+                    if y < bottom {
+                        hits.push((
+                            Rect::new(table_area.x + 1, y, table_area.width.saturating_sub(2), 1),
+                            index,
+                        ));
+                    }
+                }
             }
         }
         View::Files => {
@@ -1047,7 +1080,9 @@ pub(super) fn render_at(
             ));
         }
     }
-    let mut hints = if app.help {
+    let mut hints = if app.pane_focused() {
+        vec![("Ctrl+]", "Sessions"), ("Ctrl+O", "Expand terminal")]
+    } else if app.help {
         vec![("↑↓", "Scroll"), ("PgUpDn", "Page"), ("Esc", "Close")]
     } else if let Some(dialog) = &app.dialog {
         if matches!(dialog, Dialog::AgentTasks(..)) {
@@ -1237,7 +1272,7 @@ pub(super) fn render_at(
         ]
     } else if empty_work_can_create(app) && app.focus == Focus::Workspace {
         vec![
-            ("Enter/n", "New shell"),
+            ("Enter/n", "New session"),
             (
                 if local_only(app) { "a" } else { "/" },
                 if local_only(app) {
@@ -1329,8 +1364,17 @@ pub(super) fn render_at(
         );
     }
     if app.creating && app.dialog.is_none() && app.input.is_none() {
-        let rect = popup(workspace, 44, 5);
+        let rect = popup(workspace, 44, 6);
         frame.render_widget(Clear, rect);
+        let outer = block("New session".into(), true);
+        let inner = outer.inner(rect);
+        frame.render_widget(outer, rect);
+        let body = Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(2) / 2,
+            inner.width,
+            inner.height.min(2),
+        );
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(Span::styled(
@@ -1342,9 +1386,8 @@ pub(super) fn render_at(
                 )),
                 Line::from("Preparing the first screen…"),
             ])
-            .alignment(ratatui::layout::Alignment::Center)
-            .block(block("New session".into(), true)),
-            rect,
+            .alignment(ratatui::layout::Alignment::Center),
+            body,
         );
     }
     render_command_panel(frame, app, area);
@@ -1510,7 +1553,7 @@ pub(super) fn render_at(
                     ChooseDevice::Network => "Network · choose device or All devices",
                     ChooseDevice::AddGateway => "Add by SSH address · choose gateway",
                     ChooseDevice::SessionChooser => "New session · choose device",
-                    ChooseDevice::Shell => "New shell · choose device · starts in home",
+                    ChooseDevice::Shell => "New session · choose device · starts in home",
                     ChooseDevice::New => "New session · execution device",
                     ChooseDevice::Terminal => "SSH terminal · choose device · exit returns",
                     ChooseDevice::Files => "Files · choose device",
@@ -1610,7 +1653,7 @@ pub(super) fn render_at(
             ),
             Dialog::SessionPicker(d, path, scope, provider, rows) => (
                 format!("Sessions here · {}", identity(&app.devices[*d])),
-                rows.iter().map(|s| format!("{} · {} · {} · {}", safe_label(&s.provider), safe_label(&s.name), app.session_status(*d, s), safe_label(&s.id.chars().rev().take(6).collect::<String>().chars().rev().collect::<String>()))).chain(std::iter::once(if provider.is_empty() && scope.is_some() { "+ New session…".into() } else { format!("+ New {} session", if provider.is_empty() { "shell" } else { provider }) })).chain(container_agents::has_history(scope.as_ref(), provider).then(|| format!("Choose past conversation in {}…", safe_label(provider)))).collect(),
+                rows.iter().map(|s| format!("{} · {} · {} · {}", safe_label(&s.provider), session_preview::label(s), app.session_status(*d, s), safe_label(&s.id.chars().rev().take(6).collect::<String>().chars().rev().collect::<String>()))).chain(std::iter::once(if provider.is_empty() && scope.is_some() { "+ New session…".into() } else { format!("+ New {} session", if provider.is_empty() { "shell" } else { provider }) })).chain(container_agents::has_history(scope.as_ref(), provider).then(|| format!("Choose past conversation in {}…", safe_label(provider)))).collect(),
                 format!("{}{}\nEnter joins the selected runtime · New creates separate work\nNo conversation is selected by recency.", scope.as_ref().map(|c| format!("{} · ", safe_label(&c.name))).unwrap_or_default(), safe_label(if path.is_empty() { scope.as_ref().map(|c| c.folder.as_str()).unwrap_or("~") } else { path })),
             ),
             Dialog::PinnedEnded(d, s) => (
@@ -2255,7 +2298,7 @@ fn render_command_panel(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 /// Parse a tmux `capture-pane -e` line (SGR escapes) into a styled Line.
-fn ansi_line(raw: &str) -> Line<'static> {
+pub(super) fn ansi_line(raw: &str) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut style = Style::default();
     let mut text = String::new();

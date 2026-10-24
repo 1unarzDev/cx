@@ -104,3 +104,28 @@ For a robot reachable through another device, select that observer in Network; i
 Updates check signed stable releases in the background, retain the running version when offline, and restore the viewer when idle. The workspace also checks accessed SSH devices without authentication prompts; their own updater verifies the correct architecture and installs under its maintenance lock. If a remote device cannot download releases, the viewer downloads and verifies the signed artifact for that host architecture and transfers it over the existing SSH route. This supports ARM64 CoreOS and Jetson without replacing OS packages or changing their network. Remote checks run when a viewer accesses the host; a robot does not need its own running viewer or public egress. After a verified helper upgrade, metadata reconnects and previews reload without restarting terminals or jobs. Checks coalesce per host and back off when unavailable. Run `cx update --check` to check explicitly, or `cx update --device NAME` to update an enrolled SSH host. Sessions/jobs keep running independently. A lost metadata connection retries read-only session/device checks once; mutations are never replayed. Cached rows are unconfirmed until a successful Refresh; absent unpinned rows disappear, while pins remain saved references. Connection errors identify SSH access problems separately from terminal state.
 
 [Back to README](../README.md)
+
+
+### Integrated session terminals
+
+Sessions preserve provider-authored titles. Generic labels include folder, provider,
+and a compact runtime identity; separate conversations are never merged by label.
+Hovering over a session selects it and displays its styled tmux screen beside
+the list on wide terminals, or below it on narrower layouts. **Enter focuses that terminal** and expands its viewport within CX. Keys
+then go to the same running shell or agent. **Ctrl+] returns to session navigation**;
+**Ctrl+O opens a native full-terminal attachment**. Escape and Ctrl+C go to the
+focused application. At narrow widths Enter still focuses the integrated terminal.
+
+The pane preserves colors, blank rows, alternate-screen content and cursor location.
+It refreshes at up to 4 Hz while browsing and 10 Hz while focused. Its viewport
+follows the cursor when the existing terminal is larger than the available space.
+CX does not resize the original terminal. Screen text stays in memory, never in
+navigation caches or pins. Remote interactive panes require `live-session-pane-v1`;
+older helpers retain native attachment. Input verifies the exact runtime and pane
+and is never retried automatically.
+
+Use **New session** (`n`) for Shell, Claude or Codex; Shell has no separate creation
+button. Bracketed paste and application cursor modes are honored. Pasted input is
+limited to 4096 bytes including bracket markers, with an explicit refusal for larger
+pastes. Mouse forwarding, scrollback and arbitrary terminal protocol emulation are
+not implemented in the pane; use Ctrl+O for the native terminal when needed.

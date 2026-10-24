@@ -3528,10 +3528,7 @@ fn empty_session_action_respects_loading_errors_search_and_focus() {
     a.work.truncate(1);
     a.device = 0;
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(matches!(
-        a.dialog,
-        Some(Dialog::Device(ChooseDevice::Shell))
-    ));
+    assert!(matches!(a.dialog, Some(Dialog::SessionChooser(0, _))));
     for state in ["loading", "error", "search", "creating"] {
         let mut a = app();
         match state {
@@ -3601,11 +3598,21 @@ fn project_headers_render_immediately_above_sessions_with_space_before_later_gro
         let lines: Vec<_> = rendered.lines().collect();
         let first = lines
             .iter()
-            .position(|line| line.contains("alpha-session"))
+            .position(|line| {
+                line.chars()
+                    .take(if width >= 120 { 75 } else { 80 })
+                    .collect::<String>()
+                    .contains("alpha-session")
+            })
             .expect("first session");
         let second = lines
             .iter()
-            .position(|line| line.contains("beta-session"))
+            .position(|line| {
+                line.chars()
+                    .take(if width >= 120 { 75 } else { 80 })
+                    .collect::<String>()
+                    .contains("beta-session")
+            })
             .expect("second session");
         assert!(lines[first - 1].contains("/alpha"), "{rendered}");
         assert!(lines[second - 1].contains("/beta"), "{rendered}");
@@ -3617,6 +3624,11 @@ fn project_headers_render_immediately_above_sessions_with_space_before_later_gro
             lines[second - 2]
                 .chars()
                 .skip(workspace_start)
+                .take(if width >= 120 {
+                    75usize.saturating_sub(workspace_start)
+                } else {
+                    usize::MAX
+                })
                 .all(|c| c.is_whitespace() || matches!(c, '│' | '┃' | '|')),
             "{rendered}"
         );
@@ -3688,7 +3700,7 @@ fn workspace_polish_capture_matrix() {
                     assert!(text.contains("live"), "{width}x{height}: {text}");
                 }
                 if state == "first-run" {
-                    assert!(text.contains("New shell"), "{width}x{height}: {text}");
+                    assert!(text.contains("New session"), "{width}x{height}: {text}");
                     assert!(
                         text.contains("Add by SSH address"),
                         "{width}x{height}: {text}"
@@ -6223,4 +6235,338 @@ fn unified_picker_offers_explicit_native_history() {
     );
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(rx.try_iter().any(|task| matches!(task.op, Operation::Create(spec) if spec.resume && spec.resume_pick && spec.provider == "claude")));
+}
+
+#[test]
+fn selected_snapshot_rejects_late_reply_and_clears_when_hidden() {
+    let (mut a, rx) = queued_app();
+    a.work[0].sessions = vec![disposable_shell()];
+    a.providers
+        .get_mut(&0)
+        .unwrap()
+        .0
+        .push("session-preview-v1".into());
+    a.work[0].sessions[0].terminal = Some(crate::model::TerminalIdentity {
+        server_pid: 1,
+        server_start: "1".into(),
+        session_id: "$1".into(),
+        created: "1".into(),
+    });
+    a.work[0].fetched = transport::now();
+    assert!(a.refresh_session_preview(160));
+    let first = rx.try_recv().unwrap();
+    a.work[0].sessions[0].terminal.as_mut().unwrap().created = "replacement".into();
+    assert!(a.refresh_session_preview(160));
+    let second = rx.try_recv().unwrap();
+    let reply = |task: Task| Reply {
+        device_id: Some("local".into()),
+        execution_target: Some(None),
+        preview: None,
+        device: 0,
+        op: task.op,
+        generation: task.generation,
+        result: Ok(serde_json::json!({"lines":["fixture snapshot"]})),
+    };
+    a.apply(reply(first));
+    assert!(!a.refresh_session_preview(160)); // Newer request remains in flight.
+    a.apply(reply(second));
+    let mut terminal = ratatui::Terminal::new(TestBackend::new(160, 30)).unwrap();
+    terminal.draw(|f| render(f, &a)).unwrap();
+    let rendered: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(rendered.contains("fixture snapshot"));
+    a.view = View::Files;
+    assert!(a.refresh_session_preview(80));
+    terminal.draw(|f| render(f, &a)).unwrap();
+    let rendered: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(!rendered.contains("fixture snapshot"));
+    a.view = View::Files;
+    assert!(!a.refresh_session_preview(160));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn selected_snapshot_labels_preserve_titles_and_disambiguate_fallbacks() {
+    let mut s = disposable_shell();
+    assert_eq!(session_preview::label(&s), "Disposable shell");
+    s.name = "shell".into();
+    let label = session_preview::label(&s);
+    assert!(label.contains("cx-disposable") && label.contains("shell"));
+}
+
+#[test]
+fn selected_snapshot_requires_live_terminal_and_helper_support() {
+    let (mut a, rx) = queued_app();
+    a.work[0].sessions = vec![disposable_shell()];
+    a.work[0].fetched = transport::now();
+    assert!(!a.refresh_session_preview(160));
+    a.work[0].sessions[0].terminal = Some(crate::model::TerminalIdentity {
+        server_pid: 1,
+        server_start: "1".into(),
+        session_id: "$1".into(),
+        created: "1".into(),
+    });
+    assert!(!a.refresh_session_preview(160)); // Older helper.
+    a.providers
+        .get_mut(&0)
+        .unwrap()
+        .0
+        .push("session-preview-v1".into());
+    a.work[0].fetched = 0;
+    assert!(!a.refresh_session_preview(160));
+    a.work[0].fetched = transport::now();
+    assert!(a.refresh_session_preview(80));
+    assert!(!a.refresh_session_preview(160));
+    assert!(matches!(
+        rx.try_recv().unwrap().op,
+        Operation::SessionPreview { .. }
+    ));
+}
+
+#[test]
+fn selected_snapshot_mouse_does_not_navigate_session_list() {
+    for (width, column, row) in [(160, 145, 12), (80, 60, 26)] {
+        let (mut a, _) = queued_app();
+        let mut second = disposable_shell();
+        second.id = "cx-second".into();
+        a.work[0].sessions = vec![disposable_shell(), second];
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal.draw(|f| render(f, &a)).unwrap();
+        for kind in [
+            MouseEventKind::ScrollDown,
+            MouseEventKind::Down(event::MouseButton::Left),
+        ] {
+            let selected = a.selected;
+            a.mouse(
+                MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                Rect::new(0, 0, width, 30),
+            );
+            assert_eq!(a.selected, selected);
+            assert!(a.pending_attach.is_none());
+        }
+        assert!(a.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 30,
+                row: 10,
+                modifiers: KeyModifiers::NONE
+            },
+            Rect::new(0, 0, width, 30)
+        ));
+        assert_eq!(a.selected, 1);
+    }
+    let mut s = disposable_shell();
+    s.directory = "/".into();
+    s.name = "shell".into();
+    assert!(session_preview::label(&s).starts_with("/ ·"));
+}
+
+#[test]
+fn live_pane_focus_input_return_and_runtime_invalidation() {
+    let (mut a, rx) = queued_app();
+    a.work[0].sessions = vec![disposable_shell()];
+    a.providers
+        .get_mut(&0)
+        .unwrap()
+        .0
+        .push("live-session-pane-v1".into());
+    a.work[0].sessions[0].terminal = Some(crate::model::TerminalIdentity {
+        server_pid: 1,
+        server_start: "1".into(),
+        session_id: "$1".into(),
+        created: "1".into(),
+    });
+    a.work[0].fetched = transport::now();
+    assert!(a.refresh_session_preview(80));
+    let task = rx.try_recv().unwrap();
+    a.apply(Reply {device_id:Some("local".into()),execution_target:Some(None),preview:None,device:0,op:task.op,generation:task.generation,result:Ok(serde_json::json!({"live":true,"pane_id":"%1","styled_lines":["\u{1b}[31mlive screen"],"cursor_x":2,"cursor_y":0,"cursor_visible":true,"bracketed_paste":true,"application_cursor":true}))});
+    a.focus = Focus::Workspace;
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(a.pane_focused());
+    assert!(rx.try_recv().is_err());
+    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert!(
+        matches!(rx.try_recv().unwrap().op,Operation::SessionPaneInput{hex,..} if hex=="1b4f41")
+    );
+    a.session_pane_paste("ok");
+    assert!(
+        matches!(rx.try_recv().unwrap().op,Operation::SessionPaneInput{hex,..} if hex=="1b5b3230307e6f6b1b5b3230317e")
+    );
+    a.work[0].sessions[0].pid = 999;
+    a.work[0].sessions[0].started = "changed".into();
+    a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(
+        matches!(rx.try_recv().unwrap().op,Operation::SessionPaneInput{hex,pane_id,..} if hex=="1b" && pane_id=="%1")
+    );
+    let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| render(f, &a)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(text.contains("live screen"));
+    assert!(text.contains("Ctrl+]"));
+    a.key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+    assert!(!a.pane_focused());
+    assert!(rx.try_recv().is_err());
+    assert!(a.focus_session_pane());
+    a.work[0].sessions.clear();
+    a.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(!a.pane_focused());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn info_reply_keeps_live_terminal_capability_and_preview_enabled() {
+    let (mut a, rx) = queued_app();
+    let mut s = disposable_shell();
+    s.terminal = Some(crate::model::TerminalIdentity {
+        server_pid: 42,
+        server_start: "10".into(),
+        session_id: "$1".into(),
+        created: "20".into(),
+    });
+    a.work[0].sessions = vec![s];
+    a.work[0].fetched = transport::now();
+    a.apply(Reply { device_id: None, execution_target: None, preview: None, device: 0,
+        op: Operation::Info, generation: a.generation,
+        result: Ok(serde_json::json!({"capabilities":["shell","session-preview-v1","live-session-pane-v1"]})) });
+    assert!(
+        a.providers[&0]
+            .0
+            .iter()
+            .any(|s| s == "live-session-pane-v1"),
+        "Info reply discarded live terminal support"
+    );
+    a.refresh_session_preview(160);
+    assert!(
+        rx.try_iter()
+            .any(|t| matches!(t.op, Operation::SessionPreview { .. })),
+        "valid helper never receives preview request"
+    );
+}
+
+#[test]
+fn session_hover_selects_rendered_row_without_opening() {
+    let (mut a, _) = queued_app();
+    let mut one = disposable_shell();
+    one.name = "hover-one".into();
+    one.directory = "/aaa".into();
+    let mut two = one.clone();
+    two.id = "hover-two-id".into();
+    two.name = "hover-two".into();
+    two.directory = "/zzz".into();
+    a.work[0].sessions = vec![one, two];
+    let mut terminal = ratatui::Terminal::new(TestBackend::new(160, 30)).unwrap();
+    terminal.draw(|f| render(f, &a)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let y = (0..30)
+        .find(|y| {
+            (22..80)
+                .map(|x| buffer[(x, *y)].symbol())
+                .collect::<String>()
+                .contains("hover-two")
+        })
+        .expect("second row rendered");
+    a.mouse(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 30,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        },
+        Rect::new(0, 0, 160, 30),
+    );
+    assert_eq!(
+        a.selected, 1,
+        "hover did not select actual rendered session"
+    );
+    assert!(a.pending_attach.is_none() && !a.pane_focused());
+}
+
+#[test]
+fn adoption_continues_after_availability_without_second_enter() {
+    let (mut a, rx) = queued_app();
+    a.providers.clear();
+    let mut s = disposable_shell();
+    s.id = "ext-proof".into();
+    s.external = true;
+    s.origin = Some(crate::model::ExternalOrigin {
+        kind: "terminal".into(),
+        tty: "/dev/pts/1".into(),
+        leader: crate::model::ProcessIdentity {
+            pid: 42,
+            start_ticks: "1".into(),
+            native_id: None,
+        },
+        holder: Some(crate::model::ProcessIdentity {
+            pid: 40,
+            start_ticks: "1".into(),
+            native_id: None,
+        }),
+    });
+    a.work[0].sessions = vec![s.clone()];
+    a.open_session(0, s, false);
+    let task = rx.try_recv().unwrap();
+    assert!(matches!(task.op, Operation::Info));
+    a.apply(Reply {
+        device_id: None,
+        execution_target: None,
+        preview: None,
+        device: 0,
+        op: Operation::Info,
+        generation: task.generation,
+        result: Ok(serde_json::json!({"capabilities":["adopt-reptyr-v1"]})),
+    });
+    assert!(
+        rx.try_iter()
+            .any(|t| matches!(t.op, Operation::AdoptSession { .. })),
+        "availability finished but open intent was lost"
+    );
+}
+#[test]
+fn loader_content_has_equal_vertical_padding_inside_panel() {
+    let (mut a, _) = queued_app();
+    a.creating = true;
+    let text = capture_app(&a, 120);
+    let lines: Vec<_> = text.lines().collect();
+    let top = lines
+        .iter()
+        .position(|l| l.contains("New session") && l.contains('─'))
+        .unwrap();
+    let first = lines
+        .iter()
+        .position(|l| l.contains("Starting terminal"))
+        .unwrap();
+    let last = lines
+        .iter()
+        .position(|l| l.contains("Preparing the first screen"))
+        .unwrap();
+    let bottom = (last + 1..lines.len())
+        .find(|i| lines[*i].contains(&"─".repeat(40)))
+        .unwrap();
+    assert_eq!(
+        first - top - 1,
+        bottom - last - 1,
+        "loader content is not vertically centered"
+    );
 }

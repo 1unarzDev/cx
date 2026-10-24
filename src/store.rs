@@ -4,9 +4,173 @@ use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
 use std::{fs, path::PathBuf};
 
+/// A bookmark retains a runtime reference; it never authorizes restarting it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionPin {
+    pub device: Device,
+    pub session: crate::model::Session,
+    pub pinned_at: u64,
+}
+
+pub fn read_ui_state<T: serde::de::DeserializeOwned>(name: &str, limit: u64) -> Result<Option<T>> {
+    read_ui_state_at(&state_dir(), name, limit)
+}
+fn read_ui_state_at<T: serde::de::DeserializeOwned>(
+    dir: &std::path::Path,
+    name: &str,
+    limit: u64,
+) -> Result<Option<T>> {
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    anyhow::ensure!(
+        matches!(name, "session-pins.json" | "ui-navigation.json"),
+        "invalid UI state name"
+    );
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(name))
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let m = file.metadata()?;
+    anyhow::ensure!(
+        m.is_file()
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o077 == 0
+            && m.len() <= limit,
+        "unsafe UI state file"
+    );
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= limit, "UI state exceeds limit");
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+pub fn write_ui_state<T: Serialize>(name: &str, value: &T, limit: usize) -> Result<()> {
+    write_ui_state_at(&ensure()?, name, value, limit)
+}
+fn write_ui_state_at<T: Serialize>(
+    dir: &std::path::Path,
+    name: &str,
+    value: &T,
+    limit: usize,
+) -> Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    anyhow::ensure!(
+        matches!(name, "session-pins.json" | "ui-navigation.json"),
+        "invalid UI state name"
+    );
+    let bytes = serde_json::to_vec(value)?;
+    anyhow::ensure!(bytes.len() <= limit, "UI state exceeds limit");
+    let temporary = dir.join(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = (|| -> Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, dir.join(name))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+pub fn session_pins() -> Result<Vec<SessionPin>> {
+    let pins: Vec<SessionPin> = read_ui_state("session-pins.json", 512 * 1024)?.unwrap_or_default();
+    anyhow::ensure!(pins.len() <= 128, "too many pinned sessions");
+    Ok(pins)
+}
+
+/// Merge a single explicit pin change under a private lock so simultaneous viewers do not lose pins.
+pub fn change_session_pin(
+    pin: &SessionPin,
+    remove: bool,
+    matches: impl Fn(&SessionPin) -> bool,
+) -> Result<Vec<SessionPin>> {
+    use std::os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
+    };
+    let dir = ensure()?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join("session-pins.lock"))?;
+    let m = lock.metadata()?;
+    anyhow::ensure!(
+        m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0,
+        "unsafe pin lock"
+    );
+    anyhow::ensure!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "pins busy; retry"
+    );
+    let mut pins = session_pins()?;
+    pins.retain(|p| !matches(p));
+    if !remove {
+        anyhow::ensure!(pins.len() < 128, "pin limit reached");
+        pins.push(pin.clone());
+    }
+    for pin in &mut pins {
+        pin.session.activity = None;
+        pin.session.agent_tasks.clear();
+    }
+    write_ui_state_at(&dir, "session-pins.json", &pins, 512 * 1024)?;
+    Ok(pins)
+}
+
+#[cfg(test)]
+mod ui_state_tests {
+    use super::*;
+    #[test]
+    fn ui_state_survives_reopen_and_refuses_links_permissions_and_oversize() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let value = serde_json::json!({"runtime":"ended","folder":"/project"});
+        write_ui_state_at(dir.path(), "session-pins.json", &value, 1024).unwrap();
+        assert_eq!(
+            read_ui_state_at::<serde_json::Value>(dir.path(), "session-pins.json", 1024).unwrap(),
+            Some(value.clone())
+        );
+        assert!(read_ui_state_at::<serde_json::Value>(dir.path(), "session-pins.json", 2).is_err());
+        assert!(write_ui_state_at(dir.path(), "session-pins.json", &value, 2).is_err());
+        let path = dir.path().join("session-pins.json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            read_ui_state_at::<serde_json::Value>(dir.path(), "session-pins.json", 1024).is_err()
+        );
+        fs::remove_file(&path).unwrap();
+        symlink("outside", &path).unwrap();
+        assert!(
+            read_ui_state_at::<serde_json::Value>(dir.path(), "session-pins.json", 1024).is_err()
+        );
+        assert!(write_ui_state_at(dir.path(), "../elsewhere", &value, 1024).is_err());
+    }
+}
+
 /// A device's access posture is a local enrollment decision. It is kept out of
 /// `Device` so the wire and persisted device schema remains compatible with
-/// older helpers. Core devices are approved for bidirectional access; directed
+/// older helpers. Core records local intent, not proof of reverse access; directed
 /// devices retain the default viewer-to-device posture.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +200,8 @@ pub struct DevicePolicy {
 struct PolicyFile {
     #[serde(default)]
     devices: std::collections::BTreeMap<String, DevicePolicy>,
+    #[serde(default)]
+    removed: std::collections::BTreeSet<String>,
 }
 
 const POLICY_LIMIT: usize = 128;
@@ -88,17 +254,76 @@ pub fn devices() -> Result<Vec<Device>> {
     }
     Ok(d)
 }
+// One cross-process lock protects inventory and policy read-modify-write operations.
+thread_local! { static DEVICE_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+pub struct DeviceGuard {
+    _file: Option<fs::File>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        DEVICE_LOCK_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+pub fn device_guard() -> Result<DeviceGuard> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let file = if DEVICE_LOCK_DEPTH.with(|depth| depth.get() == 0) {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(ensure()?.join("peer-enrollment.lock"))?;
+        let metadata = file.metadata()?;
+        anyhow::ensure!(
+            metadata.is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.nlink() == 1,
+            "unsafe device lock"
+        );
+        anyhow::ensure!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0,
+            "device lock unavailable"
+        );
+        Some(file)
+    } else {
+        None
+    };
+    DEVICE_LOCK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    Ok(DeviceGuard {
+        _file: file,
+        _thread: std::marker::PhantomData,
+    })
+}
 pub fn save_devices(d: &[Device]) -> Result<()> {
+    let _guard = device_guard()?;
     let p = ensure()?.join("devices.json");
-    let tmp = p.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(d)?)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    let tmp = p.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(&serde_json::to_vec_pretty(d)?)?;
+    file.sync_all()?;
     fs::rename(tmp, p).context("save enrolled devices")
 }
 
 /// Remove an enrolled remote device and its local policy/route records.
 /// The local execution device is never removable.
 pub fn remove_device(name: &str) -> Result<Device> {
+    let _guard = device_guard()?;
     let mut devices = devices()?;
     let index = devices
         .iter()
@@ -112,6 +337,7 @@ pub fn remove_device(name: &str) -> Result<Device> {
 
     let mut policies = read_policies()?;
     policies.devices.remove(&removed.id);
+    policies.removed.insert(removed.id.clone());
     write_policies(&policies)?;
     let _ = remove_route(removed.target.as_deref().unwrap_or_default());
     Ok(removed)
@@ -120,6 +346,7 @@ pub fn remove_device(name: &str) -> Result<Device> {
 /// Change only the SSH target for an enrolled device. Its stable machine id,
 /// posture and remote configuration remain unchanged.
 pub fn update_target(device: &Device, target: &str) -> Result<Device> {
+    let _guard = device_guard()?;
     anyhow::ensure!(device.target.is_some(), "the local device cannot be edited");
     anyhow::ensure!(valid_target(target), "invalid SSH target");
     let mut devices = devices()?;
@@ -170,7 +397,7 @@ fn read_policies() -> Result<PolicyFile> {
     );
     let policies: PolicyFile = serde_json::from_slice(&fs::read(path)?)?;
     anyhow::ensure!(
-        policies.devices.len() <= POLICY_LIMIT,
+        policies.devices.len() <= POLICY_LIMIT && policies.removed.len() <= POLICY_LIMIT,
         "too many device policies"
     );
     Ok(policies)
@@ -178,7 +405,7 @@ fn read_policies() -> Result<PolicyFile> {
 
 fn write_policies(policies: &PolicyFile) -> Result<()> {
     anyhow::ensure!(
-        policies.devices.len() <= POLICY_LIMIT,
+        policies.devices.len() <= POLICY_LIMIT && policies.removed.len() <= POLICY_LIMIT,
         "too many device policies"
     );
     let dir = ensure()?;
@@ -231,7 +458,18 @@ pub fn policy(device: &Device) -> Result<DevicePolicy> {
         .unwrap_or_default())
 }
 
+pub fn peer_removed(id: &str) -> Result<bool> {
+    Ok(read_policies()?.removed.contains(id))
+}
+pub fn allow_explicit_enrollment(id: &str) -> Result<()> {
+    let _guard = device_guard()?;
+    let mut policies = read_policies()?;
+    policies.removed.remove(id);
+    write_policies(&policies)
+}
+
 pub fn set_access(device: &Device, access: AccessMode) -> Result<DevicePolicy> {
+    let _guard = device_guard()?;
     anyhow::ensure!(device.target.is_some(), "the local device is always core");
     let mut policies = read_policies()?;
     let entry = policies.devices.entry(device.id.clone()).or_default();
@@ -242,6 +480,7 @@ pub fn set_access(device: &Device, access: AccessMode) -> Result<DevicePolicy> {
 }
 
 pub fn set_availability(device: &Device, availability: Availability) -> Result<DevicePolicy> {
+    let _guard = device_guard()?;
     anyhow::ensure!(
         device.target.is_some(),
         "the local device is always available"
@@ -428,6 +667,39 @@ pub fn ssh(target: &str, interactive: bool) -> Result<std::process::Command> {
         anyhow::bail!("invalid SSH target")
     };
     let mut c = std::process::Command::new("ssh");
+    if let Some((identity, known_hosts)) = crate::peer_ssh::options(target)? {
+        let (account, hostname) = target.split_once('@').context("invalid managed endpoint")?;
+        let hostname = hostname.trim_start_matches('[').trim_end_matches(']');
+        let trust_path = known_hosts
+            .to_str()
+            .context("invalid managed trust path")?
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        c.arg("-i").arg(identity);
+        c.arg("-o")
+            .arg(format!("UserKnownHostsFile=\"{trust_path}\""));
+        for option in [
+            "IdentitiesOnly=yes",
+            "StrictHostKeyChecking=yes",
+            "GlobalKnownHostsFile=/dev/null",
+            "HostKeyAlgorithms=ssh-ed25519",
+            "CheckHostIP=no",
+            "ProxyJump=none",
+            "ProxyCommand=none",
+            "Port=22",
+            "ControlPath=none",
+            "ControlMaster=no",
+        ] {
+            c.args(["-o", option]);
+        }
+        for option in [
+            format!("HostName={hostname}"),
+            format!("HostKeyAlias={hostname}"),
+            format!("User={account}"),
+        ] {
+            c.arg("-o").arg(option);
+        }
+    }
     c.args([
         "-o",
         "ConnectTimeout=6",

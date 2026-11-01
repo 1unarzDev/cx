@@ -2129,6 +2129,56 @@ pub fn refresh_provider_environment() -> Result<()> {
     }
     Ok(())
 }
+fn server_responds(attempts: u32) -> Result<bool> {
+    for _ in 0..attempts {
+        let mut c = tmux(true)?;
+        c.args(["show-options", "-g"]);
+        if c.output()?.status.success() {
+            return Ok(true);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(false)
+}
+/// True when the named user unit is loaded but neither running nor starting.
+fn stale_unit(unit: &str) -> bool {
+    let Ok(out) = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "-p",
+            "LoadState",
+            "-p",
+            "ActiveState",
+            "--",
+            unit,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    unit_is_stale(&String::from_utf8_lossy(&out.stdout))
+}
+fn unit_is_stale(show: &str) -> bool {
+    let field = |key: &str| {
+        show.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or("")
+    };
+    field("LoadState") == "loaded" && matches!(field("ActiveState"), "inactive" | "failed")
+}
+/// First line of a child's stderr, trimmed to a short printable summary.
+fn bounded_stderr(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    line.chars().filter(|c| !c.is_control()).take(200).collect()
+}
 fn ensure_server() -> Result<()> {
     // An owned server may persist after its last session ends. New binaries
     // must reload its configuration too, rather than reusing old key bindings.
@@ -2146,15 +2196,15 @@ fn ensure_server() -> Result<()> {
     let bus = PathBuf::from(format!("/run/user/{}/bus", unsafe { libc::geteuid() }));
     if bus.exists() {
         let unit = format!(
-            "--unit=cx-tmux-{:x}",
+            "cx-tmux-{:x}.service",
             Sha256::digest(sock.as_os_str().as_encoded_bytes())
         );
-        let status = Command::new("systemd-run")
+        let run = Command::new("systemd-run")
             .args([
                 "--user",
                 "--quiet",
                 "--collect",
-                &unit,
+                &format!("--unit={unit}"),
                 "--property=Restart=no",
             ])
             .arg(tmux_executable())
@@ -2164,19 +2214,38 @@ fn ensure_server() -> Result<()> {
             .arg(&sock)
             .arg("-f")
             .arg(&conf)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
+            .stderr(Stdio::piped())
+            .output()?;
         // An existing owned service is acceptable if its socket responds.
-        for _ in 0..40 {
-            let mut c = tmux(true)?;
-            c.args(["show-options", "-g"]);
-            if c.output()?.status.success() {
+        if server_responds(40)? {
+            return configure_managed();
+        }
+        // A stopped transient unit stays loaded while any member it owns is
+        // alive (pane scopes are PartOf it and may outlive the server), so
+        // systemd-run refuses the fixed name. Start that same unit instead.
+        if stale_unit(&unit) {
+            let start = Command::new("systemctl")
+                .args(["--user", "start", "--", &unit])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            if start.success() && server_responds(40)? {
                 return configure_managed();
             }
-            thread::sleep(Duration::from_millis(25));
         }
-        bail!("persistent tmux user service did not start (systemd-run {status}); check user-service access");
+        let detail = bounded_stderr(&run.stderr);
+        bail!(
+            "persistent tmux user service did not start (systemd-run {}{}); check user-service access",
+            run.status,
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        );
     }
     let cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     if cgroup.contains(".service") {
@@ -2561,6 +2630,66 @@ fn wait_for_first_screen(id: &str) -> Result<()> {
     }
 }
 
+// Codex uses ANSI bright-black (index8) for prompt/answer backgrounds when
+// terminal background discovery is unavailable. User palettes may make that an
+// accent colour. Scope a neutral fallback to our pane, never the user's terminal.
+fn restore_codex_contrast(session: &Session) -> Result<()> {
+    if session.external {
+        return Ok(());
+    }
+    let pane = field(true, &session.id, "#{pane_id}")?;
+    let mut query = tmux(true)?;
+    query.args(["show-options", "-p", "-qv", "-t", &pane, "@cx_codex_dim_bg"]);
+    let owned = output(query)?.trim().to_owned();
+    let mut query = tmux(true)?;
+    query.args([
+        "show-options",
+        "-p",
+        "-A",
+        "-qv",
+        "-t",
+        &pane,
+        "pane-colours[8]",
+    ]);
+    let current = output(query)?.trim().to_owned();
+    if session.provider == "codex" {
+        if !current.is_empty() && current != owned {
+            return Ok(());
+        }
+        let theme = field(true, &session.id, "#{client_theme}").unwrap_or_default();
+        let neutral = if theme.trim() == "light" {
+            "#e4e4e4"
+        } else {
+            "#303030"
+        };
+        let mut set = tmux(true)?;
+        set.args([
+            "set-option",
+            "-p",
+            "-t",
+            &pane,
+            "pane-colours[8]",
+            neutral,
+            ";",
+            "set-option",
+            "-p",
+            "-t",
+            &pane,
+            "@cx_codex_dim_bg",
+            neutral,
+        ]);
+        output(set)?;
+    } else if !owned.is_empty() {
+        let mut clear = tmux(true)?;
+        if current == owned {
+            clear.args(["set-option", "-pu", "-t", &pane, "pane-colours[8]", ";"]);
+        }
+        clear.args(["set-option", "-pu", "-t", &pane, "@cx_codex_dim_bg"]);
+        output(clear)?;
+    }
+    Ok(())
+}
+
 fn restore_managed_style(session: &Session) -> Result<()> {
     // Match the private server's terminal defaults, including transparency.
     // Also clear opaque per-window overrides left by older CX versions.
@@ -2784,6 +2913,9 @@ pub fn refresh_managed_status(id: &str) -> Result<()> {
     }
     let session = inspect(true, id)?;
     restore_managed_style(&session)?;
+    // Older tmux builds may lack pane-colours; optional styling must not
+    // prevent reaching a working terminal.
+    let _ = restore_codex_contrast(&session);
     set_managed_status(&session)
 }
 
@@ -2989,6 +3121,11 @@ pub fn native_attach_checked(payload: &str) -> Result<()> {
     if !request.session.external {
         configure_managed()?;
         refresh_managed_status(&request.session.id)?;
+        // A focus attach lands live rather than in leftover copy-mode; a
+        // read-only watch keeps the scrollback view. Best effort.
+        if !request.observe {
+            exit_copy_mode(&request.session.id);
+        }
     }
     let executable = std::env::current_exe()?;
     let predicate = attach_predicate(&executable, &predicate_payload)?;
@@ -3020,6 +3157,31 @@ pub fn native_attach_checked(payload: &str) -> Result<()> {
         .context("checked terminal attachment failed")?;
     anyhow::ensure!(status.success() && guard.passed()?, ATTACH_REFUSED);
     Ok(())
+}
+/// Scrolling the wheel puts the pane in tmux copy-mode, which persists across
+/// detach. Re-attaching then lands in that read-only scrollback view, which
+/// swallows input until it is cancelled — so a focus attach looks like it opened
+/// read-only until a key dismisses the mode. Cancel it first so focus lands live.
+/// Read-only watches keep the mode. A no-op when the pane is not in a mode or the
+/// id is not a managed session; failures never block the attach.
+pub fn exit_copy_mode(id: &str) {
+    let id = id.strip_prefix('=').unwrap_or(id);
+    if !managed_session_name(id) && !valid_pane_name(id) {
+        return;
+    }
+    let in_mode = tmux(true)
+        .and_then(|mut c| {
+            c.args(["display-message", "-p", "-t", id, "#{pane_in_mode}"]);
+            output(c)
+        })
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    if in_mode {
+        if let Ok(mut c) = tmux(true) {
+            c.args(["send-keys", "-t", id, "-X", "cancel"]);
+            let _ = output(c);
+        }
+    }
 }
 pub fn attach(device: &Device, session: &Session, observe: bool) -> Result<()> {
     if std::env::var_os("TMUX").is_some() {
@@ -3064,6 +3226,9 @@ pub fn attach(device: &Device, session: &Session, observe: bool) -> Result<()> {
     if !session.external && device.target.is_none() {
         configure_managed()?;
         refresh_managed_status(&session.id)?;
+        if !observe {
+            exit_copy_mode(&session.id);
+        }
     }
     let mut args = vec![
         "attach-session".to_string(),
@@ -3126,6 +3291,10 @@ fn command_pane_name() -> Result<String> {
 }
 fn valid_pane_name(id: &str) -> bool {
     id.len() == 38 && id.starts_with("cxcmd-") && id[6..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+/// A persistent managed session name: `cx-` plus 64 lowercase-hex characters.
+fn managed_session_name(id: &str) -> bool {
+    id.starts_with("cx-") && id.len() == 67 && id[3..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
     (cols.clamp(20, 500), rows.clamp(4, 300))
@@ -4241,6 +4410,29 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         service.devcontainer = false;
         service.allowed = false;
         assert!(recovered_container("workspace", &[service]).is_none());
+    }
+
+    #[test]
+    fn only_a_loaded_stopped_tmux_unit_is_restarted() {
+        assert!(unit_is_stale("LoadState=loaded\nActiveState=inactive\n"));
+        assert!(unit_is_stale("ActiveState=failed\nLoadState=loaded\n"));
+        assert!(!unit_is_stale("LoadState=loaded\nActiveState=active\n"));
+        assert!(!unit_is_stale("LoadState=loaded\nActiveState=activating\n"));
+        assert!(!unit_is_stale(
+            "LoadState=not-found\nActiveState=inactive\n"
+        ));
+        assert!(!unit_is_stale(""));
+    }
+
+    #[test]
+    fn systemd_run_errors_are_summarized_and_bounded() {
+        assert_eq!(
+            bounded_stderr(b"\nFailed to start transient service unit: Unit cx-tmux-1.service was already loaded or has a fragment file.\nmore\n"),
+            "Failed to start transient service unit: Unit cx-tmux-1.service was already loaded or has a fragment file."
+        );
+        assert_eq!(bounded_stderr(&[b'x'; 1000]).len(), 200);
+        assert_eq!(bounded_stderr(b"a\x1b[31mb"), "a[31mb");
+        assert_eq!(bounded_stderr(b""), "");
     }
 
     #[test]

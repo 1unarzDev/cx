@@ -1,10 +1,11 @@
-//! Live tmux screens and explicitly focused input. No emulation, resize or scrollback.
+//! Live tmux screens and explicitly focused input. Bounded read-only scrollback; no emulation or resize.
 use super::*;
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::process::Stdio;
 use std::time::Instant;
 
+const LIVE_VIEW_FORMAT: &str = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{?cursor_flag,1,0} #{?bracket_paste_flag,1,0} #{?keypad_cursor_flag,1,0} #{history_size} #{?alternate_on,1,0} #{?mouse_any_flag,1,0} #{?mouse_sgr_flag,1,0}";
 fn bounded(mut command: Command) -> Result<String> {
     let mut child = command
         .stdin(Stdio::null())
@@ -64,7 +65,11 @@ fn observe(managed: bool, id: &str) -> Result<SessionSnapshot> {
     Ok(rows.into_iter().next().unwrap())
 }
 
-pub fn preview(session: &Session) -> Result<serde_json::Value> {
+pub fn preview(
+    session: &Session,
+    scrollback: bool,
+    history_start: Option<u32>,
+) -> Result<serde_json::Value> {
     // Reuse the exact checked-attachment identity validation, without its stateful guard.
     let request = CheckedAttach {
         session: session.clone(),
@@ -82,7 +87,10 @@ pub fn preview(session: &Session) -> Result<serde_json::Value> {
         "-p",
         "-t",
         &before.pane_id,
-        "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{bracket_paste_flag} #{keypad_cursor_flag}",
+        // Flags are written as conditionals so every field prints a digit: a
+        // variable this tmux lacks (bracket_paste_flag before 3.5) reads false
+        // instead of expanding to nothing and shifting the field count.
+        LIVE_VIEW_FORMAT,
     ]);
     let meta = bounded(size)?;
     let dims: Vec<u32> = meta
@@ -90,32 +98,68 @@ pub fn preview(session: &Session) -> Result<serde_json::Value> {
         .map(str::parse)
         .collect::<std::result::Result<_, _>>()?;
     anyhow::ensure!(
-        dims.len() == 7 && dims[0] > 0 && dims[0] <= 1000 && dims[1] > 0 && dims[1] <= 300,
+        dims.len() == 11 && dims[0] > 0 && dims[0] <= 1000 && dims[1] > 0 && dims[1] <= 300,
         "terminal dimensions exceed live view limits"
     );
-    let mut command = tmux(managed)?;
-    command
-        .args([
-            "capture-pane",
-            "-e",
-            "-p",
-            "-t",
-            &before.pane_id,
-            "-S",
-            "0",
-            "-E",
-        ])
-        .arg((dims[1] - 1).to_string());
-    let screen = bounded(command)?;
+    // Coordinates are retained-history row numbers, not offsets from the cursor.
+    // Fetch bounded pages rather than retaining an entire conversation in the UI.
+    let history_total = if dims[8] == 0 { dims[7] } else { 0 };
+    let total = history_total.saturating_add(dims[1]);
+    let line_start = if scrollback {
+        history_start
+            .unwrap_or(history_total.saturating_sub(500))
+            .min(total.saturating_sub(1))
+    } else {
+        history_total
+    };
+    let line_end = if history_start.is_some() && scrollback {
+        line_start.saturating_add(500).min(total)
+    } else {
+        total
+    };
+    let start = (i64::from(line_start) - i64::from(history_total)).to_string();
+    let end = (i64::from(line_end) - i64::from(history_total) - 1).to_string();
+    let capture = |padding: bool| -> Result<String> {
+        let mut command = tmux(managed)?;
+        command.args(["capture-pane", "-e", "-p"]);
+        if padding {
+            command.arg("-N");
+        }
+        command.args(["-t", &before.pane_id, "-S", &start, "-E", &end]);
+        bounded(command)
+    };
+    // -N preserves painted trailing cells. Older tmux is padded by the renderer.
+    let screen = capture(true).or_else(|_| capture(false))?;
+    let styled = styled_screen(&screen);
+    let history = history_total
+        .saturating_sub(line_start)
+        .min(styled.len() as u32);
+    let mut colours = tmux(managed)?;
+    colours.args([
+        "show-options",
+        "-p",
+        "-A",
+        "-qv",
+        "-t",
+        &before.pane_id,
+        "pane-colours[8]",
+    ]);
+    let palette8 = bounded(colours)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| {
+            s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        });
     let after = observe(managed, &terminal.session_id)?;
     verify_attach_generation(&request, after.server_pid, &after.id, &after.created)?;
     anyhow::ensure!(before.pane_id == after.pane_id, "preview pane changed");
     Ok(serde_json::json!({
-        "lines": clean_screen(&screen), "styled_lines": styled_screen(&screen),
+        "lines": clean_screen(&screen), "styled_lines": styled,
         "pane_id": before.pane_id, "cols": dims[0], "rows": dims[1],
         "cursor_x": dims[2], "cursor_y": dims[3], "cursor_visible": dims[4] != 0,
         "bracketed_paste": dims[5] != 0, "application_cursor": dims[6] != 0,
-        "live": true
+        "palette8": palette8, "live": true, "history_rows": history,
+        "history_total": history_total, "line_start": line_start, "alternate": dims[8] != 0, "mouse_tracking": dims[9] != 0, "mouse_sgr": dims[10] != 0
     }))
 }
 
@@ -230,7 +274,7 @@ fn styled_screen(text: &str) -> Vec<String> {
     out.strip_suffix('\n')
         .unwrap_or(&out)
         .split('\n')
-        .take(300)
+        .take(800)
         .map(str::to_owned)
         .collect()
 }
@@ -281,6 +325,22 @@ fn clean_screen(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
     #[test]
+    fn live_view_flags_always_print_a_digit_on_older_tmux() {
+        // tmux expands an unknown variable to nothing but treats it as false in a
+        // conditional; bare flags dropped a field on tmux 3.4 (no bracket_paste_flag).
+        let fields: Vec<&str> = LIVE_VIEW_FORMAT.split(' ').collect();
+        assert_eq!(fields.len(), 11);
+        for field in fields {
+            let name = field.trim_start_matches("#{").trim_end_matches('}');
+            if name.contains("flag") || name == "?alternate_on,1,0" {
+                assert!(
+                    field.starts_with("#{?") && field.ends_with(",1,0}"),
+                    "{field} must be a conditional"
+                );
+            }
+        }
+    }
+    #[test]
     fn live_screen_preserves_layout_and_sgr_only() {
         assert_eq!(
             styled_screen("\x1b[31mred\x1b[0m\n\nlast\n"),
@@ -291,7 +351,7 @@ mod tests {
             vec!["xy"]
         );
         assert_eq!(styled_screen("\n\n\n"), vec!["", "", ""]);
-        assert_eq!(styled_screen(&"line\n".repeat(400)).len(), 300);
+        assert_eq!(styled_screen(&"line\n".repeat(900)).len(), 800);
     }
     #[test]
     fn snapshot_text_has_no_terminal_controls_and_is_bounded() {

@@ -101,6 +101,23 @@ pub enum Operation {
         peer: Device,
         host_key: String,
         client_key: String,
+        /// False pins the peer's host key for outbound use without authorizing
+        /// its client key (and removes an existing cx-managed line). Older
+        /// helpers ignore it; callers check `peer-authorize-v1` before sending false.
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        authorize: bool,
+    },
+    /// Install (`authorize: true`) or remove the cx-managed authorized_keys line
+    /// for one pinned peer, selected by its client key or pinned identity. The
+    /// receiver refuses to authorize a peer it removed or keeps directed. Never
+    /// touches lines CX did not write. Capability `peer-authorize-v1`.
+    /// `authorize` is required: a missing field must not decode as a revoke.
+    PeerAuthorize {
+        #[serde(default)]
+        peer_id: Option<String>,
+        #[serde(default)]
+        client_key: Option<String>,
+        authorize: bool,
     },
     PeerEnroll {
         peer: Device,
@@ -361,5 +378,74 @@ impl TransferSpec {
         } else {
             Operation::Transfer(self)
         }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer() -> Device {
+        Device {
+            id: "m:a".into(),
+            name: "a".into(),
+            target: Some("a@192.0.2.1".into()),
+            account: "a".into(),
+            host: "a".into(),
+            status: "unknown".into(),
+            observed_at: 0,
+        }
+    }
+
+    /// EP-12: the edge-policy protocol changes are additive. PeerConfigure with the default `authorize`
+    /// is byte-identical to what older helpers send and expect; their requests (no field) decode as
+    /// authorize; PeerAuthorize needs its field, so a truncated request never decodes as a revoke.
+    #[test]
+    fn edge_policy_wire_changes_are_additive() {
+        let configure = |authorize| Operation::PeerConfigure {
+            peer: peer(),
+            host_key: "h".into(),
+            client_key: "c".into(),
+            authorize,
+        };
+        let wire = serde_json::to_value(configure(true)).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"op": "peer_configure", "args": {
+                "peer": serde_json::to_value(peer()).unwrap(), "host_key": "h", "client_key": "c"}})
+        );
+        let old: Operation = serde_json::from_value(wire).unwrap();
+        assert!(matches!(
+            old,
+            Operation::PeerConfigure {
+                authorize: true,
+                ..
+            }
+        ));
+        let one_way = serde_json::to_value(configure(false)).unwrap();
+        assert_eq!(one_way["args"]["authorize"], false);
+        let decoded: Operation =
+            serde_json::from_value(serde_json::json!({"op": "peer_authorize", "args": {
+                "client_key": "c", "authorize": false}}))
+            .unwrap();
+        assert!(matches!(
+            decoded,
+            Operation::PeerAuthorize {
+                peer_id: None,
+                authorize: false,
+                ..
+            }
+        ));
+        assert!(serde_json::from_value::<Operation>(
+            serde_json::json!({"op": "peer_authorize", "args": {"client_key": "c"}})
+        )
+        .is_err());
     }
 }

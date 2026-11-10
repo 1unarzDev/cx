@@ -11,6 +11,7 @@ mod workspaces;
 #[cfg(test)]
 use rendering::render;
 use rendering::render_with_native;
+mod graph;
 mod menus;
 mod navigation;
 mod notifications;
@@ -934,7 +935,7 @@ impl App {
             return;
         };
         let device = self.devices[index].clone();
-        match store::remove_device(&device.id) {
+        match crate::peer_ssh::remove_device(&device.id) {
             Ok(_) => {
                 self.forget_device_index(index);
                 self.set_notice_as(

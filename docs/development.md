@@ -23,24 +23,29 @@ Record changes in [CHANGELOG.md](../CHANGELOG.md). Before tagging a stable versi
 |---|---|
 | `runtime.rs` | Event loop, `Screen` terminal ownership, input batching, task workers, auth prompts, self-restart state and update checks |
 | `actions.rs` | `execute()`, the command palette and action availability |
-| `keys.rs` | Workspace key and mouse dispatch, focus movement, command-panel keys |
+| `keys.rs` | Workspace key and mouse dispatch: resolves keys through `keymap`, runs `Cmd`s, focus movement, command-panel keys |
+| `keymap.rs` | The single keymap table (`BINDINGS`): key dispatch, help overlay, footer chips, context menu and palette key column all read it |
+| `hitmap.rs` | Pointer targets registered during render (tabs, rows, chips, scrollbars, palette/menu rows); tap / long-press / drag resolution; context menu |
 | `input.rs` | Text-input fields (filter, search, rename, commands); they own every printable key |
 | `dialogs.rs` | Modal dialog keys, Enter handling per dialog family, confirmation button layout |
 | `apply/` | Task replies: `mod.rs` shared bookkeeping and dispatch; `sessions.rs`, `files.rs`, `network.rs`, `containers.rs` per operation group |
 | `launch.rs` | Session launch flows: device/provider choice, permission prompts, shells, adoption |
-| `files_view.rs` | File browser state, transfers and `render_browser` |
-| `preview.rs` | File preview state and rendering: text, markdown layout/links, raster fallback, in-preview find |
+| `files_view.rs` | File browser state, transfers, `render_browser` (windowed rows, breadcrumb, inline peek, tap targets) and the prefetch/peek debounce (`files_tick`) |
+| `file_index.rs` | `Entries` (Arc-shared listing with revisions) and `ViewIndex` (visible rows, lowercase names, search matches), extended incrementally per page |
+| `preview.rs` | File preview state and rendering: text, markdown layout/links, raster fallback, in-preview find; `DocCache` (retained wrapped layout, slice rendering) and chunked streaming of large text previews |
 | `network_view.rs` | Network/neighbor state, probes and the network render |
 | `graph/` | Pure Network hub graph: model/builder from store data, layered layout, routing, hit map, hotkeys; no I/O or environment reads. Neighbor SSH evidence comes from `network_view::neighbor_ssh` |
 | `containers_view.rs` | Container panel state, tree rows and container sessions |
-| `theme.rs` | Shared styles (`accent`, `muted`, `block`, `tint`) and the `no_color()`/`ascii()` switches; restyle here |
+| `caps.rs` | Terminal capability detection (spec section 9): color depth, UTF-8/ASCII, light/dark (`CX_THEME`, then a 100 ms OSC 11 query with a DA1 sentinel before the TUI starts, then `COLORFGBG`), tmux, Termux/phone, hyperlinks. Pure `Caps::detect(env, probe)`, computed once at `ui::run` start; probes (`infocmp`, `tmux display`) run in their own process group, time-bounded end to end, group-killed. A timed-out OSC 11 arms `swallow_stray_reply` so a late reply never becomes keystrokes. Tests override with `with_caps` |
+| `theme.rs` | Semantic tokens (`Tok`, `tok()`, `accent`/`muted`/`faint`/`ok`/`warn`/`err`/`info`/`dir`/`provider`/`swatch`) downgraded per depth, glyph sets (`glyphs()`), selection styles, `block()` focus treatment (heavy accent + title chip vs rounded faint; ASCII `#=#` vs `+-+`) and the ASCII glyph pass. The pass converts UI glyphs in the whole frame except regions a content renderer registered with `protect_content` (file preview body, live terminal preview), so documents and remote screens keep their own quotes, dashes and box drawing; content renderers emit their own ASCII decorations. Under `NO_COLOR` the selection bar is `>`. Widgets never use raw `Color::` values |
 | `navigation.rs` | Counted key motions and the `Target` interface; no requests or rendering |
 | `panels.rs` | List, device and file adapters, including refresh/selection effects |
 | `filters.rs` | Scoped filter state, device identity mapping and fuzzy matching |
 | `menus.rs` | Session choices shared by labels/shortcuts/dispatch; container display labels |
 | `notifications.rs` | Typed floating panels, bounded layout and timed animation |
 | `rendering.rs` | Layout and rendering; no request dispatch |
-| `session_preview.rs`, `workspaces.rs`, `container_agents.rs` | Session pane preview, workspace session identity, container agent profiles |
+| `session_preview.rs`, `workspaces.rs`, `container_agents.rs` | Session pane preview (zoom, inline input, detach chip, echo polling, parsed-screen cache), workspace session identity and attach, container agent profiles |
+| `session_rows.rs` | Session row anatomy, identity swatches, activity history/sparkline, hover state |
 | `tests.rs` | Existing UI and cross-panel regression fixtures |
 
 Reuse a navigation target when adding a panel; keep panel-specific side effects in its adapter. Change session choices in `menus.rs` rather than maintaining parallel label/key/provider arrays. Rendering never changes the session provider: devcontainer identity is a display scope, while shell/agent behavior stays in the session runtime. Preserve typed-input ownership and the existing host/container scope guards. Verify UI changes with the capture matrices and native PTY fixtures in `tests/`.

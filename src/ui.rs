@@ -7,11 +7,14 @@ mod container_agents;
 mod filters;
 mod rendering;
 mod session_preview;
+mod session_rows;
 mod workspaces;
 #[cfg(test)]
 use rendering::render;
 use rendering::render_with_native;
-mod graph;
+mod caps;
+mod hitmap;
+mod keymap;
 mod menus;
 mod navigation;
 mod notifications;
@@ -24,6 +27,8 @@ use notifications::Kind as NoticeKind;
 use theme::*;
 mod preview;
 use preview::*;
+mod file_index;
+use file_index::{Entries, ViewIndex, VisibleRows};
 mod files_view;
 use files_view::*;
 mod network_view;
@@ -38,6 +43,8 @@ mod actions;
 mod containers_view;
 mod input;
 mod keys;
+#[cfg(test)]
+mod lab;
 mod launch;
 pub use runtime::{run, run_restored};
 
@@ -56,8 +63,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Cell, Clear, List, ListItem, Padding, Paragraph, Row, Table,
-        TableState, Wrap,
+        Block, Borders, Cell, Clear, List, ListItem, Padding, Paragraph, Row, Table, TableState,
+        Wrap,
     },
     Frame, Terminal,
 };
@@ -70,12 +77,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 enum View {
     Work,
     Files,
     Network,
     Containers,
+    /// Keys / secrets inventory (placeholder until the secrets wave).
+    Secrets,
 }
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Focus {
@@ -88,7 +97,6 @@ enum Input {
     Search,
     PreviewSearch,
     Palette,
-    Command,
     Mkdir,
     Filter,
     Rename,
@@ -106,6 +114,12 @@ struct Entry {
     hidden: bool,
     #[serde(default)]
     rename_name: Option<String>,
+    /// Modification time (Unix seconds); from the helper's `modified`, else its identity.
+    #[serde(default)]
+    modified: Option<i64>,
+    /// Child count of a directory (helper's optional `items`, capped at 1000).
+    #[serde(default)]
+    items: Option<u64>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Clipboard {
@@ -127,9 +141,23 @@ struct RichPreview {
     styled: Option<Vec<Line<'static>>>,
     page: u32,
     pages: Option<u32>,
+    /// A streamed text continuation, prepared off the UI thread (`ReadChunk` replies).
+    chunk: Option<PreviewChunk>,
 }
 impl RichPreview {
     fn from_value(value: &Value) -> Self {
+        let mut preview = Self::plain(value);
+        if preview.kind == "code" {
+            preview.styled = Some(crate::syntax_preview::highlight(
+                &safe_text(value["text"].as_str().unwrap_or("")),
+                value["path"].as_str().unwrap_or(""),
+            ));
+        }
+        preview
+    }
+    /// Everything but source highlighting, which the request worker delivers after the
+    /// plain first paint (`Highlight` replies; see `runtime::start_task_workers`).
+    fn plain(value: &Value) -> Self {
         use base64::Engine;
         let raster = (|| {
             let image = value.get("image")?;
@@ -186,16 +214,13 @@ impl RichPreview {
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|v| (1..=10000).contains(v)),
             styled: match value["kind"].as_str() {
-                Some("code") => Some(crate::syntax_preview::highlight(
-                    &safe_text(value["text"].as_str().unwrap_or("")),
-                    value["path"].as_str().unwrap_or(""),
-                )),
                 Some("markdown") => Some(preview_lines(
                     value["text"].as_str().unwrap_or(""),
                     "markdown",
                 )),
                 _ => None,
             },
+            chunk: None,
         };
         app
     }
@@ -216,7 +241,7 @@ struct Browser {
     path: String,
     display_path: String,
     parent: Option<String>,
-    entries: Vec<Entry>,
+    entries: Entries,
     selected: usize,
     search: String,
     #[serde(default)]
@@ -237,33 +262,66 @@ struct Browser {
     preview_rich: Option<RichPreview>,
     #[serde(skip)]
     preview_revision: u64,
+    /// Wrapped preview layout, keyed on (revision, width, source); see `preview::DocCache`.
     #[serde(skip)]
-    markdown_cache: std::cell::RefCell<Option<(u64, u16, String, Vec<Line<'static>>)>>,
+    doc: std::cell::RefCell<Option<DocCache>>,
     #[serde(skip)]
     preview_path: Option<String>,
     #[serde(skip)]
     preview_requested_page: u32,
     #[serde(skip)]
     preview_pending_page: Option<u32>,
-    preview_scroll: std::cell::Cell<u16>,
+    preview_scroll: std::cell::Cell<u32>,
     #[serde(skip)]
     preview_viewport: std::cell::Cell<(u16, u16)>,
     #[serde(skip)]
     preview_link_cells: std::cell::RefCell<Vec<(u16, u16, Color)>>,
     #[serde(skip)]
-    markdown_hit_lines: std::cell::RefCell<Vec<Line<'static>>>,
-    #[serde(skip)]
     markdown_anchor_rows: std::cell::RefCell<BTreeMap<String, usize>>,
     #[serde(skip)]
     preview_find: PreviewFind,
     #[serde(skip)]
-    preview_history: Vec<(String, u16, PreviewFind)>,
+    preview_history: Vec<(String, u32, PreviewFind)>,
     #[serde(skip)]
-    preview_restore: Option<(u16, PreviewFind)>,
+    preview_restore: Option<(u32, PreviewFind)>,
     #[serde(skip)]
     preview_anchor: Option<String>,
     #[serde(default)]
     restore_selection: Option<String>,
+    /// Derived listing caches (visible rows, lowercase names, search matches).
+    #[serde(skip)]
+    index: std::cell::RefCell<ViewIndex>,
+    /// First visible list row (scrolloff-maintained by `render_browser`).
+    #[serde(skip)]
+    list_offset: std::cell::Cell<usize>,
+    /// Entries the helper reported for the whole directory (`total`), when known.
+    #[serde(skip)]
+    total: Option<u64>,
+    /// Click/tap targets drawn by the last `render_browser`.
+    #[serde(skip)]
+    hits: std::cell::RefCell<Vec<(Rect, FileHit)>>,
+    /// Child folders whose first listing page is being prefetched.
+    #[serde(skip)]
+    prefetch: BTreeSet<String>,
+    /// Selected path and when it was first highlighted (prefetch/peek debounce).
+    #[serde(skip)]
+    settle: Option<(String, Instant, bool)>,
+    /// Inline preview of the highlighted file on wide layouts (preview fields only).
+    #[serde(skip)]
+    peek: Option<Box<Browser>>,
+    /// Whether the last render had room for the inline preview.
+    #[serde(skip)]
+    peek_shown: std::cell::Cell<bool>,
+    /// The raw reply behind a loaded peek, so Enter can open it without a re-read.
+    #[serde(skip)]
+    peek_value: Option<Value>,
+    /// Peek previews still in flight, as (path, request generation). Their replies are
+    /// consumed by the peek (or dropped) and never reach the full preview.
+    #[serde(skip)]
+    peek_inflight: Vec<(String, u64)>,
+    /// Streaming state for text previews larger than the helper's first window.
+    #[serde(skip)]
+    stream: Option<PreviewStream>,
 }
 impl Browser {
     fn new(device: usize, path: String) -> Self {
@@ -273,7 +331,7 @@ impl Browser {
             display_path: path.clone(),
             path,
             parent: None,
-            entries: vec![],
+            entries: Entries::default(),
             selected: 0,
             search: String::new(),
             filter: String::new(),
@@ -285,20 +343,30 @@ impl Browser {
             preview: None,
             preview_rich: None,
             preview_revision: 0,
-            markdown_cache: std::cell::RefCell::new(None),
+            doc: std::cell::RefCell::new(None),
             preview_path: None,
             preview_requested_page: 1,
             preview_pending_page: None,
             preview_scroll: std::cell::Cell::new(0),
             preview_viewport: std::cell::Cell::new((0, 0)),
             preview_link_cells: std::cell::RefCell::new(Vec::new()),
-            markdown_hit_lines: std::cell::RefCell::new(Vec::new()),
             markdown_anchor_rows: std::cell::RefCell::new(BTreeMap::new()),
             preview_find: PreviewFind::default(),
             preview_history: Vec::new(),
             preview_restore: None,
             preview_anchor: None,
             restore_selection: None,
+            index: Default::default(),
+            list_offset: std::cell::Cell::new(0),
+            total: None,
+            hits: Default::default(),
+            prefetch: BTreeSet::new(),
+            settle: None,
+            peek: None,
+            peek_shown: std::cell::Cell::new(false),
+            peek_value: None,
+            peek_inflight: Vec::new(),
+            stream: None,
         }
     }
 }
@@ -338,6 +406,7 @@ enum Action {
     Jobs,
     Command,
     Observe,
+    SendCtrlBackslash,
     PinSession,
     FolderSessions,
     Refresh,
@@ -392,6 +461,10 @@ const ACTIONS: &[(Action, &str)] = &[
     (
         Action::Observe,
         "Watch session · read-only terminal, no input",
+    ),
+    (
+        Action::SendCtrlBackslash,
+        "Send Ctrl+\\ to session · then type inline",
     ),
     (Action::Copy, "Copy selected files · c / y"),
     (Action::Cut, "Cut selected files · x"),
@@ -478,6 +551,7 @@ struct CommandPanel {
 }
 struct App {
     session_preview: session_preview::Snapshot,
+    session_list: session_rows::State,
     devices: Vec<Device>,
     policies: Vec<store::DevicePolicy>,
     device: usize,
@@ -580,7 +654,15 @@ struct App {
     force_update: bool,
     pending_requests: std::cell::Cell<usize>,
     panels: std::cell::RefCell<Vec<(Focus, bool, Rect)>>,
-    session_hits: std::cell::RefCell<Vec<(Rect, usize)>>,
+    /// Pointer press in progress (tap / long-press / scrollbar drag).
+    press: Option<hitmap::Press>,
+    /// Right-click / long-press menu: the focused selection's keymap commands.
+    context_menu: Option<hitmap::ContextMenu>,
+    /// Device moves only change scope; the scoped refresh runs once the
+    /// selection settles (spec 12.1, P17).
+    device_refresh_due: Option<Instant>,
+    /// Palette picks, most recent first (in-memory MRU ranking).
+    palette_mru: VecDeque<String>,
     tx: mpsc::SyncSender<Task>,
 }
 impl App {
@@ -622,6 +704,7 @@ impl App {
             .collect();
         let mut app = Self {
             session_preview: session_preview::Snapshot::default(),
+            session_list: session_rows::State::default(),
             devices,
             policies,
             device: 0,
@@ -720,7 +803,10 @@ impl App {
             force_update: false,
             pending_requests: std::cell::Cell::new(0),
             panels: std::cell::RefCell::new(Vec::new()),
-            session_hits: std::cell::RefCell::new(Vec::new()),
+            press: None,
+            context_menu: None,
+            device_refresh_due: None,
+            palette_mru: VecDeque::new(),
             tx,
         };
         if let Ok(message) = std::env::var("CX_STARTUP_NOTICE") {
@@ -1012,8 +1098,8 @@ impl App {
         if let Some(input) = self.input {
             return match input {
                 Input::Search | Input::PreviewSearch => "Search",
-                Input::Palette => "Actions",
-                Input::Command => "Run command",
+                Input::Palette if self.palette_run_mode() => "Run command",
+                Input::Palette => "Palette",
                 Input::Add => {
                     if self.pending_edit.is_some() {
                         "Edit SSH address"
@@ -1041,6 +1127,7 @@ impl App {
                     }
                 }
                 View::Files => "Files",
+                View::Secrets => "Keys",
             },
         }
     }
@@ -1249,6 +1336,7 @@ impl App {
             }
         }
         match self.view {
+            View::Secrets => {}
             View::Containers => self.refresh_containers(),
             View::Work => self.refresh_work(),
             View::Files => self.refresh_browser(),
@@ -1345,6 +1433,8 @@ impl App {
         }
     }
 }
+/// Device moves settle this long before the scoped refresh runs (spec 12.1).
+const DEVICE_REFRESH_SETTLE: Duration = Duration::from_millis(250);
 fn shift(index: usize, delta: isize, length: usize) -> usize {
     index
         .saturating_add_signed(delta)
@@ -1414,25 +1504,6 @@ fn safe_label(text: &str) -> String {
             }
         })
         .collect()
-}
-fn workspace_action(action: Action) -> bool {
-    !matches!(
-        action,
-        Action::Command
-            | Action::Destination
-            | Action::TransferTo
-            | Action::Conflict
-            | Action::Copy
-            | Action::Cut
-            | Action::Rename
-            | Action::Delete
-            | Action::Hidden
-            | Action::Filter
-            | Action::Select
-            | Action::Visual
-            | Action::Paste
-            | Action::Mkdir
-    )
 }
 
 fn local_only(app: &App) -> bool {
@@ -1529,7 +1600,13 @@ fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let mut bytes = match key.code {
         KeyCode::Char(c) => {
-            if ctrl {
+            if ctrl && ('4'..='7').contains(&c) {
+                // Legacy terminals send Ctrl+\ ] ^ _ as 0x1c-0x1f, which
+                // crossterm reports as Ctrl+4..7. Ctrl+] must reach the app.
+                vec![c as u8 - b'4' + 0x1c]
+            } else if ctrl && matches!(c, ' ' | '2' | '@') {
+                vec![0]
+            } else if ctrl {
                 let b = (c.to_ascii_uppercase() as u8).wrapping_sub(0x40);
                 if b < 0x20 || b == 0x7f {
                     vec![b]
@@ -1586,6 +1663,7 @@ fn command_panel_session(panel: &CommandPanel) -> Session {
         container: None,
         activity: None,
         agent_tasks: vec![],
+        idle_seconds: None,
         origin: None,
         terminal: None,
     }

@@ -13,8 +13,8 @@ Scenarios (all times in milliseconds):
                    screen settled (expected preview change visible and PTY quiet), plus a
                    30 Hz key-repeat burst.
   directory_list   Enter on a 20,000-entry local directory: first rows visible, final count.
-  sessions_attach  `cx new` shell session; Enter -> focused pane, pane echo, detach -> list,
-                   expand (native attach) -> prompt visible, detach -> cx UI back.
+  sessions_attach  `cx new` shell session; i -> focused pane, pane echo, Ctrl+\\ -> list,
+                   Enter (native attach) -> prompt visible, Ctrl+\\ -> cx UI back.
   mouse_motion     pure pointer motion (no buttons) over the Sessions and Files lists: bytes
                    and write bursts per motion event, against an idle baseline window.
   idle             5 s idle in Files and Sessions: CPU seconds and bytes/s written.
@@ -25,14 +25,16 @@ QUIET seconds; latency is measured to the last output chunk before that quiet wi
 Cleanup kills only what this harness spawned and verifies no process carrying the private
 HOME survives; `cx orphans --json` (read-only) must report no stray among our pids.
 """
-import argparse, fcntl, json, os, pathlib, platform, pty, re, select, shutil, statistics
-import struct, subprocess, sys, tempfile, termios, time
-import pyte
+import argparse, json, os, pathlib, platform, re, shutil, statistics, subprocess, sys, tempfile, time
 
-# The detach key is expected to change to Ctrl+\ later; keep it in one place.
-DETACH_KEY = b'\x1d'          # Ctrl+]
-DETACH_LABEL = 'Ctrl+]'
-EXPAND_KEY = b'\x0f'          # Ctrl+O from a focused session pane
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import pty_lib  # noqa: E402
+
+# The detach key lives in one place: Ctrl+\ (legacy byte 0x1c).
+DETACH_KEY = b'\x1c'          # Ctrl+\
+DETACH_LABEL = 'Ctrl+\\'
+INLINE_KEY = b'i'             # type into the inline preview
+ATTACH_KEY = b'\r'            # Enter attaches natively, directly
 QUIT_KEY = b'\x03'
 COLS, ROWS = 120, 40
 QUIET = 0.06
@@ -43,11 +45,6 @@ END_MARKER = 'perf fixture final line'
 MOTION = 35                   # SGR 1006 motion with no button held
 
 HZ = os.sysconf('SC_CLK_TCK')
-
-
-class FixtureScreen(pyte.Screen):
-    def report_device_status(self, *args, **kwargs):
-        pass
 
 
 def percentile(values, q):
@@ -162,46 +159,34 @@ class Viewer:
     """One cx viewer on a private PTY, opened into a given view via the restart handoff."""
 
     def __init__(self, env, view, browser=None, focus='Workspace'):
+        self.open(env, dict(device_ids=['local'], device=1, focus=focus, view=view, browser=browser))
+
+    def open(self, env, fields):
         self.env = env
-        name = f'viewer-restart-{os.getpid()}-{int(time.time() * 1000) % 10**9}.json'
-        snapshot = dict(schema=1, expires_at=int(time.time()) + 300, device_ids=['local'], device=1,
-                        focus=focus, view=view, selected=0, side_selected=0, search='',
-                        browser=browser, other_browser=None, destination_active=False, conflict=2,
-                        launch_provider=None, clipboard=None, submitted={})
+        name = f'viewer-restart-{os.getpid()}-{time.time_ns() % 10**12}.json'
+        snapshot = dict(schema=1, expires_at=int(time.time()) + 300, selected=0, side_selected=0, search='',
+                        other_browser=None, destination_active=False, conflict=2,
+                        launch_provider=None, clipboard=None, submitted={}, **fields)
         path = env.state / name
         path.write_text(json.dumps(snapshot))
         path.chmod(0o600)
-        self.master, self.slave = pty.openpty()
-        self.termios_before = termios.tcgetattr(self.slave)
-        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', ROWS, COLS, 0, 0))
-
-        def tty():
-            os.setsid()
-            fcntl.ioctl(self.slave, termios.TIOCSCTTY, 0)
-        self.proc = subprocess.Popen([env.binary, 'restart', name], env=env.env, cwd=str(env.root),
-                                     stdin=self.slave, stdout=self.slave, stderr=self.slave,
-                                     preexec_fn=tty)
-        self.screen = FixtureScreen(COLS, ROWS)
-        self.stream = pyte.Stream(self.screen)
+        self.pty = pty_lib.Pty([env.binary, 'restart', name], env.env, env.root, COLS, ROWS)
+        self.master, self.proc, self.screen = self.pty.master, self.pty.proc, self.pty.screen
         self.chunks = []  # (monotonic time, byte count)
         self.total = 0
         self.mouse_modes = set()  # DEC private mouse modes the viewer last enabled
 
     # ---- output plumbing -------------------------------------------------
     def _read(self, timeout):
-        if select.select([self.master], [], [], max(timeout, 0))[0]:
-            try:
-                data = os.read(self.master, 1 << 16)
-            except OSError:
-                return False
-            now = time.monotonic()
-            self.chunks.append((now, len(data)))
-            self.total += len(data)
-            for mode, action in re.findall(rb'\x1b\[\?(100[0-6]|1015)([hl])', data):
-                (self.mouse_modes.add if action == b'h' else self.mouse_modes.discard)(mode.decode())
-            self.stream.feed(data.decode('utf-8', 'replace'))
-            return True
-        return False
+        data = self.pty.read(timeout)
+        if data is None:
+            return False
+        now = time.monotonic()
+        self.chunks.append((now, len(data)))
+        self.total += len(data)
+        for mode, action in re.findall(rb'\x1b\[\?(100[0-6]|1015)([hl])', data):
+            (self.mouse_modes.add if action == b'h' else self.mouse_modes.discard)(mode.decode())
+        return True
 
     def pump(self, seconds):
         end = time.monotonic() + seconds
@@ -285,24 +270,8 @@ class Viewer:
         return out
 
     def close(self):
-        result = dict(clean_exit=False, termios_restored=False)
         self.env.owned_pids()
-        try:
-            if self.proc.poll() is None:
-                os.write(self.master, QUIT_KEY)
-                try:
-                    self.proc.wait(timeout=5)
-                    result['clean_exit'] = self.proc.returncode == 0
-                    result['termios_restored'] = termios.tcgetattr(self.slave) == self.termios_before
-                except subprocess.TimeoutExpired:
-                    pass
-        finally:
-            if self.proc.poll() is None:
-                self.proc.kill()
-                self.proc.wait()
-            os.close(self.master)
-            os.close(self.slave)
-        return result
+        return self.pty.close(QUIT_KEY)
 
 
 def browser_snapshot(directory, select_path):
@@ -342,15 +311,19 @@ def source_fixture(lines):
     return '\n'.join(out[:lines - 1] + ['// ' + END_MARKER]) + '\n'
 
 
-def preview_region(viewer):
-    """Rows inside the preview box (between its titled top border and its bottom border)."""
+def preview_region(viewer, name):
+    """Rows inside the preview box: its top border carries the file name as the title."""
     display = viewer.screen.display
-    top = next((y for y, line in enumerate(display) if '╭ ▸' in line and 'bytes' in line), None)
+    corners = '╭┏+#┌'
+    top = next((y for y, line in enumerate(display)
+                if name in line and any(c in line[:line.index(name)] for c in corners)), None)
     if top is None:
         return None
-    column = display[top].index('╭ ▸')
+    line = display[top]
+    column = max(line.rfind(c, 0, line.index(name)) for c in corners)
+    bottom_corners = '╰┗+#└'
     bottom = next((y for y in range(top + 1, len(display))
-                   if len(display[y]) > column and display[y][column] == '╰'), len(display))
+                   if len(display[y]) > column and display[y][column] in bottom_corners), len(display))
     return top, bottom, column
 
 
@@ -372,7 +345,7 @@ def scenario_preview(binary, iterations):
                 viewer.quiesce()
                 open_ms, open_stats = viewer.measure(b'\r', lambda: probe in viewer.text(), timeout=TIMEOUT)
                 viewer.quiesce()
-                region = preview_region(viewer)
+                region = preview_region(viewer, name)
                 assert region, 'preview box not found'
                 top, bottom, column = region
 
@@ -436,11 +409,12 @@ def scenario_directory(binary, entries=20000):
             viewer.wait(lambda: '▸ many' in viewer.text() or ' many' in viewer.text(), what='directory row')
             viewer.quiesce()
             row = re.compile(r'entry-\d{5}\.txt')
-            count = re.compile(r'▸ (\d+) items')
+            # "N items", or "loaded/total items" while pages are still arriving.
+            count = re.compile(r'(?:(\d+)/)?(\d+) items')
 
             def shown():
                 match = count.search(viewer.text())
-                return int(match.group(1)) if match else 0
+                return int(match.group(1) or match.group(2)) if match else 0
             t0 = time.monotonic()
             os.write(viewer.master, b'\r')
             viewer.wait(lambda: row.search(viewer.text()) is not None, what='first rows')
@@ -486,43 +460,39 @@ def scenario_sessions(binary, cycles):
         assert created.returncode == 0, 'cx new failed'
         viewer = Viewer(env, 'Work')
         try:
-            viewer.wait(lambda: 'perf-shell' in viewer.text() and 'Enter Open' in viewer.text(), what='session row')
+            viewer.wait(lambda: 'perf-shell' in viewer.text() and 'Enter Attach' in viewer.text(), what='session row')
             viewer.wait(lambda: '$' in viewer.text(), what='session preview prompt')
             viewer.quiesce(.1)
 
             def focused():
-                return 'back to sessions' in viewer.text()
+                return '⏏ detach' in viewer.text()
 
             def listing():
-                return 'Enter Open' in viewer.text() and not focused()
+                return 'Enter Attach' in viewer.text() and not focused()
 
             def native():
-                return 'Return:' in viewer.screen.display[-1] and '╭ Devices' not in viewer.text() and '$' in viewer.text()
+                return 'detach' in viewer.screen.display[-1] and '╭ Devices' not in viewer.text() and '$' in viewer.text()
 
             def ui_back():
                 return '╭ Devices' in viewer.text()
-            enter, echo, back, expand, ret = Timings(), Timings(), Timings(), Timings(), Timings()
+            enter, echo, back, attach, ret = Timings(), Timings(), Timings(), Timings(), Timings()
             for _ in range(cycles):
-                enter.add(viewer.measure(b'\r', lambda: focused() and '$' in viewer.text(), timeout=TIMEOUT))
+                enter.add(viewer.measure(INLINE_KEY, lambda: focused() and '$' in viewer.text(), timeout=TIMEOUT))
                 viewer.quiesce(.1)
                 for _ in range(3):
                     before = viewer.text()
                     echo.add(viewer.measure(b'x', lambda: viewer.text() != before))
                     before = viewer.text()
                     viewer.measure(b'\x7f', lambda: viewer.text() != before)
-                expand.add(viewer.measure(EXPAND_KEY, native, timeout=TIMEOUT))
+                back.add(viewer.measure(DETACH_KEY, listing, timeout=TIMEOUT))
+                viewer.quiesce(.1)
+                attach.add(viewer.measure(ATTACH_KEY, native, timeout=TIMEOUT))
                 viewer.quiesce(.1)
                 ret.add(viewer.measure(DETACH_KEY, ui_back, timeout=TIMEOUT))
                 viewer.quiesce(.1)
-                if not focused():
-                    # Returning from expand landed on the list; refocus the pane first.
-                    viewer.measure(b'\r', focused, timeout=TIMEOUT)
-                    viewer.quiesce(.1)
-                back.add(viewer.measure(DETACH_KEY, listing, timeout=TIMEOUT))
-                viewer.quiesce(.1)
                 env.owned_pids()
-            result.update(enter_to_focused_pane=enter.report(), pane_echo=echo.report(),
-                          detach_pane_to_list=back.report(), expand_to_native_prompt=expand.report(),
+            result.update(inline_to_focused_pane=enter.report(), pane_echo=echo.report(),
+                          detach_pane_to_list=back.report(), enter_to_native_prompt=attach.report(),
                           detach_native_to_ui=ret.report(), cycles=cycles)
             sessions = json.loads(env.cx('sessions').stdout or b'[]')
             result['sessions_after'] = len(sessions)
@@ -573,7 +543,7 @@ def motion_phases(viewer, list_rows, selected_row, cols, events=40, spacing=.04)
 def list_rows(viewer, pattern):
     rows = [y + 1 for y, line in enumerate(viewer.screen.display) if re.search(pattern, line[20:66])]
     selected = next((y + 1 for y, line in enumerate(viewer.screen.display)
-                     if re.search(pattern, line[20:66]) and ('›' in line[20:66] or '▸' in line[20:24])), rows[0] if rows else 6)
+                     if re.search(pattern, line[20:66]) and ('›' in line[20:66] or '▌' in line[20:66] or '▸' in line[20:24])), rows[0] if rows else 6)
     return rows, selected
 
 

@@ -12,7 +12,7 @@ Plain `cx` opens the current folder in Files on the invocation device. An update
 | `/`, Ctrl+P, `?` | Search, workspace actions, help |
 | `n`, `:` | New session / run command on current device and folder |
 | Tab / Shift+Tab, Ctrl+arrows | Change panel focus |
-| Ctrl+] inside managed terminals | Return; session keeps running |
+| Ctrl+\ (or the `⏏ detach` chip) inside managed terminals | Detach; session keeps running |
 | Ctrl+C in cx | Exit viewer; work keeps running |
 | Files: `.`, Space, `v`, `f` | Hidden files, select/advance, range, filter |
 | `gg`, `G`, `5j` / `5k`, `5G` | First, last, counted movement, jump to row 5 |
@@ -103,7 +103,9 @@ For a robot reachable through another device, select that observer in Network; i
 
 Updates check signed stable releases in the background, retain the running version when offline, and restore the viewer when idle. The workspace also checks accessed SSH devices without authentication prompts; their own updater verifies the correct architecture and installs under its maintenance lock. If a remote device cannot download releases, the viewer downloads and verifies the signed artifact for that host architecture and transfers it over the existing SSH route. This supports ARM64 CoreOS and Jetson without replacing OS packages or changing their network. Remote checks run when a viewer accesses the host; a robot does not need its own running viewer or public egress. After a verified helper upgrade, metadata reconnects and previews reload without restarting terminals or jobs. Checks coalesce per host and back off when unavailable. Run `cx update --check` to check explicitly, or `cx update --device NAME` to update an enrolled SSH host. Sessions/jobs keep running independently. A lost metadata connection retries read-only session/device checks once; mutations are never replayed. Cached rows are unconfirmed until a successful Refresh; absent unpinned rows disappear, while pins remain saved references. Connection errors identify SSH access problems separately from terminal state.
 
-A viewer exits when its terminal goes away, and an update's restart handoff is consumed whether or not it restores. Run `cx orphans` to list this user's stray cx processes (terminal gone, reparented to init, or spinning) and stale restart handoffs; `cx orphans --clean` stops the strays and removes the handoffs. Detached transfer workers are listed but never stopped.
+A viewer exits when its terminal goes away, and an update's restart handoff is consumed whether or not it restores. Run `cx orphans` to list this user's stray cx processes (terminal gone, reparented to init, or spinning; a `cx mesh invite` listener left without its terminal is one) and stale restart handoffs; `cx orphans --clean` stops the strays and removes the handoffs. Detached transfer workers are listed but never stopped.
+
+CX shares one SSH connection per device and route. The first contact opens a private OpenSSH master (its socket lives in CX's `0700` state directory, or the private runtime directory when that path would be too long); later helper requests and attaches reuse it, so only the first pays the handshake through every jump host. CX's own options set only the master socket and lifetime, overriding any `ControlMaster`/`ControlPath` in `~/.ssh/config` for CX connections; host names, users, ports, jumps and identities still come from your config, and agent forwarding stays off. The master is always a dedicated background connection that never prompts; helper channels and terminals only join it, so closing a pane or terminal never ends the shared connection. A terminal opened before the master is ready waits at most 1.5 seconds, then connects (and may prompt) on its own; a password-only host therefore keeps prompting per terminal and never leaves an authenticated socket behind (only `cx add` enrollment shares its one password login across its steps). A request likewise waits at most 1.5 seconds for a starting master before connecting directly. After a request times out, CX probes the master with a trivial channel and, if the link silently died, stops it from taking new clients so the next request reconnects at once. `cx prewarm <device>` opens (or checks and replaces) a device's master ahead of use. An idle master exits ten minutes after its last session ends, and removing or re-targeting a device closes its masters at once (each master records its exact target in a private `.owner` file). `cx orphans` lists CX's masters with their client counts; an idle master that can no longer be reused (socket gone, or recorded target neither an enrolled device nor a paired mesh endpoint) is stray and `--clean` closes it. Set `CX_SSH_MULTIPLEX=0` to connect directly every time.
 
 [Back to README](../README.md)
 
@@ -112,11 +114,13 @@ A viewer exits when its terminal goes away, and an update's restart handoff is c
 
 Sessions preserve provider-authored titles. Generic labels include folder, provider,
 and a compact runtime identity; separate conversations are never merged by label.
-Hovering over a session selects it and displays its styled tmux screen beside
-the list on wide terminals, or below it on narrower layouts. **Enter focuses that terminal** and expands its viewport within CX. Keys
-then go to the same running shell or agent. **Ctrl+] returns to session navigation**;
-**Ctrl+O opens a native full-terminal attachment**. Escape and Ctrl+C go to the
-focused application. At narrow widths Enter still focuses the integrated terminal.
+Hovering over a session never selects it. The selected session's styled tmux
+screen shows beside the list on wide terminals, or below it on narrower layouts.
+**Enter attaches** to the running shell or agent; `w` watches it read-only.
+**`i` types into the live preview** inside CX and `z` zooms it to the workspace.
+**Ctrl+\ (or a tap on the `⏏ detach` chip) detaches** from either; Ctrl+], Ctrl+O,
+Escape and Ctrl+C go to the application. To send a literal Ctrl+\ (SIGQUIT,
+nvim Ctrl+\ Ctrl+N), use Ctrl+P → **Send Ctrl+\ to session**.
 
 The pane preserves colors, blank rows, alternate-screen content and cursor location.
 It refreshes at up to 4 Hz while browsing and 10 Hz while focused. Its viewport
@@ -142,7 +146,7 @@ preview, letting the application navigate its own conversation history. Other
 mouse input is not forwarded. Applications that do not expose history through
 terminal scrollback or mouse scrolling still need their own history controls.
 Older remote helpers keep their earlier preview behavior; update the helper for
-paged history and application wheel support. Use Ctrl+O for native attachment.
+paged history and application wheel support. Press Enter for native attachment.
 
 Prompt backgrounds preserve trailing painted cells and SGR styling across rows,
 so muted prompt blocks render consistently instead of highlighting only letters.

@@ -79,6 +79,7 @@ CORE=(
     "shell_labels_live|fish|BIN"
     "login_terminal_pty||BIN"
     "attach_terminal_pty||BIN"
+    "ctrl_bracket_attach_pty||BIN"
     "folder_command_ui_pty||BIN"
     "mesh_util||"
     "session_chooser_pty|pyte|BIN"
@@ -94,6 +95,7 @@ CORE=(
     "browser_find_pty|pyte|BIN"
     "list_wheel_pty|pyte|BIN"
     "pdf_pages_pty|pyte poppler|BIN"
+    "capture_matrix|pyte pillow|--self-test"
 )
 SSH=(
     "jump_routes_cli|sshd|BIN"
@@ -101,8 +103,9 @@ SSH=(
     "peer_pairing_cli|sshd|BIN"
     "peer_mesh_cli|sshd|BIN"
     "peer_managed_ssh|sshd|BIN"
-    "mesh_ssh_overlay|sshd node|BIN"
+    "mesh_ssh_overlay|sshd|BIN"
     "edge_policy_ssh|sshd|BIN"
+    "ssh_multiplex|sshd|BIN"
     "enrollment_tooling_cli|sshd|BIN"
     "enrollment_auth_pty|sshd pyte|BIN"
     "enrollment_ssh|sshd|."
@@ -184,6 +187,7 @@ fi
 have() {
     case "$1" in
     pyte) python3 -c 'import pyte' >/dev/null 2>&1 ;;
+    pillow) python3 -c 'import PIL' >/dev/null 2>&1 ;;
     fish) command -v fish >/dev/null 2>&1 ;;
     poppler) command -v pdftoppm >/dev/null 2>&1 && command -v pdfinfo >/dev/null 2>&1 ;;
     sshd) [ -x /usr/sbin/sshd ] || [ -x /usr/bin/sshd ] || command -v sshd >/dev/null 2>&1 ;;

@@ -103,7 +103,13 @@ impl App {
                 self.run_cmd(cmd);
                 self.navigation.reset();
             }
-            _ => {
+            resolved => {
+                // Space is a motion only where it pages (the preview, like a pager).
+                let key = if resolved.is_some() && key.code == KeyCode::Char(' ') {
+                    KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)
+                } else {
+                    key
+                };
                 if let Some(motion) =
                     self.navigation
                         .read(key, if self.pdf_preview_active() { 1 } else { 10 }, false)
@@ -147,7 +153,9 @@ impl App {
             Cmd::New => self.session_shortcut(),
             Cmd::Jobs => self.execute(Action::Jobs),
             Cmd::Watch => self.execute(Action::Observe),
-            Cmd::View(verb) => self.view_action(verb),
+            Cmd::View(verb) => {
+                self.view_action(verb);
+            }
             Cmd::Pin => self.toggle_pin(),
             Cmd::AgentTasks => {
                 if let Some((device, session)) = self.selected_session() {
@@ -158,7 +166,7 @@ impl App {
                     self.dialog_detail_focus = false;
                 }
             }
-            Cmd::ToggleAccess => self.toggle_access(),
+            Cmd::EditAccess => self.edit_access(),
             Cmd::RemoveDevice => {
                 if self.device > 0 {
                     self.dialog_selected = 0;
@@ -296,7 +304,7 @@ impl App {
                 View::Secrets => {}
                 View::Containers => self.open_container_actions(),
                 View::Work => {
-                    // Enter attaches directly; `i` types inline, `z` zooms.
+                    // Enter attaches directly.
                     if let Some((d, s)) = self.selected_session() {
                         self.open_session(d, s, false);
                     } else if empty_work_can_create(self) {

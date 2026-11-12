@@ -9,7 +9,7 @@ curl -fsSL https://raw.githubusercontent.com/1unarzDev/cx/main/install.sh | sh
 cx
 ```
 
-Running `cx` opens Files in the folder you launched it from on that device. Update restarts restore your previous workspace.
+Running `cx` opens the hub, the network map around this device; `f` on a device's screen opens its files (this device's Files start in the folder you launched from). Update restarts restore your previous workspace.
 
 Install as your ordinary user. The installer verifies signed releases and offers to install missing dependencies. See [installation and requirements](docs/installation.md) for supported platforms, optional tools and minimal robot setup.
 
@@ -20,7 +20,7 @@ cx add user@host
 cx add robot@192.168.0.2 --via laptop
 ```
 
-A device's screen says `single-direction` for directed (viewer-to-device) access, and the hub draws such a link with one arrowhead. Core devices automatically establish reciprocal access with every other core device when CX starts, after enrollment or promotion, and on background retries. Directed devices such as robots are excluded. On a device's screen press `b` to change posture, `E` to edit its endpoint, or `X` to remove it. Reachability reports observed contact; core posture alone does not prove that setup has completed.
+A device's screen says `single-direction` for directed (viewer-to-device) access, and the hub draws such a link with one arrowhead. Core devices automatically establish reciprocal access with every other core device when CX starts, after enrollment or promotion, and on background retries. Directed devices such as robots are excluded. On a device's screen press `b` to edit the viewer's link to it in the edge editor (key, password, one-way or none; `cx device promote`/`demote` set the core posture), `E` to edit its endpoint, or `X` to remove it. Reachability reports observed contact; core posture alone does not prove that setup has completed.
 
 Core setup uses an existing authenticated connection to verify machine/account identities and exchange public keys. Each device generates its own dedicated private key; CX never copies private keys or edits personal SSH config/known_hosts. Managed trust is pinned in CX state, and restricted public authorizations are added to `~/.ssh/authorized_keys`. Verified portable endpoints replace stale aliases when necessary. Use `cx device sync` to retry immediately; ordinary CX startup does this automatically. Helpers need v0.1.76 or newer, Linux/OpenSSH, direct port-22 connectivity and a reachable address observed on the authenticated connection. Custom proxy/jump routes stay pending rather than being guessed. Changed pinned identities/keys fail closed. Removal or demotion stops future enrollment; existing SSH authorizations remain and are not automatically revoked. Explicit `cx device pair NAME --return-target user@host` remains available for already configured SSH connections.
 
@@ -55,7 +55,7 @@ In **Files**, Enter previews a file; from 100 columns the highlighted file previ
 
 Refresh on the hub (palette **Refresh**) observes each device's network; its LAN neighbours then appear in the palette. Devices reachable through another host use saved SSH jump routes. Internet sharing and full reverse-access enforcement are still in development; see [robot mesh sharing](docs/robot-mesh-sharing.md).
 
-Devices you own pair over SSH with a short code: `+` on the hub (or `cx mesh invite --backend ssh-overlay`) shows it, and the new device runs `cx join <code> <host>`. `cx edge set FROM TO key|password|one-way|none` sets access per link and direction, and `cx secrets` (or `K` on the hub) keeps tokens in the OS keyring or a 0600 file.
+Devices you own pair over SSH with a short code: `+` on the hub (or `cx invite`) shows it, `y` copies it, and the new device runs `cx join <code> <host>`. `cx edge set FROM TO key|password|one-way|none` sets access per link and direction, and `cx secrets` (or `K` on the hub) keeps tokens in the OS keyring or a 0600 file.
 
 `cx mesh` also sets up a private WARP mesh on your own free Cloudflare account: internet over MASQUE, LANs untouched, the mesh reachable. Devices join with one line (`curl -sL <endpoint>/<code>|sh`) and need no cx. See [mesh](docs/mesh.md). `cx claude lend <name>` lends your Claude Code gateway the same way: one line (`curl -sL <endpoint>/claude/<code>|sh`) configures Claude Code; see [claude](docs/claude.md).
 

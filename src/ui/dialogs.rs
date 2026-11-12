@@ -35,7 +35,6 @@ impl App {
             Dialog::AgentTasks(_, session) => session.agent_tasks.len(),
             Dialog::Delete(..) => 2,
             Dialog::PendingExit(_) => 2,
-            Dialog::Neighbor(..) => 1,
             Dialog::Peer(_) => 5,
             Dialog::RemoveDevice(_) => 2,
             Dialog::EditDevice(_) => 4,
@@ -87,7 +86,7 @@ impl App {
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             {
-                if let KeyCode::Char(c @ ('c' | 'C' | 'x' | 'X' | 's' | 'S' | 'd' | 'D')) = key.code
+                if let KeyCode::Char(c @ ('c' | 'C' | 'x' | 'X' | 'n' | 'N' | 'd' | 'D')) = key.code
                 {
                     if let Some(index) = choices
                         .iter()
@@ -255,8 +254,7 @@ impl App {
             | Dialog::Peer(..)
             | Dialog::RemoveDevice(..)
             | Dialog::EditDevice(..)
-            | Dialog::Reset
-            | Dialog::Neighbor(..)) => self.device_dialog_enter(dialog),
+            | Dialog::Reset) => self.device_dialog_enter(dialog),
             Dialog::Links(links) => {
                 if let Some(link) = links.get(self.dialog_selected) {
                     self.open_markdown_link(link);
@@ -589,8 +587,9 @@ impl App {
                     self.text = self.devices[d].target.clone().unwrap_or_default();
                 }
                 1 => {
+                    self.dialog = None;
                     self.device = d + 1;
-                    self.toggle_access();
+                    self.edit_access();
                 }
                 2 => {
                     self.dialog = Some(Dialog::RemoveDevice(d));
@@ -615,10 +614,6 @@ impl App {
                         ),
                     }
                 }
-            }
-            Dialog::Neighbor(d, candidate) => {
-                self.dialog = None;
-                self.connect_neighbor(d, candidate);
             }
             _ => {}
         }

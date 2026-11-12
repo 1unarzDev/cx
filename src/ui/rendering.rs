@@ -81,7 +81,7 @@ fn render_frame(
         }
     }
     // The real file preview draws its body where the design put the preview surface.
-    if let (Some(b), Some(r)) = (app.active_browser(), preview) {
+    if let (Some(b), Some(r)) = (app.browser.as_ref(), preview) {
         let r = Rect::new(r.x, r.y, r.width, body.bottom().saturating_sub(r.y));
         let shown = b.preview.as_ref().map(|t| (b, t.as_str())).or_else(|| {
             b.peek
@@ -118,7 +118,7 @@ fn render_frame(
         }
     }
     // The design shows the highlighted file inline from 100 columns (Size M).
-    if let Some(b) = app.active_browser().filter(|_| app.view == View::Files) {
+    if let Some(b) = app.browser.as_ref().filter(|_| app.view == View::Files) {
         b.peek_shown.set(b.preview.is_none() && area.width >= 100);
     }
     if app.view == View::Containers && vm.view == views::LabView::Hub {
@@ -142,13 +142,10 @@ fn render_frame(
             hitmap::register_action(t.area, &t.action, &files);
         }
     }
-    let workspace = body;
-    let phone = area.width < 70;
-    let _ = phone;
     // Overlays from here on: they own the focused treatment.
     set_panels_dimmed(false);
     if app.creating && app.dialog.is_none() && app.input.is_none() {
-        let rect = popup(workspace, 44, 6);
+        let rect = popup(body, 44, 6);
         frame.render_widget(Clear, rect);
         let outer = block("New session".into(), true);
         let inner = outer.inner(rect);
@@ -180,7 +177,7 @@ fn render_frame(
             frame,
             &app.notice,
             app.notice_kind,
-            workspace,
+            body,
             notifications::appearance(app.notice_started, app.notice_deadline, now),
         );
     }
@@ -281,9 +278,7 @@ fn render_frame(
                     ChooseDevice::Network => "Network · choose device or All devices",
                     ChooseDevice::AddGateway => "Add by SSH address · choose gateway",
                     ChooseDevice::SessionChooser => "New session · choose device",
-                    ChooseDevice::Shell => "New session · choose device · starts in home",
                     ChooseDevice::New => "New session · execution device",
-                    ChooseDevice::Terminal => "SSH terminal · choose device · exit returns",
                     ChooseDevice::Files => "Files · choose device",
                     ChooseDevice::Destination => "Transfer to · destination device",
                 }
@@ -397,21 +392,13 @@ fn render_frame(
             ),
             Dialog::EditDevice(d) => (
                 format!("Edit {}", safe_label(&app.devices[*d].name)),
-                vec!["SSH address".into(), match app.device_policy(*d).access {
-                    store::AccessMode::Core => "Access: core (reverse unverified) · switch to single-direction".into(),
-                    store::AccessMode::Directed => "Access: single-direction · switch to core".into(),
-                }, "Remove device".into(), "Cancel".into()],
+                vec!["SSH address".into(), "Access · edit the link policy".into(), "Remove device".into(), "Cancel".into()],
                 format!("Current target: {}\nEdit the SSH alias or user@host. The device identity and posture stay unchanged.", safe_label(app.devices[*d].target.as_deref().unwrap_or("unknown"))),
             ),
             Dialog::Reset => (
                 "Reset managed sessions?".into(),
                 vec!["Cancel · keep running sessions".into(), "Reset tmux and agents".into()],
                 "This forcefully terminates all CX-managed tmux sessions on this execution device, including Claude and Codex processes running inside them. External tmux sessions are untouched.\nEnter confirms · Escape cancels".into(),
-            ),
-            Dialog::Neighbor(d, candidate) => (
-                format!("Neighbor · {}", safe_label(candidate["address"].as_str().unwrap_or("unknown"))),
-                vec![if neighbor_connectable(candidate) { "Connect via this device".into() } else { "Connect unavailable · link-local scope".into() }],
-                format!("Via {}\n{}\nEnter chooses · Escape cancels", identity(&app.devices[*d]), neighbor_detail(candidate)),
             ),
             Dialog::Jobs => {
                 let jobs = app.job_rows();
@@ -1099,7 +1086,7 @@ mod contrast_regressions {
 /// Files search: matching characters underlined (a non-colour cue), or the whole
 /// visible name when every match position is cut off.
 fn file_matches(frame: &mut Frame<'_>, app: &App, targets: &[views::LabTarget]) {
-    let Some(b) = app.active_browser().filter(|b| !b.search.is_empty()) else {
+    let Some(b) = app.browser.as_ref().filter(|b| !b.search.is_empty()) else {
         return;
     };
     let matches = browser_matches(b);
@@ -1211,18 +1198,19 @@ fn find_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
         frame.set_cursor_position((row.x + 4 + width.min(row.width.saturating_sub(5)), row.y));
     }
 }
-/// Typing into a peeked session: the footer says how to leave (`ctrl+\`).
+/// Typing into a peeked session: the footer says how to leave (Ctrl+\, Esc Esc,
+/// or a tap anywhere outside the screen: this chip, the crumb, the hub).
 fn typing_bar(frame: &mut Frame<'_>, area: Rect) {
     let row = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
+    let key = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
     frame.render_widget(Clear, row);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::raw(" "),
-            Span::styled(
-                " ctrl+\\ ",
-                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
-            ),
-            Span::styled(" detach  typing into the session", muted()),
+            Span::styled(" ctrl+\\ ", key),
+            Span::styled(" done  ", muted()),
+            Span::styled(" esc esc ", key),
+            Span::styled(" done  typing into the session", muted()),
         ])),
         row,
     );

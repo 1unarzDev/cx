@@ -108,7 +108,11 @@ class Env:
         self.state.mkdir(parents=True)
         self.env = dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / 'state'),
                         TMUX_TMPDIR=str(self.root), SHELL='/bin/bash', TERM='xterm-256color',
-                        HTTPS_PROXY='http://127.0.0.1:9', HISTFILE='/dev/null')
+                        HTTPS_PROXY='http://127.0.0.1:9', HISTFILE='/dev/null',
+                        # The bench PTY answers neither OSC 11 nor DA1, so the background
+                        # probe would wait out its 100 ms on every start (real terminals
+                        # answer DA1 within milliseconds).
+                        CX_THEME='dark')
         for key in ('TMUX', 'TMUX_PANE', 'NO_COLOR', 'CX_ASCII'):
             self.env.pop(key, None)
         self.marker = f'HOME={self.root}\0'.encode()
@@ -481,7 +485,7 @@ def scenario_sessions(binary, cycles):
             hub = hub_layout(viewer)
             if hub:
                 # The hub design types into a session by a tap on its peeked screen.
-                viewer.measure(b' ', lambda: 'OTHERS' in viewer.text() or 'tab' in viewer.screen.display[-1], timeout=TIMEOUT)
+                viewer.measure(b' ', lambda: 'OTHERS' in viewer.text() or ' next' in viewer.screen.display[-1], timeout=TIMEOUT)
             viewer.wait(lambda: '$' in viewer.text(), what='session preview prompt')
             viewer.quiesce(.1)
 
@@ -505,7 +509,7 @@ def scenario_sessions(binary, cycles):
                 if 'NETWORK' in viewer.text():
                     viewer.measure(b' ', lambda: 'NETWORK' not in viewer.text(), timeout=TIMEOUT)
                     viewer.quiesce(.1)
-                y = max(y for y, line in enumerate(viewer.screen.display) if '$' in line and y > 1)
+                y = min(y for y, line in enumerate(viewer.screen.display) if '$' in line and y > 1)
                 x = viewer.screen.display[y].index('$')
                 return f'\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m'.encode()
             enter, echo, back, attach, ret = Timings(), Timings(), Timings(), Timings(), Timings()
@@ -831,7 +835,7 @@ def instant_hub(viewer, cycles, marker):
     viewer.quiesce(.3)
 
     def peek():
-        return 'OTHERS' in viewer.text() or 'tab' in viewer.screen.display[-1]
+        return 'OTHERS' in viewer.text() or ' next' in viewer.screen.display[-1]
 
     def focused():
         return '⏏ detach' in viewer.text() or 'typing into the session' in viewer.text()
@@ -841,7 +845,7 @@ def instant_hub(viewer, cycles, marker):
                 and '$' in viewer.text() and not peek())
 
     def tap_prompt():
-        y = max(y for y, line in enumerate(viewer.screen.display) if '$' in line and y > 1)
+        y = min(y for y, line in enumerate(viewer.screen.display) if '$' in line and y > 1)
         x = viewer.screen.display[y].index('$')
         return f'\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m'.encode()
     shown, echo, attach, ret = Timings(), Timings(), Timings(), Timings()

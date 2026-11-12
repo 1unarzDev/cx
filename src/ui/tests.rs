@@ -4,6 +4,7 @@ mod container_agent_tests;
 mod nav_tests;
 mod workspace_tests;
 fn app() -> App {
+    crate::store::isolate_test_state();
     let (tx, _) = mpsc::sync_channel(32);
     App::new(
         vec![Device {
@@ -49,7 +50,6 @@ fn file_app() -> (App, mpsc::Receiver<Task>) {
             hidden: name.starts_with('.'),
             rename_name: Some((*name).into()),
             modified: None,
-            items: None,
         })
         .collect();
     a.browser = Some(b);
@@ -75,10 +75,29 @@ fn device_access_marker_and_toggle_guard_are_clear() {
     a.policies[1].access = store::AccessMode::Directed;
     let rendered = capture_app(&a, 80);
     assert!(rendered.contains("single-direction"), "{rendered}");
-    // The hub has no device scope: the toggle says so and changes nothing.
+    // The hub has no device scope: `b` says so and changes nothing.
     a.go_hub();
-    a.run_cmd(keymap::Cmd::ToggleAccess);
+    a.run_cmd(keymap::Cmd::EditAccess);
     assert!(a.notice.contains("Select one remote device"));
+    assert!(a.edge.is_none());
+}
+
+/// T6: `b` on a device screen opens the edge editor for the viewer's link to
+/// it (edges.json is the one access policy); it never flips the posture.
+#[test]
+fn access_key_opens_the_viewer_link_in_the_edge_editor() {
+    let (mut a, _) = queued_app();
+    a.policies[1].access = store::AccessMode::Core;
+    a.open_device(1);
+    press(&mut a, 'b');
+    assert_eq!(a.edge.as_ref().map(|e| e.id.as_str()), Some("0-1"));
+    assert_eq!(a.policies[1].access, store::AccessMode::Core);
+    a.edge = None;
+    press(&mut a, 'E');
+    a.dialog_selected = 1;
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(a.dialog.is_none());
+    assert_eq!(a.edge.as_ref().map(|e| e.id.as_str()), Some("0-1"));
 }
 
 #[test]
@@ -88,9 +107,7 @@ fn device_edit_menu_is_remote_only_and_offers_address_or_remove() {
     app.open_device(1);
     press(&mut app, 'E');
     assert!(matches!(app.dialog, Some(Dialog::EditDevice(1))));
-    assert!(capture_app(&app, 120).contains("Access: core (reverse unverified)"));
-    app.policies[1].access = store::AccessMode::Directed;
-    assert!(capture_app(&app, 120).contains("Access: single-direction"));
+    assert!(capture_app(&app, 120).contains("Access · edit the link policy"));
     press(&mut app, 'G');
     assert_eq!(app.dialog_selected, 3);
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -643,11 +660,6 @@ fn network_numeric_order_stale_port_and_linklocal_enrollment() {
     let stale = serde_json::json!({"address":"fe80::1","interface":"eth0","observed_at":transport::now().saturating_sub(100),"ssh":{"state":"tcp_reachable"}});
     assert_eq!(neighbor_ssh(&stale, transport::now()), "unknown");
     assert!(!neighbor_connectable(&stale));
-    a.dialog = Some(Dialog::Neighbor(0, stale));
-    a.dialog_selected = 1;
-    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(a.input.is_none());
-    assert!(a.pending_add.is_none());
     a.network.insert(0, serde_json::json!({"candidates":[{"address":"192.0.2.100","interface":"eth0"},{"address":"192.0.2.2","interface":"eth0"}]}));
     assert_eq!(a.network_candidates()[0]["address"], "192.0.2.2");
 }
@@ -1468,7 +1480,6 @@ fn restart_restores_browser_host_search_focus_and_copy_without_preview_content()
         hidden: false,
         rename_name: None,
         modified: None,
-        items: None,
     });
     a.clipboard = Some(Clipboard {
         container: None,
@@ -1704,7 +1715,6 @@ fn restored_file_identity_survives_page_one_clamping() {
             hidden: false,
             rename_name: None,
             modified: None,
-            items: None,
         })
         .collect();
     browser.selected = 1100;
@@ -2030,7 +2040,8 @@ fn new_shortcut_chooses_profile_and_preserves_focused_folder() {
     press(&mut a, 'n');
     assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(1,path)) if path == "/projects/robot"));
     assert!(rx.try_recv().is_err());
-    press(&mut a, 's');
+    // `n` is Shell everywhere: the device screen's verb and the chooser's choice (`n` `n` = new shell).
+    press(&mut a, 'n');
     assert!(a.dialog.is_none());
     assert!(rx.try_iter().any(|task| task.device == 1 && matches!(task.op, Operation::Create(ref c) if c.directory == "/projects/robot" && c.provider == "shell")));
 }
@@ -2235,11 +2246,6 @@ fn container_menus_keep_shell_available_until_scoped_agents_are_observed() {
     a.open_container_browser(0, c.scope());
     let _ = rx.try_iter().collect::<Vec<_>>();
     a.browser.as_mut().unwrap().path = "/workspace/src".into();
-    a.start_shell();
-    assert!(
-        matches!(rx.try_recv().unwrap().op,Operation::ContainerCreate{scope,request,yolo:false} if scope.folder=="/workspace/src"&&request.provider=="shell")
-    );
-    a.creating = false;
     let mut session = disposable_shell();
     session.container = Some(c.scope());
     a.work[0].sessions.push(session);
@@ -2252,12 +2258,18 @@ fn container_menus_keep_shell_available_until_scoped_agents_are_observed() {
     a.view = View::Files;
     a.execute(Action::New);
     assert!(matches!(a.dialog, Some(Dialog::ContainerProvider(..))));
+    // The Shell tile names the key that picks it.
+    let text = draw_text(&a);
+    assert!(
+        text.contains("[n] Container") && !text.contains("[s] "),
+        "{text}"
+    );
     press(&mut a, 'x');
     press(&mut a, 'c');
     assert!(rx
         .try_iter()
         .all(|t| matches!(t.op, Operation::ContainerProviders { .. })));
-    press(&mut a, 's');
+    press(&mut a, 'n');
     assert!(
         matches!(rx.try_recv().unwrap().op,Operation::ContainerCreate{request,yolo:false,..} if request.provider=="shell")
     );
@@ -2337,7 +2349,7 @@ fn session_chooser_hides_unavailable_profiles_and_preserves_selection_on_check()
     a.session_shortcut();
     assert!(matches!(rx.try_recv().unwrap().op, Operation::Info));
     let text = capture_app(&a, 100);
-    assert!(text.contains("[s] Shell"));
+    assert!(text.contains("[n] Shell"));
     assert!(!text.contains("[c] Claude") && !text.contains("[x] Codex"));
     a.apply(Reply {
         device_id: None,
@@ -2388,9 +2400,6 @@ fn watch_key_attaches_highlighted_session_read_only_and_is_contextual() {
     a.view = View::Files;
     press(&mut a, 'w');
     assert!(a.pending_attach.is_none());
-    assert!(!ACTIONS
-        .iter()
-        .any(|(action, _)| *action == Action::Terminal));
 }
 #[test]
 fn host_launch_does_not_offer_to_resume_same_path_container_session() {
@@ -2628,7 +2637,6 @@ fn destination_transfer_fixture() -> (App, mpsc::Receiver<Task>) {
         hidden: false,
         rename_name: None,
         modified: None,
-        items: None,
     });
     a.browser = Some(source);
     a.execute(Action::Copy);
@@ -2644,7 +2652,6 @@ fn destination_transfer_fixture() -> (App, mpsc::Receiver<Task>) {
         hidden: false,
         rename_name: None,
         modified: None,
-        items: None,
     });
     a.browser = Some(destination);
     a.destination_active = true;
@@ -2706,7 +2713,6 @@ fn transfer_locations_stay_independent_and_submit_real_spec() {
         hidden: false,
         rename_name: None,
         modified: None,
-        items: None,
     });
     a.browser = Some(source);
     a.execute(Action::Copy);
@@ -2813,7 +2819,6 @@ fn horizontal_folder_keys_enter_and_leave_without_previewing_files() {
             hidden: false,
             rename_name: None,
             modified: None,
-            items: None,
         }]
         .into();
         a.key(KeyEvent::new(forward, KeyModifiers::NONE));
@@ -2905,7 +2910,6 @@ fn file_find_highlights_without_filtering_and_wraps_between_files() {
             hidden: name.starts_with('.'),
             rename_name: None,
             modified: None,
-            items: None,
         })
         .collect();
     b.marked.insert("/fixture/1".into());
@@ -2921,7 +2925,8 @@ fn file_find_highlights_without_filtering_and_wraps_between_files() {
             .collect::<Vec<_>>(),
         before
     );
-    assert_eq!(file_search_matches(&a.visible_entries(), "alpha").len(), 2);
+    let matches = |a: &App| browser_matches(a.browser.as_ref().unwrap()).len();
+    assert_eq!(matches(&a), 2);
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     terminal.draw(|frame| render(frame, &a)).unwrap();
     assert!(
@@ -2950,13 +2955,12 @@ fn file_find_highlights_without_filtering_and_wraps_between_files() {
     a.browser.as_mut().unwrap().filter = "other".into();
     assert_eq!(a.visible_entries().len(), 1);
     a.browser.as_mut().unwrap().filter.clear();
-    a.browser.as_mut().unwrap().show_hidden = true;
-    assert_eq!(
-        file_search_matches(&a.visible_entries(), "missing").len(),
-        0
-    );
+    assert_eq!(matches(&a), 0);
     a.browser.as_mut().unwrap().search = "alpha".into();
-    assert_eq!(file_search_matches(&a.visible_entries(), "alpha").len(), 3);
+    assert_eq!(matches(&a), 2);
+    // The same cached query: showing hidden rows invalidates it.
+    a.browser.as_mut().unwrap().show_hidden = true;
+    assert_eq!(matches(&a), 3);
 }
 
 #[test]
@@ -2974,7 +2978,6 @@ fn fuzzy_search_is_live_and_selection_survives_arrow_keys() {
             hidden: false,
             rename_name: None,
             modified: None,
-            items: None,
         },
         Entry {
             name: "recording-second.bin".into(),
@@ -2985,7 +2988,6 @@ fn fuzzy_search_is_live_and_selection_survives_arrow_keys() {
             hidden: false,
             rename_name: None,
             modified: None,
-            items: None,
         },
         Entry {
             name: "other".into(),
@@ -2996,7 +2998,6 @@ fn fuzzy_search_is_live_and_selection_survives_arrow_keys() {
             hidden: false,
             rename_name: None,
             modified: None,
-            items: None,
         },
     ]
     .into();
@@ -3062,7 +3063,6 @@ fn enter_file_previews_never_launches() {
         hidden: false,
         rename_name: None,
         modified: None,
-        items: None,
     }]
     .into();
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -5573,16 +5573,16 @@ fn selected_snapshot_rejects_late_reply_and_clears_when_hidden() {
         created: "1".into(),
     });
     a.work[0].fetched = transport::now();
-    assert!(a.refresh_session_preview(160));
+    assert!(a.refresh_session_preview());
     let first = rx.try_recv().unwrap();
     a.work[0].sessions[0].terminal.as_mut().unwrap().created = "replacement".into();
-    assert!(a.refresh_session_preview(160));
+    assert!(a.refresh_session_preview());
     assert!(
         rx.try_recv().is_err(),
         "a moved selection settles before fetching"
     );
     std::thread::sleep(session_preview::SELECT_DEBOUNCE + Duration::from_millis(5));
-    a.refresh_session_preview(160);
+    a.refresh_session_preview();
     let second = rx.try_recv().unwrap();
     let reply = |task: Task| Reply {
         device_id: Some("local".into()),
@@ -5594,7 +5594,7 @@ fn selected_snapshot_rejects_late_reply_and_clears_when_hidden() {
         result: Ok(serde_json::json!({"lines":["fixture snapshot"]})),
     };
     a.apply(reply(first));
-    assert!(!a.refresh_session_preview(160)); // Newer request remains in flight.
+    assert!(!a.refresh_session_preview()); // Newer request remains in flight.
     a.apply(reply(second));
     let mut terminal = ratatui::Terminal::new(TestBackend::new(160, 30)).unwrap();
     terminal.draw(|f| render(f, &a)).unwrap();
@@ -5607,7 +5607,7 @@ fn selected_snapshot_rejects_late_reply_and_clears_when_hidden() {
         .collect();
     assert!(rendered.contains("fixture snapshot"));
     a.view = View::Files;
-    assert!(a.refresh_session_preview(80));
+    assert!(a.refresh_session_preview());
     terminal.draw(|f| render(f, &a)).unwrap();
     let rendered: String = terminal
         .backend()
@@ -5618,7 +5618,7 @@ fn selected_snapshot_rejects_late_reply_and_clears_when_hidden() {
         .collect();
     assert!(!rendered.contains("fixture snapshot"));
     a.view = View::Files;
-    assert!(!a.refresh_session_preview(160));
+    assert!(!a.refresh_session_preview());
     assert!(rx.try_recv().is_err());
 }
 
@@ -5636,24 +5636,24 @@ fn selected_snapshot_requires_live_terminal_and_helper_support() {
     let (mut a, rx) = queued_app();
     a.work[0].sessions = vec![disposable_shell()];
     a.work[0].fetched = transport::now();
-    assert!(!a.refresh_session_preview(160));
+    assert!(!a.refresh_session_preview());
     a.work[0].sessions[0].terminal = Some(crate::model::TerminalIdentity {
         server_pid: 1,
         server_start: "1".into(),
         session_id: "$1".into(),
         created: "1".into(),
     });
-    assert!(!a.refresh_session_preview(160)); // Older helper.
+    assert!(!a.refresh_session_preview()); // Older helper.
     a.providers
         .get_mut(&0)
         .unwrap()
         .0
         .push("session-preview-v1".into());
     a.work[0].fetched = 0;
-    assert!(!a.refresh_session_preview(160));
+    assert!(!a.refresh_session_preview());
     a.work[0].fetched = transport::now();
-    assert!(a.refresh_session_preview(80));
-    assert!(!a.refresh_session_preview(160));
+    assert!(a.refresh_session_preview());
+    assert!(!a.refresh_session_preview());
     assert!(matches!(
         rx.try_recv().unwrap().op,
         Operation::SessionPreview { .. }
@@ -5676,7 +5676,7 @@ fn live_pane_focus_input_return_and_runtime_invalidation() {
         created: "1".into(),
     });
     a.work[0].fetched = transport::now();
-    assert!(a.refresh_session_preview(80));
+    assert!(a.refresh_session_preview());
     let task = rx.try_recv().unwrap();
     a.apply(Reply {device_id:Some("local".into()),execution_target:Some(None),preview:None,device:0,op:task.op,generation:task.generation,result:Ok(serde_json::json!({"live":true,"pane_id":"%1","styled_lines":["\u{1b}[31mlive screen"],"cursor_x":2,"cursor_y":0,"cursor_visible":true,"bracketed_paste":true,"application_cursor":true}))});
     // A tap on the peeked screen types into it (the same entry point).
@@ -5693,9 +5693,9 @@ fn live_pane_focus_input_return_and_runtime_invalidation() {
     );
     a.work[0].sessions[0].pid = 999;
     a.work[0].sessions[0].started = "changed".into();
-    a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     assert!(
-        matches!(rx.try_recv().unwrap().op,Operation::SessionPaneInput{hex,pane_id,..} if hex=="1b" && pane_id=="%1")
+        matches!(rx.try_recv().unwrap().op,Operation::SessionPaneInput{hex,pane_id,..} if hex=="78" && pane_id=="%1")
     );
     let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal.draw(|f| render(f, &a)).unwrap();
@@ -5708,7 +5708,7 @@ fn live_pane_focus_input_return_and_runtime_invalidation() {
         .collect();
     assert!(text.contains("live screen"));
     assert!(
-        text.contains("ctrl+\\") && text.contains("detach"),
+        text.contains(" ctrl+\\  done   esc esc  done  typing into the session"),
         "{text}"
     );
     // Ctrl+] (legacy 0x1d, crossterm Ctrl+5) and Ctrl+O now reach the pane.
@@ -5720,11 +5720,24 @@ fn live_pane_focus_input_return_and_runtime_invalidation() {
             "Ctrl+{code}"
         );
     }
-    // Every Ctrl+\ encoding leaves inline input without sending bytes.
-    for code in ['4', '\\'] {
-        assert!(a.pane_focused() || a.focus_session_pane());
-        a.key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::CONTROL));
-        assert!(!a.pane_focused(), "Ctrl+{code} did not leave input");
+    // One Esc is the application's (an agent's interrupt, vim's normal mode); Esc Esc
+    // leaves without sending the second. Every Ctrl+\ encoding leaves, sending nothing.
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    a.key(esc);
+    assert!(a.pane_focused(), "one Esc stays in the session");
+    assert!(
+        matches!(rx.try_recv().unwrap().op, Operation::SessionPaneInput { hex, .. } if hex == "1b")
+    );
+    a.key(esc);
+    assert!(!a.pane_focused(), "Esc Esc leaves input");
+    assert!(rx.try_recv().is_err());
+    for key in [
+        KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL),
+    ] {
+        assert!(a.focus_session_pane());
+        a.key(key);
+        assert!(!a.pane_focused(), "{key:?} did not leave input");
         assert!(rx.try_recv().is_err());
     }
     assert!(a.focus_session_pane());
@@ -5756,7 +5769,7 @@ fn info_reply_keeps_live_terminal_capability_and_preview_enabled() {
             .any(|s| s == "live-session-pane-v1"),
         "Info reply discarded live terminal support"
     );
-    a.refresh_session_preview(160);
+    a.refresh_session_preview();
     assert!(
         rx.try_iter()
             .any(|t| matches!(t.op, Operation::SessionPreview { .. })),
@@ -5979,10 +5992,11 @@ fn ansi16_focused_row_is_uniform_and_keeps_its_bar() {
 
 fn page(dir: &str, from: usize, to: usize, next: Option<usize>, total: usize) -> Value {
     let entries = (from..to)
-        .map(|i| serde_json::json!({"name":format!("e{i:06}"),"path":format!("{dir}/e{i:06}"),"kind":"file","size":i,"modified":1}))
+        .map(|i| serde_json::json!({"name":format!("e{i:06}"),"path":format!("{dir}/e{i:06}"),"kind":"file","size":i,
+            "identity":r#"{"size":0,"modified":1999999999,"device":1,"inode":1}"#}))
         .collect::<Vec<_>>();
     serde_json::json!({"path":dir,"display_path":dir,"entries":entries,"next_offset":next,
-        "order":"directories-first-name","total":total})
+        "order":crate::files::LIST_ORDER,"total":total})
 }
 #[test]
 fn ordered_listing_pages_append_incrementally_beyond_the_old_cap() {
@@ -6022,7 +6036,11 @@ fn ordered_listing_pages_append_incrementally_beyond_the_old_cap() {
     let b = a.browser.as_ref().unwrap();
     assert_eq!(a.visible_entries().len(), total);
     assert_eq!(b.entries[total - 1].name, "e023999");
-    assert_eq!(b.entries[0].modified, Some(1));
+    assert_eq!(
+        b.entries[0].modified,
+        Some(1),
+        "seconds from the identity's nanoseconds"
+    );
     // Continuations asked for the larger page once the helper reported its order.
     let limits: Vec<u32> = rx
         .try_iter()
@@ -6035,6 +6053,52 @@ fn ordered_listing_pages_append_incrementally_beyond_the_old_cap() {
         !limits.is_empty() && limits.iter().all(|l| *l == 4000),
         "{limits:?}"
     );
+}
+/// A continuation whose snapshot the helper no longer holds lists again from the top,
+/// keeping the selection (a reread at the old offset would duplicate or skip rows).
+#[test]
+fn listing_restart_relists_from_the_top_and_keeps_the_selection() {
+    let (mut a, rx) = queued_app();
+    a.browser = Some(Browser::new(0, "/big".into()));
+    a.view = View::Files;
+    let reply = |a: &App, op, value| Reply {
+        device_id: None,
+        execution_target: None,
+        preview: None,
+        device: 0,
+        op,
+        generation: a.generation,
+        result: Ok(value),
+    };
+    let first = reply(
+        &a,
+        Operation::List {
+            path: "/big".into(),
+        },
+        page("/big", 0, 4000, Some(4000), 6000),
+    );
+    a.apply(first);
+    a.browser.as_mut().unwrap().selected = 7;
+    rx.try_iter().count();
+    let restart = reply(
+        &a,
+        Operation::ListPage {
+            path: "/big".into(),
+            offset: 4000,
+            limit: 4000,
+        },
+        serde_json::json!({"restart":true,"entries":[],"next_offset":null,"truncated":true}),
+    );
+    a.apply(restart);
+    let sent: Vec<_> = rx.try_iter().map(|t| t.op).collect();
+    assert!(
+        matches!(sent.as_slice(), [Operation::List { path }] if path == "/big"),
+        "{sent:?}"
+    );
+    let b = a.browser.as_ref().unwrap();
+    assert_eq!(b.entries.len(), 4000, "the restart reply adds no rows");
+    assert!(b.loading);
+    assert_eq!(b.restore_selection.as_deref(), Some("/big/e000007"));
 }
 #[test]
 fn streamed_preview_chunks_extend_the_retained_layout() {
@@ -6128,6 +6192,219 @@ fn streamed_preview_chunks_extend_the_retained_layout() {
         text.contains("line 2099"),
         "end of the streamed file is reachable"
     );
+}
+
+/// Opens `name` (`file` is its content) as a truncated `kind` preview showing `window`.
+fn streamed_preview(
+    name: &str,
+    file: &[u8],
+    kind: &str,
+    window: &str,
+) -> (App, mpsc::Receiver<Task>) {
+    let (mut a, rx) = file_app();
+    a.focus = Focus::Workspace;
+    let path = format!("/files/{name}");
+    let b = a.browser.as_mut().unwrap();
+    b.entries[0].name = name.into();
+    b.entries[0].path = path.clone();
+    b.entries[0].size = file.len() as u64;
+    b.preview_path = Some(path.clone());
+    a.apply(Reply {
+        device_id: None,
+        execution_target: None,
+        preview: None,
+        device: 0,
+        op: Operation::Preview { path: path.clone() },
+        generation: a.generation,
+        result: Ok(serde_json::json!({"path":path,"text":window,"truncated":true,"binary":false,"kind":kind,"title":"x"})),
+    });
+    (a, rx)
+}
+/// Answers the requested `ReadChunk` from `file` the way the request worker does;
+/// false when the stream asked for nothing.
+fn feed_chunk(a: &mut App, rx: &mpsc::Receiver<Task>, file: &[u8]) -> bool {
+    use base64::Engine;
+    let Some(op) = rx
+        .try_iter()
+        .map(|t| t.op)
+        .find(|op| matches!(op, Operation::ReadChunk { .. }))
+    else {
+        return false;
+    };
+    let Operation::ReadChunk { offset, limit, .. } = &op else {
+        unreachable!()
+    };
+    let start = (*offset as usize).min(file.len());
+    let data = &file[start..(start + *limit as usize).min(file.len())];
+    let value = serde_json::json!({"data":base64::engine::general_purpose::STANDARD.encode(data)});
+    let prepared = stream_chunk(&op, &value);
+    a.apply(Reply {
+        device_id: None,
+        execution_target: None,
+        preview: prepared,
+        device: 0,
+        op,
+        generation: a.generation,
+        result: Ok(value),
+    });
+    true
+}
+fn lab_preview_of(a: &App) -> crate::ui::views::state::LabPreview {
+    viewmodel::ViewModel::from(a).state.files.previews[0].clone()
+}
+/// Markdown is laid out whole: its chunks replace the helper's window once, when the
+/// stream ends, instead of re-laying out the growing text after every chunk.
+#[test]
+fn markdown_stream_installs_its_text_once() {
+    let file: String = (0..30_000).map(|i| format!("paragraph {i}\n\n")).collect();
+    let window = &file[..32 * 1024];
+    let (mut a, rx) = streamed_preview("notes.markdown", file.as_bytes(), "markdown", window);
+    let revision = a.browser.as_ref().unwrap().preview_revision;
+    assert!(feed_chunk(&mut a, &rx, file.as_bytes()));
+    let b = a.browser.as_ref().unwrap();
+    assert!(
+        b.preview.as_deref() == Some(window),
+        "the window stays until the end"
+    );
+    assert_eq!(b.preview_revision, revision);
+    while feed_chunk(&mut a, &rx, file.as_bytes()) {}
+    let b = a.browser.as_ref().unwrap();
+    assert!(b.preview.as_deref() == Some(file.as_str()));
+    assert_eq!(b.preview_revision, revision.wrapping_add(1), "one layout");
+    let p = lab_preview_of(&a);
+    assert_eq!(p.kind, crate::ui::views::state::PreviewKind::Markdown);
+    assert_eq!((p.lines, p.note), (60_000, None));
+    assert!(
+        p.text.lines().count() <= 120,
+        "the view gets a screenful, not the file"
+    );
+}
+/// A preview that stops at the stream limit says so in its header, and G (End) reaches
+/// the end of what loaded even past 100,000 rows, following the stream there.
+#[test]
+fn a_preview_cut_at_the_limit_says_so_and_g_reaches_its_end() {
+    let file: String = (0..500_000).map(|i| format!("item-{i:07}\n")).collect();
+    let (mut a, rx) = streamed_preview("big.log", file.as_bytes(), "text", &file[..32 * 1024]);
+    assert_eq!(lab_preview_of(&a).note, None, "streaming, not partial yet");
+    capture_app(&a, 120);
+    a.key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+    while feed_chunk(&mut a, &rx, file.as_bytes()) {}
+    let b = a.browser.as_ref().unwrap();
+    assert!(b.preview.as_deref().unwrap().lines().count() > 300_000);
+    assert!(
+        b.preview_scroll.get() >= doc_max_scroll(b),
+        "G followed to the end"
+    );
+    let last = b
+        .preview
+        .as_deref()
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_owned();
+    let p = lab_preview_of(&a);
+    assert_eq!(p.kind, crate::ui::views::state::PreviewKind::Source("text"));
+    assert_eq!(p.note.as_deref(), Some("first 4.1 MiB of 6.2 MiB"));
+    let screen = Terminal::new(TestBackend::new(160, 30))
+        .map(|mut t| {
+            t.draw(|f| render(f, &a)).unwrap();
+            t.backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        })
+        .unwrap();
+    assert!(screen.contains("first 4.1 MiB of 6.2 MiB"), "{screen}");
+    assert!(
+        screen.contains(&last),
+        "the last loaded line is on screen: {last}"
+    );
+    press(&mut a, 'g');
+    press(&mut a, 'g');
+    assert_eq!(a.browser.as_ref().unwrap().preview_scroll.get(), 0);
+    // A counted move that happens to land on the end does not start following.
+    a.key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+    press(&mut a, 'k');
+    for c in "1000j".chars() {
+        press(&mut a, c);
+    }
+    assert!(!a.browser.as_ref().unwrap().stream.as_ref().unwrap().follow);
+}
+/// A line longer than a chunk ends the stream there instead of being broken into lines
+/// (and its characters into U+FFFD) at the chunk boundary.
+#[test]
+fn a_line_longer_than_a_chunk_ends_the_stream_unbroken() {
+    let mut file = "a".repeat(131_071);
+    file.push('é');
+    file.push_str(&"b".repeat(200_000));
+    let window = &file[..32 * 1024];
+    let (mut a, rx) = streamed_preview("one-line.json", file.as_bytes(), "code", window);
+    assert!(feed_chunk(&mut a, &rx, file.as_bytes()));
+    assert!(
+        !feed_chunk(&mut a, &rx, file.as_bytes()),
+        "the stream ended"
+    );
+    let b = a.browser.as_ref().unwrap();
+    assert!(b.preview.as_deref() == Some(window));
+    let p = lab_preview_of(&a);
+    assert_eq!(p.kind, crate::ui::views::state::PreviewKind::Source("code"));
+    assert_eq!((p.lines, p.note.as_deref()), (1, Some("partial")));
+}
+/// A streamed code preview keeps one copy of its highlighted lines: chunks extend the
+/// retained layout, not also the preview's `styled` lines.
+#[test]
+fn streamed_code_keeps_one_copy_of_its_highlighted_lines() {
+    let file: String = (0..40_000).map(|i| format!("let x{i} = {i};\n")).collect();
+    let (mut a, rx) = streamed_preview("big.rs", file.as_bytes(), "code", &file[..32 * 1024]);
+    assert!(feed_chunk(&mut a, &rx, file.as_bytes()));
+    capture_app(&a, 120);
+    let first = a
+        .browser
+        .as_ref()
+        .unwrap()
+        .preview_rich
+        .as_ref()
+        .unwrap()
+        .styled
+        .as_ref()
+        .unwrap()
+        .len();
+    while feed_chunk(&mut a, &rx, file.as_bytes()) {}
+    let b = a.browser.as_ref().unwrap();
+    let text = b.preview.as_deref().unwrap();
+    assert!(text == file);
+    assert_eq!(
+        b.preview_rich
+            .as_ref()
+            .unwrap()
+            .styled
+            .as_ref()
+            .unwrap()
+            .len(),
+        first
+    );
+    assert_eq!(preview_display_lines(b, text).len(), 40_000);
+    assert_eq!(lab_preview_of(&a).lines, 40_000);
+}
+/// With a preview open, h (←) goes back to the list like Esc, not to the parent folder;
+/// Space pages down like a pager.
+#[test]
+fn preview_h_returns_to_the_list_and_space_pages() {
+    let file: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+    let (mut a, _rx) = streamed_preview("alpha.txt", file.as_bytes(), "text", &file);
+    capture_app(&a, 80);
+    press(&mut a, ' ');
+    let b = a.browser.as_ref().unwrap();
+    assert!(b.preview.is_some());
+    assert!(b.preview_scroll.get() > 1, "{}", b.preview_scroll.get());
+    press(&mut a, 'h');
+    let b = a.browser.as_ref().unwrap();
+    assert!(b.preview.is_none());
+    assert_eq!(b.path, "/files", "still in the file's folder");
+    assert_eq!(b.selected, 0, "the file stays selected");
 }
 
 /// Regression: an outdated inline-peek reply (file A, still in flight after the
@@ -6349,7 +6626,7 @@ fn loading_peek_capture_dump() {
     };
     let dir = std::path::PathBuf::from(dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let entry = |name: &str, kind: &str, size: u64, items: Option<u64>| Entry {
+    let entry = |name: &str, kind: &str, size: u64| Entry {
         name: name.into(),
         path: format!("/home/fixture/projects/cx-demo/{name}"),
         kind: kind.into(),
@@ -6358,18 +6635,17 @@ fn loading_peek_capture_dump() {
         hidden: name.starts_with('.'),
         rename_name: Some(name.into()),
         modified: Some(transport::now() as i64 - 120),
-        items,
     };
     for (cols, rows) in [(40u16, 20u16), (80, 24), (120, 40), (200, 60)] {
         let (mut a, _rx) = queued_app();
         let mut b = Browser::new(0, "/home/fixture/projects/cx-demo".into());
         b.entries = vec![
-            entry("docs", "directory", 4096, Some(1)),
-            entry("src", "directory", 4096, Some(12)),
-            entry(".gitignore", "file", 9, None),
-            entry("Cargo.toml", "file", 312, None),
-            entry("README.md", "file", 1840, None),
-            entry("data.bin", "file", 14_000, None),
+            entry("docs", "directory", 4096),
+            entry("src", "directory", 4096),
+            entry(".gitignore", "file", 9),
+            entry("Cargo.toml", "file", 312),
+            entry("README.md", "file", 1840),
+            entry("data.bin", "file", 14_000),
         ]
         .into();
         b.selected = 2;
@@ -6472,7 +6748,6 @@ fn folder_app(count: usize) -> (App, mpsc::Receiver<Task>) {
             hidden: false,
             rename_name: Some(format!("dir{i}")),
             modified: None,
-            items: None,
         })
         .collect();
     entries.extend(b.entries.iter().cloned());

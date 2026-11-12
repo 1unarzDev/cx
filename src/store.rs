@@ -312,7 +312,26 @@ struct PolicyFile {
 
 const POLICY_LIMIT: usize = 128;
 const POLICY_BYTES: u64 = 64 * 1024;
+#[cfg(test)]
+thread_local! {
+    /// A test's own state directory (`isolate_test_state`), removed with its thread.
+    static TEST_STATE: std::cell::RefCell<Option<tempfile::TempDir>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Tests that drive the UI write pins, policies and secrets through the store: this
+/// thread's state goes to a temporary directory, never the developer's.
+#[cfg(test)]
+pub(crate) fn isolate_test_state() {
+    TEST_STATE.with(|t| {
+        t.borrow_mut()
+            .get_or_insert_with(|| tempfile::tempdir().expect("test state dir"));
+    });
+}
 pub fn state_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_STATE.with(|t| t.borrow().as_ref().map(|d| d.path().join("cx"))) {
+        return dir;
+    }
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -1118,7 +1137,7 @@ fn read_trust(path: &std::path::Path) -> Vec<u8> {
 }
 
 /// Run a bounded local mux control command against one expanded socket.
-pub(crate) fn control_exit(socket: &std::path::Path) -> bool {
+fn control_exit(socket: &std::path::Path) -> bool {
     use std::process::Stdio;
     let Ok(option) = control_path_option(socket, false) else {
         return false;
@@ -1134,17 +1153,26 @@ pub(crate) fn control_exit(socket: &std::path::Path) -> bool {
     let Ok(mut child) = command.spawn() else {
         return false;
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    wait_bounded(&mut child, std::time::Duration::from_secs(3)) == Some(true)
+}
+
+/// Wait at most `limit` for a local control command; a late one is killed
+/// and reaped (None).
+pub(crate) fn wait_bounded(
+    child: &mut std::process::Child,
+    limit: std::time::Duration,
+) -> Option<bool> {
+    let deadline = std::time::Instant::now() + limit;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => return Some(status.success()),
             Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10))
+                std::thread::sleep(std::time::Duration::from_millis(5))
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return None;
             }
         }
     }
@@ -1266,7 +1294,7 @@ fn close_masters_in(dir: &std::path::Path, target: &str) -> usize {
             closed += 1;
         }
         // A refused or hung master is unreachable once its name is gone;
-        // `cx orphans` then reports it and ControlPersist bounds its life.
+        // its ControlPersist idle timer bounds its life.
         let _ = fs::remove_file(&socket);
         let _ = fs::remove_file(entry.path());
     }

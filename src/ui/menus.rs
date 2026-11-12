@@ -21,9 +21,9 @@ pub(super) const HOST: &[SessionChoice] = &[
         key: 'x',
     },
     SessionChoice {
-        label: "[s] Shell",
+        label: "[n] Shell",
         provider: "shell",
-        key: 's',
+        key: 'n',
     },
     SessionChoice {
         label: "[d] Devcontainer",
@@ -33,9 +33,9 @@ pub(super) const HOST: &[SessionChoice] = &[
 ];
 pub(super) const CONTAINER: &[SessionChoice] = &[
     SessionChoice {
-        label: "[s] Shell",
+        label: "[n] Shell",
         provider: "shell",
-        key: 's',
+        key: 'n',
     },
     SessionChoice {
         label: "[c] Claude",
@@ -137,7 +137,7 @@ pub(super) fn render_session_chooser(
         };
         let label = match dialog {
             Dialog::ContainerProvider(device, scope) if choice.provider == "shell" => {
-                format!("[s] {}", container_label(app, *device, scope))
+                format!("[{}] {}", choice.key, container_label(app, *device, scope))
             }
             _ => choice.label.to_string(),
         };

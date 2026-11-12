@@ -118,12 +118,9 @@ struct Entry {
     hidden: bool,
     #[serde(default)]
     rename_name: Option<String>,
-    /// Modification time (Unix seconds); from the helper's `modified`, else its identity.
+    /// Modification time (Unix seconds), from the identity the helper sends.
     #[serde(default)]
     modified: Option<i64>,
-    /// Child count of a directory (helper's optional `items`, capped at 1000).
-    #[serde(default)]
-    items: Option<u64>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Clipboard {
@@ -143,6 +140,8 @@ struct RichPreview {
     title: String,
     raster: Option<(usize, usize, Vec<u8>)>,
     styled: Option<Vec<Line<'static>>>,
+    /// The helper sent only the start of the file.
+    truncated: bool,
     page: u32,
     pages: Option<u32>,
     /// A streamed text continuation, prepared off the UI thread (`ReadChunk` replies).
@@ -208,6 +207,7 @@ impl RichPreview {
             kind: value["kind"].as_str().unwrap_or("text").to_owned(),
             title: safe_label(value["title"].as_str().unwrap_or("Preview")),
             raster,
+            truncated: value["truncated"] == true,
             page: value["page"]
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok())
@@ -392,10 +392,8 @@ enum Action {
     DevcontainerUp,
     Containers,
     Add,
-    Terminal,
     Files,
     New,
-    Shell,
     Destination,
     TransferTo,
     Conflict,
@@ -458,7 +456,7 @@ const ACTIONS: &[(Action, &str)] = &[
     ),
     (
         Action::SendCtrlBackslash,
-        "Send Ctrl+\\ to session · then type inline",
+        "Send Ctrl+\\ to the last session · re-attaches it",
     ),
     (Action::Copy, "Copy selected files · c / y"),
     (Action::Cut, "Cut selected files · x"),
@@ -492,8 +490,6 @@ enum ChooseDevice {
     Work,
     Network,
     AddGateway,
-    Shell,
-    Terminal,
     New,
     Files,
     Destination,
@@ -517,7 +513,6 @@ enum Dialog {
     Links(Vec<crate::markdown_links::Link>),
     Delete(usize, Vec<Entry>),
     PendingExit(usize),
-    Neighbor(usize, Value),
     Peer(usize),
     RemoveDevice(usize),
     EditDevice(usize),
@@ -675,6 +670,10 @@ struct App {
     secret_job: Option<mpsc::Receiver<std::result::Result<String, String>>>,
     /// The hub's open invite (`+`), served off the UI thread until use, expiry or Esc.
     invite: Option<screens::InviteRun>,
+    /// The listener thread of the last invite, joined by the next one's thread.
+    invite_thread: Option<std::thread::JoinHandle<()>>,
+    /// Text for the system clipboard (OSC 52), written by the event loop.
+    copy_out: Option<String>,
     /// The last session detached from, for `-`.
     last_session: Option<(usize, String)>,
     last_esc: Option<Instant>,
@@ -839,6 +838,8 @@ impl App {
             secret_entry: None,
             secret_job: None,
             invite: None,
+            invite_thread: None,
+            copy_out: None,
             last_session: None,
             last_esc: None,
             onboarding_dismissed: false,
@@ -856,40 +857,17 @@ impl App {
     fn background_checks_enabled(&self, device: usize) -> bool {
         device < self.devices.len()
     }
-    fn toggle_access(&mut self) {
+    /// `b` (and the edit menu's access entry): the edge editor for the
+    /// viewer's link to this device, the one place access policy is set.
+    fn edit_access(&mut self) {
         let Some(device) = self.device.checked_sub(1) else {
             self.set_notice_as(
                 NoticeKind::Warning,
-                "Select one remote device before changing its access posture".into(),
+                "Select one remote device before changing its access".into(),
             );
             return;
         };
-        let current = self.device_policy(device);
-        let next = match current.access {
-            store::AccessMode::Core => store::AccessMode::Directed,
-            store::AccessMode::Directed => store::AccessMode::Core,
-        };
-        match store::set_access(&self.devices[device], next) {
-            Ok(policy) => {
-                if let Some(slot) = self.policies.get_mut(device) {
-                    *slot = policy;
-                }
-                let message = match next {
-                    store::AccessMode::Core => {
-                        "Core posture saved; connections will be configured automatically"
-                    }
-                    store::AccessMode::Directed => "Viewer-to-device access only",
-                };
-                self.set_notice_as(
-                    NoticeKind::Success,
-                    format!("{message} · {}", identity(&self.devices[device])),
-                );
-            }
-            Err(error) => self.set_notice_as(
-                NoticeKind::Error,
-                safe_text(&format!("Access posture unchanged: {error:#}")),
-            ),
-        }
+        self.open_edge(self.local_index(), device);
     }
     // These collections use device vector indices. Clear them as one unit
     // whenever an endpoint changes or removing a device shifts those indices.

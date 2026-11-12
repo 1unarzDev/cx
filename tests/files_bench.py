@@ -39,7 +39,8 @@ REPO = HERE.parent
 HELPER_COMMAND = 'exec ~/.local/bin/cx helper'
 SIZES = (100, 1000, 20000, 100000)
 DEEP_LEVELS = 24
-UI_CAP = 10000            # src/ui/apply/files.rs stops requesting pages at 10,000 entries
+UI_CAP = 100000           # LISTING_CAP in src/ui/apply/files.rs (= files::MAX_LIST_OFFSET)
+OLD_UI_CAP = 10000        # v0.1.95 (the pre-hub layout) stopped paging at 10,000 entries
 FULL_TIMEOUT = 90.0
 END_MARKER = ph.END_MARKER
 WHEEL_DOWN = ph.WHEEL_DOWN
@@ -473,21 +474,26 @@ class Viewer(ph.Viewer):
         self.open(env, dict(device_ids=env.device_ids, device=device_index + 1, focus='Workspace',
                             view='Files', browser=browser))
 
-    def hub_layout(self):
-        """The hub design: a crumb on the first row instead of the v0.1.95 tab header."""
-        top = self.screen.display[0]
+    def hub_layout(self, display=None):
+        """The hub design: a crumb on the first row instead of the v0.1.95 tab header.
+        (pyte builds `display` anew on every access, ~1 ms at 120x40: readers take it
+        once, or a predicate costs tens of ms and shows up in every latency.)"""
+        top = (display or self.screen.display)[0]
         return ' cx › ' in top or ' cx / ' in top
 
     # Screen readers. v0.1.95's workspace starts at column 21 (the device column is
     # excluded); the hub design's list starts at column 1 and is 48 wide at 120 columns.
     def work(self):
-        if self.hub_layout():
-            return list(self.screen.display)
-        return [line[21:] for line in self.screen.display]
+        display = self.screen.display
+        if self.hub_layout(display):
+            return display
+        return [line[21:] for line in display]
 
     def selected(self):
-        for line in self.screen.display[1:-1]:
-            if self.hub_layout():
+        display = self.screen.display
+        hub = self.hub_layout(display)
+        for line in display[1:-1]:
+            if hub:
                 m = NEW_SELECTED.search(line[:50])
                 if m:
                     return m.group(1)
@@ -506,8 +512,10 @@ class Viewer(ph.Viewer):
 
     def rows(self, letter=None):
         # The list only: the revamp's inline peek beside it can show a folder's children.
+        hub = self.hub_layout()
+
         def listed(line):
-            if self.hub_layout():
+            if hub:
                 return line[:50]
             borders = [i for i, c in enumerate(line) if c in '│┃']
             return line[:borders[1]] if len(borders) > 1 else line
@@ -636,7 +644,7 @@ def dir_open(viewer, letter, expected, res, prefix):
                             what=f'{prefix} j moves')
     res.add(f'{prefix}.usable_ms', ms(t0, t_usable))
     res.add(f'{prefix}.j_after_first_rows_ms', ms(t_j, t_usable))
-    want = min(expected, UI_CAP)
+    want = min(expected, UI_CAP if viewer.hub_layout() else OLD_UI_CAP)
     t_full = viewer.until(lambda: not viewer.loading() and (viewer.count() or 0) >= want,
                           timeout=FULL_TIMEOUT, what=f'{prefix} full count')
     res.add(f'{prefix}.full_count_ms', ms(t0, t_full))
@@ -889,10 +897,12 @@ def helper_bench(fx, side, argv, env, res, run):
             res.add(f'{base}.first_page_entries', entries, unit='entries', better='info')
             res.add(f'{base}.first_page_bytes', first_bytes, unit='bytes', better='lower')
             res.add(f'{base}.bytes_per_entry', first_bytes / max(entries, 1), unit='bytes', better='lower')
-            # UI pattern today: 1000-entry continuation pages until 10,000 entries.
+            # UI pattern: continuation pages until UI_CAP entries, 4000 per page once the helper
+            # reports its `order` (older helpers: 1000). The metric keeps its baseline name.
+            limit = 4000 if first.get('order') else 1000
             offset, loaded, pages, t_ui = first.get('next_offset'), entries, [], first_ms
             while offset is not None and loaded < UI_CAP:
-                p_ms, _, page = helper.request('list_page', dict(path=d, offset=offset, limit=1000))
+                p_ms, _, page = helper.request('list_page', dict(path=d, offset=offset, limit=limit))
                 pages.append(p_ms)
                 t_ui += p_ms
                 loaded += len(page['entries'])
@@ -1169,5 +1179,34 @@ def main():
     sys.exit(0 if ok else 1)
 
 
+def self_test():
+    """The screen readers the latency predicates use read pyte's display (rebuilt on
+    every access) a bounded number of times: one per line made `rows` cost ~40 ms per
+    check, which landed in every first-rows number and doubled it when a frame came in
+    two reads (the v0.2.1 review's 100k sibling outlier)."""
+    class Screen:
+        reads = 0
+
+        @property
+        def display(self):
+            Screen.reads += 1
+            lines = [' cx › local › /n100000/sibling'.ljust(120)]
+            lines += [f' ▌  s-{i:06d}.txt'.ljust(120) for i in range(1, 39)]
+            return lines + [' '.ljust(120)]
+    viewer = Viewer.__new__(Viewer)
+    viewer.screen = Screen()
+    for reader, check in ((lambda: viewer.rows('s'), lambda r: len(r) == 38),
+                          (viewer.selected, lambda r: r == 's-000001.txt'),
+                          (viewer.work, lambda r: len(r) == 40)):
+        Screen.reads = 0
+        result = reader()
+        assert check(result), result
+        assert Screen.reads <= 2, f'{reader}: {Screen.reads} display reads'
+    print('files_bench self-test: PASS')
+
+
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['--self-test']:
+        self_test()
+    else:
+        main()

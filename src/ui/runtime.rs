@@ -596,6 +596,15 @@ impl FrameControl {
         Ok(true)
     }
 }
+/// OSC 52: put `text` on the system clipboard (tmux passes it on with `set-clipboard on`).
+fn osc52(text: &str) -> Vec<u8> {
+    use base64::Engine;
+    format!(
+        "\x1b]52;c;{}\x07",
+        base64::engine::general_purpose::STANDARD.encode(text)
+    )
+    .into_bytes()
+}
 fn frame_writer() -> (FrameWriter, FrameControl) {
     let state = std::rc::Rc::new(std::cell::RefCell::new(FrameState::default()));
     // Terminals ignore unknown private modes; the Linux console and dumb
@@ -1031,19 +1040,11 @@ pub(super) fn start_task_workers<W: From<Reply> + Send + 'static>(
         closed: bool,
     }
     fn endpoint(task: &Task) -> String {
-        // Command-panel traffic (start, frequent captures, input) runs on its
-        // own lane so it is never serialized behind slow refreshes like a
-        // container inventory, and captures stay responsive.
-        let panel = matches!(
-            task.op,
-            Operation::CommandPanel { .. }
-                | Operation::SessionPreview { .. }
-                | Operation::SessionPaneInput { .. }
-                | Operation::Watch { .. }
-                | Operation::CapturePane { .. }
-                | Operation::PaneInput { .. }
-                | Operation::PaneClose { .. }
-        );
+        // Interactive traffic (screens, keystrokes, the watch) and a command
+        // panel's start run on their own lane, as the former have their own
+        // helper channel: never serialized behind slow refreshes.
+        let panel = matches!(task.op, Operation::CommandPanel { .. })
+            || transport::channel_class(&task.op) == transport::Channel::Interactive;
         // Bulk work (files, containers, transfers) has its own lane, as it
         // has its own helper channel: a container burst never delays sessions.
         let bulk = transport::channel_class(&task.op) == transport::Channel::Bulk;
@@ -1374,12 +1375,6 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
     }
     let mut screen = Screen::new().context("open terminal workspace")?;
     start_input(wake_tx)?;
-    // Warm every up device's SSH master now, in parallel (bounded, never prompts).
-    for d in 0..app.devices.len() {
-        if app.background_checks_enabled(d) {
-            transport::prewarm(&app.devices[d]);
-        }
-    }
     let mut prewarmed: Option<usize> = None;
     spawn_exit_watchdog(stopping.clone());
     // Drop ordering cleans owned bitmaps before Screen restores the original terminal.
@@ -1557,7 +1552,6 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                 }
             }
         }
-        dirty |= app.session_preview_staleness_changed();
         if let Some(target) = app.pending_add.take() {
             cleanup_native_preview(&mut screen, &mut native_preview)?;
             let via = app.pending_add_via.take();
@@ -1701,6 +1695,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         }
         if let Some((d, session)) = app.pending_panel_expand.take() {
             cleanup_native_preview(&mut screen, &mut native_preview)?;
+            app.stop_watches();
             screen.suspend(true)?;
             let result = sessions::attach(&app.devices[d], &session, false);
             screen.resume()?;
@@ -1715,6 +1710,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         }
         if let Some((device, command)) = app.pending_command.take() {
             cleanup_native_preview(&mut screen, &mut native_preview)?;
+            app.stop_watches();
             screen.suspend(true)?;
             let result = sessions::run_command(&device, &command);
             screen.resume()?;
@@ -1748,6 +1744,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         if app.pending_attach.is_some() && carried.is_empty() {
             let (d, session, observe) = app.pending_attach.take().unwrap();
             cleanup_native_preview(&mut screen, &mut native_preview)?;
+            app.stop_watches();
             // The tmux client paints over the frame it shows: the live screen.
             if app.show_attach_frame(&session) {
                 let size = screen.terminal.size()?;
@@ -1834,7 +1831,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         // handing the terminal to SSH/tmux/native commands.
         screen.bracketed_paste(app.pane_focused() || app.secret_entry_open())?;
         screen.mouse_capture(true)?;
-        dirty |= app.refresh_session_preview(screen.terminal.size()?.width);
+        dirty |= app.refresh_session_preview();
         app.sync_watches();
         // Warm the master of the device the selection points at (hover/focus).
         let focus = app
@@ -1941,6 +1938,12 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                     _ => {}
                 }
             }
+        }
+        if let Some(text) = app.copy_out.take() {
+            use io::Write;
+            let mut out = io::stdout();
+            out.write_all(&osc52(&text))?;
+            out.flush()?;
         }
         if last_jobs.elapsed() >= Duration::from_secs(2) {
             let active = app

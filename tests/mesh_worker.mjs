@@ -1,19 +1,24 @@
 // The mesh share-code Worker (mesh/worker/worker.js) against an in-memory D1 (node:sqlite) and a fake
 // Cloudflare API: invites, the one-liner scripts, enrolment, registration, the DNS name, leave and revoke, and Claude lends.
-// No account is touched. Run: node tests/mesh_worker.mjs
-import { DatabaseSync } from "node:sqlite";
-import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+// No account is touched. Run: node tests/mesh_worker.mjs (needs node:sqlite without a flag: Node >= 22.13).
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+const { DatabaseSync } = await import("node:sqlite").catch(() => {
+  console.error(`mesh_worker.mjs needs Node >= 22.13 (node:sqlite without a flag); this is ${process.version}`);
+  process.exit(1);
+});
+
 const W = join(dirname(fileURLToPath(import.meta.url)), "..", "mesh", "worker");
 const CONFIG = {
   name: "demo", account: "acct", org: "demo-team", url: "https://mesh.example.org", dns_suffix: ".mesh.example.org",
   rule_prefix: "Mesh DNS: ", policy_name: "demo-mesh enrolment", token_duration: "8760h", invite_ttl_hours: 24,
   devices: { robot: { ssh_user: "pilot" } }, ssh_keys: ["ssh-ed25519 AAAAexample owner"], tailscale_rule_priority: 5200,
+  owner_token_id: "owner-id",
 };
 
 // The Worker with its text-module imports inlined (Workers bundles them; node cannot import .sh).
@@ -22,19 +27,26 @@ const src = readFileSync(join(W, "worker.js"), "utf8")
   .replace(/^import (\w+) from "\.\/(join|leave|claude)\.(sh|ps1)";$/gm, (_, v, n, e) => `const ${v} = ${text(`${n}.${e}`)};`)
   .replace(/^import CONFIG_TEXT from "\.\/config\.json";.*$/m, `const CONFIG_TEXT = ${JSON.stringify(JSON.stringify(CONFIG))};`);
 assert.ok(!/^import /m.test(src), "every Worker import is inlined");
-const file = join(mkdtempSync(join(tmpdir(), "mesh-worker-")), "worker.mjs");
-writeFileSync(file, src);
-const worker = await import(file);
+const dir = mkdtempSync(join(tmpdir(), "mesh-worker-"));
+writeFileSync(join(dir, "worker.mjs"), src);
+const worker = await import(join(dir, "worker.mjs"));
+rmSync(dir, { recursive: true });
 
 function d1() {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(join(W, "schema.sql"), "utf8"));
-  const stmt = (sql, args = []) => ({
-    bind: (...a) => stmt(sql, a),
-    run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...args).changes) } }),
-    first: async () => (/\bRETURNING\b/i.test(sql) ? db.prepare(sql).get(...args) : db.prepare(sql).get(...args)) ?? null,
-    all: async () => ({ results: db.prepare(sql).all(...args) }),
-  });
+  // D1 binds `?N` by number (reused freely); older node:sqlite cannot bind a reused `?N`, so expand to positional `?`.
+  const stmt = (sql0, args0 = []) => {
+    const order = [];
+    const sql = sql0.replace(/\?(\d+)/g, (_, n) => (order.push(n - 1), "?"));
+    const args = order.length ? order.map((i) => args0[i]) : args0;
+    return {
+      bind: (...a) => stmt(sql0, a),
+      run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...args).changes) } }),
+      first: async () => db.prepare(sql).get(...args) ?? null,
+      all: async () => ({ results: db.prepare(sql).all(...args) }),
+    };
+  };
   return { prepare: (sql) => stmt(sql), raw: db };
 }
 
@@ -51,7 +63,9 @@ function cloudflare() {
     const body = init.body ? JSON.parse(init.body) : undefined;
     const auth = (init.headers?.authorization ?? "").replace("Bearer ", "");
     s.calls.push(`${m} ${p}`);
-    if (p.endsWith("/tokens/verify")) return auth === OWNER || auth === "worker-token" ? ok({ status: "active" }) : no(401);
+    // Every token of the account verifies as active; only the owner's has the deployed id.
+    const ids = { [OWNER]: "owner-id", "worker-token": "worker-id", "analytics-ro": "analytics-id" };
+    if (p.endsWith("/tokens/verify")) return ids[auth] ? ok({ id: ids[auth], status: "active" }) : no(401);
     if (auth !== "worker-token") return no(403);
     const id = () => `id${++s.n}`;
     if (p === "/accounts/acct/access/service_tokens" && m === "POST") {
@@ -114,10 +128,13 @@ function setup() {
 
 const invite = async (call, b = {}) => (await call("POST", "/v1/admin/invites", { token: OWNER, body: b })).json;
 
-test("the owner endpoints need an active token of the account", async () => {
+test("the owner endpoints need the token the mesh was deployed with", async () => {
   const { call } = setup();
   assert.equal((await call("GET", "/v1/admin/devices")).status, 401);
   assert.equal((await call("GET", "/v1/admin/devices", { token: "stranger" })).status, 401);
+  // Another active token of the same account (a read-only one for CI) mints nothing.
+  assert.equal((await call("POST", "/v1/admin/invites", { token: "analytics-ro", body: {} })).status, 401);
+  assert.equal((await call("GET", "/v1/admin/devices", { token: "worker-token" })).status, 401);
   assert.equal((await call("GET", "/v1/admin/devices", { token: OWNER })).status, 200);
 });
 

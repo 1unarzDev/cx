@@ -114,6 +114,12 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Join a mesh invite: short for `cx mesh pair <code> <host[:port]> [--name N] [--json]`.
+    #[command(disable_help_flag = true)]
+    Join {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Lend your Claude Code gateway with one line (docs/claude.md): lend NAME [--hours H | --days D],
     /// revoke NAME, list; the teammate runs `curl -sL <mesh endpoint>/claude/<code>|sh`. --json for tools.
     #[command(disable_help_flag = true)]
@@ -437,6 +443,7 @@ fn info() -> Result<serde_json::Value> {
     caps.push("container-agents-v1");
     caps.push("session-preview-v1");
     caps.push("live-session-pane-v1");
+    caps.push("watch-v1");
     caps.push("container-transfers-v1");
     caps.push("devcontainer-rebuild-v1");
     caps.push("stable-update-v1");
@@ -550,6 +557,15 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
             ref hex,
         } => sessions::session_pane_input(session, pane_id, hex),
         Operation::Sessions => Ok(serde_json::to_value(sessions::list()?)?),
+        // In-process (this host): events go straight to the viewer's sink.
+        Operation::Watch { sessions, pane } => sessions::watch(
+            sessions,
+            pane,
+            std::sync::Arc::new(|event| {
+                transport::deliver_event(None, event);
+                true
+            }),
+        ),
         Operation::ExternalSessions => Ok(serde_json::to_value(sessions::external_list()?)?),
         Operation::AdoptSession {
             ref id,
@@ -609,16 +625,39 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
 fn helper() -> Result<()> {
     use std::io::BufRead;
     let mut input = BufReader::new(std::io::stdin().lock());
-    let mut output = std::io::stdout().lock();
+    // Watch events are written from the watch thread; every frame takes the
+    // stdout lock, so frames never interleave.
+    let next_event = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
     loop {
         if input.fill_buf()?.is_empty() {
             return Ok(());
         }
         let req: Request = transport::read_frame(&mut input)?;
+        let mut output = std::io::stdout().lock();
         let result = if req.version != 1 {
             Err(anyhow::anyhow!("unsupported helper protocol"))
+        } else if let Operation::Watch { sessions, pane } = req.op {
+            // Holding the lock until the reply is written keeps it ahead of events.
+            let next_event = next_event.clone();
+            sessions::watch(
+                sessions,
+                pane,
+                std::sync::Arc::new(move |event| {
+                    let id = next_event.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let frame = Response {
+                        version: 1,
+                        id: format!("evt:{id}"),
+                        result: Some(event),
+                        error: None,
+                    };
+                    transport::frame(&mut std::io::stdout().lock(), &frame).is_ok()
+                }),
+            )
         } else {
-            dispatch(req.op)
+            drop(output);
+            let result = dispatch(req.op);
+            output = std::io::stdout().lock();
+            result
         };
         let response = match result {
             Ok(v) => Response {
@@ -1679,6 +1718,7 @@ fn run() -> Result<()> {
         }
         Some(Cmd::Terminal { device: d }) => sessions::login_terminal(&device(d)?),
         Some(Cmd::Mesh { args }) => mesh::run(&args),
+        Some(Cmd::Join { args }) => mesh::run(&[vec!["pair".into()], args].concat()),
         Some(Cmd::Claude { args }) => mesh::run_claude(&args),
         Some(Cmd::Secrets { command }) => secrets::run_cli(command),
         Some(Cmd::Edge { command }) => edge_cli(command),
@@ -1868,6 +1908,14 @@ fn main() {
 #[cfg(test)]
 mod enrollment_tests {
     use super::*;
+    #[test]
+    fn join_passes_its_arguments_to_mesh_pair() {
+        let cli = Cli::try_parse_from(["cx", "join", "KX74QM-ABCD", "10.0.0.2", "--json"]).unwrap();
+        let Some(Cmd::Join { args }) = cli.command else {
+            panic!("not join");
+        };
+        assert_eq!(args, ["KX74QM-ABCD", "10.0.0.2", "--json"]);
+    }
     #[test]
     fn exited_installer_cannot_leave_writer_or_reader_blocked() {
         let mut command = Command::new("sh");

@@ -1,6 +1,6 @@
 [package]
 name = "cx"
-version = "0.1.95"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 repository = "https://github.com/1unarzDev/cx"
@@ -23,6 +23,7 @@ signal-hook = "0.3"
 tar = "0.4"
 flate2 = "1"
 zeroize = { version = "1.8", features = ["serde"] }
+qrcode = { version = "0.14", default-features = false }
 image = { version = "=0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 
 [dev-dependencies]

@@ -5,8 +5,9 @@
 use super::actions::PaletteTarget;
 use super::views::{
     Access, ColorLevel, DeviceKind, DeviceStatus, EdgeKind, FileKind, FileNode, LabCaps, LabDevice,
-    LabEdge, LabFiles, LabNotice, LabPreview, LabSecret, LabSession, LabState, LabTransfer,
-    LabView, NoticeKind, PaletteRow, Pane, PreviewKind, Provider, SessionState, Theme,
+    LabEdge, LabFiles, LabInvite, LabNotice, LabPreview, LabSecret, LabSecretEntry, LabSession,
+    LabState, LabTransfer, LabView, NoticeKind, PaletteRow, Pane, PreviewKind, Provider,
+    SessionState, Theme,
 };
 use super::*;
 
@@ -41,7 +42,12 @@ impl From<&App> for ViewModel {
             sessions: sessions(app),
             files: files(app),
             secrets: secrets(app),
-            invite: None,
+            invite: invite(app),
+            secret_entry: app.secret_entry.as_ref().map(|e| LabSecretEntry {
+                name: safe_label(&e.name),
+                naming: e.naming,
+                typed: e.value.chars().count(),
+            }),
             notifications: notices(app),
             transfers: transfers(app),
             palette: (app.input == Some(Input::Palette)).then(|| palette(app)),
@@ -79,6 +85,9 @@ pub(super) fn terminal_caps() -> LabCaps {
 fn screen(app: &App, state: &LabState, caps: &mut LabCaps) -> LabView {
     if app.help {
         return LabView::Help;
+    }
+    if app.invite.is_some() {
+        return LabView::JoinCode;
     }
     if let Some(e) = &app.edge {
         caps.selected = e.lane;
@@ -290,9 +299,8 @@ fn sessions(app: &App) -> Vec<LabSession> {
                     app.session_preview_cols(),
                 )
             } else {
-                app.frames
-                    .get(&(app.devices[d].id.clone(), key.clone()))
-                    .cloned()
+                app.remembered_frame(d, s)
+                    .map(|(lines, cols)| (lines.to_vec(), cols))
                     .unwrap_or_default()
             };
             // A session in a container says which (devcontainer, Docker, ...).
@@ -332,6 +340,9 @@ fn sessions(app: &App) -> Vec<LabSession> {
     out
 }
 
+/// Rows on either side of the selection the Files view is given.
+const WINDOW: usize = 256;
+
 fn files(app: &App) -> LabFiles {
     let Some(b) = app.active_browser() else {
         return LabFiles {
@@ -341,12 +352,18 @@ fn files(app: &App) -> LabFiles {
             selected: 0,
             previews: Vec::new(),
             preview_path: String::new(),
+            offset: 0,
+            total: 0,
         };
     };
     let now = transport::now() as i64;
     let rows = super::browser_entries(b);
-    let entries = rows
-        .iter()
+    // Only a window around the selection (more than any screen holds), so a
+    // 20,000-entry folder costs the same per frame as a small one.
+    let offset = b.selected.saturating_sub(WINDOW);
+    let end = (b.selected + WINDOW).min(rows.len());
+    let entries = (offset..end)
+        .filter_map(|i| rows.get(i))
         .map(|e| FileNode {
             name: safe_label(&e.name),
             depth: 0,
@@ -371,8 +388,14 @@ fn files(app: &App) -> LabFiles {
             .as_ref()
             .and_then(|p| p.preview.as_ref().map(|t| (p, t))),
     ) {
-        (Some(text), _) => (b.preview_path.clone().unwrap_or_default(), text.clone()),
-        (None, Some((p, text))) => (p.preview_path.clone().unwrap_or_default(), text.clone()),
+        (Some(text), _) => (
+            b.preview_path.clone().unwrap_or_default(),
+            preview_stub(text),
+        ),
+        (None, Some((p, text))) => (
+            p.preview_path.clone().unwrap_or_default(),
+            preview_stub(text),
+        ),
         _ => (String::new(), String::new()),
     };
     let name = path.rsplit('/').next().unwrap_or("").to_string();
@@ -385,7 +408,9 @@ fn files(app: &App) -> LabFiles {
         device: dev_id(b.device),
         cwd: safe_label(&b.display_path),
         entries,
-        selected: b.selected,
+        selected: b.selected - offset,
+        offset,
+        total: rows.len(),
         previews: if path.is_empty() && b.preview.is_none() {
             Vec::new()
         } else {
@@ -405,6 +430,38 @@ fn files(app: &App) -> LabFiles {
             selected
         },
     }
+}
+
+/// The view layer needs a preview's line count and its first screenful (the app
+/// draws the real body over it): not a copy of a multi-megabyte text each frame.
+fn preview_stub(text: &str) -> String {
+    let head: String = text.lines().take(120).collect::<Vec<_>>().join("\n");
+    // (Counting bytes, not `lines()`: a few-megabyte preview is counted every frame.)
+    let count = text.bytes().filter(|&b| b == b'\n').count() + usize::from(!text.ends_with('\n'));
+    let rest = count.saturating_sub(120);
+    head + &"\n".repeat(rest)
+}
+
+/// The hub's invite once its listener is up: code, one-liner and a QR code of the one-liner.
+fn invite(app: &App) -> Option<LabInvite> {
+    let (inv, _) = app.invite.as_ref()?.shown.as_ref()?;
+    let qr = qrcode::QrCode::new(inv.one_liner_sh.as_bytes())
+        .map(|q| {
+            let w = q.width();
+            let colors = q.to_colors();
+            colors
+                .chunks(w)
+                .map(|row| row.iter().map(|c| *c == qrcode::Color::Dark).collect())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(LabInvite {
+        code: safe_label(&inv.code),
+        oneliner: safe_label(&inv.one_liner_sh),
+        mesh: inv.backend.clone(),
+        expires_secs: app.invite_secs_left().min(u64::from(u32::MAX)) as u32,
+        qr,
+    })
 }
 
 /// Secret names and metadata only (never values), as `cx secrets list` shows them.

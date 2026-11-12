@@ -3,7 +3,7 @@
 //! pairs each problem with the keys that fix it. Phones get the indented device tree
 //! (relays above the devices reached through them).
 use super::{fit, orbit, tiles, views, Cx, Size};
-use crate::ui::lab::{caps::Pane, Access, LabDevice, NoticeKind, SessionState, Tok};
+use crate::ui::views::{caps::Pane, Access, LabDevice, NoticeKind, SessionState, Tok};
 use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
 
 pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
@@ -27,7 +27,9 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
         .take(usize::from(cols))
         .map(|x| tiles::tail_rows(x) as u16 + 2)
         .max()
-        .unwrap_or(th_min);
+        .unwrap_or(th_min)
+        // (A session with no screen yet still gets a whole tile.)
+        .max(th_min);
     let th_max = match sz {
         Size::L => 12,
         Size::M => 9,
@@ -56,6 +58,7 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
     // (A blank row either side: the map never touches the legend or the vitals strip.)
     let band = Rect::new(r.x, r.y + 2, r.width, band_h.saturating_sub(2));
     let ids = orbit::order(cx, band);
+    cx.order.borrow_mut().clone_from(&ids);
     let sel_id = if on_sess && !list.is_empty() {
         list[cx.c.selected % list.len()].device.clone()
     } else {
@@ -79,7 +82,10 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
     let mut y = band.bottom() + 1 + band_th - grid_h;
     // The map sits centred in the rows above the vitals strip.
     let above = ((y - r.y - 1).saturating_sub(gh) / 2).max(1);
-    let band = Rect::new(band.x, r.y + 1 + above, band.width, gh);
+    // (The map draws in a band of at least three rows; a one-row drawing sits in its
+    // middle row.)
+    let pad = u16::from(gh == 1);
+    let band = Rect::new(band.x, r.y + 1 + above - pad, band.width, gh.max(3));
     orbit::draw(
         cx,
         buf,
@@ -148,24 +154,23 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
 /// lan's teal. The line grammar lives in help (`?`).
 fn legend(cx: &Cx, buf: &mut Buffer, mut x: u16, y: u16, right: u16) -> u16 {
     let sep = if cx.size() >= Size::M { 3 } else { 2 };
-    let mut items: Vec<(String, Tok, Option<&crate::ui::lab::LabMesh>)> = cx
-        .s
-        .meshes
-        .iter()
-        .map(|m| {
-            let up = m
-                .members
-                .iter()
-                .filter(|id| cx.s.device(id).is_some_and(|d| cx.up(d)))
-                .count();
-            let text = if cx.size() >= Size::M {
-                format!("{} {up}/{}", m.name, m.members.len())
-            } else {
-                m.name.clone()
-            };
-            (text, orbit::mesh_tok(cx, &m.id), Some(m))
-        })
-        .collect();
+    let mut items: Vec<(String, Tok, Option<&crate::ui::views::LabMesh>)> =
+        cx.s.meshes
+            .iter()
+            .map(|m| {
+                let up = m
+                    .members
+                    .iter()
+                    .filter(|id| cx.s.device(id).is_some_and(|d| cx.up(d)))
+                    .count();
+                let text = if cx.size() >= Size::M {
+                    format!("{} {up}/{}", m.name, m.members.len())
+                } else {
+                    m.name.clone()
+                };
+                (text, orbit::mesh_tok(cx, &m.id), Some(m))
+            })
+            .collect();
     items.push(("lan".into(), Tok::Lan, None));
     for (t, tok, mesh) in &items {
         let alert = mesh.is_some_and(|m| !m.healthy);
@@ -230,6 +235,8 @@ fn vitals(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice, ghost: bool) {
     x += cx.put(buf, x, y, right.saturating_sub(x), &via, vst) + 2;
     if cx.size() >= Size::M {
         let who = format!("{} {} {}@{}", d.os, cx.g("·", "-"), d.account, d.host);
+        // (No os word when it is not known.)
+        let who = who.trim_start_matches([' ', '·', '-']).to_string();
         x += cx.put(
             buf,
             x,
@@ -335,7 +342,12 @@ fn vitals(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice, ghost: bool) {
             y,
             stop.saturating_sub(x),
             &d.evidence,
-            cx.ink(Tok::Err, 0.85).patch(bg),
+            // Evidence without live figures: red only when the device is down.
+            if up {
+                lab
+            } else {
+                cx.ink(Tok::Err, 0.85).patch(bg)
+            },
         ) + 2;
     }
     for m in &d.meshes {
@@ -475,6 +487,7 @@ fn compact(cx: &Cx, buf: &mut Buffer, r: Rect) {
     let lw = cx.label(buf, r.x + 1, r.y, 16, "NETWORK", focus != Pane::Sessions);
     legend(cx, buf, r.x + 2 + lw + 1, r.y, right);
     let ids: Vec<&str> = rows.iter().map(|t| t.d.id.as_str()).collect();
+    *cx.order.borrow_mut() = ids.iter().map(|s| s.to_string()).collect();
     let sel_id = ids[cx.c.selected % ids.len().max(1)];
     let mut y = r.y + 2;
     for t in rows.iter().take(usize::from(shown)) {
@@ -496,7 +509,15 @@ fn compact(cx: &Cx, buf: &mut Buffer, r: Rect) {
     // targets), keeping a breathing row above the ticker.
     let mut sy = y + 2;
     if sy + 2 < ty {
-        views::zone(cx, buf, r.x + 1, y + 1, right, "SESSIONS", focus == Pane::Sessions);
+        views::zone(
+            cx,
+            buf,
+            r.x + 1,
+            y + 1,
+            right,
+            "SESSIONS",
+            focus == Pane::Sessions,
+        );
         let list = cx.by_attention();
         for (i, x) in list.iter().enumerate() {
             if sy + 2 >= ty {
@@ -578,7 +599,11 @@ fn tree_row(cx: &Cx, buf: &mut Buffer, r: Rect, t: &orbit::TreeRow, sel: bool) {
     }
     if let Some(e) = t.edge {
         // Down: a faint guide (the device's `✕` is its one red mark).
-        let tok = if e.up { orbit::edge_tok(cx, e) } else { Tok::Faint };
+        let tok = if e.up {
+            orbit::edge_tok(cx, e)
+        } else {
+            Tok::Faint
+        };
         let pass = e.up && e.forward != Access::Key && e.reverse != Access::Key;
         let g = match (t.last, pass) {
             (false, false) => cx.g("├─", "+-"),
@@ -597,7 +622,9 @@ fn tree_row(cx: &Cx, buf: &mut Buffer, r: Rect, t: &orbit::TreeRow, sel: bool) {
         cx.dchip(buf, x, r.y, d, false);
     } else {
         let k = format!(" {} ", d.hotkey);
-        let st = cx.ink(Tok::Id(cx.s.hue(&d.id)), 1.0).add_modifier(Modifier::BOLD);
+        let st = cx
+            .ink(Tok::Id(cx.s.hue(&d.id)), 1.0)
+            .add_modifier(Modifier::BOLD);
         cx.put(buf, x, r.y, 3, &k, st.patch(bg));
     }
     x += 4;
@@ -636,7 +663,15 @@ fn tree_row(cx: &Cx, buf: &mut Buffer, r: Rect, t: &orbit::TreeRow, sel: bool) {
             let v: Vec<Option<f32>> = m.cpu_hist.iter().map(|v| Some(*v)).collect();
             let sw = right.saturating_sub(ex + 12).min(12);
             // One neutral tone: only a hot device's figure takes a colour.
-            tiles::spark(cx, buf, ex, r.y + 1, sw, &v, cx.ink(Tok::Muted, 0.6).patch(bg));
+            tiles::spark(
+                cx,
+                buf,
+                ex,
+                r.y + 1,
+                sw,
+                &v,
+                cx.ink(Tok::Muted, 0.6).patch(bg),
+            );
             let t = match m.temp_c {
                 Some(t) => format!("{:.0}% {t:.0}{}", m.cpu * 100.0, cx.g("°", "C")),
                 None => format!("{:.0}%", m.cpu * 100.0),
@@ -647,7 +682,8 @@ fn tree_row(cx: &Cx, buf: &mut Buffer, r: Rect, t: &orbit::TreeRow, sel: bool) {
                 r.y + 1,
                 10,
                 &t,
-                cx.st(if m.cpu >= 0.85 { Tok::Warn } else { Tok::Muted }).patch(bg),
+                cx.st(if m.cpu >= 0.85 { Tok::Warn } else { Tok::Muted })
+                    .patch(bg),
             );
         } else {
             cx.put(

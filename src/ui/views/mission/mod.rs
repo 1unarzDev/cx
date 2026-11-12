@@ -4,7 +4,7 @@
 //! of live session thumbnails and an alert ticker that pairs each problem with its keys.
 //! One grammar everywhere: a device letter, then a verb or a session slot.
 //! See docs/design/concept-mission.md.
-use crate::ui::lab::{
+use crate::ui::views::{
     caps::{index_rgb, named_index, rgb_to_16, rgb_to_256, XTERM16},
     fmt, ColorLevel, Concept, DeviceStatus, LabCaps, LabDevice, LabSession, LabState, LabTarget,
     LabView, SessionState, Theme, Tok,
@@ -54,6 +54,54 @@ impl Concept for Mission {
     }
 }
 
+/// What one production frame drew: its tap targets and the hub's device order (the
+/// map's or the phone tree's), so keys move through exactly what is on screen.
+pub struct Drawn {
+    pub targets: Vec<LabTarget>,
+    pub order: Vec<String>,
+}
+
+/// The production entry point: one draw that also returns the frame's targets.
+pub fn render(
+    view: &LabView,
+    state: &LabState,
+    caps: &LabCaps,
+    area: Rect,
+    buf: &mut Buffer,
+) -> Drawn {
+    let cx = Cx::new(state, caps, area);
+    cx.draw(view, buf);
+    Drawn {
+        targets: cx.hits.into_inner(),
+        order: cx.order.into_inner(),
+    }
+}
+
+/// The palette over whatever screen is already in `buf` (dimmed under it); returns its
+/// targets, which replace the screen's (only the sheet is live).
+pub fn render_palette(
+    state: &LabState,
+    caps: &LabCaps,
+    area: Rect,
+    buf: &mut Buffer,
+    query: &str,
+) -> Vec<LabTarget> {
+    let cx = Cx::new(state, caps, area);
+    if area.width < 20 || area.height < 6 {
+        return Vec::new();
+    }
+    cx.dim(buf, area);
+    views::palette(&cx, buf, area, query);
+    cx.hits.into_inner()
+}
+
+/// Session ids in hub order (what needs you first), as the hub's tiles rank them.
+pub fn by_attention(state: &LabState) -> Vec<String> {
+    let caps = LabCaps::default();
+    let cx = Cx::new(state, &caps, Rect::default());
+    cx.by_attention().iter().map(|x| x.id.clone()).collect()
+}
+
 pub(super) type Rgb = (u8, u8, u8);
 
 /// Width class: phone, small, medium, large.
@@ -68,7 +116,7 @@ pub(super) enum Size {
 /// Session slot keys inside a device (home row; `f` stays "files", `j k` stay motion as
 /// in files and every list; `h l` stay fold keys as in files). Sessions past the fourth
 /// are reached by the arrows, `Tab` or `/`.
-pub(super) const SLOTS: [char; 4] = ['a', 's', 'd', 'g'];
+pub const SLOTS: [char; 4] = ['a', 's', 'd', 'g'];
 
 /// Render context: fixture, capabilities and the tap targets recorded while drawing.
 pub(super) struct Cx<'a> {
@@ -76,6 +124,8 @@ pub(super) struct Cx<'a> {
     pub c: &'a LabCaps,
     pub area: Rect,
     hits: RefCell<Vec<LabTarget>>,
+    /// The hub's device order as drawn (see `Drawn`).
+    pub order: RefCell<Vec<String>>,
 }
 
 impl<'a> Cx<'a> {
@@ -85,6 +135,7 @@ impl<'a> Cx<'a> {
             c,
             area,
             hits: RefCell::new(Vec::new()),
+            order: RefCell::new(Vec::new()),
         }
     }
 
@@ -176,7 +227,7 @@ impl<'a> Cx<'a> {
         match self.c.color {
             ColorLevel::Truecolor => Some(Color::Rgb(c.0, c.1, c.2)),
             ColorLevel::C256 => Some(Color::Indexed(rgb_to_256(c.0, c.1, c.2))),
-            ColorLevel::C16 => Some(crate::ui::lab::caps::indexed_16(rgb_to_16(c.0, c.1, c.2))),
+            ColorLevel::C16 => Some(crate::ui::views::caps::indexed_16(rgb_to_16(c.0, c.1, c.2))),
             ColorLevel::None => None,
         }
     }
@@ -556,9 +607,9 @@ impl<'a> Cx<'a> {
     }
     pub fn prov(&self, x: &LabSession) -> (&'static str, Tok) {
         match x.provider {
-            crate::ui::lab::Provider::Claude => ("claude", Tok::Claude),
-            crate::ui::lab::Provider::Codex => ("codex", Tok::Codex),
-            crate::ui::lab::Provider::Shell => ("shell", Tok::Shell),
+            crate::ui::views::Provider::Claude => ("claude", Tok::Claude),
+            crate::ui::views::Provider::Codex => ("codex", Tok::Codex),
+            crate::ui::views::Provider::Shell => ("shell", Tok::Shell),
         }
     }
     /// The session's slot key within its device (stable creation order).
@@ -668,7 +719,12 @@ impl<'a> Cx<'a> {
                     let (c, st) = match t.strip_prefix('@') {
                         Some(c) => {
                             let hue = self.s.devices.iter().find(|d| c.starts_with(d.hotkey));
-                            (c, hue.map_or(self.key_style(), |d| self.chip_style(self.s.hue(&d.id))))
+                            (
+                                c,
+                                hue.map_or(self.key_style(), |d| {
+                                    self.chip_style(self.s.hue(&d.id))
+                                }),
+                            )
                         }
                         None => (t, self.key_style()),
                     };

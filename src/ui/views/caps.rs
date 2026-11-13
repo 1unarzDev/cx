@@ -42,6 +42,33 @@ pub struct LabCaps {
     pub frame: u32,
     /// Key chips as rounded pills (powerline caps the terminal draws; see ui::caps).
     pub pills: bool,
+    /// The hub map's transition in progress (`ui::motion`); settled by default.
+    pub motion: Motion,
+}
+
+/// A map transition the view draws part-way: the highlight gliding from the previous
+/// selection, clusters blooming and folding, nodes fading. The app's clock sets it
+/// only while something changes; the state itself is always final (input never waits).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Motion {
+    /// The selection the highlight leaves (index into `LabState::devices`).
+    pub from: Option<u16>,
+    /// Progress in thousandths, already eased (1000 or no `from`: settled).
+    pub t: u16,
+}
+
+impl Motion {
+    /// Progress 0..=1 (1 when nothing moves).
+    pub fn at(&self) -> f32 {
+        if self.from.is_none() {
+            1.0
+        } else {
+            f32::from(self.t.min(1000)) / 1000.0
+        }
+    }
+    pub fn moving(&self) -> bool {
+        self.from.is_some() && self.t < 1000
+    }
 }
 
 impl Default for LabCaps {
@@ -55,11 +82,12 @@ impl Default for LabCaps {
             hover: None,
             frame: 0,
             pills: false,
+            motion: Motion::default(),
         }
     }
 }
 
-/// Semantic tokens. `Id(n)` is the per-device identity hue (0..8).
+/// Semantic tokens. `Id(n)` is the per-device identity hue (0..6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tok {
     Fg,
@@ -71,8 +99,9 @@ pub enum Tok {
     Err,
     Info,
     Mesh,
+    /// The third mesh's hue (a group colour, never a device's).
+    Amber,
     Lan,
-    Dir,
     Claude,
     Codex,
     Shell,
@@ -108,19 +137,19 @@ fn row(t: Tok) -> Option<Row> {
             97,
             Some(Color::Magenta),
         )),
+        Tok::Amber => Some((
+            (0xd3, 0xa0, 0x62),
+            (0x81, 0x4d, 0x00),
+            179,
+            130,
+            Some(Color::Yellow),
+        )),
         Tok::Lan => Some((
             (0x7f, 0xc9, 0xb4),
             (0x0f, 0x7a, 0x62),
             79,
             29,
             Some(Color::Cyan),
-        )),
-        Tok::Dir => Some((
-            (0x8f, 0xb7, 0xf0),
-            (0x1d, 0x4f, 0x91),
-            111,
-            25,
-            Some(Color::LightBlue),
         )),
         Tok::Claude => Some((
             (0xe0, 0xa3, 0x7a),
@@ -166,7 +195,7 @@ impl LabCaps {
         if self.color == ColorLevel::None {
             s = match t {
                 Tok::Muted | Tok::Faint => s.add_modifier(Modifier::DIM),
-                Tok::Accent | Tok::Err | Tok::Dir => s.add_modifier(Modifier::BOLD),
+                Tok::Accent | Tok::Err => s.add_modifier(Modifier::BOLD),
                 _ => s,
             };
         } else if self.color == ColorLevel::C16 && matches!(t, Tok::Faint) {

@@ -4541,6 +4541,7 @@ fn notification_types_follow_results_and_typed_inputs_keep_ownership() {
     assert_eq!(app.notice_kind, NoticeKind::Error);
     app.input = Some(Input::Search);
     app.text = "folder".into();
+    app.rename_cursor = app.text.len();
     app.set_notice_as(NoticeKind::Warning, "Still searching".into());
     press(&mut app, 'd');
     assert_eq!(app.text, "folderd");
@@ -5919,12 +5920,17 @@ fn ascii_capability_renders_no_unicode_and_keeps_focus_cues() {
                     .join("\n");
                 assert!(text.is_ascii(), "{name} {w}x{h}:\n{text}");
                 // The focused zone is `[LABEL]` or its selection `>` / `[ ]` (ASCII), and
-                // keycaps are reversed cells.
+                // keycaps are bold letters: no cell is reversed (a reversed cell is a
+                // painted background on a transparent terminal).
                 assert!(
                     text.contains("> ") || text.contains('['),
                     "{name} {w}x{h}:\n{text}"
                 );
                 assert!(buffer
+                    .content
+                    .iter()
+                    .any(|c| c.modifier.contains(Modifier::BOLD)));
+                assert!(!buffer
                     .content
                     .iter()
                     .any(|c| c.modifier.contains(Modifier::REVERSED)));
@@ -5947,15 +5953,25 @@ fn only_the_overlay_looks_focused_while_it_owns_input() {
         t.backend().buffer().clone()
     };
     let bars = |b: &ratatui::buffer::Buffer| b.content.iter().filter(|c| c.symbol() == "▍").count();
+    // The focused zone label's cell, found on the hub without overlays (the palette
+    // has a `SESSIONS` heading of its own).
+    let at = std::cell::Cell::new(None);
     let label = |b: &ratatui::buffer::Buffer| {
-        (0..b.area.height)
-            .flat_map(|y| (0..b.area.width).map(move |x| (x, y)))
-            .find(|&(x, y)| b[(x, y)].symbol() == "N" && b[(x + 1, y)].symbol() == "E")
-            .map(|(x, y)| b[(x, y)].clone())
-            .unwrap()
+        let (x, y) = at.get().unwrap_or_else(|| {
+            let p = (0..b.area.height)
+                .flat_map(|y| (0..b.area.width).map(move |x| (x, y)))
+                .find(|&(x, y)| b[(x, y)].symbol() == "S" && b[(x + 1, y)].symbol() == "E")
+                .unwrap();
+            at.set(Some(p));
+            p
+        });
+        b[(x, y)].clone()
     };
     let (mut a, _) = queued_app();
+    a.work[0].sessions.push(disposable_shell());
     a.go_hub();
+    // The tiles' `SESSIONS` label is the focused zone's (the map has no header).
+    a.hub_sessions = true;
     let base = draw(&a);
     assert_eq!(bars(&base), 1, "one focused zone without overlays");
     assert!(label(&base).modifier.contains(Modifier::BOLD));
@@ -5974,20 +5990,18 @@ fn only_the_overlay_looks_focused_while_it_owns_input() {
     assert_eq!(bars(&draw(&a)), 1);
 }
 
-/// 16 colors: the focused row of a dialog list is one uniform reversed chip.
+/// 16 colors: the focused row of a dialog list is bold accent ink with no cell behind
+/// it (terminals are often transparent); its bar marks it.
 #[test]
-fn ansi16_focused_row_is_uniform_and_keeps_its_bar() {
+fn ansi16_focused_row_paints_no_background() {
     let c = caps::Caps {
         color: caps::ColorDepth::Ansi16,
         ..caps::Caps::default()
     };
     let style = theme::selection_for(true, c);
-    assert!(style.add_modifier.contains(Modifier::REVERSED));
-    assert_eq!(
-        style.fg,
-        Some(Color::Reset),
-        "token colors do not leak into the bar"
-    );
+    assert!(style.add_modifier.contains(Modifier::BOLD));
+    assert!(!style.add_modifier.contains(Modifier::REVERSED));
+    assert_eq!(style.bg, None);
 }
 
 fn page(dir: &str, from: usize, to: usize, next: Option<usize>, total: usize) -> Value {

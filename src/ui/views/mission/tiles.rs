@@ -166,16 +166,6 @@ pub(super) fn used_lines(x: &LabSession) -> usize {
         .map_or(0, |i| i + 1)
 }
 
-/// Rows a thumbnail needs to show its whole screen tail: the non-blank lines up to the
-/// last informative one (a taller tile would only add blank rows).
-pub(super) fn tail_rows(x: &LabSession) -> usize {
-    let lines = ansi_lines(&x.screen, x.screen_cols);
-    lines[..used_lines(x)]
-        .iter()
-        .filter(|l| !text(l).trim().is_empty())
-        .count()
-}
-
 /// The screen's last informative lines, cropped, ending above trailing chrome (input
 /// boxes, key hints). Returns the source line range shown.
 pub(super) fn screen_text(
@@ -403,7 +393,7 @@ pub(super) fn addr(cx: &Cx, buf: &mut Buffer, x: u16, y: u16, s: &LabSession) ->
         w += cx.dchip(buf, x, y, d, false);
     }
     let k = cx.slot(s).unwrap_or(' ');
-    w + cx.put(buf, x + w, y, 3, &format!(" {k} "), cx.key_style())
+    w + cx.keycap(buf, x + w, y, 3, &k.to_string(), cx.key_style())
 }
 
 /// A session as a two-row thumb target (phones): its address, title and state, then the
@@ -467,7 +457,8 @@ pub(super) fn session_row(cx: &Cx, buf: &mut Buffer, r: Rect, x: &LabSession, pi
             cx.st(Tok::Muted),
         );
     }
-    cx.hit(r, format!("session:{}:{}", x.device, x.id));
+    cx.nav(r, format!("session:{}:{}", x.device, x.id));
+    cx.hit(r, format!("tile:{}:{}", x.device, x.id));
 }
 
 /// Session thumbnail: header (keys, title, state), the screen's live tail and a caption
@@ -593,6 +584,7 @@ pub(super) fn thumb_with(
         }
     }
     if let Some(d) = d {
-        cx.hit(r, format!("session:{}:{}", d.id, x.id));
+        cx.nav(r, format!("session:{}:{}", d.id, x.id));
+        cx.hit(r, format!("tile:{}:{}", d.id, x.id));
     }
 }

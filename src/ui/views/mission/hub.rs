@@ -16,31 +16,33 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
     let list = cx.by_attention();
     let right = r.right().saturating_sub(1);
 
-    // Bottom up: ticker, one row of thumbnails, the vitals strip; the NETWORK label
-    // (with the mesh legend on its rule) on top; the orbit takes the rest, and the
-    // rows it leaves empty go to the thumbnails.
+    // Bottom up: ticker, the thumbnails, the vitals strip; a blank row on top; the
+    // orbit takes the rest, and the rows it leaves empty go to the thumbnails.
     let tick_h = u16::from(!alerts(cx).is_empty());
     let vit_h: u16 = if sz >= Size::M { 2 } else { 1 };
     let (cols, th_min) = views::grid_shape(cx, r.width.saturating_sub(2), r.height);
-    let need = list
-        .iter()
-        .take(usize::from(cols))
-        .map(|x| tiles::tail_rows(x) as u16 + 2)
-        .max()
-        .unwrap_or(th_min)
-        // (A session with no screen yet still gets a whole tile.)
-        .max(th_min);
+    // Tiles take the rows the map leaves, up to a tall screen: a screen that has not
+    // arrived yet keeps its size (no tile grows when its text lands).
     let th_max = match sz {
-        Size::L => 12,
-        Size::M => 9,
-        _ => 6,
+        Size::L => 22,
+        Size::M => 16,
+        _ => 12,
     };
-    let fixed = tick_h + 1 + vit_h + 1 + 1 + 1; // ticker, sessions label, vitals, network label, gaps
-    let orbit_min = orbit::want_h(cx).min(r.height.saturating_sub(fixed + th_min));
+    let need = th_max;
+    let fixed = tick_h + 1 + vit_h + 1 + 1 + 1; // ticker, sessions label, vitals, top row, gaps
+                                                // (Plus the band's blank row either side, and the air kept where the screen is tall.)
+    let pad = if sz >= Size::M && r.height >= 30 {
+        4
+    } else {
+        2
+    };
+    let orbit_min = (orbit::want_h(cx) + pad).min(r.height.saturating_sub(fixed + th_min));
+    // (`min` then `max`: the bounds cross on a short screen, and the floor wins.)
     let th = r
         .height
         .saturating_sub(fixed + orbit_min)
-        .clamp(th_min.min(r.height), need.clamp(th_min, th_max));
+        .min(need.min(th_max).max(th_min))
+        .max(th_min.min(r.height));
     let band_h = r.height.saturating_sub(fixed + th);
     // Past its natural height the map stops growing (its rings are capped): the rows go
     // to the thumbnails, up to what their screens hold.
@@ -49,13 +51,8 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
         .min(need.saturating_sub(th));
     let (band_h, th) = (band_h - give, th + give);
     let band_th = th;
-    let lx = cx.label(buf, r.x + 1, r.y, 16, "NETWORK", on_graph) + r.x + 1;
-    let lend = legend(cx, buf, lx + 2, r.y, right);
-    // A short stub of rule after the legend reads as debris: only a real run.
-    if right.saturating_sub(lend) >= 12 {
-        cx.rule(buf, lend + 1, right, r.y);
-    }
-    // (A blank row either side: the map never touches the legend or the vitals strip.)
+    // (The top row stays blank, as air under the top bar: no header strip. A device's
+    // meshes show quietly in its vitals strip.)
     let band = Rect::new(r.x, r.y + 2, r.width, band_h.saturating_sub(2));
     let ids = orbit::order(cx, band);
     cx.order.borrow_mut().clone_from(&ids);
@@ -89,8 +86,8 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
     } else {
         cols
     };
-    let grid_h = rows * th + rows - 1;
-    let mut y = band.bottom() + 1 + band_th - grid_h;
+    let grid_h = (rows * th + rows).saturating_sub(1);
+    let mut y = (band.bottom() + 1 + band_th).saturating_sub(grid_h);
     // The map sits centred in the rows above the vitals strip.
     // (Counting the row of mesh wash above the map where rows are airy.)
     let lift = u16::from(sz >= Size::M);
@@ -149,7 +146,10 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
     }
     if hidden > 0 {
         cx.put_r(buf, right, y, &hint, cx.st(Tok::Muted));
-        cx.hit(Rect::new(right - hw, y, hw, 1), "palette:sessions");
+        cx.hit(
+            Rect::new(right.saturating_sub(hw), y, hw, 1),
+            "palette:sessions",
+        );
     }
     y += 1;
     let grid = Rect::new(r.x + 1, y, r.width.saturating_sub(2), grid_h);
@@ -174,46 +174,6 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
             Rect::new(r.x + 1, r.bottom() - 1, r.width.saturating_sub(2), 1),
         );
     }
-}
-
-/// One quiet line beside the NETWORK label: the meshes in their hue (members up) and
-/// lan's teal. The line grammar lives in help (`?`).
-fn legend(cx: &Cx, buf: &mut Buffer, mut x: u16, y: u16, right: u16) -> u16 {
-    let sep = if cx.size() >= Size::M { 3 } else { 2 };
-    let mut items: Vec<(String, Tok, Option<&crate::ui::views::LabMesh>)> =
-        cx.s.meshes
-            .iter()
-            .map(|m| {
-                let up = m
-                    .members
-                    .iter()
-                    .filter(|id| cx.s.device(id).is_some_and(|d| cx.up(d)))
-                    .count();
-                let text = if cx.size() >= Size::M {
-                    format!("{} {up}/{}", m.name, m.members.len())
-                } else {
-                    m.name.clone()
-                };
-                (text, orbit::mesh_tok(cx, &m.id), Some(m))
-            })
-            .collect();
-    items.push(("lan".into(), Tok::Lan, None));
-    for (t, tok, mesh) in &items {
-        let alert = mesh.is_some_and(|m| !m.healthy);
-        let w = super::width(t, cx.uni()) + if alert { 2 } else { 0 };
-        if x + w + 1 > right {
-            break;
-        }
-        let tw = cx.put(buf, x, y, w, t, cx.ink(*tok, 0.85));
-        if alert {
-            cx.put(buf, x + tw, y, 2, cx.g(" ▲", " ^"), cx.st(Tok::Warn));
-        }
-        if let Some(m) = mesh {
-            cx.hit(Rect::new(x, y, w, 1), format!("mesh:{}", m.id));
-        }
-        x += w + sep;
-    }
-    x
 }
 
 /// The selected device: identity, route with the rtt of every hop, live vitals and the
@@ -516,17 +476,18 @@ fn compact(cx: &Cx, buf: &mut Buffer, r: Rect) {
     let n = rows.len() as u16;
     let al = alerts(cx);
     let tick_h = (al.len() as u16).min(2).min(r.height / 8);
-    // The label, a breathing row, the tree, a breathing row, the ticker.
-    let avail = r.height.saturating_sub(2 + tick_h + 1);
+    // A breathing row, the tree, a breathing row, the ticker.
+    let avail = r.height.saturating_sub(1 + tick_h + 1);
     // Two-row device rows when the height allows (a thumb-sized target with vitals).
     let row_h = if avail >= 2 * n { 2 } else { 1 };
     let shown = (avail / row_h).min(n);
-    let lw = cx.label(buf, r.x + 1, r.y, 16, "NETWORK", focus != Pane::Sessions);
-    legend(cx, buf, r.x + 2 + lw + 1, r.y, right);
     let ids: Vec<&str> = rows.iter().map(|t| t.d.id.as_str()).collect();
     *cx.order.borrow_mut() = ids.iter().map(|s| s.to_string()).collect();
-    let sel_id = ids[cx.c.selected % ids.len().max(1)];
-    let mut y = r.y + 2;
+    let sel_id = ids
+        .get(cx.c.selected % ids.len().max(1))
+        .copied()
+        .unwrap_or_default();
+    let mut y = r.y + 1;
     for t in rows.iter().take(usize::from(shown)) {
         tree_row(
             cx,
@@ -556,13 +517,31 @@ fn compact(cx: &Cx, buf: &mut Buffer, r: Rect) {
             focus == Pane::Sessions,
         );
         let list = cx.by_attention();
+        let sel = (focus == Pane::Sessions && !list.is_empty()).then(|| cx.c.selected % list.len());
+        // With rows to spare, the selected session's (else the first's) last lines sit
+        // under its row: the phone's live preview.
+        let tail_at = sel.unwrap_or(0);
         for (i, x) in list.iter().enumerate() {
             if sy + 2 >= ty {
                 break;
             }
-            let pick = (focus == Pane::Sessions && i == cx.c.selected % list.len()).then_some(true);
+            let pick = (sel == Some(i)).then_some(true);
             tiles::session_row(cx, buf, Rect::new(r.x, sy, r.width, 2), x, pick);
-            sy += 3;
+            sy += 2;
+            let left = ty.saturating_sub(sy + 1);
+            let rest = (list.len() - i - 1) as u16 * 3;
+            if i == tail_at && left >= rest + 4 {
+                let h = (left - rest - 1).min(12);
+                tiles::screen_text(
+                    cx,
+                    buf,
+                    Rect::new(r.x + 3, sy, r.width.saturating_sub(4), h),
+                    x,
+                    cx.c.has_color(),
+                );
+                sy += h;
+            }
+            sy += 1;
         }
     }
     let shown = &al[..usize::from(tick_h).min(al.len())];
@@ -600,7 +579,7 @@ fn phone_alert(cx: &Cx, buf: &mut Buffer, r: Rect, a: &Alert, kw: u16) {
     );
     let kx = r.right().saturating_sub(kw + 1);
     cx.chips(buf, kx, r.y, r.right(), &[(keys, verb, act)]);
-    cx.hit(Rect::new(r.x, r.y, kx - r.x, 1), act.clone());
+    cx.hit(Rect::new(r.x, r.y, kx.saturating_sub(r.x), 1), act.clone());
 }
 
 /// One device in the phone tree: branch guides in the hue of the link to its parent
@@ -694,7 +673,14 @@ fn tree_row(cx: &Cx, buf: &mut Buffer, r: Rect, t: &orbit::TreeRow, sel: bool) {
     } else {
         cx.ink(Tok::Err, 0.85)
     };
-    cx.put(buf, tx, r.y, 8, &meta, mst.patch(bg));
+    cx.put(
+        buf,
+        tx,
+        r.y,
+        super::width(&meta, cx.uni()),
+        &meta,
+        mst.patch(bg),
+    );
     if r.height > 1 {
         let ex = x;
         if let Some(m) = d.metrics.as_ref().filter(|_| up) {
@@ -734,5 +720,6 @@ fn tree_row(cx: &Cx, buf: &mut Buffer, r: Rect, t: &orbit::TreeRow, sel: bool) {
             );
         }
     }
+    cx.nav(r, format!("device:{}", d.id));
     cx.hit(r, format!("device:{}", d.id));
 }

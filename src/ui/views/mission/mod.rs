@@ -26,6 +26,9 @@ mod views;
 pub struct Drawn {
     pub targets: Vec<LabTarget>,
     pub order: Vec<String>,
+    /// Each map node (`device:<id>`) and session tile (`session:<d>:<id>`) where it was
+    /// drawn, so the arrows move between them as they sit on screen.
+    pub nav: Vec<LabTarget>,
 }
 
 /// The production entry point: one draw that also returns the frame's targets.
@@ -41,6 +44,7 @@ pub fn render(
     Drawn {
         targets: cx.hits.into_inner(),
         order: cx.order.into_inner(),
+        nav: cx.nav.into_inner(),
     }
 }
 
@@ -52,13 +56,14 @@ pub fn render_palette(
     area: Rect,
     buf: &mut Buffer,
     query: &str,
+    cursor: usize,
 ) -> Vec<LabTarget> {
     let cx = Cx::new(state, caps, area);
     if area.width < 20 || area.height < 6 {
         return Vec::new();
     }
     cx.dim(buf, area);
-    views::palette(&cx, buf, area, query);
+    views::palette(&cx, buf, area, query, cursor);
     cx.hits.into_inner()
 }
 
@@ -85,6 +90,10 @@ pub(super) enum Size {
 /// are reached by the arrows, `Tab` or `/`.
 pub const SLOTS: [char; 4] = ['a', 's', 'd', 'g'];
 
+/// A pill's rounded caps (powerline extra symbols, drawn by kitty, ghostty and wezterm).
+pub const PILL_L: &str = "\u{e0b6}";
+pub const PILL_R: &str = "\u{e0b4}";
+
 /// Render context: fixture, capabilities and the tap targets recorded while drawing.
 pub(super) struct Cx<'a> {
     pub s: &'a LabState,
@@ -93,6 +102,8 @@ pub(super) struct Cx<'a> {
     hits: RefCell<Vec<LabTarget>>,
     /// The hub's device order as drawn (see `Drawn`).
     pub order: RefCell<Vec<String>>,
+    /// Where each navigable item was drawn (see `Drawn::nav`).
+    nav: RefCell<Vec<LabTarget>>,
 }
 
 impl<'a> Cx<'a> {
@@ -103,6 +114,7 @@ impl<'a> Cx<'a> {
             area,
             hits: RefCell::new(Vec::new()),
             order: RefCell::new(Vec::new()),
+            nav: RefCell::new(Vec::new()),
         }
     }
 
@@ -141,10 +153,23 @@ impl<'a> Cx<'a> {
     pub fn g(&self, u: &'static str, a: &'static str) -> &'static str {
         self.c.glyph(u, a)
     }
-    /// The Enter key's label, a word in every tier (`⏎` drew as an odd icon in many
-    /// fonts), the same at every size.
+    /// The Enter key's label (`ret` in ASCII).
     pub fn ret(&self) -> &'static str {
-        "enter"
+        self.key_label("⏎")
+    }
+    /// A key's label, one set everywhere (footer, help, chips, palette): `␣ ⏎ ⌫`, and
+    /// in ASCII the words `spc ret bksp`.
+    pub fn key_label<'k>(&self, k: &'k str) -> &'k str {
+        if self.uni() {
+            return k;
+        }
+        match k {
+            "␣" => "spc",
+            "⏎" => "ret",
+            "⌫" => "bksp",
+            "↑↓" => "up/dn",
+            other => other,
+        }
     }
     pub fn st(&self, t: Tok) -> Style {
         // 16 colours: brightblack is the background in some palettes (Solarized Dark's
@@ -209,14 +234,10 @@ impl<'a> Cx<'a> {
             }
         }
     }
-    /// Background tint: token blended into the background. Nothing below 256 colors.
-    pub fn wash(&self, t: Tok, a: f32) -> Style {
-        if self.tc() {
-            let c = mix(self.bg0(), self.rgb(t), a);
-            Style::default().bg(self.col(c).unwrap_or(Color::Reset))
-        } else {
-            Style::default()
-        }
+    /// Background tint: none. Terminals are often transparent, and a painted cell reads
+    /// as a slab over the wallpaper: hierarchy is ink, weight, rules and glyphs.
+    pub fn wash(&self, _t: Tok, _a: f32) -> Style {
+        Style::default()
     }
     pub fn rgb_fg(&self, c: Rgb) -> Style {
         match self.col(c) {
@@ -230,11 +251,12 @@ impl<'a> Cx<'a> {
             None => Style::default(),
         }
     }
+    /// Panels and tiles have no surface of their own (see `wash`).
     pub fn surface(&self) -> Style {
-        self.st(Tok::Surface)
+        Style::default()
     }
     pub fn has_surface(&self) -> bool {
-        self.tc()
+        false
     }
 
     /// Value 0..1 to a calm ok → warn → err ramp.
@@ -274,6 +296,11 @@ impl<'a> Cx<'a> {
                 action: action.into(),
             });
         }
+    }
+
+    /// Record a navigable item's place (a node or a tile; see `Drawn::nav`).
+    pub fn nav(&self, r: Rect, action: String) {
+        self.nav.borrow_mut().push(LabTarget { area: r, action });
     }
 
     /// Number of targets recorded so far (see `unclash`).
@@ -360,7 +387,8 @@ impl<'a> Cx<'a> {
         if covered {
             let keep: Vec<LabTarget> = v.drain(from..).filter(|t| ok(t.area)).collect();
             v.extend(keep);
-        } else {
+        } else if cfg!(test) {
+            // (The lab's lint; the app's stderr is the screen.)
             for t in v[from..].iter().filter(|t| !ok(t.area)) {
                 eprintln!("lint touch target {} under 3x7", t.action);
             }
@@ -455,10 +483,12 @@ impl<'a> Cx<'a> {
                     let fg = to_rgb(c.fg).unwrap_or(self.fg0());
                     // One level for every ink (names, strokes, tile text, bold or screen-authored).
                     c.fg = self.col(mix(bg0, fg, 0.17)).unwrap_or(Color::Reset);
-                    c.bg = match to_rgb(c.bg) {
-                        Some(b) => self.col(mix(bg0, b, 0.2)).unwrap_or(Color::Reset),
-                        None => Color::Reset,
-                    };
+                    // No cell behind a backdrop (a dimmed pill or diff line would be a
+                    // slab over a transparent terminal), and a pill's caps go with it.
+                    c.bg = Color::Reset;
+                    if matches!(c.symbol(), PILL_L | PILL_R) {
+                        c.set_symbol(" ");
+                    }
                     c.modifier = Modifier::empty();
                 } else {
                     // No blending: clear the backdrop rather than let it bleed around
@@ -476,50 +506,46 @@ impl<'a> Cx<'a> {
         if narrow {
             self.put(buf, x, y, 1, &k, st)
         } else {
-            self.put(buf, x, y, 3, &format!(" {k} "), st)
+            self.keycap(buf, x, y, 3, &k, st)
         }
     }
-    pub fn chip_style(&self, hue: u8) -> Style {
-        match self.c.color {
-            ColorLevel::None => Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
-            ColorLevel::C16 => Style::default()
-                .bg(self.c.color(Tok::Id(hue)).unwrap_or(Color::Reset))
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-            _ => {
-                let bg = self.rgb(Tok::Id(hue));
-                let fg = if self.dark() {
-                    self.bg0()
-                } else {
-                    (0xff, 0xff, 0xff)
-                };
-                self.rgb_bg(bg)
-                    .patch(self.rgb_fg(fg))
-                    .add_modifier(Modifier::BOLD)
+    /// Key chips as pills: where the terminal draws rounded powerline caps (ui::caps),
+    /// in 256 colours or more, and not on a phone.
+    pub fn pills(&self) -> bool {
+        self.c.pills && self.uni() && self.tc() && !self.touch()
+    }
+    /// A keycap ` k ` (the key's width + 2), its label from `key_label`: bold `st` ink
+    /// with nothing behind it; or, with `pills`, a pill in yazi's style: the rounded
+    /// caps in the key's colour and the key on that colour. A pill is the only cell
+    /// background cx's chrome paints, and only between its two caps (the caps' own
+    /// cells stay transparent around the round).
+    pub fn keycap(&self, buf: &mut Buffer, x: u16, y: u16, max: u16, k: &str, st: Style) -> u16 {
+        let k = self.key_label(k);
+        let w = width(k, self.uni()) + 2;
+        match st
+            .fg
+            .filter(|_| self.pills() && w <= max.min(buf.area.right().saturating_sub(x)))
+        {
+            Some(c) => {
+                let on = self.col(self.bg0()).unwrap_or(Color::Reset);
+                let cap = Style::default().fg(c);
+                self.put(buf, x, y, 1, PILL_L, cap);
+                let kst = Style::default().fg(on).bg(c).add_modifier(Modifier::BOLD);
+                self.put(buf, x + 1, y, w - 2, k, kst);
+                self.put(buf, x + w - 1, y, 1, PILL_R, cap);
+                w
             }
+            None => self.put(buf, x, y, max, &format!(" {k} "), st),
         }
     }
-    /// Neutral keycap for verbs (` ⏎ `, ` n `).
+    /// A device letter: bold in the device's hue, no cell behind it.
+    pub fn chip_style(&self, hue: u8) -> Style {
+        self.st(Tok::Id(hue)).add_modifier(Modifier::BOLD)
+    }
+    /// Neutral keycap for verbs (` ⏎ `, ` n `): the letter in bold accent ink, no
+    /// cell behind it (the label beside it is muted, so the key leads).
     pub fn key_style(&self) -> Style {
-        match self.c.color {
-            ColorLevel::None => Style::default().add_modifier(Modifier::REVERSED),
-            // A brightblack cell, so keys are coloured cells in every tier (on a light
-            // background a white-gray cell with black text: white on brightblack is
-            // too faint there).
-            ColorLevel::C16 if self.dark() => Style::default()
-                .bg(Color::DarkGray)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-            ColorLevel::C16 => Style::default()
-                .bg(Color::Gray)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-            // A step above the sheet surface, so keys stay cells on panels too.
-            _ => self
-                .rgb_bg(mix(self.rgb(Tok::Surface2), self.rgb(Tok::Fg), 0.1))
-                .patch(self.ink(Tok::Fg, 1.0))
-                .add_modifier(Modifier::BOLD),
-        }
+        self.st(Tok::Accent).add_modifier(Modifier::BOLD)
     }
 
     pub fn status(&self, s: DeviceStatus) -> (&'static str, Style) {
@@ -543,6 +569,9 @@ impl<'a> Cx<'a> {
     pub fn meta(&self, d: &LabDevice) -> String {
         if d.id == self.s.viewer {
             return "you".into();
+        }
+        if d.observed_secs == crate::ui::views::NEVER_SEEN && d.status == DeviceStatus::Down {
+            return "never seen".into();
         }
         if !matches!(d.status, DeviceStatus::Online | DeviceStatus::Stale) {
             return if d.status == DeviceStatus::Unknown {
@@ -653,7 +682,7 @@ impl<'a> Cx<'a> {
         if k.contains('@') {
             k.split(' ').count() as u16 * 3
         } else {
-            width(k, self.uni()) + 2
+            width(self.key_label(k), self.uni()) + 2
         }
     }
     /// A row of key chips (` ⏎ open  ␣ peek `); records taps. Returns end x. A key
@@ -702,10 +731,10 @@ impl<'a> Cx<'a> {
                         }
                         None => (t, self.key_style()),
                     };
-                    cx += self.put(buf, cx, y, 3, &format!(" {c} "), st);
+                    cx += self.keycap(buf, cx, y, 3, c, st);
                 }
             } else {
-                cx += self.put(buf, cx, y, kw, &format!(" {k} "), self.key_style());
+                cx += self.keycap(buf, cx, y, kw, k, self.key_style());
             }
             if lw > 0 {
                 cx += 1;

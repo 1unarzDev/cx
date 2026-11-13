@@ -235,6 +235,114 @@ mod review_tests {
             .any(|t| t.action.starts_with("session:innovation:extra")));
     }
 
+    /// Transparent terminals: cx's own chrome paints no cell background in any tier
+    /// (session screens keep their programs' own; here they are empty, and the
+    /// invite's QR code keeps its modules).
+    #[test]
+    fn chrome_paints_no_background() {
+        let mut s = state::typical();
+        for x in &mut s.sessions {
+            x.screen.clear();
+        }
+        for variant in ["dark-truecolor", "light-truecolor", "dark-16", "ascii"] {
+            let base = LabCaps::from_variant(variant).unwrap();
+            for v in LabView::defaults(&s)
+                .into_iter()
+                .filter(|v| *v != LabView::JoinCode)
+            {
+                for focus in [None, Some(Pane::Sessions)] {
+                    let caps = LabCaps { focus, ..base };
+                    for (w, h) in [(40, 20), (120, 40), (190, 50)] {
+                        let (buf, _) = render_frame(&v, &s, &caps, w, h);
+                        let painted = buf.content.iter().position(|c| {
+                            c.bg != ratatui::style::Color::Reset
+                                || c.modifier.contains(ratatui::style::Modifier::REVERSED)
+                        });
+                        assert!(
+                            painted.is_none(),
+                            "{} {variant} {w}x{h}: cell {painted:?} has a background",
+                            v.slug()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// With rounded caps (kitty, ghostty, wezterm, `CX_NERD_FONT=1`) key chips are pills:
+    /// the only cells with a background, and each between its two caps. Phones, 16
+    /// colours and ASCII still paint nothing.
+    #[test]
+    fn pills_are_the_only_background_and_always_capped() {
+        use crate::ui::views::mission::{PILL_L, PILL_R};
+        let mut s = state::typical();
+        // (A session's own screen may paint backgrounds: not chrome.)
+        for x in &mut s.sessions {
+            x.screen.clear();
+        }
+        for variant in [
+            "dark-truecolor",
+            "light-truecolor",
+            "dark-256",
+            "dark-16",
+            "ascii",
+        ] {
+            let base = LabCaps {
+                pills: true,
+                ..LabCaps::from_variant(variant).unwrap()
+            };
+            let mut pills = 0;
+            for v in LabView::defaults(&s)
+                .into_iter()
+                .filter(|v| *v != LabView::JoinCode)
+            {
+                for (w, h) in [(40, 20), (120, 40), (190, 50)] {
+                    let (buf, _) = render_frame(&v, &s, &base, w, h);
+                    for y in 0..h {
+                        let mut open = false;
+                        for x in 0..w {
+                            let c = &buf[(x, y)];
+                            match c.symbol() {
+                                PILL_L => {
+                                    open = true;
+                                    pills += 1;
+                                }
+                                PILL_R => open = false,
+                                _ => assert!(
+                                    open || c.bg == ratatui::style::Color::Reset,
+                                    "{} {variant} {w}x{h}: ({x},{y}) painted outside a pill",
+                                    v.slug()
+                                ),
+                            }
+                            assert!(
+                                !open || (w >= 70 && base.unicode && variant != "dark-16"),
+                                "{} {variant} {w}x{h}: a pill at ({x},{y})",
+                                v.slug()
+                            );
+                        }
+                        assert!(!open, "{} {variant} {w}x{h}: row {y} unclosed", v.slug());
+                    }
+                }
+            }
+            let want = matches!(variant, "dark-truecolor" | "light-truecolor" | "dark-256");
+            assert_eq!(pills > 0, want, "{variant}: {pills} pills");
+        }
+    }
+
+    /// A device that was never seen says so, not an age counted from the epoch
+    /// (`✕ 20770d`).
+    #[test]
+    fn a_never_seen_device_shows_no_age() {
+        let mut s = state::typical();
+        let d = s.devices.iter_mut().find(|d| d.id == "nas").unwrap();
+        d.status = DeviceStatus::Down;
+        d.observed_secs = NEVER_SEEN;
+        let (t, _) = draw(LabView::Hub, &s, 40, 20);
+        let row = t.lines().find(|l| l.contains("nas")).expect("nas row");
+        assert!(row.contains("never seen") && !row.contains("d "), "{row}");
+        assert_eq!(fmt::age(NEVER_SEEN), "never");
+    }
+
     /// The ticker acts on the device its notice is about, not on a device whose name
     /// starts the text (`lab` and `lab-arm`).
     #[test]
@@ -276,16 +384,23 @@ mod review_tests {
         assert!(!t.contains("tranquility"), "{t}");
     }
 
-    /// A device's session tile is as tall as its screen's text: the `new` row follows
-    /// it, with no band of blank rows inside the tile.
+    /// A device's session tile is a large screen (v0.2.2: fewer, bigger previews): it
+    /// takes the rows the links leave, shows its whole text, and the `new` row follows.
     #[test]
-    fn a_session_tile_is_no_taller_than_its_text() {
+    fn a_device_session_tile_is_a_large_screen() {
         let s = state::typical();
         let (t, _) = draw(LabView::DeviceFocus("innovation".into()), &s, 200, 60);
         let rows: Vec<&str> = t.lines().collect();
+        let title = rows
+            .iter()
+            .position(|r| r.contains("refactor transport"))
+            .unwrap();
         let text_end = rows.iter().position(|r| r.contains("Refactoring")).unwrap();
         let ghost = rows.iter().position(|r| r.contains(" new ")).unwrap();
-        assert!(ghost - text_end <= 3, "{t}");
+        assert!(
+            title < text_end && text_end < ghost && ghost - title >= 16,
+            "{t}"
+        );
     }
 
     /// First run: the viewer alone, no braille rings or beads (rejected 2026-11-10),
@@ -302,5 +417,206 @@ mod review_tests {
             );
             assert!(t.contains("tranquility"));
         }
+    }
+}
+#[cfg(test)]
+mod size_fuzz {
+    //! Every production view, for realistic fixtures, at every terminal size from 20x5
+    //! to 250x80 (half terminals, phones, tall and narrow): drawing never panics.
+    use super::*;
+
+    /// The fixture with only its first `n` devices (and what still refers to them).
+    fn first(n: usize) -> LabState {
+        let mut s = state::typical();
+        s.devices.truncate(n);
+        let ids: Vec<String> = s.devices.iter().map(|d| d.id.clone()).collect();
+        let has = |id: &String| ids.contains(id);
+        s.edges.retain(|e| has(&e.from) && has(&e.to));
+        s.sessions.retain(|x| has(&x.device));
+        for m in &mut s.meshes {
+            m.members.retain(|id| has(id));
+        }
+        s.notifications
+            .retain(|n| n.device.as_ref().is_none_or(has));
+        s
+    }
+
+    pub(crate) fn fixtures() -> Vec<(String, LabState)> {
+        let mut v: Vec<(String, LabState)> = (0..=7)
+            .map(|n| (format!("{n}-devices"), first(n)))
+            .collect();
+        let mut down = state::typical();
+        for (i, d) in down.devices.iter_mut().enumerate().skip(1) {
+            d.status = if i % 2 == 0 {
+                DeviceStatus::Down
+            } else {
+                DeviceStatus::Unknown
+            };
+            d.metrics = None;
+            // (Never seen: no sighting at all.)
+            d.observed_secs = u32::MAX;
+        }
+        for e in &mut down.edges {
+            e.up = false;
+            e.rtt_ms = None;
+        }
+        v.push(("unreachable".into(), down));
+        let mut flat = state::typical();
+        flat.meshes.clear();
+        for d in &mut flat.devices {
+            d.meshes.clear();
+        }
+        for e in &mut flat.edges {
+            if matches!(e.kind, EdgeKind::Mesh(_)) {
+                e.kind = EdgeKind::Direct;
+            }
+        }
+        v.push(("no-meshes".into(), flat));
+        let mut long = state::typical();
+        for d in &mut long.devices {
+            d.name = format!(
+                "{}-with-a-very-long-descriptive-hostname-0123456789",
+                d.name
+            );
+            d.account = "a-very-long-account-name-for-this-machine".into();
+        }
+        for x in &mut long.sessions {
+            x.title = format!("{} and a title that goes on and on past any tile", x.title);
+            x.cwd = format!("~/{}", "deeply/nested/folder/".repeat(8));
+        }
+        v.push(("long-names".into(), long));
+        v.push(("many-sessions".into(), state::large()));
+        let mut blank = state::typical();
+        for x in &mut blank.sessions {
+            x.screen.clear();
+        }
+        v.push(("empty-previews".into(), blank));
+        v
+    }
+
+    fn views(s: &LabState) -> Vec<(LabView, Option<Pane>)> {
+        let mut v: Vec<(LabView, Option<Pane>)> = LabView::defaults(s)
+            .into_iter()
+            .map(|v| (v, None))
+            .collect();
+        let session = s.sessions.first().map(|x| x.id.clone()).unwrap_or_default();
+        let device = s.devices.last().map(|d| d.id.clone()).unwrap_or_default();
+        v.extend([
+            (LabView::Hub, Some(Pane::Sessions)),
+            (LabView::Hub, Some(Pane::Graph)),
+            (LabView::DeviceFocus(device.clone()), Some(Pane::Sessions)),
+            (LabView::DeviceFocus(device), Some(Pane::Custom("stop"))),
+            (LabView::SessionPeek(session), Some(Pane::Custom("peek"))),
+            (LabView::Files, Some(Pane::Dialog)),
+        ]);
+        v
+    }
+
+    fn sizes() -> Vec<(u16, u16)> {
+        let ws = (20..=140).chain((150..=250).step_by(10));
+        ws.flat_map(|w| (5..=60).chain([70, 80]).map(move |h| (w, h)))
+            .collect()
+    }
+
+    thread_local! {
+        static WHERE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+
+    /// Every view, fixture and tier over `sizes`; each panic site with its first case
+    /// and count.
+    fn sweep(sizes: &[(u16, u16)]) -> Vec<String> {
+        let caps = [LabCaps::default(), LabCaps::from_variant("ascii").unwrap()];
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|info| {
+            let at = info.location().map(|l| l.to_string()).unwrap_or_default();
+            let what = info
+                .payload()
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            WHERE.with(|w| *w.borrow_mut() = format!("{at} {what}"));
+        }));
+        let cases = fixtures();
+        let fails =
+            std::sync::Mutex::new(std::collections::BTreeMap::<String, (usize, String)>::new());
+        std::thread::scope(|sc| {
+            for chunk in cases.chunks(cases.len().div_ceil(4)) {
+                let (fails, caps) = (&fails, &caps);
+                sc.spawn(move || {
+                    for (name, s) in chunk {
+                        for (v, focus) in views(s) {
+                            for (ci, c) in caps.iter().enumerate() {
+                                for &(w, h) in sizes {
+                                    let c = LabCaps {
+                                        focus,
+                                        selected: usize::from(w) % 5,
+                                        ..*c
+                                    };
+                                    let drew = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            let area = Rect::new(0, 0, w, h);
+                                            let mut buf = Buffer::empty(area);
+                                            mission::render(&v, s, &c, area, &mut buf);
+                                            mission::render_palette(s, &c, area, &mut buf, "in", 2);
+                                        }),
+                                    );
+                                    if drew.is_err() {
+                                        let at = WHERE.with(|w| w.borrow().clone());
+                                        let mut f = fails.lock().unwrap();
+                                        let e = f.entry(at).or_insert((0, String::new()));
+                                        e.0 += 1;
+                                        if e.1.is_empty() {
+                                            e.1 = format!(
+                                                "{name} {} {focus:?} {w}x{h} ascii={}",
+                                                v.slug(),
+                                                ci == 1
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        std::panic::set_hook(prev);
+        fails
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|(at, (n, first))| format!("{at}: {n}x, first {first}"))
+            .collect()
+    }
+
+    fn check(fails: Vec<String>) {
+        assert!(
+            fails.is_empty(),
+            "{} panic sites: {:#?}",
+            fails.len(),
+            fails
+        );
+    }
+
+    /// The suite's share: every view and fixture at the widths and heights where the
+    /// layouts change (phone, touch, size classes, half terminals).
+    #[test]
+    fn every_view_renders_across_sizes() {
+        let ws = [
+            20, 21, 40, 59, 60, 69, 70, 80, 95, 99, 100, 120, 159, 160, 190, 250,
+        ];
+        let hs = [5, 6, 7, 15, 16, 20, 28, 36, 48, 50];
+        let sizes: Vec<(u16, u16)> = ws.iter().flat_map(|&w| hs.map(|h| (w, h))).collect();
+        check(sweep(&sizes));
+    }
+
+    /// The whole matrix: 20x5 to 250x80, every width to 140 and every height to 60.
+    /// Run it with overflow checks in an optimised build, e.g.
+    /// `CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true cargo test --release -- --ignored size_fuzz`.
+    #[test]
+    #[ignore]
+    fn every_view_renders_at_every_size() {
+        check(sweep(&sizes()));
     }
 }

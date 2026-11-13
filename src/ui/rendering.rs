@@ -59,6 +59,7 @@ fn render_frame(
     if vm.view == views::LabView::Hub {
         *app.hub_order.borrow_mut() = drawn.order;
     }
+    *app.nav.borrow_mut() = drawn.nav.into_iter().map(|t| (t.area, t.action)).collect();
     // Phones keep a spacer row above their footer (views::mission::views::draw).
     let spare = u16::from(area.width < 70);
     let body = Rect::new(
@@ -136,9 +137,23 @@ fn render_frame(
     }
     if let Some(query) = &vm.palette {
         hitmap::begin();
-        for t in
-            views::mission::render_palette(&vm.state, &vm.caps, area, frame.buffer_mut(), query)
-        {
+        // The sheet's selection is the palette's own, not the screen's beneath it.
+        let mut caps = vm.caps;
+        caps.selected = app.palette_selected;
+        let cursor = app
+            .text
+            .get(..app.rename_cursor)
+            .unwrap_or(&app.text)
+            .chars()
+            .count();
+        for t in views::mission::render_palette(
+            &vm.state,
+            &caps,
+            area,
+            frame.buffer_mut(),
+            query,
+            cursor,
+        ) {
             hitmap::register_action(t.area, &t.action, &files);
         }
     }
@@ -1195,14 +1210,22 @@ fn find_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
         );
     }
     if typing.is_some() {
-        frame.set_cursor_position((row.x + 4 + width.min(row.width.saturating_sub(5)), row.y));
+        // The text cursor where Left/Right left it.
+        let at = Span::raw(safe_label(
+            app.text.get(..app.rename_cursor).unwrap_or(&app.text),
+        ))
+        .width() as u16;
+        frame.set_cursor_position((
+            row.x + 4 + at.min(width).min(row.width.saturating_sub(5)),
+            row.y,
+        ));
     }
 }
 /// Typing into a peeked session: the footer says how to leave (Ctrl+\, Esc Esc,
 /// or a tap anywhere outside the screen: this chip, the crumb, the hub).
 fn typing_bar(frame: &mut Frame<'_>, area: Rect) {
     let row = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
-    let key = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+    let key = accent().add_modifier(Modifier::BOLD);
     frame.render_widget(Clear, row);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -1226,7 +1249,7 @@ fn destination_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
         return;
     };
     let row = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
-    let key = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+    let key = accent().add_modifier(Modifier::BOLD);
     let n = c.entries.len();
     frame.render_widget(Clear, row);
     frame.render_widget(

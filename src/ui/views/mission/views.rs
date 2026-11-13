@@ -220,7 +220,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
             super::hub::hub(cx, buf, body);
             footer(cx, buf, foot, hub_keys(cx));
             cx.dim(buf, a);
-            palette(cx, buf, a, q);
+            palette(cx, buf, a, q, q.chars().count());
         }
         LabView::Secrets => {
             top(cx, buf, &[Crumb::Text("secrets".into())], true);
@@ -427,7 +427,7 @@ fn right_status(cx: &Cx, buf: &mut Buffer, y: u16) -> u16 {
     let mut x = a.right().saturating_sub(1);
     let mut used = 0u16;
     if cx.size() >= Size::S {
-        let w = cx.put_r(buf, x, y, " ? ", cx.key_style());
+        let w = cx.keycap(buf, x.saturating_sub(3), y, 3, "?", cx.key_style());
         cx.hit(Rect::new(x - w, y, w, 1), "help");
         x = x.saturating_sub(w + 2);
         used += w + 2;
@@ -452,15 +452,8 @@ fn footer(cx: &Cx, buf: &mut Buffer, r: Rect, items: Keys) {
     let items: Keys = items
         .into_iter()
         .map(|(k, l, a)| {
-            // Words where the symbol may be missing (ASCII, and phones, whose default
-            // fonts lack ⏎ ⌫); `␣` is always `spc` (it renders as a bare underscore).
-            let k = match k {
-                "␣" => "spc",
-                "⏎" => cx.ret(),
-                "⌫" => "bksp",
-                "↑↓" if !cx.uni() => "up/dn",
-                other => other,
-            };
+            // One label set everywhere (`␣ ⏎ ⌫`, words in ASCII).
+            let k = cx.key_label(k);
             // Labels stay whole (a phone footer wraps to a second row instead), so a
             // chip never loses the word that gives it meaning (`esc plain ssh`).
             (k, l, a)
@@ -559,17 +552,18 @@ pub(super) fn zone(
 
 /// Session grid shape for a width: (columns, tile height).
 pub(super) fn grid_shape(cx: &Cx, w: u16, h: u16) -> (u16, u16) {
+    // Few, large screens: two or three a row, each wide enough to read.
     let (min_w, max_cols) = match cx.size() {
         Size::Xs => (w, 1),
-        Size::S => (24, 3),
-        Size::M => (34, 3),
-        Size::L => (40, 4),
+        Size::S => (30, 2),
+        Size::M => (44, 3),
+        Size::L => (56, 3),
     };
-    let cols = ((w + 2) / (min_w + 2)).clamp(1, max_cols);
-    let th = if cx.size() == Size::L && h >= 50 {
-        8
+    let cols = ((w + 2) / (min_w + 2)).max(1).min(max_cols);
+    let th = if h >= 50 {
+        10
     } else if h >= 36 {
-        7
+        8
     } else if h >= 28 {
         6
     } else {
@@ -606,15 +600,35 @@ pub(super) fn thumbs_grid(
     } else {
         cells.min(list.len() + 1)
     };
+    let picked = (sel.1 && !list.is_empty()).then(|| sel.0 % list.len());
+    let mut x = r.x;
     for i in 0..n {
         let (ci, ri) = (i as u16 % cols, i as u16 / cols);
-        let in_row = (n - usize::from(ri * cols)).min(usize::from(cols)) as u16;
-        let tw = if in_row < cols {
-            (r.width + gap) / in_row - gap
+        if ci == 0 {
+            x = r.x;
+        }
+        let first = usize::from(ri * cols);
+        let in_row = (n - first).min(usize::from(cols)) as u16;
+        // The focused selection is the large live screen: two shares of its row.
+        let big = picked.filter(|&p| {
+            (first..first + usize::from(in_row)).contains(&p) && in_row > 1 && r.width >= 90
+        });
+        let shares = in_row + u16::from(big.is_some());
+        let unit = ((r.width + gap) / shares).saturating_sub(gap);
+        let tw = match big {
+            Some(p) if p == i => 2 * unit + gap,
+            Some(_) => unit,
+            None if in_row < cols => unit,
+            None => tw,
+        };
+        // (The row's last tile takes what rounding left.)
+        let tw = if ci + 1 == in_row {
+            r.right().saturating_sub(x)
         } else {
             tw
         };
-        let tr = Rect::new(r.x + ci * (tw + gap), r.y + ri * (th + 1), tw, th);
+        let tr = Rect::new(x, r.y + ri * (th + 1), tw, th);
+        x += tw + gap;
         match list.get(i) {
             Some(x) => {
                 let pick = (sel.0 % list.len() == i).then_some(sel.1);
@@ -677,17 +691,9 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
             .height
             .saturating_sub(if fan_want > 0 { fan_want + 4 } else { 0 })
             .saturating_sub(2);
-        // The tiles are as tall as their screens' text (a taller tile only adds blank
-        // rows); the rows they leave go to the LINKS star below.
-        let text_h = list
-            .iter()
-            .map(|x| tiles::used_lines(x) as u16 + 2)
-            .max()
-            .unwrap_or(5);
-        let th = ((room + 1) / rows.max(1))
-            .saturating_sub(1)
-            .min(text_h)
-            .max(5);
+        // The tiles take the rows the LINKS star leaves, up to a tall screen (the same
+        // size whether or not the screen has arrived).
+        let th = ((room + 1) / rows.max(1)).saturating_sub(1).clamp(5, 22);
         let mut bottom = main.y;
         for i in 0..tiles_n as usize {
             let (ci, ri) = (i as u16 % cols, i as u16 / cols);
@@ -831,7 +837,9 @@ fn device_header(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     let info = info.trim_start_matches(" · ").to_string();
     // The identity block takes the width it needs; metrics get the rest.
     let left_w = if cx.size() >= Size::M {
-        (super::width(&info, cx.uni()) + 1).clamp(32, r.width * 11 / 20)
+        (super::width(&info, cx.uni()) + 1)
+            .min(r.width * 11 / 20)
+            .max(32.min(r.width))
     } else {
         r.width
     };
@@ -1101,7 +1109,7 @@ fn new_tile(cx: &Cx, buf: &mut Buffer, r: Rect, d: Option<&LabDevice>, picked: b
     let mut ox = x;
     for (k, label, tok) in opts {
         // On the hub the option is an address: the device letter in its hue, then the verb.
-        let key = format!(" {k} ");
+        let key = k.to_string();
         let kw = 3 + if hub { 3 } else { 0 };
         if y >= r.bottom() - 1 || (!stacked && ox + kw + 8 > r.right()) {
             break;
@@ -1110,7 +1118,7 @@ fn new_tile(cx: &Cx, buf: &mut Buffer, r: Rect, d: Option<&LabDevice>, picked: b
         if hub {
             ox += cx.dchip(buf, ox, y, d, false);
         }
-        ox += cx.put(buf, ox, y, 3, &key, cx.key_style());
+        ox += cx.keycap(buf, ox, y, 3, &key, cx.key_style());
         ox += 1;
         ox += cx.put(buf, ox, y, 8, label, cx.st(tok));
         cx.hit(
@@ -1144,7 +1152,7 @@ fn device_sessions_rows(
             break;
         }
         let h = if i == sel && spare >= 2 {
-            (2 + spare).min(tiles::tail_rows(x) as u16 + 2)
+            (2 + spare).min(16)
         } else {
             2
         };
@@ -1174,10 +1182,9 @@ fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) {
     let row = Rect::new(tr.x + 1, y, tr.width.saturating_sub(1), 1);
     let bg = cx.wash(Tok::Err, 0.22);
     cx.fill(buf, row, bg);
-    let del = "bksp";
-    let keys = format!(" {del} ");
+    let keys = "⌫";
     let tail = "again to stop, any key keeps it";
-    let kw = super::width(&keys, cx.uni());
+    let kw = cx.key_w(keys);
     let mut xx = row.x + 1;
     let q = format!("stop {}? ", x.title);
     let room = row
@@ -1192,7 +1199,7 @@ fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) {
         cx.st(Tok::Err).add_modifier(Modifier::BOLD).patch(bg),
     );
     let k0 = xx;
-    xx += cx.put(buf, xx, y, kw, &keys, cx.key_style()) + 1;
+    xx += cx.keycap(buf, xx, y, kw, keys, cx.key_style()) + 1;
     cx.hit(Rect::new(k0, y, kw, 1), "stop");
     cx.put(
         buf,
@@ -1360,7 +1367,12 @@ fn peek(cx: &Cx, buf: &mut Buffer, r: Rect, x: &LabSession) {
         false,
     );
     cx.put_r(buf, strip.right(), strip.y, &hint, cx.st(Tok::Muted));
-    let tiles_r = Rect::new(strip.x, strip.y + 1, strip.width, strip.height - 1);
+    let tiles_r = Rect::new(
+        strip.x,
+        strip.y + 1,
+        strip.width,
+        strip.height.saturating_sub(1),
+    );
     let gap = 2;
     let n = (others.len() as u16)
         .min((tiles_r.width + gap) / (28 + gap))
@@ -1727,7 +1739,7 @@ fn files(cx: &Cx, buf: &mut Buffer, r: Rect) {
             // Room for one target per row: `s send to`, then each with its rtt and relay.
             let mut y = sy;
             let mut x = list.x + 1;
-            x += cx.put(buf, x, y, 3, " s ", cx.key_style()) + 1;
+            x += cx.keycap(buf, x, y, 3, "s", cx.key_style()) + 1;
             cx.put(buf, x, y, 9, "send to", cx.st(Tok::Muted));
             y += 1;
             for (d, route) in &targets {
@@ -1786,7 +1798,7 @@ fn files(cx: &Cx, buf: &mut Buffer, r: Rect) {
             }
             // `s` is the key; the letters after it are what `s` then takes, drawn as
             // plain coloured text (here they are not keys on their own).
-            x += cx.put(buf, x, sy, 3, " s ", cx.key_style()) + 1;
+            x += cx.keycap(buf, x, sy, 3, "s", cx.key_style()) + 1;
             x += cx.put(buf, x, sy, 9, "send to ", cx.st(Tok::Muted));
             // Only devices a transfer can reach from here (closed links are skipped);
             // one reached through a relay is drawn in its hue but not bold.
@@ -1999,7 +2011,10 @@ fn send_to(cx: &Cx, buf: &mut Buffer, a: Rect) {
     let h = (gh + 5).min(a.height);
     let r = Rect::new(a.x, a.bottom().saturating_sub(h), a.width, h);
     cx.clear_hits();
-    cx.hit(Rect::new(a.x, a.y, a.width, r.y - a.y), "back");
+    cx.hit(
+        Rect::new(a.x, a.y, a.width, r.y.saturating_sub(a.y)),
+        "back",
+    );
     panel(cx, buf, r);
     let mut x = r.x + 2;
     let y = r.y + 1;
@@ -2063,7 +2078,7 @@ fn panel(cx: &Cx, buf: &mut Buffer, r: Rect) {
     }
 }
 
-pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str) {
+pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str, cursor: usize) {
     let ql = q.to_lowercase();
     // (group, description spans, the keys from the hub, action, the row's device).
     type Row<'r> = (
@@ -2187,7 +2202,7 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str) {
         // the margins would read as stray glyphs at this size).
         cx.fill(
             buf,
-            Rect::new(a.x, a.y + 1, a.width, a.height - 1),
+            Rect::new(a.x, a.y + 1, a.width, a.height.saturating_sub(1)),
             Style::default(),
         );
         // The sheet ends a row above the screen's last, where its chips sit as on
@@ -2195,7 +2210,7 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str) {
         Rect::new(a.x, a.y + 1, a.width, a.height.saturating_sub(2))
     } else {
         Rect::new(
-            a.x + (a.width - w) / 2,
+            a.x + a.width.saturating_sub(w) / 2,
             a.y + 1 + (a.height.saturating_sub(h + 2)) / 3,
             w,
             h,
@@ -2226,25 +2241,31 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str) {
         "/ ",
         cx.st(Tok::Accent).add_modifier(Modifier::BOLD),
     );
-    // A query longer than the field shows its end, where the typing is.
+    // A query longer than the field shows its end, where the typing is (or as much
+    // before the cursor as fits, when the cursor is further left).
     let room = usize::from(inner.width.saturating_sub(4));
     let n = q.chars().count();
-    let shown: String = if n > room && room > 1 {
-        std::iter::once('…')
-            .chain(q.chars().skip(n + 1 - room))
-            .collect()
+    let cursor = cursor.min(n);
+    let start = if n > room && room > 1 {
+        (n + 1 - room).min(cursor)
     } else {
-        q.to_string()
+        0
     };
+    let mark = if start > 0 { "…" } else { "" };
+    let before: String = q.chars().skip(start).take(cursor - start).collect();
+    let after: String = q.chars().skip(cursor).collect();
+    let qst = cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD);
+    let end = inner.right().saturating_sub(1);
     x += cx.put(
         buf,
         x,
         y,
-        inner.width.saturating_sub(4),
-        &shown,
-        cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD),
+        end.saturating_sub(x),
+        &format!("{mark}{before}"),
+        qst,
     );
-    cx.put(buf, x, y, 1, cx.g("▏", "_"), cx.st(Tok::Accent));
+    x += cx.put(buf, x, y, 1, cx.g("▏", "_"), cx.st(Tok::Accent));
+    cx.put(buf, x, y, end.saturating_sub(x), &after, qst);
     // The last row teaches the palette's own keys.
     // (Phones pin it to the screen's last row, like every phone footer.)
     let hint_y = if cx.touch() {
@@ -2252,7 +2273,7 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str) {
     } else {
         inner.bottom().saturating_sub(1)
     };
-    let mv = if cx.uni() { "↑↓" } else { "up/dn" };
+    let mv = "↑↓";
     // (Phones tap a row, so their row keeps `esc close` in place of the arrows.)
     let chips: &[(&str, &str, &str)] = if cx.touch() {
         &[(cx.ret(), "go", "go"), ("esc", "close", "back")]
@@ -2275,7 +2296,21 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str) {
     let airy = inner.height + 2 >= want - 2;
     let mut last_group = String::new();
     let sel = cx.c.selected % rows.len().max(1);
-    for (i, (group, spans, key, act, dev)) in rows.iter().enumerate() {
+    // The rows scroll with the selection: the first shown row is the earliest one from
+    // which the selection still fits above the `+N more` line (its group label first).
+    let lines = |from: usize, to: usize| -> u16 {
+        let mut n = 0u16;
+        for i in from..=to {
+            let head = i == from || rows[i].0 != rows[i - 1].0;
+            n += 1 + u16::from(head) + u16::from(head && i > from && airy);
+        }
+        n
+    };
+    let cap = inner.bottom().saturating_sub(yy + 1);
+    let first = (0..=sel)
+        .find(|&f| rows.is_empty() || lines(f, sel) <= cap)
+        .unwrap_or(sel);
+    for (i, (group, spans, key, act, dev)) in rows.iter().enumerate().skip(first) {
         let head = u16::from(*group != last_group);
         let rest = rows.len() - i;
         // Rows cut by the height cap say so on the last line, never silently.
@@ -2286,7 +2321,7 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str) {
             }
             break;
         }
-        if head > 0 && i > 0 && airy {
+        if head > 0 && i > first && airy {
             yy += 1;
         }
         if head > 0 {
@@ -2331,7 +2366,7 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str) {
                 Some(d) if k.len() == 1 && k.starts_with(d.hotkey) => {
                     cx.dchip(buf, kx, yy, d, false)
                 }
-                _ => cx.put(buf, kx, yy, 3, &format!(" {k} "), cx.key_style()),
+                _ => cx.keycap(buf, kx, yy, 3, k, cx.key_style()),
             };
         }
         cx.hit(row, act.clone());
@@ -2378,7 +2413,7 @@ fn secrets(cx: &Cx, buf: &mut Buffer, r: Rect) {
         // Each card has a home-row key, like session slots.
         let mut x = ix;
         if let Some(k) = SLOTS.get(i) {
-            x += cx.put(buf, x, y, 3, &format!(" {k} "), cx.key_style()) + 1;
+            x += cx.keycap(buf, x, y, 3, &k.to_string(), cx.key_style()) + 1;
         }
         x += cx.put(buf, x, y, 1, g, gst) + 1;
         // A missing card's button names the key that acts on it: `⏎` on the selected
@@ -2412,22 +2447,10 @@ fn secrets(cx: &Cx, buf: &mut Buffer, r: Rect) {
         }
         let vx = ix + 4;
         if let Some(t) = button {
-            // A solid accent button with a background-coloured label (legible on a
-            // tinted card in both themes).
+            // The one call to action: bold, underlined accent ink (no cell behind it).
             let st = cx
-                .rgb_bg(cx.rgb(Tok::Accent))
-                .patch(cx.rgb_fg(cx.bg0()))
-                .add_modifier(Modifier::BOLD);
-            // 16 colours: a cyan cell with black text, like the root capsule, so the one
-            // call to action never reads as a plain gray keycap.
-            let st = match cx.c.color {
-                _ if cx.has_surface() => st,
-                crate::ui::views::ColorLevel::C16 => Style::default()
-                    .bg(ratatui::style::Color::Cyan)
-                    .fg(ratatui::style::Color::Black)
-                    .add_modifier(Modifier::BOLD),
-                _ => cx.key_style(),
-            };
+                .st(Tok::Accent)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             let n = cx.put_r(buf, right, y, &t, st);
             cx.hit(
                 Rect::new(right - n, y, n, 1),
@@ -2541,7 +2564,7 @@ fn secrets(cx: &Cx, buf: &mut Buffer, r: Rect) {
     let n = cx.s.secrets.len();
     if let (Some(k), true) = (SLOTS.get(n), top < r.bottom()) {
         let x = x0 + 2;
-        let kw = cx.put(buf, x, top, 3, &format!(" {k} "), cx.key_style());
+        let kw = cx.keycap(buf, x, top, 3, &k.to_string(), cx.key_style());
         let t = cx.put(
             buf,
             x + kw + 1,
@@ -2580,7 +2603,7 @@ fn secrets(cx: &Cx, buf: &mut Buffer, r: Rect) {
 
 fn onboarding(cx: &Cx, buf: &mut Buffer, r: Rect) {
     let w = r.width.saturating_sub(4).min(72);
-    let x0 = r.x + (r.width - w) / 2;
+    let x0 = r.x + r.width.saturating_sub(w) / 2;
     let small = r.height < 24 || cx.size() == Size::Xs;
     let mut y = r.y
         + if small {
@@ -2628,22 +2651,10 @@ fn onboarding(cx: &Cx, buf: &mut Buffer, r: Rect) {
     // Primary action.
     let btn = format!("  {}  Connect Cloudflare  ", cx.ret());
     let bw = super::width(&btn, cx.uni());
-    let bst = if cx.c.has_color() {
-        Style::default()
-            .bg(cx
-                .c
-                .color(Tok::Accent)
-                .unwrap_or(ratatui::style::Color::Reset))
-            .fg(ratatui::style::Color::Black)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-    };
-    let bst = if cx.tc() {
-        bst.fg(cx.col(cx.bg0()).unwrap_or(ratatui::style::Color::Black))
-    } else {
-        bst
-    };
+    // The primary action: bold, underlined accent ink, no cell behind it.
+    let bst = cx
+        .st(Tok::Accent)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     cx.put(buf, x0, y, bw, &btn, bst);
     cx.hit(Rect::new(x0, y, bw, 1), "connect-cloudflare");
     // The button's note sits beside it when it fits whole, else on a muted row under
@@ -2713,7 +2724,7 @@ fn onboarding(cx: &Cx, buf: &mut Buffer, r: Rect) {
             break;
         }
         let mut x = x0;
-        x += cx.put(buf, x, y, 5, &format!(" {k} "), cx.key_style());
+        x += cx.keycap(buf, x, y, 5, k, cx.key_style());
         x += 1;
         x += cx.put(buf, x, y, 24, t, cx.ink(Tok::Fg, 0.9));
         cx.hit(Rect::new(x0, y, x - x0, 1), act);
@@ -2750,7 +2761,7 @@ fn join(cx: &Cx, buf: &mut Buffer, r: Rect) {
         // The QR and the text column centre as one group, the column as wide as its
         // longest line (the one-liner).
         let col = (inv.oneliner.chars().count() as u16 + 2).clamp(40, 62);
-        let total = qw + 4 + col.min(r.width - qw - 6);
+        let total = qw + 4 + col.min(r.width.saturating_sub(qw + 6));
         let x0 = r.x + (r.width.saturating_sub(total)) / 2;
         let qy = r.y + (r.height.saturating_sub(qh)) / 2;
         (x0, qy, x0 + qw + 4, qy + 1, total - qw - 4)
@@ -2761,7 +2772,7 @@ fn join(cx: &Cx, buf: &mut Buffer, r: Rect) {
         let col = (inv.oneliner.chars().count() as u16 + 2)
             .max(40)
             .min(r.width.saturating_sub(4));
-        let tx = r.x + (r.width - col) / 2;
+        let tx = r.x + r.width.saturating_sub(col) / 2;
         (x0, r.y, tx, r.y + qh + 1, col)
     };
     // QR in half blocks with a light quiet zone, always dark-on-light.
@@ -3096,7 +3107,7 @@ fn edge_editor(cx: &Cx, buf: &mut Buffer, r: Rect, id: &str) {
     }
     .min(r.height);
     let col = r.width.saturating_sub(4).min(110);
-    let cx0 = r.x + (r.width - col) / 2;
+    let cx0 = r.x + r.width.saturating_sub(col) / 2;
     let avail = r.height.saturating_sub(sheet_h + 4);
     let gh = if cx.touch() || avail < 3 {
         avail.min(3)
@@ -3235,28 +3246,23 @@ fn edge_editor(cx: &Cx, buf: &mut Buffer, r: Rect, id: &str) {
             } else {
                 k.to_string()
             };
-            // Every segment has one shape: keycap, a blank cell, the word.
-            let text = format!(" {k}  {label} ");
+            // Every segment has one shape: keycap, a blank cell, the word; the chosen one
+            // sits in brackets, in its colour, bold and underlined (no cell behind it).
+            let text = if on {
+                format!("[{k}  {label}]")
+            } else {
+                format!(" {k}  {label} ")
+            };
             let st = if on {
-                if cx.c.has_color() {
-                    let tok = match val {
-                        Access::Key => Tok::Ok,
-                        Access::Password => Tok::Warn,
-                        Access::Denied => Tok::Err,
-                    };
-                    cx.wash(tok, 0.3)
-                        .patch(cx.st(tok))
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-                }
+                let tok = match val {
+                    Access::Key => Tok::Ok,
+                    Access::Password => Tok::Warn,
+                    Access::Denied => Tok::Err,
+                };
+                cx.st(tok)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
             } else {
                 cx.ink(Tok::Fg, 0.6)
-            };
-            let st = if on && !cx.has_surface() && cx.c.has_color() {
-                st.add_modifier(Modifier::REVERSED)
-            } else {
-                st
             };
             let n = cx.put(buf, lx, ly, inner.right().saturating_sub(lx), &text, st);
             if !on && n >= 3 {
@@ -3383,7 +3389,7 @@ fn edge_editor(cx: &Cx, buf: &mut Buffer, r: Rect, id: &str) {
         };
         cx.put(buf, tx, base, room as u16, &t, cx.st(Tok::Muted));
         if tile_h > 0 && base + tile_h < inner.bottom() + 1 {
-            let tr = Rect::new(inner.x, base + 2, inner.width, tile_h - 1);
+            let tr = Rect::new(inner.x, base + 2, inner.width, tile_h.saturating_sub(1));
             tiles::thumb_with(cx, buf, tr, crossing[0], None, false);
         }
     }
@@ -3439,13 +3445,7 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
 /// the map, and the `then` keys come after it, so `c` the device and `c` claude never
 /// read as one key. A calm list, a third of the way down, at every size.
 fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
-    let key = |k: &'static str| -> &'static str {
-        match k {
-            "⏎" => cx.ret(),
-            "⌫" => "bksp",
-            o => o,
-        }
-    };
+    let key = |k: &'static str| -> &'static str { cx.key_label(k) };
     let wide = r.width >= 60;
     let ctx = match cx.c.focus {
         Some(Pane::Custom("device")) => "IN A DEVICE",
@@ -3470,7 +3470,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                         },
                     ),
                     (k(key("⏎")), "attach the selection"),
-                    (k("spc"), "peek"),
+                    (k(key("␣")), "peek"),
                     (k(key("⌫")), "stop (press twice)"),
                     (k("w p t"), "watch / pin / its tasks"),
                 ],
@@ -3512,7 +3512,14 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
             (
                 "move",
                 vec![
-                    (k("j k"), "step"),
+                    (
+                        k("h j k l"),
+                        if wide {
+                            "between tiles, as they sit (or the arrows)"
+                        } else {
+                            "between tiles"
+                        },
+                    ),
                     (k("esc"), "back"),
                     (k("-"), "last session"),
                 ],
@@ -3538,7 +3545,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
             (
                 "file",
                 vec![
-                    (k("spc"), "select"),
+                    (k(key("␣")), "select"),
                     (
                         k("s"),
                         if wide {
@@ -3580,8 +3587,15 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
             (
                 "move",
                 vec![
-                    (k("j k"), "step"),
-                    (k("tab"), "next zone"),
+                    (
+                        k("h j k l"),
+                        if wide {
+                            "between nodes or tiles, as they sit (or the arrows)"
+                        } else {
+                            "between nodes/tiles"
+                        },
+                    ),
+                    (k("tab"), "map / tiles"),
                     (k(key("⏎")), "open"),
                     (k("-"), "last session"),
                 ],
@@ -3589,7 +3603,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
             (
                 "act",
                 vec![
-                    (k("spc"), "peek"),
+                    (k(key("␣")), "peek"),
                     (
                         k("e"),
                         if wide {
@@ -3638,7 +3652,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
         .width
         .saturating_sub(if wide { 4 } else { 2 })
         .min(if cx.size() >= Size::M { 78 } else { 68 });
-    let x0 = r.x + (r.width - w) / 2;
+    let x0 = r.x + r.width.saturating_sub(w) / 2;
     let right = x0 + w;
     let ix = x0 + u16::from(wide);
     // The intent column as wide as its longest word and a gap.

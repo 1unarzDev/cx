@@ -551,6 +551,8 @@ struct App {
     text: String,
     palette_selected: usize,
     navigation: navigation::State,
+    /// The arrow moves so far (from, to, dx, dy): the opposite arrows undo them in turn.
+    arrows: Vec<(String, String, i32, i32)>,
     device_filter: String,
     job_filter: String,
     /// The committed filter text captured when a filter edit begins, so Esc can
@@ -571,6 +573,9 @@ struct App {
     dialog: Option<Dialog>,
     dialog_selected: usize,
     dialog_detail_focus: bool,
+    /// The step before the agent step (the device chooser or the device menu) and its
+    /// selection: Left there goes back to it.
+    dialog_back: Option<(Dialog, usize)>,
     dialog_scroll: u16,
     dialog_scroll_max: std::cell::Cell<u16>,
     launch_provider: Option<String>,
@@ -649,6 +654,8 @@ struct App {
     /// has focus; the device order the last frame drew.
     hub_device: Option<String>,
     hub_sessions: bool,
+    /// A device's LINKS zone has focus, on the neighbour (view-model id) it selects.
+    device_link: Option<String>,
     hub_order: std::cell::RefCell<Vec<String>>,
     /// Where the last frame drew each map node and session tile (`views::mission::Drawn::nav`).
     nav: std::cell::RefCell<Vec<(Rect, String)>>,
@@ -740,6 +747,7 @@ impl App {
             job_filter: String::new(),
             filter_restore: None,
             navigation: navigation::State::default(),
+            arrows: Vec::new(),
             help: false,
             help_scroll: 0,
             notice: String::new(),
@@ -754,6 +762,7 @@ impl App {
             dialog: None,
             dialog_selected: 0,
             dialog_detail_focus: false,
+            dialog_back: None,
             dialog_scroll: 0,
             dialog_scroll_max: std::cell::Cell::new(4096),
             launch_provider: None,
@@ -826,6 +835,7 @@ impl App {
             palette_mru: VecDeque::new(),
             hub_device: None,
             hub_sessions: false,
+            device_link: None,
             hub_order: Default::default(),
             nav: Default::default(),
             hotkeys: Default::default(),

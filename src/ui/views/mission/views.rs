@@ -64,7 +64,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                     ("esc", "back", "back"),
                     ("f", "files", "files"),
                     ("e", "link", "links"),
-                    ("`", "hub", "hub"),
+                    ("H", "hub", "hub"),
                 ]);
                 // The destructive verb goes last, never first on a row.
                 if n > 0 {
@@ -76,6 +76,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                 if n > 0 {
                     items.push((slots.as_str(), "attach", "attach"));
                     if cx.size() >= Size::M {
+                        items.push((cx.g("←↑↓→", "hjkl"), "move", ""));
                         items.push(("␣", "peek", "peek"));
                     }
                 }
@@ -88,7 +89,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                 }
                 items.extend([
                     ("esc", "back", "back"),
-                    ("`", "hub", "hub"),
+                    ("H", "hub", "hub"),
                     ("-", "last", "last"),
                     ("/", "find", "palette"),
                 ]);
@@ -97,6 +98,17 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
             // keeps the session. Never `y`, which answers the agent's own approvals.
             if cx.c.focus == Some(Pane::Custom("stop")) && n > 0 {
                 items = vec![("⌫", "stop it", "stop"), ("esc", "keep", "back")];
+            }
+            // Its LINKS focused: the link under the selection, how to move, the way back.
+            let arrows = cx.g("←↑↓→", "hjkl");
+            if cx.c.focus == Some(Pane::Graph) {
+                items = vec![
+                    (cx.ret(), "link", "attach"),
+                    (arrows, "move", ""),
+                    ("tab", "sessions", ""),
+                    ("esc", "back", "back"),
+                    ("H", "hub", "hub"),
+                ];
             }
             footer(cx, buf, foot, items);
         }
@@ -125,17 +137,17 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                     vec![
                         ("⏎", "attach", "attach"),
                         ("esc", "back", "back"),
-                        ("`", "hub", "hub"),
+                        ("H", "hub", "hub"),
                         ("⌫", "stop", "stop"),
                     ]
                 } else {
                     vec![
                         ("⏎", "attach", "attach"),
-                        ("t a…", "jump", ""),
+                        ("t a s d", "jump", ""),
                         ("tab", "next", "peek-next"),
                         ("⌫", "stop", "stop"),
                         ("esc", "back", "back"),
-                        ("`", "hub", "hub"),
+                        ("H", "hub", "hub"),
                     ]
                 },
             );
@@ -174,7 +186,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                             ("y", "copy path", "copy-path"),
                             ("/", "find", "palette"),
                             ("esc", "back", "back"),
-                            ("`", "hub", "hub"),
+                            ("H", "hub", "hub"),
                         ]
                     } else if !cx.touch() {
                         // 80 columns: the motion keys first, as at M; `⏎` previews.
@@ -195,7 +207,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                             ("s", "send", "send"),
                             ("␣", "select", "select"),
                             ("/", "find", "palette"),
-                            ("`", "hub", "hub"),
+                            ("H", "hub", "hub"),
                         ]
                     },
                 );
@@ -209,7 +221,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                         ("esc", "back", "back"),
                         ("/", "find", "find"),
                         ("y", "copy path", "copy-path"),
-                        ("`", "hub", "hub"),
+                        ("H", "hub", "hub"),
                     ],
                 );
             }
@@ -366,12 +378,18 @@ fn top(cx: &Cx, buf: &mut Buffer, crumbs: &[Crumb], status: bool) {
         }
     }
     if crumbs.is_empty() && cx.size() >= Size::S {
+        // The hub's focused zone (Tab flips it).
+        let zone = if cx.c.focus == Some(Pane::Sessions) {
+            cx.g("› sessions", "/ sessions")
+        } else {
+            cx.g("› network", "/ network")
+        };
         cx.put(
             buf,
             x + 1,
             y,
             limit.saturating_sub(x + 1),
-            cx.g("› network", "/ network"),
+            zone,
             cx.ink(Tok::Muted, 0.8),
         );
     }
@@ -460,24 +478,33 @@ fn footer(cx: &Cx, buf: &mut Buffer, r: Rect, items: Keys) {
         })
         .collect();
     let (x0, right) = (r.x + 1, r.right().saturating_sub(1));
-    // Two columns between chips at every width, so a label never butts against the
-    // next keycap.
-    let sep = 2;
-    // How many of `items` fit one row.
+    // How many of `items` fit one row (as `chips` spaces them).
     let fits = |items: &[(&str, &str, &str)]| {
         let mut x = x0;
         let mut n = 0;
-        for (k, l, _) in items {
-            let lw = super::width(l, cx.uni());
-            let need = super::width(k, cx.uni()) + 2 + if lw > 0 { lw + 1 } else { 0 };
-            if x + need > right {
+        for it in items {
+            let need = cx.chips_w(std::slice::from_ref(it));
+            if x + need - 1 - cx.chip_gap() > right {
                 break;
             }
-            x += need + sep;
+            x += need;
             n += 1;
         }
         n
     };
+    // One row: what does not fit gives way from the end, but `? help` stays, so the
+    // keys that did not fit are one key away.
+    let mut items = items;
+    if !cx.touch() {
+        while fits(&items) < items.len() && items.len() > 1 {
+            let help = items.iter().position(|(k, _, _)| *k == "?");
+            let drop = match help {
+                Some(h) if h + 1 == items.len() => h - 1,
+                _ => items.len() - 1,
+            };
+            items.remove(drop);
+        }
+    }
     let fit_n = fits(&items);
     if cx.touch() && fit_n < items.len() && r.y > cx.area.y + 1 {
         // Read top to bottom in priority order: the primary verb leads the upper row.
@@ -505,6 +532,7 @@ fn hub_keys(cx: &Cx) -> Keys<'static> {
     let mut v: Keys = if on_sess {
         vec![
             ("⏎", "attach", "attach"),
+            (cx.g("←↑↓→", "hjkl"), "move", ""),
             ("␣", "peek", "peek"),
             ("⌫", "stop", "stop"),
             ("-", "last", "last"),
@@ -600,7 +628,9 @@ pub(super) fn thumbs_grid(
     } else {
         cells.min(list.len() + 1)
     };
-    let picked = (sel.1 && !list.is_empty()).then(|| sel.0 % list.len());
+    // The large live screen: the focused selection, else (the map focused, as at
+    // startup) the session ranked first.
+    let picked = (!list.is_empty()).then(|| if sel.1 { sel.0 % list.len() } else { 0 });
     let mut x = r.x;
     for i in 0..n {
         let (ci, ri) = (i as u16 % cols, i as u16 / cols);
@@ -609,7 +639,7 @@ pub(super) fn thumbs_grid(
         }
         let first = usize::from(ri * cols);
         let in_row = (n - first).min(usize::from(cols)) as u16;
-        // The focused selection is the large live screen: two shares of its row.
+        // The large screen takes two shares of its row.
         let big = picked.filter(|&p| {
             (first..first + usize::from(in_row)).contains(&p) && in_row > 1 && r.width >= 90
         });
@@ -636,7 +666,7 @@ pub(super) fn thumbs_grid(
             }
             None => new_tile(cx, buf, tr, ghost, false, true),
         }
-        if !cx.has_surface() && ci + 1 < in_row && i + 1 < n {
+        if ci + 1 < in_row && i + 1 < n {
             cx.vsep(buf, tr.right(), tr.y, th);
         }
     }
@@ -674,7 +704,19 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     } else {
         (links_n.div_ceil(2) * 3).max(5)
     };
-    let sel = cx.c.selected % (list.len() + 1);
+    // Its LINKS focused (Tab, or down from the bottom tiles): `selected` is the link,
+    // and no tile is picked.
+    let links_focus = cx.c.focus == Some(Pane::Graph);
+    let link_sel = s
+        .edges_of(&d.id)
+        .nth(cx.c.selected)
+        .filter(|_| links_focus)
+        .map(|e| if e.from == d.id { &e.to } else { &e.from });
+    let sel = if links_focus {
+        usize::MAX
+    } else {
+        cx.c.selected % (list.len() + 1)
+    };
     // The ghost is one row under the tiles (`new c claude x codex n shell`), so the
     // sessions take the full width and no half-empty card floats beside them.
     let used = if sz == Size::Xs {
@@ -712,7 +754,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
                 }
                 None => new_tile(cx, buf, tr, Some(d), list.is_empty(), false),
             }
-            if !cx.has_surface() && ci + 1 < cols && i + 1 < tiles_n as usize {
+            if ci + 1 < cols && i + 1 < tiles_n as usize {
                 cx.vsep(buf, tr.right(), tr.y, th);
             }
         }
@@ -729,7 +771,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         main.y.saturating_sub(1),
         right,
         "SESSIONS",
-        true,
+        !links_focus,
     );
     let fy = main.y + used;
     let edges: Vec<&LabEdge> = s.edges_of(&d.id).collect();
@@ -746,12 +788,13 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         link_list(cx, buf, rows, d, &edges);
     } else if links_n > 0 && fy + 7 <= r.bottom() {
         // The footer says `e links`; the zone label is the tap target.
-        zone(cx, buf, main.x, fy, right, "LINKS", false);
+        zone(cx, buf, main.x, fy, right, "LINKS", links_focus);
         cx.hit(Rect::new(main.x, fy, 12, 1), "links");
         // The star alone: each link's numbers are one `e` away (the edge editor). It
         // sits centred in the rows left under the label, at the hub's spacing.
         let band = Rect::new(r.x, fy + 2, r.width, r.bottom().saturating_sub(fy + 3));
-        orbit::draw_with(cx, buf, band, &d.id, 1, orbit::Sel::Root, false);
+        let at = link_sel.map_or(orbit::Sel::Root, |n| orbit::Sel::Node(n, true));
+        orbit::draw_with(cx, buf, band, &d.id, 1, at, false);
     }
 }
 
@@ -871,18 +914,21 @@ fn device_header(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         &fit(&ev, room as usize, cx.uni()),
         cx.st(Tok::Muted),
     );
+    // The rows below line up with the name's key letter (the chip's own padding).
+    let ix = (r.x + 1).min(r.right());
+    let iw = left_w.saturating_sub(1);
     let mut y = r.y + 1;
     cx.put(
         buf,
-        r.x,
+        ix,
         y,
-        left_w,
-        &fit(&info, left_w as usize, cx.uni()),
+        iw,
+        &fit(&info, iw as usize, cx.uni()),
         cx.ink(Tok::Fg, 0.75),
     );
     y += 1;
     if y < r.bottom() {
-        let mut mx = r.x;
+        let mut mx = ix;
         for (i, m) in
             cx.s.meshes
                 .iter()
@@ -894,7 +940,7 @@ fn device_header(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
                 buf,
                 mx,
                 y,
-                left_w.saturating_sub(mx - r.x),
+                iw.saturating_sub(mx - ix),
                 &format!("{}{}  ", tiles::mesh_glyph(cx), m.name),
                 cx.st(tok),
             );
@@ -904,19 +950,12 @@ fn device_header(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
                 buf,
                 mx,
                 y,
-                left_w.saturating_sub(mx - r.x),
+                iw.saturating_sub(mx - ix),
                 &format!("joined via {j}"),
                 cx.st(Tok::Muted),
             );
         } else if d.meshes.is_empty() {
-            cx.put(
-                buf,
-                mx,
-                y,
-                left_w,
-                "no mesh · direct ssh",
-                cx.st(Tok::Muted),
-            );
+            cx.put(buf, mx, y, iw, "no mesh · direct ssh", cx.st(Tok::Muted));
         }
     }
     // Metrics block.
@@ -926,14 +965,21 @@ fn device_header(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         if r.height > 3 && d.status == DeviceStatus::Down {
             cx.put(
                 buf,
-                r.x,
+                ix,
                 r.y + 3,
-                r.width,
+                r.width.saturating_sub(1),
                 &format!("{} {}", cx.g("✕", "!"), d.evidence),
                 cx.st(Tok::Err),
             );
         } else if r.height > 3 && d.id == cx.s.viewer {
-            cx.put(buf, r.x, r.y + 3, r.width, &d.evidence, cx.st(Tok::Muted));
+            cx.put(
+                buf,
+                ix,
+                r.y + 3,
+                r.width.saturating_sub(1),
+                &d.evidence,
+                cx.st(Tok::Muted),
+            );
         }
         return;
     };
@@ -1032,15 +1078,7 @@ fn new_tile(cx: &Cx, buf: &mut Buffer, r: Rect, d: Option<&LabDevice>, picked: b
         _ => 2,
     };
     // The cell's full height, so the grid keeps one rhythm; the content sits centred.
-    cx.fill(
-        buf,
-        r,
-        if picked {
-            cx.sel_bg()
-        } else {
-            Style::default()
-        },
-    );
+    cx.fill(buf, r, Style::default());
     let faint = if picked {
         cx.st(Tok::Accent)
     } else {
@@ -1180,8 +1218,7 @@ fn device_sessions_rows(
 fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) {
     let y = tr.bottom().saturating_sub(1);
     let row = Rect::new(tr.x + 1, y, tr.width.saturating_sub(1), 1);
-    let bg = cx.wash(Tok::Err, 0.22);
-    cx.fill(buf, row, bg);
+    cx.fill(buf, row, Style::default());
     let keys = "⌫";
     let tail = "again to stop, any key keeps it";
     let kw = cx.key_w(keys);
@@ -1196,7 +1233,7 @@ fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) {
         y,
         room,
         &fit(&q, room as usize, cx.uni()),
-        cx.st(Tok::Err).add_modifier(Modifier::BOLD).patch(bg),
+        cx.st(Tok::Err).add_modifier(Modifier::BOLD),
     );
     let k0 = xx;
     xx += cx.keycap(buf, xx, y, kw, keys, cx.key_style()) + 1;
@@ -1207,7 +1244,7 @@ fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) {
         y,
         row.right().saturating_sub(xx + 1),
         &fit(tail, row.right().saturating_sub(xx + 1) as usize, cx.uni()),
-        cx.ink(Tok::Fg, 0.85).patch(bg),
+        cx.ink(Tok::Fg, 0.85),
     );
 }
 
@@ -1301,14 +1338,6 @@ fn peek(cx: &Cx, buf: &mut Buffer, r: Rect, x: &LabSession) {
         avail
     };
     let scr = Rect::new(main.x, main.y + 2, main.width, scr_h);
-    if cx.has_surface() {
-        let base = if cx.dark() {
-            (0x0c, 0x0e, 0x11)
-        } else {
-            (0xff, 0xff, 0xff)
-        };
-        cx.fill(buf, scr, cx.rgb_bg(base));
-    }
     let inner = inset(scr, 2, 1);
     // The screen itself: the app scrolls it and types into it on a tap.
     cx.hit(inner, "peek-screen");
@@ -1386,7 +1415,7 @@ fn peek(cx: &Cx, buf: &mut Buffer, r: Rect, x: &LabSession) {
             tiles_r.height,
         );
         tiles::thumb(cx, buf, tr, o, None);
-        if !cx.has_surface() && i + 1 < usize::from(n) {
+        if i + 1 < usize::from(n) {
             cx.vsep(buf, tr.right(), tr.y, tr.height);
         }
     }
@@ -1491,12 +1520,7 @@ fn attached(cx: &Cx, buf: &mut Buffer, x: &LabSession) {
         }
     }
     let y = a.y;
-    let bar = if cx.has_surface() {
-        cx.st(Tok::Surface2)
-    } else {
-        Style::default()
-    };
-    cx.fill(buf, Rect::new(a.x, y, a.width, 1), bar);
+    cx.fill(buf, Rect::new(a.x, y, a.width, 1), Style::default());
     // On phones (touch, under 70 columns) `⏏` is dropped (phone fonts draw it as a
     // wide emoji) and the chord shortens, so the title keeps its room.
     let chip = if cx.touch() {
@@ -1515,18 +1539,18 @@ fn attached(cx: &Cx, buf: &mut Buffer, x: &LabSession) {
         y,
         2,
         "cx",
-        cx.st(Tok::Accent).add_modifier(Modifier::BOLD).patch(bar),
+        cx.st(Tok::Accent).add_modifier(Modifier::BOLD),
     );
     cx.hit(Rect::new(a.x, y, 3, 1), "hub");
     let sep = cx.g(" › ", " / ");
-    bx += cx.put(buf, bx, y, 3, sep, cx.ink(Tok::Faint, 1.0).patch(bar));
+    bx += cx.put(buf, bx, y, 3, sep, cx.ink(Tok::Faint, 1.0));
     // `cx › innovation › i a refactor transport`: the session's address sits before
     // its title exactly as on its tile (one address everywhere); phones drop the name.
     if let Some(d) = cx.s.device(&x.device).filter(|_| a.width >= 60) {
         let x0 = bx;
-        bx += cx.put(buf, bx, y, 20, &d.name, cx.ink(Tok::Fg, 0.9).patch(bar));
+        bx += cx.put(buf, bx, y, 20, &d.name, cx.ink(Tok::Fg, 0.9));
         cx.hit(Rect::new(x0, y, bx - x0, 1), format!("device:{}", d.id));
-        bx += cx.put(buf, bx, y, 3, sep, cx.ink(Tok::Faint, 1.0).patch(bar));
+        bx += cx.put(buf, bx, y, 3, sep, cx.ink(Tok::Faint, 1.0));
     }
     bx += tiles::addr(cx, buf, bx, y, x) + 1;
     let (g, word, sst) = cx.sstate(x);
@@ -1543,9 +1567,9 @@ fn attached(cx: &Cx, buf: &mut Buffer, x: &LabSession) {
         y,
         room,
         &fit(&x.title, room as usize, cx.uni()),
-        cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD).patch(bar),
+        cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD),
     ) + 2;
-    bx += cx.put(buf, bx, y, sw, &state, sst.patch(bar));
+    bx += cx.put(buf, bx, y, sw, &state, sst);
     // Wide screens keep one live fact on the bar: how long it has run, who else is in.
     if a.width >= 120 && (x.age_secs > 0 || x.clients > 0) {
         let fact = format!(
@@ -1557,7 +1581,7 @@ fn attached(cx: &Cx, buf: &mut Buffer, x: &LabSession) {
         );
         let fw = super::width(&fact, cx.uni());
         if bx + fw + 4 < dx {
-            cx.put_r(buf, dx - 2, y, &fact, cx.st(Tok::Muted).patch(bar));
+            cx.put_r(buf, dx - 2, y, &fact, cx.st(Tok::Muted));
         }
     }
     cx.put(buf, dx, y, cw, chip, cx.key_style());
@@ -1611,7 +1635,7 @@ fn files(cx: &Cx, buf: &mut Buffer, r: Rect) {
         let picked = i == sel;
         let row = Rect::new(list.x, y, list.width, 1);
         if picked {
-            cx.fill(buf, row, cx.sel_bg());
+            cx.fill(buf, row, Style::default());
             cx.put(buf, list.x, y, 1, cx.g("▌", ">"), cx.st(Tok::Accent));
         }
         let mut x = list.x + 1;
@@ -1829,7 +1853,50 @@ fn files(cx: &Cx, buf: &mut Buffer, r: Rect) {
             r.right().saturating_sub(list.right() + 4),
             r.height,
         );
-        file_preview(cx, buf, pv, false);
+        match &f.folder {
+            Some(items) if cx.s.preview().is_none() => folder_preview(cx, buf, pv, items),
+            _ => file_preview(cx, buf, pv, false),
+        }
+    }
+}
+
+/// A highlighted folder's entries where a file's preview goes (yazi's third column):
+/// folders first in their colour, then files, as many as the column holds.
+fn folder_preview(cx: &Cx, buf: &mut Buffer, r: Rect, items: &[crate::ui::views::FileNode]) {
+    if items.is_empty() {
+        cx.put(
+            buf,
+            r.x,
+            r.y + 1,
+            r.width,
+            "empty folder",
+            cx.st(Tok::Muted),
+        );
+        return;
+    }
+    let rows = usize::from(r.height.saturating_sub(1));
+    for (i, e) in items.iter().take(rows).enumerate() {
+        let y = r.y + 1 + i as u16;
+        let (name, st) = match e.kind {
+            FileKind::Dir => (format!("{}/", e.name), cx.st(Tok::Dir)),
+            FileKind::Symlink => (e.name.clone(), cx.st(Tok::Info)),
+            FileKind::File => (e.name.clone(), cx.ink(Tok::Fg, 0.85)),
+        };
+        let more = items.len() > rows && i + 1 == rows;
+        let name = if more {
+            format!("+{} more", items.len() - rows + 1)
+        } else {
+            name
+        };
+        let st = if more { cx.st(Tok::Muted) } else { st };
+        cx.put(
+            buf,
+            r.x,
+            y,
+            r.width,
+            &fit(&name, r.width as usize, cx.uni()),
+            st,
+        );
     }
 }
 
@@ -1863,9 +1930,6 @@ fn file_preview(cx: &Cx, buf: &mut Buffer, r: Rect, full: bool) {
     );
     // The preview surface: a tap target, and where the app draws its real preview.
     cx.hit(body, "preview-body");
-    if cx.has_surface() {
-        cx.fill(buf, body, cx.surface());
-    }
     let gw = 5u16;
     let mut in_code = false;
     for (i, l) in p.text.lines().take(body.height as usize).enumerate() {
@@ -2043,38 +2107,34 @@ fn send_to(cx: &Cx, buf: &mut Buffer, a: Rect) {
 }
 
 fn panel(cx: &Cx, buf: &mut Buffer, r: Rect) {
-    if cx.has_surface() {
-        cx.fill(buf, r, cx.st(Tok::Surface2));
+    cx.fill(buf, r, Style::default());
+    let st = cx.st(Tok::Accent);
+    let w = r.width.saturating_sub(2) as usize;
+    let (tl, tr, bl, br, h, v) = if cx.uni() {
+        ("╭", "╮", "╰", "╯", "─", "│")
     } else {
-        cx.fill(buf, r, Style::default());
-        let st = cx.st(Tok::Accent);
-        let w = r.width.saturating_sub(2) as usize;
-        let (tl, tr, bl, br, h, v) = if cx.uni() {
-            ("╭", "╮", "╰", "╯", "─", "│")
-        } else {
-            // ASCII sides are blank: `|` is only the focus bar's continuation.
-            ("-", "-", "-", "-", "-", " ")
-        };
-        cx.put(
-            buf,
-            r.x,
-            r.y,
-            r.width,
-            &format!("{tl}{}{tr}", h.repeat(w)),
-            st,
-        );
-        cx.put(
-            buf,
-            r.x,
-            r.bottom() - 1,
-            r.width,
-            &format!("{bl}{}{br}", h.repeat(w)),
-            st,
-        );
-        for y in r.y + 1..r.bottom() - 1 {
-            cx.put(buf, r.x, y, 1, v, st);
-            cx.put(buf, r.right() - 1, y, 1, v, st);
-        }
+        // ASCII sides are blank: `|` is only the focus bar's continuation.
+        ("-", "-", "-", "-", "-", " ")
+    };
+    cx.put(
+        buf,
+        r.x,
+        r.y,
+        r.width,
+        &format!("{tl}{}{tr}", h.repeat(w)),
+        st,
+    );
+    cx.put(
+        buf,
+        r.x,
+        r.bottom() - 1,
+        r.width,
+        &format!("{bl}{}{br}", h.repeat(w)),
+        st,
+    );
+    for y in r.y + 1..r.bottom() - 1 {
+        cx.put(buf, r.x, y, 1, v, st);
+        cx.put(buf, r.right() - 1, y, 1, v, st);
     }
 }
 
@@ -2338,7 +2398,7 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str, cursor: usize
         }
         let row = Rect::new(inner.x.saturating_sub(1), yy, inner.width + 2, 1);
         if i == sel {
-            cx.fill(buf, row, cx.sel_bg());
+            cx.fill(buf, row, Style::default());
             cx.put(buf, row.x, yy, 1, cx.g("▌", ">"), cx.st(Tok::Accent));
         }
         // The keys are keycaps, as everywhere (the row's device letter in its hue), so
@@ -2399,7 +2459,7 @@ fn secrets(cx: &Cx, buf: &mut Buffer, r: Rect) {
         let y = top + u16::from(!compact);
         let picked = i == cx.c.selected % cx.s.secrets.len().max(1);
         let missing = s.masked.is_none();
-        cx.fill(buf, card, if picked { cx.sel_bg() } else { cx.surface() });
+        cx.fill(buf, card, Style::default());
         if picked {
             cx.bar(buf, card.x, card.y, card.height, cx.st(Tok::Accent));
         }
@@ -2524,7 +2584,7 @@ fn secrets(cx: &Cx, buf: &mut Buffer, r: Rect) {
     if let Some(e) = &cx.s.secret_entry {
         let y = top.min(r.bottom().saturating_sub(2));
         let rect = Rect::new(x0, y, w, r.bottom().saturating_sub(y).min(2));
-        cx.fill(buf, rect, cx.sel_bg());
+        cx.fill(buf, rect, Style::default());
         cx.bar(buf, rect.x, rect.y, rect.height, cx.st(Tok::Accent));
         let (label, shown) = if e.naming {
             ("name", e.name.clone())
@@ -2560,11 +2620,10 @@ fn secrets(cx: &Cx, buf: &mut Buffer, r: Rect) {
         }
         return;
     }
-    // Any other secret takes the next free slot key.
-    let n = cx.s.secrets.len();
-    if let (Some(k), true) = (SLOTS.get(n), top < r.bottom()) {
+    // A new secret: `h`, as the footer says (the slot keys set the ones listed).
+    if top < r.bottom() {
         let x = x0 + 2;
-        let kw = cx.keycap(buf, x, top, 3, &k.to_string(), cx.key_style());
+        let kw = cx.keycap(buf, x, top, 3, "h", cx.key_style());
         let t = cx.put(
             buf,
             x + kw + 1,
@@ -2862,15 +2921,7 @@ fn join(cx: &Cx, buf: &mut Buffer, r: Rect) {
         cx.size() >= Size::M && cx.uni() && gw + 3 <= tw && r.bottom().saturating_sub(y) >= 16;
     if big {
         let st = cx.ink(Tok::Accent, 1.0);
-        let st = if cx.has_surface() {
-            cx.st(Tok::Surface2).patch(st)
-        } else {
-            st
-        };
         let tint = Rect::new(tx, y, gw + 3, 5);
-        if cx.has_surface() {
-            cx.fill(buf, tint, st);
-        }
         big_text(cx, buf, tx + 2, y + 1, &inv.code, st);
         cx.hit(tint, "copy-code");
         y += 6;
@@ -2892,24 +2943,10 @@ fn join(cx: &Cx, buf: &mut Buffer, r: Rect) {
     let text = format!("  {spaced}  ");
     let cw = super::width(&text, cx.uni());
     let st = cx.ink(Tok::Accent, 1.0).add_modifier(Modifier::BOLD);
-    let st = if cx.has_surface() {
-        cx.st(Tok::Surface2).patch(st)
-    } else {
-        st
-    };
-    // With room, the surface is three rows tall, so the code is the page's largest mark.
-    let tall = cx.has_surface() && r.height >= 24;
     if !big {
-        if tall {
-            cx.fill(buf, Rect::new(tx, y, cw, 3), st);
-            y += 1;
-        }
         let x = tx + cx.put(buf, tx, y, cw, &text, st);
-        cx.hit(
-            Rect::new(tx, y - u16::from(tall), x - tx, 1 + 2 * u16::from(tall)),
-            "copy-code",
-        );
-        y += if tall { 3 } else { 2 };
+        cx.hit(Rect::new(tx, y, x - tx, 1), "copy-code");
+        y += 2;
     }
     if y < r.bottom() {
         cx.put(
@@ -2933,9 +2970,6 @@ fn join(cx: &Cx, buf: &mut Buffer, r: Rect) {
             parts[2] = fit(&format!("{}{}", parts[2], "…"), cw, cx.uni());
         }
         let block = Rect::new(tx, y, tw, parts.len() as u16);
-        if cx.has_surface() {
-            cx.fill(buf, block, cx.surface());
-        }
         for (i, part) in parts.iter().enumerate() {
             cx.put(buf, tx + 1, y + i as u16, cw as u16, part, cx.st(Tok::Lan));
         }
@@ -3247,20 +3281,15 @@ fn edge_editor(cx: &Cx, buf: &mut Buffer, r: Rect, id: &str) {
                 k.to_string()
             };
             // Every segment has one shape: keycap, a blank cell, the word; the chosen one
-            // sits in brackets, in its colour, bold and underlined (no cell behind it).
-            let text = if on {
-                format!("[{k}  {label}]")
-            } else {
-                format!(" {k}  {label} ")
-            };
+            // is in its colour and bold (as a selected tile is), the others dim.
+            let text = format!(" {k}  {label} ");
             let st = if on {
                 let tok = match val {
                     Access::Key => Tok::Ok,
                     Access::Password => Tok::Warn,
                     Access::Denied => Tok::Err,
                 };
-                cx.st(tok)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                cx.st(tok).add_modifier(Modifier::BOLD)
             } else {
                 cx.ink(Tok::Fg, 0.6)
             };
@@ -3515,11 +3544,12 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                     (
                         k("h j k l"),
                         if wide {
-                            "between tiles, as they sit (or the arrows)"
+                            "tiles or links, by place (or the arrows)"
                         } else {
                             "between tiles"
                         },
                     ),
+                    (k("tab"), "tiles / links"),
                     (k("esc"), "back"),
                     (k("-"), "last session"),
                 ],
@@ -3590,7 +3620,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                     (
                         k("h j k l"),
                         if wide {
-                            "between nodes or tiles, as they sit (or the arrows)"
+                            "nodes or tiles, by place (or the arrows)"
                         } else {
                             "between nodes/tiles"
                         },
@@ -3623,7 +3653,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
         "global",
         vec![
             (k("/"), "find"),
-            (k("`"), "hub"),
+            (k("H"), "hub"),
             (k("+"), "invite"),
             (k("K"), "secrets"),
             (k("ctrl+\\"), "detach"),
@@ -3631,14 +3661,16 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
     ));
     // The map's marks, where a map is drawn: strokes, then the device states (and, in
     // ASCII, the cursor a selection takes there).
+    // (The strokes as the map draws a curve: braille, dashed for a password, the
+    // arrowhead where access goes one way, `⊘` mid-run when closed.)
     let mut marks: Vec<(&str, &str)> = vec![
-        (cx.g("──", "--"), "key"),
-        (cx.g("╌╌", ".."), "password"),
-        (cx.g("◀─", "<-"), "one way"),
-        (cx.g("─╴", "- "), "closed"),
+        (cx.g("⠒⠒", "--"), "key"),
+        (cx.g("⠒⠂", ".."), "password"),
+        (cx.g("⠒▶", "->"), "one way"),
+        (cx.g("⠒⊘", "- "), "closed"),
     ];
     if ctx == "ON A LINK" {
-        marks.push((cx.g("──", "##"), "this link"));
+        marks.push((cx.g("⠒⠒", "##"), "this link"));
     }
     if cx.uni() {
         marks.push(("●", "online"));
@@ -3767,7 +3799,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
             if name.trim() == "global" {
                 let act = match k.as_str() {
                     "/" => "palette",
-                    "`" => "hub",
+                    "H" => "hub",
                     "+" => "invite",
                     "K" => "secrets",
                     _ => "detach",

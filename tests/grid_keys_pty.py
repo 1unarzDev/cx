@@ -10,7 +10,7 @@ A private HOME with four managed shells; the viewer runs on a 190x50 PTY.
   * Palette (`/`): Down, Ctrl+N and Ctrl+P move the drawn selection; Left moves the
     text cursor, so typing lands where it is.
   * File search (`f`, then `/`): Down moves to the next match, Left/Right move the
-    cursor in the query.
+    cursor in the query; then Shift+H returns to the hub.
 Before v0.2.2 the palette drew the hub's selection, never its own (the arrows changed
 nothing visible), and the tiles only moved in a line.
 """
@@ -63,8 +63,19 @@ def main():
             return None
 
         settle(lambda: all(n in text() for n in NAMES), 'hub tiles never appeared', 15)
+        # The tiles rank by attention (state, then the latest activity), so they settle
+        # once every new shell has drawn its prompt and gone idle: then the grid stays.
+        def order():
+            return [m.group(0) for m in re.finditer(r'grid-[a-d]', text())]
+        settle(lambda: text().count('idle') >= len(NAMES), 'the shells never went idle', 10)
+        end, last, since = time.monotonic() + 10, None, time.monotonic()
+        while time.monotonic() - since < 1.5:
+            assert time.monotonic() < end, f'the tiles never settled: {order()}'
+            if order() != last:
+                last, since = order(), time.monotonic()
+            viewer.read(.1)
         # Tiles: Tab focuses them.
-        press(b'\t', lambda: '▍SESSIONS' in text(), 'Tab did not focus the tiles')
+        press(b'\t', lambda: '▌SESSIONS' in text(), 'Tab did not focus the tiles')
         start = focused()
         assert start, f'no focused tile:\n{text()}'
         # Four tiles are a 2x2 grid; Tab focuses the first (top left). Each key below
@@ -92,13 +103,13 @@ def main():
         for _ in range(3):
             viewer.write(UP)
             viewer.read(.1)
-        settle(lambda: '▍SESSIONS' not in text(), 'Up from the top row stayed in the tiles')
-        press(DOWN, lambda: '▍SESSIONS' in text(), 'Down from the map did not enter the tiles')
+        settle(lambda: '▌SESSIONS' not in text(), 'Up from the top row stayed in the tiles')
+        press(DOWN, lambda: '▌SESSIONS' in text(), 'Down from the map did not enter the tiles')
         # ␣ peeks the focused tile, Esc returns, Enter attaches it.
         name = focused()[0]
         press(b' ', lambda: name in viewer.screen.display[0] and 'OTHERS' in text(),
               'space did not peek the focused tile')
-        press(b'\x1b', lambda: '▍SESSIONS' in text(), 'Esc did not leave the peek')
+        press(b'\x1b', lambda: '▌SESSIONS' in text(), 'Esc did not leave the peek')
         settle(lambda: focused() and focused()[0] == name, 'the focus moved')
         def attached():
             """Terminal clients of the managed server (cx's control-mode client aside)."""
@@ -156,7 +167,13 @@ def main():
         press(UP, lambda: re.search(r'Search · 2/4', text()), 'Up did not move to the previous match')
         viewer.write(LEFT * 4 + b'x')
         settle(lambda: '/  xwork' in viewer.screen.display[-1], 'Left did not move the search cursor')
-        print(f'PASS grid_keys_pty: {moves} grid moves, palette, file search')
+        # Shift+H is the hub from Files (v0.2.2; a 65% keyboard has no backtick).
+        viewer.write(b'\x1b')  # Esc ends the search (its matches stay highlighted)
+        viewer.read(.3)
+        hub = lambda: re.search(r'cx › (network|sessions)', viewer.screen.display[0])  # noqa: E731
+        assert not hub(), f'still on the hub:\n{text()}'
+        press(b'H', hub, 'Shift+H did not return to the hub from Files')
+        print(f'PASS grid_keys_pty: {moves} grid moves, palette, file search, Shift+H')
     finally:
         if viewer:
             viewer.close()

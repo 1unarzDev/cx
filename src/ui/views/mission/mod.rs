@@ -234,11 +234,6 @@ impl<'a> Cx<'a> {
             }
         }
     }
-    /// Background tint: none. Terminals are often transparent, and a painted cell reads
-    /// as a slab over the wallpaper: hierarchy is ink, weight, rules and glyphs.
-    pub fn wash(&self, _t: Tok, _a: f32) -> Style {
-        Style::default()
-    }
     pub fn rgb_fg(&self, c: Rgb) -> Style {
         match self.col(c) {
             Some(c) => Style::default().fg(c),
@@ -250,13 +245,6 @@ impl<'a> Cx<'a> {
             Some(c) => Style::default().bg(c),
             None => Style::default(),
         }
-    }
-    /// Panels and tiles have no surface of their own (see `wash`).
-    pub fn surface(&self) -> Style {
-        Style::default()
-    }
-    pub fn has_surface(&self) -> bool {
-        false
     }
 
     /// Value 0..1 to a calm ok → warn → err ramp.
@@ -400,15 +388,6 @@ impl<'a> Cx<'a> {
         self.hits.borrow_mut().clear();
     }
 
-    /// The focused selection's tint (`accent.bg`); nothing without tints, where the bar
-    /// and a bold accent name carry the selection (never a reversed block).
-    pub fn sel_bg(&self) -> Style {
-        if self.has_surface() {
-            self.st(Tok::AccentBg)
-        } else {
-            Style::default()
-        }
-    }
     /// The selection bar down the left of `h` rows: `▌` (ASCII `>` on the first row and
     /// `|` below, so a column of `>` never reads as shell prompts).
     pub fn bar(&self, buf: &mut Buffer, x: u16, y: u16, h: u16, st: Style) {
@@ -630,7 +609,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Small-caps section label (`NETWORK`, plain letters so it copies and reads aloud
-    /// as a word); an accent bar `▍` when focused (ASCII `[NETWORK]`: `>` is the
+    /// as a word); an accent bar `▌` when focused (the selection's own bar) (ASCII `[NETWORK]`: `>` is the
     /// selection mark only).
     pub fn label(
         &self,
@@ -643,7 +622,7 @@ impl<'a> Cx<'a> {
     ) -> u16 {
         let (bar, st) = if focused {
             (
-                self.g("▍", "  "),
+                self.g("▌", "  "),
                 self.st(Tok::Accent).add_modifier(Modifier::BOLD),
             )
         } else {
@@ -708,10 +687,11 @@ impl<'a> Cx<'a> {
         th: u16,
     ) -> u16 {
         let mut cx = x;
+        let gap = self.chip_gap();
         for (k, label, action) in items {
             let kw = self.key_w(k);
             let lw = width(label, self.uni());
-            let need = kw + if lw > 0 { lw + 1 } else { 0 };
+            let need = kw + if lw > 0 { lw + gap } else { 0 };
             if cx + need > right {
                 break;
             }
@@ -737,7 +717,7 @@ impl<'a> Cx<'a> {
                 cx += self.keycap(buf, cx, y, kw, k, self.key_style());
             }
             if lw > 0 {
-                cx += 1;
+                cx += gap;
                 cx += self.put(buf, cx, y, lw, label, self.st(Tok::Muted));
             }
             // A chip with no action only teaches its key (`j k move`): no tap target.
@@ -745,9 +725,26 @@ impl<'a> Cx<'a> {
                 let top = y.saturating_sub(th - 1);
                 self.hit(Rect::new(x0, top, cx - x0, y + 1 - top), *action);
             }
-            cx += 2;
+            cx += 1 + gap;
         }
         cx
+    }
+    /// The columns between a key and its label inside a chip: a pill's rounded cap
+    /// needs one; a plain keycap's own padding cell is the gap (` k label`). Chips are
+    /// `1 + gap` apart, so a pair reads as one and pairs stay apart.
+    pub fn chip_gap(&self) -> u16 {
+        u16::from(self.pills())
+    }
+    /// The columns `chips` draws for `items`.
+    pub fn chips_w(&self, items: &[(&str, &str, &str)]) -> u16 {
+        let gap = self.chip_gap();
+        items
+            .iter()
+            .map(|(k, l, _)| {
+                let lw = width(l, self.uni());
+                self.key_w(k) + if lw > 0 { lw + gap } else { 0 } + 1 + gap
+            })
+            .sum()
     }
 }
 

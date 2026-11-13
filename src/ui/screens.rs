@@ -152,6 +152,7 @@ impl App {
         self.send_pick = false;
         self.edge = None;
         self.edge_pending = false;
+        self.device_link = None;
         self.close_invite();
     }
     /// Close the invite, if one is open: its listener stops within a poll (its thread,
@@ -215,14 +216,28 @@ impl App {
     fn arrow_once(&mut self, dx: i32, dy: i32) {
         match self.spatial(dx, dy) {
             Some(true) => return,
-            // Not drawn (no frame yet, or scrolled off): along the order.
-            None => return self.screen_move((dx + dy) as isize),
-            Some(false) => {}
+            // Not drawn (no frame yet, or scrolled off): along the order. (With no
+            // session at all, only the zones remain.)
+            None if self.device_link.is_none() && self.selected_session().is_some() => {
+                return self.screen_move((dx + dy) as isize)
+            }
+            _ => {}
         }
+        if self.view == View::Work {
+            // A device: the tiles above its LINKS; up and down cross between them, and
+            // the edges stay put (left and right step along the tiles' order).
+            if (dy > 0) == self.device_link.is_none() && dy != 0 {
+                self.toggle_zone();
+            } else if dx != 0 && self.device_link.is_none() {
+                self.screen_move(dx as isize);
+            }
+            return;
+        }
+        // (On the map, nothing that way stays put: no jump along the order.)
         let other = self.view == View::Network && (dy > 0) != self.hub_sessions && dy != 0;
         if other {
             self.toggle_zone();
-        } else if dx != 0 || self.view != View::Network {
+        } else if self.view != View::Network || (dx != 0 && self.hub_sessions) {
             self.screen_move((dx + dy) as isize);
         }
     }
@@ -233,51 +248,59 @@ impl App {
         let current = if graph {
             let d = self.hub_device.clone();
             format!("device:{}", d.unwrap_or_else(|| dev_id(self.local_index())))
+        } else if let Some(n) = &self.device_link {
+            format!("device:{n}")
         } else {
             let (d, s) = self.selected_session()?;
             format!("session:{d}:{}", workspaces::runtime_key(&s))
         };
-        let kind = if graph { "device:" } else { "session:" };
-        let nav = self.nav.borrow().clone();
-        let from = nav.iter().find(|(_, a)| *a == current).map(|(r, _)| *r)?;
-        // Centres in half cells; an item counts when it lies past the selection's edge
-        // that way, scored by distance with the sideways offset weighed double.
-        let centre = |r: Rect| {
-            (
-                2 * i32::from(r.x) + i32::from(r.width),
-                2 * i32::from(r.y) + i32::from(r.height),
-            )
+        let kind = if graph || self.device_link.is_some() {
+            "device:"
+        } else {
+            "session:"
         };
-        let (fx, fy) = centre(from);
-        let best = nav
+        // (A device's own node in its LINKS is where they start, not a stop.)
+        let own = (self.view == View::Work && self.device > 0)
+            .then(|| format!("device:{}", dev_id(self.device - 1)));
+        let nav: Vec<(Rect, String)> = self
+            .nav
+            .borrow()
             .iter()
-            .filter(|(r, a)| a.starts_with(kind) && *a != current && *r != from)
-            .filter_map(|(r, a)| {
-                let (x, y) = centre(*r);
-                let (along, side) = if dx != 0 {
-                    let past = if dx > 0 {
-                        r.x >= from.right()
-                    } else {
-                        r.right() <= from.x
-                    };
-                    (past.then_some((x - fx).abs())?, (y - fy).abs())
-                } else {
-                    let past = if dy > 0 {
-                        r.y >= from.bottom()
-                    } else {
-                        r.bottom() <= from.y
-                    };
-                    (past.then_some((y - fy).abs())?, (x - fx).abs())
-                };
-                Some((along + 2 * side, a.clone()))
-            })
-            .min_by_key(|(score, _)| *score)
-            .map(|(_, a)| a);
-        let Some(to) = best else {
-            return Some(false);
+            .filter(|(_, a)| Some(a) != own.as_ref())
+            .cloned()
+            .collect();
+        let from = nav.iter().find(|(_, a)| *a == current).map(|(r, _)| *r)?;
+        let items: Vec<(Rect, &str)> = nav
+            .iter()
+            .filter(|(r, a)| a.starts_with(kind) && (*a == current || *r != from))
+            .map(|(r, a)| (*r, a.as_str()))
+            .collect();
+        // The opposite of the last move goes back where it came from (and the one before
+        // it, in turn); a selection moved some other way starts afresh.
+        if self.arrows.last().is_some_and(|(_, to, ..)| *to != current) {
+            self.arrows.clear();
+        }
+        let back = self.arrows.last().and_then(|(from, _, bx, by)| {
+            ((*bx, *by) == (-dx, -dy) && items.iter().any(|(_, a)| a == from)).then(|| from.clone())
+        });
+        let to = if let Some(from) = back {
+            self.arrows.pop();
+            from
+        } else {
+            let Some(to) = toward(&items, &current, dx, dy).map(str::to_string) else {
+                return Some(false);
+            };
+            if self.arrows.len() >= 64 {
+                self.arrows.remove(0);
+            }
+            self.arrows.push((current, to.clone(), dx, dy));
+            to
         };
         let mut parts = to.splitn(3, ':').skip(1);
         match (parts.next(), parts.next()) {
+            (Some(id), None) if self.device_link.is_some() => {
+                self.device_link = Some(id.to_string())
+            }
             (Some(id), None) => self.hub_device = Some(id.to_string()),
             (Some(d), Some(key)) => self.select_session(dev_index(d)?, key.to_string()),
             _ => return None,
@@ -863,6 +886,10 @@ impl App {
         if !plain {
             return false;
         }
+        // (Two Escs in a row: any key between them breaks the pair.)
+        if key.code != KeyCode::Esc {
+            self.last_esc = None;
+        }
         if key.code == KeyCode::Esc {
             let double = self.last_esc.is_some_and(|t| t.elapsed() < DOUBLE_ESC);
             self.last_esc = Some(Instant::now());
@@ -871,9 +898,10 @@ impl App {
                 return true;
             }
         }
-        // `` ` `` `-` `+` `K` are the keymap's Global rows (BINDINGS), resolved after this,
-        // also over the link editor and the invite, which own the rest of the plain keys.
-        if matches!(key.code, KeyCode::Char('`' | '-' | 'K'))
+        // `H` (and its alias `` ` ``) `-` `+` `K` are the keymap's Global rows (BINDINGS),
+        // resolved after this, also over the link editor and the invite, which own the
+        // rest of the plain keys.
+        if matches!(key.code, KeyCode::Char('H' | '`' | '-' | 'K'))
             || (key.code == KeyCode::Char('+') && self.invite.is_none())
         {
             return false;
@@ -974,13 +1002,9 @@ impl App {
                 self.retry(d);
                 true
             }
-            // Tiles, then the new-session row: Tab in order, arrows and `h j k l` on screen.
-            KeyCode::Tab => {
-                self.screen_move(1);
-                true
-            }
-            KeyCode::BackTab => {
-                self.screen_move(-1);
+            // Tab between the zones (tiles, LINKS); arrows and `h j k l` on screen.
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.toggle_zone();
                 true
             }
             KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l')) => {
@@ -997,11 +1021,11 @@ impl App {
                 self.primary_here();
                 true
             }
-            KeyCode::Char(' ') => {
+            KeyCode::Char(' ') if self.device_link.is_none() => {
                 self.peek = self.selected_session().is_some();
                 true
             }
-            KeyCode::Backspace => {
+            KeyCode::Backspace if self.device_link.is_none() => {
                 self.arm_stop();
                 true
             }
@@ -1144,7 +1168,10 @@ impl App {
                 self.open_device(d);
             }
             View::Work if self.device > 0 => {
-                if self.selected_session().is_some() {
+                if let Some(n) = self.device_link.as_deref().and_then(dev_index) {
+                    // A link in the LINKS zone: its editor (as `e` and its letter).
+                    self.open_edge(self.device - 1, n);
+                } else if self.selected_session().is_some() {
                     self.attach_selected();
                 } else {
                     self.new_session(self.device - 1, "shell");
@@ -1177,9 +1204,26 @@ impl App {
         }
     }
     fn toggle_zone(&mut self) {
+        if self.view == View::Work && self.device > 0 {
+            // A device: its tiles and its LINKS (the neighbour the frame drew first,
+            // when it drew any).
+            let own = format!("device:{}", dev_id(self.device - 1));
+            self.device_link = match self.device_link {
+                Some(_) => None,
+                None => self.nav.borrow().iter().find_map(|(_, a)| {
+                    a.strip_prefix("device:")
+                        .filter(|_| *a != own)
+                        .map(str::to_string)
+                }),
+            };
+            return;
+        }
         self.hub_sessions = !self.hub_sessions;
-        if self.hub_sessions && self.selected_session().is_none() {
-            self.screen_move(0);
+        // The tiles focus on the one drawn large while the map had focus: the first.
+        if self.hub_sessions {
+            if let Some((d, key)) = self.hub_sessions_order().first().cloned() {
+                self.select_session(d, key);
+            }
         }
     }
     /// Select what a view target shows (a right-click or long press, before its menu).
@@ -1395,4 +1439,57 @@ fn key_arrow(code: KeyCode) -> (i32, i32) {
         KeyCode::Up => (0, -1),
         _ => (0, 1),
     }
+}
+
+/// The item `dx`/`dy` of `current` among drawn `items` (the arrows' spatial pick):
+/// within a ±45° cone (widened to ±63° only if empty), scored by
+/// distance with the sideways offset weighed double; of those, the nearest whose own
+/// opposite move returns to `current` wins, so every move can be undone.
+pub(super) fn toward<'a>(
+    items: &[(Rect, &'a str)],
+    current: &str,
+    dx: i32,
+    dy: i32,
+) -> Option<&'a str> {
+    let ranked = |from: &str, dx: i32, dy: i32| -> Vec<&'a str> {
+        // Centres in visual units: a cell is about twice as tall as it is wide.
+        let centre = |r: Rect| {
+            (
+                2 * i32::from(r.x) + i32::from(r.width),
+                2 * (2 * i32::from(r.y) + i32::from(r.height)),
+            )
+        };
+        let Some(&(at, _)) = items.iter().find(|(_, a)| *a == from) else {
+            return Vec::new();
+        };
+        let (fx, fy) = centre(at);
+        let scored: Vec<(i32, i32, &'a str)> = items
+            .iter()
+            .filter(|(_, a)| *a != from)
+            .filter_map(|&(r, a)| {
+                let (x, y) = centre(r);
+                let along = (x - fx) * dx + (y - fy) * dy;
+                let side = ((x - fx) * dy - (y - fy) * dx).abs();
+                (along > 0).then_some((along, side, a))
+            })
+            .collect();
+        for widen in [1, 2] {
+            let mut cone: Vec<(i32, &'a str)> = scored
+                .iter()
+                .filter(|(along, side, _)| *side <= along.saturating_mul(widen))
+                .map(|(along, side, a)| (along + 2 * side, *a))
+                .collect();
+            if !cone.is_empty() {
+                cone.sort_by_key(|(score, _)| *score);
+                return cone.into_iter().map(|(_, a)| a).collect();
+            }
+        }
+        Vec::new()
+    };
+    let options = ranked(current, dx, dy);
+    options
+        .iter()
+        .find(|a| ranked(a, -dx, -dy).first() == Some(&current))
+        .or(options.first())
+        .copied()
 }

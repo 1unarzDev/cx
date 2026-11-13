@@ -63,7 +63,7 @@ fn sessions(a: &mut App, device: usize, count: usize) {
 }
 
 #[test]
-fn hub_letters_open_devices_and_backtick_returns_from_anywhere() {
+fn hub_letters_open_devices_and_shift_h_returns_from_anywhere() {
     let (mut a, _rx) = file_app();
     sessions(&mut a, 1, 2);
     a.go_hub();
@@ -73,13 +73,30 @@ fn hub_letters_open_devices_and_backtick_returns_from_anywhere() {
     press(&mut a, l);
     assert!(a.view == View::Work && a.device == 2);
     assert!(a.dialog.is_none(), "a letter opened a chooser (P13)");
-    // `f` there is its files; `` ` `` is the hub from any screen.
-    press(&mut a, '`');
+    // `f` there is its files; Shift+H is the hub from any screen (a 65% keyboard has
+    // no backtick key of its own).
+    let shift_h = KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT);
+    a.key(shift_h);
     assert!(a.view == View::Network && a.device == 0);
     a.view = View::Files;
+    a.key(shift_h);
+    assert!(a.view == View::Network);
+    // `` ` `` (v0.2.1's hub key) still works for one release, unlisted.
+    press(&mut a, l);
     press(&mut a, '`');
     assert!(a.view == View::Network);
-    // A double Esc also reaches the hub (where `` ` `` is a dead key).
+    // Help, the footers and the palette name `H`, never the backtick.
+    press(&mut a, l);
+    let shown = draw(&a, 120, 40);
+    assert!(
+        shown.contains("H hub") && !shown.contains("` hub"),
+        "{shown}"
+    );
+    a.help = true;
+    let help = draw(&a, 120, 40);
+    assert!(!help.contains('`'), "{help}");
+    a.help = false;
+    // A double Esc also reaches the hub.
     let l = letter(&a, 1);
     press(&mut a, l);
     a.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
@@ -105,7 +122,7 @@ fn hub_moves_never_refresh_and_keep_the_session_by_identity() {
     while rx.try_recv().is_ok() {}
     draw(&a, 120, 40);
     let id = a.selected_session().map(|(_, s)| s.id);
-    a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     assert!(a.hub_device.is_some());
     assert!(rx.try_recv().is_err(), "moving on the map did I/O (P17)");
     assert!(
@@ -169,7 +186,7 @@ fn nodes_tiles_and_chips_are_tap_targets_with_key_semantics() {
     let node = act("device:1");
     click(&mut a, node.x + 1, node.y, area);
     assert!(a.view == View::Work && a.device == 2 && a.dialog.is_none());
-    // The footer's `` ` hub`` chip, then `? help`.
+    // The footer's `H hub` chip, then `? help`.
     draw(&a, 120, 40);
     let hub = act("hub");
     click(&mut a, hub.x, hub.y, area);
@@ -801,20 +818,20 @@ fn the_selected_session_always_has_a_hub_tile() {
     assert!(text.contains(&s.name), "{} has no tile: {text}", s.name);
 }
 
-/// `` ` `` `-` `+` `K` dispatch through the keymap's Global rows, not a parallel match: the
+/// `H` (and `` ` ``) `-` `+` `K` dispatch through the keymap's Global rows, not a parallel match: the
 /// design's screen keys leave them alone, and they still reach their views.
 #[test]
 fn global_view_keys_go_through_the_keymap() {
     let (mut a, _rx) = queued_app();
     a.go_hub();
-    for c in ['`', '-', '+', 'K'] {
+    for c in ['H', '`', '-', '+', 'K'] {
         let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         assert!(!a.screen_key(key), "{c} was caught before the keymap");
         assert!(keymap::resolve(&a, &key).is_some(), "{c} has a binding");
     }
     press(&mut a, 'K');
     assert!(a.view == View::Secrets);
-    press(&mut a, '`');
+    press(&mut a, 'H');
     assert!(a.view == View::Network);
 }
 
@@ -890,7 +907,7 @@ fn global_keys_reach_past_the_link_editor() {
     press(&mut a, 'K');
     assert!(a.view == View::Secrets && a.edge.is_none());
     a.go_hub();
-    for k in ['e', l, '`'] {
+    for k in ['e', l, 'H'] {
         press(&mut a, k);
     }
     assert!(a.view == View::Network && a.edge.is_none());
@@ -1468,5 +1485,408 @@ fn keys_are_labelled_with_one_glyph_set() {
     let footer = text.lines().last().unwrap();
     for k in ["ret", "spc", "bksp"] {
         assert!(footer.contains(k), "{k}: {footer}");
+    }
+}
+
+/// The App's own overlays (command panel, New session, dialogs, menus, find, transfer
+/// and typing bars, containers, the toast, the file preview body, the palette) over
+/// each view, drawn through `render` at every size from 1x1. Panic sites with their
+/// first case.
+fn sweep_app(sizes: &[(u16, u16)]) -> Vec<String> {
+    type Setup = fn(&mut App);
+    let overlays: &[(&str, Setup)] = &[
+        ("hub", |a| a.go_hub()),
+        ("device", |a| a.open_device(1)),
+        ("help", |a| a.help = true),
+        ("command-panel", |a| {
+            a.command_panel = Some(CommandPanel {
+                device: 0,
+                id: "run".into(),
+                cols: 80,
+                rows: 24,
+                lines: (0..40)
+                    .map(|i| format!("\x1b[32mline {i}\x1b[0m {}", "x".repeat(i * 3)))
+                    .collect(),
+                alive: true,
+                status: None,
+                inflight: false,
+                last_poll: std::time::Instant::now(),
+                label: "echo a long command label that runs".into(),
+            })
+        }),
+        ("command-panel-empty", |a| {
+            a.command_panel = Some(CommandPanel {
+                device: 1,
+                id: "run".into(),
+                cols: 80,
+                rows: 24,
+                lines: vec![],
+                alive: false,
+                status: Some(1),
+                inflight: true,
+                last_poll: std::time::Instant::now(),
+                label: "echo hi".into(),
+            })
+        }),
+        ("creating", |a| a.creating = true),
+        ("toast", |a| {
+            a.set_notice_as(
+                NoticeKind::Error,
+                "laptop: Device unreachable over SSH ".repeat(4),
+            )
+        }),
+        ("palette-run", |a| {
+            a.input = Some(Input::Palette);
+            a.text = "run: echo hi".into();
+            a.rename_cursor = a.text.len();
+        }),
+        ("rename", |a| {
+            a.input = Some(Input::Rename);
+            a.text = "a-very-long-name-".repeat(5);
+            a.rename_cursor = a.text.len();
+        }),
+        ("add", |a| {
+            a.input = Some(Input::Add);
+            a.text = "user@host".into();
+        }),
+        ("mkdir", |a| a.input = Some(Input::Mkdir)),
+        ("peer", |a| a.dialog = Some(Dialog::Peer(1))),
+        ("jobs", |a| a.dialog = Some(Dialog::Jobs)),
+        ("provider", |a| a.dialog = Some(Dialog::Provider(1, None))),
+        ("chooser", |a| {
+            a.dialog = Some(Dialog::SessionChooser(0, "~".into()))
+        }),
+        ("remove", |a| a.dialog = Some(Dialog::RemoveDevice(1))),
+        ("edit", |a| a.dialog = Some(Dialog::EditDevice(1))),
+        ("reset", |a| a.dialog = Some(Dialog::Reset)),
+        ("exit", |a| a.dialog = Some(Dialog::PendingExit(3))),
+        ("devices", |a| {
+            a.dialog = Some(Dialog::Device(ChooseDevice::Files))
+        }),
+        ("menu", |a| {
+            a.context_menu = Some(hitmap::ContextMenu {
+                items: keymap::context_menu(a),
+                selected: 0,
+                anchor: (3, 3),
+            })
+        }),
+        ("containers", |a| a.view = View::Containers),
+        ("secrets", |a| a.view = View::Secrets),
+        ("typing", |a| {
+            a.session_preview.focused =
+                Some((a.devices[0].clone(), disposable_shell(), "cx".into()))
+        }),
+        ("files", |a| a.view = View::Files),
+        ("files-find", |a| {
+            a.view = View::Files;
+            a.input = Some(Input::Search);
+            a.text = "alp".into();
+            a.rename_cursor = 3;
+        }),
+        ("files-filter", |a| {
+            a.view = View::Files;
+            a.input = Some(Input::Filter);
+        }),
+        ("files-preview", |a| {
+            a.view = View::Files;
+            let text = "# Title\n\n```rust\nfn main() {}\n```\n- one two three four five six\n";
+            let b = a.browser.as_mut().unwrap();
+            b.preview_path = Some("/files/alpha.md".into());
+            b.preview = Some(text.into());
+            b.preview_rich = Some(RichPreview::from_value(
+                &serde_json::json!({"kind":"markdown","text":text}),
+            ));
+        }),
+        ("files-transfer", |a| {
+            a.view = View::Files;
+            let entries = a.browser.as_ref().unwrap().entries[..1].to_vec();
+            a.clipboard = Some(Clipboard {
+                container: None,
+                id: "fixture".into(),
+                device: 1,
+                entries,
+                cut: true,
+                source_label: "fixture".into(),
+            });
+            a.destination_active = true;
+        }),
+    ];
+    let ascii = caps::Caps {
+        unicode: false,
+        ..caps::Caps::default()
+    };
+    let prev = std::panic::take_hook();
+    thread_local! {
+        static AT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    std::panic::set_hook(Box::new(|info| {
+        // The first frame in cx's own source (a ratatui index panic names ratatui).
+        let trace = std::backtrace::Backtrace::force_capture().to_string();
+        let ours = trace
+            .lines()
+            .find(|l| l.contains("at ./src/") && !l.contains("/tests"))
+            .map(|l| l.trim().to_string());
+        let at = info.location().map(|l| l.to_string()).unwrap_or_default();
+        AT.with(|w| *w.borrow_mut() = ours.map_or(at.clone(), |o| format!("{o} ({at})")));
+    }));
+    let mut fails = std::collections::BTreeMap::<String, (usize, String)>::new();
+    for (name, setup) in overlays {
+        let (mut a, _rx) = file_app();
+        sessions(&mut a, 0, 5);
+        sessions(&mut a, 1, 3);
+        setup(&mut a);
+        for tier in [caps::Caps::default(), ascii] {
+            for &(w, h) in sizes {
+                let drew = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    caps::with_caps(tier, || {
+                        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+                        t.draw(|f| render(f, &a)).unwrap();
+                    })
+                }));
+                if let Err(e) = drew {
+                    let what = e
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    let at = AT.with(|w| w.borrow().clone());
+                    let what: String = what.chars().take(60).collect();
+                    let f = fails
+                        .entry(format!("{at} {what}"))
+                        .or_insert((0, String::new()));
+                    f.0 += 1;
+                    if f.1.is_empty() {
+                        f.1 = format!("{name} {w}x{h} unicode={}", tier.unicode);
+                    }
+                }
+            }
+        }
+    }
+    std::panic::set_hook(prev);
+    fails
+        .into_iter()
+        .map(|(what, (n, first))| format!("{what}: {n}x, first {first}"))
+        .collect()
+}
+
+/// The suite's share of the overlay sweep: tiny, phone, half and full terminals.
+#[test]
+fn every_overlay_renders_across_sizes() {
+    // (A light share: it runs beside the suite's timing-sensitive tests.)
+    let ws = [1, 5, 10, 16, 19, 20, 30, 40, 60, 80, 95, 120, 190, 250];
+    let hs = [1, 3, 5, 8, 16, 24, 36, 50, 80];
+    let sizes: Vec<(u16, u16)> = ws.iter().flat_map(|&w| hs.map(|h| (w, h))).collect();
+    let fails = sweep_app(&sizes);
+    assert!(fails.is_empty(), "{} panic sites: {fails:#?}", fails.len());
+}
+
+/// The whole overlay matrix: 1x1 to 250x80, every width to 140 and every height to 60.
+#[test]
+#[ignore]
+fn every_overlay_renders_at_every_size() {
+    let ws = (1..=140).chain((150..=250).step_by(10));
+    let sizes: Vec<(u16, u16)> = ws
+        .flat_map(|w| (1..=60).chain([70, 80]).map(move |h| (w, h)))
+        .collect();
+    let fails = sweep_app(&sizes);
+    assert!(fails.is_empty(), "{} panic sites: {fails:#?}", fails.len());
+}
+
+/// A highlighted folder shows its own entries where a file's preview goes (yazi's third
+/// column), and says when it is empty.
+#[test]
+fn a_highlighted_folder_previews_its_entries() {
+    let (mut a, _rx) = file_app();
+    let entry = |name: &str, kind: &str| Entry {
+        name: name.into(),
+        path: format!("/files/docs/{name}"),
+        kind: kind.into(),
+        size: 3,
+        identity: None,
+        hidden: false,
+        rename_name: None,
+        modified: None,
+    };
+    let mut child = Browser::new(0, "/files/docs".into());
+    child.entries = vec![entry("guides", "directory"), entry("inner-note.md", "file")].into();
+    a.browser.as_mut().unwrap().peek = Some(Box::new(child));
+    // Lazy: the column waits for the highlight to rest, so a folder's own first rows
+    // paint alone.
+    assert!(!draw(&a, 190, 50).contains("inner-note.md"));
+    a.browser.as_mut().unwrap().settle = Some(("/files/docs".into(), Instant::now(), true));
+    let text = draw(&a, 190, 50);
+    assert!(
+        text.contains("guides/") && text.contains("inner-note.md"),
+        "{text}"
+    );
+    let b = a.browser.as_mut().unwrap();
+    b.peek.as_mut().unwrap().entries = Vec::new().into();
+    assert!(draw(&a, 190, 50).contains("empty folder"));
+    // Still listing: nothing claims the folder is empty.
+    b_loading(&mut a);
+    assert!(!draw(&a, 190, 50).contains("empty folder"));
+}
+fn b_loading(a: &mut App) {
+    a.browser.as_mut().unwrap().peek.as_mut().unwrap().loading = true;
+}
+
+/// Every map move is undone by the opposite arrow, and a run of moves by the opposite
+/// run (Down Down, then Up Up), from every node of maps of four to eight nodes.
+#[test]
+fn the_opposite_arrow_undoes_each_map_move() {
+    for n in 3..=7 {
+        undo_map_moves(n);
+    }
+}
+fn undo_map_moves(others: usize) {
+    crate::store::isolate_test_state();
+    let (tx, _rx) = mpsc::sync_channel(64);
+    let mut devices = app().devices;
+    let names = ["north", "east", "south", "west", "relay", "robot", "nas"];
+    for &name in &names[..others] {
+        let mut d = devices[0].clone();
+        d.id = name.into();
+        d.name = name.into();
+        d.target = Some(format!("{name}.invalid"));
+        devices.push(d);
+    }
+    let mut a = App::new(devices, tx);
+    a.go_hub();
+    let node = |a: &App| a.hub_device.clone().unwrap_or_else(|| viewmodel::dev_id(0));
+    let dirs = [KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right];
+    let opposite = |k: KeyCode| match k {
+        KeyCode::Up => KeyCode::Down,
+        KeyCode::Down => KeyCode::Up,
+        KeyCode::Left => KeyCode::Right,
+        _ => KeyCode::Left,
+    };
+    for (w, h) in [(80, 48), (120, 40), (190, 50)] {
+        for start in 0..a.devices.len() {
+            for first in dirs {
+                for second in dirs {
+                    a.go_hub();
+                    a.hub_device = Some(viewmodel::dev_id(start));
+                    draw(&a, w, h);
+                    let mut path = vec![node(&a)];
+                    let mut keys = Vec::new();
+                    for k in [first, second] {
+                        a.key(KeyEvent::new(k, KeyModifiers::NONE));
+                        draw(&a, w, h);
+                        if a.hub_sessions {
+                            // Down past the map is the tiles; Up from them, the map again.
+                            a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+                            draw(&a, w, h);
+                            assert!(!a.hub_sessions);
+                            assert_eq!(node(&a), *path.last().unwrap());
+                            break;
+                        }
+                        if node(&a) == *path.last().unwrap() {
+                            continue; // (Nothing that way: it stays put.)
+                        }
+                        path.push(node(&a));
+                        keys.push(k);
+                    }
+                    for k in keys.iter().rev() {
+                        let expected = path[path.len() - 2].clone();
+                        a.key(KeyEvent::new(opposite(*k), KeyModifiers::NONE));
+                        draw(&a, w, h);
+                        path.pop();
+                        assert_eq!(
+                            node(&a),
+                            expected,
+                            "{others} others {w}x{h} from {start}: {first:?} {second:?} not undone"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Arrows never dismiss a popup: in the new-session chooser Left and Right move between
+/// its choices, in the agent step Left goes back to the step that opened it (the device
+/// chooser or the device menu), and only Esc closes either.
+#[test]
+fn arrows_move_in_popups_and_only_esc_closes_them() {
+    let (mut a, _rx) = queued_app();
+    let arrow = |a: &mut App, code| a.key(KeyEvent::new(code, KeyModifiers::NONE));
+    for dialog in [
+        Dialog::SessionChooser(0, "~".into()),
+        Dialog::Provider(1, None),
+        Dialog::Peer(1),
+        Dialog::Jobs,
+        Dialog::Device(ChooseDevice::New),
+        Dialog::RemoveDevice(1),
+        Dialog::EditDevice(1),
+        Dialog::Reset,
+        Dialog::PendingExit(1),
+    ] {
+        a.dialog = Some(dialog);
+        a.dialog_back = None;
+        for code in [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down] {
+            arrow(&mut a, code);
+            assert!(a.dialog.is_some(), "{code:?} dismissed a popup");
+        }
+        arrow(&mut a, KeyCode::Esc);
+        assert!(a.dialog.is_none(), "Esc kept a popup open");
+    }
+    // The chooser's choices sit in a row: Right, then Left, moves along it.
+    a.dialog = Some(Dialog::SessionChooser(0, "~".into()));
+    a.dialog_selected = 0;
+    arrow(&mut a, KeyCode::Right);
+    assert_eq!(a.dialog_selected, 1);
+    arrow(&mut a, KeyCode::Left);
+    assert_eq!(a.dialog_selected, 0);
+    assert!(matches!(a.dialog, Some(Dialog::SessionChooser(..))));
+    // New session -> a device -> the agent step; Left returns to the device, selected.
+    a.dialog = None;
+    a.device = 0;
+    a.choose_device(ChooseDevice::New);
+    assert!(matches!(a.dialog, Some(Dialog::Device(ChooseDevice::New))));
+    let row = a
+        .device_choices(ChooseDevice::New)
+        .iter()
+        .position(|c| *c == Some(1))
+        .unwrap();
+    a.dialog_selected = row;
+    arrow(&mut a, KeyCode::Enter);
+    assert!(matches!(a.dialog, Some(Dialog::Provider(1, None))));
+    arrow(&mut a, KeyCode::Left);
+    assert!(matches!(a.dialog, Some(Dialog::Device(ChooseDevice::New))));
+    assert_eq!(a.dialog_selected, row);
+    // The device menu's agent row, likewise.
+    a.dialog = Some(Dialog::Peer(1));
+    a.dialog_selected = 3;
+    arrow(&mut a, KeyCode::Enter);
+    assert!(matches!(a.dialog, Some(Dialog::Provider(1, None))));
+    arrow(&mut a, KeyCode::Left);
+    assert!(matches!(a.dialog, Some(Dialog::Peer(1))) && a.dialog_selected == 3);
+}
+/// The find palette and the link editor are rounded overlays (`╭╮╰╯`), like every other
+/// frame: never a square corner, at phone, half and full sizes.
+#[test]
+fn the_palette_and_the_link_editor_have_rounded_corners() {
+    let mut a = viewmodel::tests::hub_app();
+    let square = ['┌', '┐', '└', '┘'];
+    for (w, h) in [
+        (40u16, 20u16),
+        (80, 24),
+        (80, 48),
+        (95, 50),
+        (120, 40),
+        (190, 50),
+    ] {
+        a.go_hub();
+        a.open_palette("");
+        let t = draw(&a, w, h);
+        assert!(t.contains('╭') && t.contains('╯'), "palette {w}x{h}:\n{t}");
+        assert!(!t.contains(square), "palette {w}x{h}:\n{t}");
+        a.input = None;
+        a.text.clear();
+        a.view_action("edge:1-2");
+        let t = draw(&a, w, h);
+        assert!(a.edge.is_some() && t.contains('╭'), "link {w}x{h}:\n{t}");
+        assert!(!t.contains(square), "link {w}x{h}:\n{t}");
+        a.edge = None;
     }
 }

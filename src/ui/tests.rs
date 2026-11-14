@@ -7080,18 +7080,22 @@ fn yazi_ctrl_c_closes_a_tab_and_dash_stays_in_files() {
 }
 
 #[test]
-fn yazi_esc_and_ctrl_s_with_nothing_to_clear_stay_in_files() {
+fn yazi_esc_clears_first_then_leaves_files_and_ctrl_s_only_cancels_find() {
     let (mut a, _rx) = file_app();
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-    // Visual mode, then Esc twice "to be sure": the second Esc does nothing.
+    // Visual mode: Esc ends it (committing the range), the next clears the selection,
+    // and only one with nothing left to clear leaves Files (a user decision over yazi's).
     press(&mut a, 'v');
     press(&mut a, 'j');
     a.key(esc);
     assert!(a.browser.as_ref().unwrap().visual_anchor.is_none());
     a.key(esc);
-    a.key(esc);
     assert_eq!(a.view, View::Files);
+    assert!(a.browser.as_ref().unwrap().marked.is_empty());
+    a.key(esc);
+    assert_eq!(a.view, View::Work);
+    a.view = View::Files;
     // Ctrl+S cancels a find, and only that: the selection stays, Files stays.
     press(&mut a, ' ');
     a.yz.find = Some(("x".into(), false));
@@ -7120,6 +7124,23 @@ fn yazi_unsupported_defaults_give_way_to_cx_globals() {
     let (mut a, _rx) = file_app();
     press(&mut a, 'T');
     assert!(matches!(a.dialog, Some(Dialog::Jobs)));
+}
+
+#[test]
+fn yazi_n_and_bang_start_a_session_here_and_n_finds_during_a_find() {
+    for key in ['n', '!'] {
+        let (mut a, _rx) = file_app();
+        press(&mut a, key);
+        assert!(
+            matches!(a.dialog, Some(Dialog::SessionChooser(..))),
+            "{key} did not open the session chooser"
+        );
+    }
+    // While a find is active, `n` is yazi's next match, not a new session.
+    let (mut a, _rx) = file_app();
+    a.yz.find = Some(("x".into(), false));
+    press(&mut a, 'n');
+    assert!(a.dialog.is_none(), "n during a find opened a dialog");
 }
 
 #[test]

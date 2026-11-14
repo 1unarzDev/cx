@@ -18,7 +18,7 @@ One grammar on every screen: **a device letter, then a session slot or a verb**.
 | `e` + letter | The link to that device: `a p o` (outbound) / `A P O` (the way back) set key, password or off at once, `j k` move the lane bar, `u` undoes |
 | `r` (device screen) | Retry / refresh the device |
 | `f` (device screen) | Its files |
-| `H` (Shift+H), Esc Esc | The hub, from any screen, Files included (a second Esc within 400 ms). v0.2.1's `` ` `` still works in v0.2.2 and goes away after it |
+| `H` (Shift+H), Esc Esc | The hub, from any screen, Files included (a second Esc within 400 ms). v0.2.1's `` ` `` still works, unlisted, and goes away in a later release |
 | Esc | Back one level |
 | `-` | Re-attach the last detached session |
 | `/`, Ctrl+P | Find anything: sessions, devices, actions, folders, LAN neighbours; `run:` runs a command |
@@ -98,6 +98,8 @@ The crumb names the device and folder; under the list, when rows are left, the s
 Select files → `s` and the destination's letter (or `t` → choose device) → browse folder with h/l → Enter confirms transfer into the displayed destination folder. A running transfer shows on the hub (its link lit, name and percentage in the top bar); `T` opens detailed progress. `p` also pastes into the focused folder. Or copy/cut, switch devices, and paste. Incoming name conflicts rename by default; overwrite is explicit. Cross-host cuts support regular files; copy supports directories. Delete has no undo. Transfers are not snapshots of growing files.
 
 ## Search and foreground commands
+
+Leaving Files: `q` goes back, and so does Esc once there is no selection, visual range, search or filter left to clear (unlike yazi, where Esc then does nothing); `H` goes to the hub. The header's dim `‹ back` and the status line's `q back · H hub · ~ help` hint are tappable.
 
 Each device's screen lists its persistent work; file operations live on browser keys. In Files, `/` highlights matching names without hiding or reordering files; Enter finishes typing, `n`/`N` cycle matches, and Escape clears the search. `f` filters names. With no active search, `n` chooses a session profile for that folder; New session remains available through the palette while searching. `:` opens a command prompt pinned to the execution host/folder and runs it in the native terminal; Ctrl+C interrupts the command; Ctrl+Z offers Resume/Cancel; Enter returns after completion. Fish/Bash/Zsh load interactive wrappers; sh/dash commands use login startup. Shell startup themes should respect `CX_VIEWER_THEME=1` during native commands; cx does not reset the viewing terminal’s palette. Commands are foreground work; cx does not save or retry their text, and do not survive disconnect as managed sessions do.
 

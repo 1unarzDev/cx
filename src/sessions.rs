@@ -1294,12 +1294,22 @@ fn session_lock(root: &std::path::Path) -> Result<fs::File> {
 /// only where the terminal is displayed changes. Every identity CX observed is
 /// re-verified under the session lock, and failure leaves the original holder.
 pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> Result<Session> {
+    // CX_ADOPT_TIMINGS=1: each phase's milliseconds on stderr (fixtures and diagnosis).
+    let timed = std::env::var_os("CX_ADOPT_TIMINGS").is_some();
+    let mut last = std::time::Instant::now();
+    let mut phase = |name: &str| {
+        if timed {
+            eprintln!("adopt-phase {name} {}", last.elapsed().as_millis());
+        }
+        last = std::time::Instant::now();
+    };
     let (_, _, boot) = identity();
     anyhow::ensure!(
         !boot.is_empty() && boot == boot_id,
         "execution device restarted; refresh sessions"
     );
-    let relay = crate::adoption::reptyr().map_err(|e| anyhow::anyhow!(e))?;
+    let relay = crate::adoption::reptyr().map_err(anyhow::Error::msg)?;
+    phase("tool-check");
     let root = state()?;
     let _lock = session_lock(&root)?;
     let name = format!(
@@ -1322,6 +1332,7 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
                 && t.leader.start_ticks == origin.leader.start_ticks
         })
         .context("terminal changed or closed; refresh sessions")?;
+    phase("discovery");
     anyhow::ensure!(
         id == crate::adoption::session_id(&boot, &terminal)
             || (id.starts_with('$') && id[1..].bytes().all(|b| b.is_ascii_digit())),
@@ -1339,6 +1350,7 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
     );
     let snapshot = external_terminal(&terminal).context("terminal changed; refresh sessions")?;
     ensure_server()?;
+    phase("verify");
     let record = root.join(format!("{name}.json"));
     let errors = root.join(format!("{name}.adopt"));
     let leader = &terminal.leader;
@@ -1411,9 +1423,14 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
         let _ = fs::remove_file(&record);
         return Err(error);
     }
+    phase("pane");
     // Success is observed, not assumed: the relay holds the master, the
     // previous holder no longer does, and the relay dropped its capabilities.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    // The steal has 10 s from when the relay runs: while sudo still waits for the
+    // password (its askpass gives up after 300 s) the clock does not start.
+    let sudo = relay.privilege == crate::adoption::Privilege::Sudo;
+    let asked = std::time::Instant::now();
+    let mut deadline = asked + Duration::from_secs(10);
     // tmux prints nothing for a session that no longer exists, so only an
     // explicit "0" proves a live pane.
     let relay_pid = loop {
@@ -1428,6 +1445,12 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
                 || crate::adoption::descendant_holds_master(pane, terminal.index);
             if moved && !crate::adoption::holds_master(holder.process.pid, terminal.index) {
                 break pane;
+            }
+            if sudo
+                && asked.elapsed() < Duration::from_secs(310)
+                && !crate::adoption::descendant_runs(pane, &relay.path)
+            {
+                deadline = std::time::Instant::now() + Duration::from_secs(10);
             }
         } else {
             let reason = fs::read_to_string(&errors).unwrap_or_default();
@@ -1450,6 +1473,11 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
         }
         thread::sleep(Duration::from_millis(25));
     };
+    phase(if relay.privilege == crate::adoption::Privilege::Sudo {
+        "privilege+ptrace"
+    } else {
+        "ptrace"
+    });
     let _ = fs::remove_file(&errors);
     let temp = root.join(format!("{name}.tmp"));
     let finish = || -> Result<Session> {
@@ -1469,6 +1497,7 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
         Ok(session)
     };
     let outcome = finish();
+    phase("register");
     if outcome.is_ok() {
         // The source window is now empty; close it if it was single-window.
         if let Some(h) = origin.holder.as_ref() {
@@ -3450,35 +3479,84 @@ pub fn exit_copy_mode(id: &str) {
     }
 }
 pub fn attach(device: &Device, session: &Session, observe: bool) -> Result<()> {
+    match attach_command(device, session, observe)? {
+        Some(mut c) => attach_ended(
+            device,
+            c.status().context("native terminal attachment failed")?,
+        ),
+        None => attach_terminal_session(device, session, observe),
+    }
+}
+/// A remote attach whose SSH connection dropped, as opposed to a detach or the
+/// session's end (exit 0) or a refusal by the device (its own nonzero exit): the
+/// viewer reconnects instead of returning to the hub.
+#[derive(Debug)]
+pub struct Dropped;
+impl std::fmt::Display for Dropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("connection lost")
+    }
+}
+impl std::error::Error for Dropped {}
+/// ssh's own failure status (255: connection lost, reset or timed out, or the remote
+/// cx killed) or the ssh client killed by a signal. Never for a local attach.
+fn dropped(device: &Device, status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    device.target.is_some() && (status.code() == Some(255) || status.signal().is_some())
+}
+/// How a spawned attach (`attach_command`) ended.
+pub fn attach_ended(device: &Device, result: std::process::ExitStatus) -> Result<()> {
+    if dropped(device, result) {
+        return Err(Dropped.into());
+    }
+    if !result.success() {
+        bail!("native terminal attachment ended with {result}");
+    }
+    Ok(())
+}
+/// The attach of a tmux session as a command to spawn on this terminal, its local
+/// preparation (managed server settings, copy mode left) already done, so a caller can
+/// prepare it ahead; None for a terminal session (`attach` runs that one itself).
+pub fn attach_command(
+    device: &Device,
+    session: &Session,
+    observe: bool,
+) -> Result<Option<Command>> {
     if std::env::var_os("TMUX").is_some() {
         bail!("cx attachment from inside tmux requires leaving the outer client first; protected outer sessions are kept intact");
     }
     if session.terminal.is_some() {
-        let payload = attach_payload(&CheckedAttach {
-            session: session.clone(),
-            observe,
-            guard: None,
-            ascii: viewer_ascii(),
-        })?;
-        if device.target.is_some() {
-            let routed = crate::edges::interactive_ssh(device)?;
-            let mut command = Command::new("ssh");
-            command.arg("-t").args(routed.get_args());
-            command.arg(format!(
-                "~/.local/bin/cx native-attach-checked {}",
-                quote(&payload)
-            ));
-            anyhow::ensure!(
-                command
-                    .status()
-                    .context("checked remote attachment failed")?
-                    .success(),
-                ATTACH_REFUSED
-            );
-            return Ok(());
-        }
-        return native_attach_checked(&payload);
+        return Ok(None);
     }
+    attach_tmux_command(device, session, observe).map(Some)
+}
+fn attach_terminal_session(device: &Device, session: &Session, observe: bool) -> Result<()> {
+    let payload = attach_payload(&CheckedAttach {
+        session: session.clone(),
+        observe,
+        guard: None,
+        ascii: viewer_ascii(),
+    })?;
+    if device.target.is_some() {
+        let routed = crate::edges::interactive_ssh(device)?;
+        let mut command = Command::new("ssh");
+        command.arg("-t").args(routed.get_args());
+        command.arg(format!(
+            "~/.local/bin/cx native-attach-checked {}",
+            quote(&payload)
+        ));
+        let status = command
+            .status()
+            .context("checked remote attachment failed")?;
+        if dropped(device, status) {
+            return Err(Dropped.into());
+        }
+        anyhow::ensure!(status.success(), ATTACH_REFUSED);
+        return Ok(());
+    }
+    native_attach_checked(&payload)
+}
+fn attach_tmux_command(device: &Device, session: &Session, observe: bool) -> Result<Command> {
     if session.external {
         if !session.id.starts_with('$') || !session.id[1..].bytes().all(|b| b.is_ascii_digit()) {
             bail!("invalid external session identity");
@@ -3509,7 +3587,7 @@ pub fn attach(device: &Device, session: &Session, observe: bool) -> Result<()> {
     if observe {
         args.extend(["-r".into(), "-f".into(), "ignore-size".into()]);
     }
-    let mut c = if let Some(target) = &device.target {
+    let c = if let Some(target) = &device.target {
         if target.starts_with('-') || target.bytes().any(|b| b.is_ascii_whitespace() || b < 32) {
             bail!("invalid SSH target");
         }
@@ -3537,11 +3615,7 @@ pub fn attach(device: &Device, session: &Session, observe: bool) -> Result<()> {
         c.args(args);
         c
     };
-    let result = c.status().context("native terminal attachment failed")?;
-    if !result.success() {
-        bail!("native terminal attachment ended with {result}");
-    }
-    Ok(())
+    Ok(c)
 }
 
 /// Open an ordinary login terminal without requiring tmux or the CX helper.
@@ -4027,6 +4101,27 @@ fn stopped_command_choice(fd: i32, pid: libc::pid_t) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A remote attach's ssh failing on its own (255) or killed is a dropped
+    /// connection to reconnect; a detach or the session's end (0) and a refusal by
+    /// the device (its own nonzero exit) are not, and a local attach never is.
+    #[test]
+    fn remote_drops_are_not_detaches() {
+        use std::os::unix::process::ExitStatusExt;
+        let remote = Device {
+            target: Some("me@robot".into()),
+            ..crate::store::local_device()
+        };
+        let local = crate::store::local_device();
+        let exit = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+        let killed = std::process::ExitStatus::from_raw(libc::SIGKILL);
+        let is_drop = |d: &Device, s| attach_ended(d, s).is_err_and(|e| e.is::<Dropped>());
+        assert!(is_drop(&remote, exit(255)));
+        assert!(is_drop(&remote, killed));
+        assert!(attach_ended(&remote, exit(0)).is_ok());
+        assert!(attach_ended(&remote, exit(1)).is_err() && !is_drop(&remote, exit(1)));
+        assert!(!is_drop(&local, exit(255)) && !is_drop(&local, killed));
+    }
 
     /// A running server is re-sourced on update and attach: that config must carry no
     /// setting a v0.2.2 server lacks (compat_021 compares options and keys). Passthrough

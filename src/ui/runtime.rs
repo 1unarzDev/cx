@@ -475,6 +475,147 @@ pub(super) fn resume_input() {
     state.pauses = state.pauses.saturating_sub(1);
     changed.notify_all();
 }
+/// The banner a dropped remote attach shows on the bottom row while it reconnects.
+pub(super) fn reconnect_banner(retry_in: Option<Duration>) -> String {
+    match retry_in {
+        Some(wait) => format!(
+            "connection lost · reconnecting ({}s) · esc to leave",
+            wait.as_millis().div_ceil(1000).max(1)
+        ),
+        None => "connection lost · reconnecting… · esc to leave".into(),
+    }
+}
+/// Wait before the next reconnect attempt after `attempts` failed ones: at once,
+/// then 0.5 s, 1 s, 2 s, 4 s, then every 5 s.
+pub(super) fn reconnect_backoff(attempts: u32) -> Duration {
+    match attempts {
+        0 => Duration::ZERO,
+        n => (Duration::from_millis(250) * 2u32.pow(n.min(5))).min(Duration::from_secs(5)),
+    }
+}
+/// After a remote attach's connection dropped (`sessions::Dropped`), with the input
+/// thread parked and the terminal still showing the session's last screen (cx never
+/// sees the remote bytes, so it is left as tmux drew it): a one-line banner on the
+/// bottom row, and attempts to reattach the same session (by runtime identity:
+/// terminal id, server pid and start ticks) with backoff. Each attempt first
+/// confirms or rebuilds the route's master (a stuck one is stopped) and lists the
+/// device's sessions over it, which also starts the address fallback when the name
+/// stops resolving or connecting. Ok(None): reattached, then left by a detach or
+/// the session's end; Ok(Some(notice)): Esc gave up, or the session ended meanwhile.
+fn reconnect(device: &Device, session: &Session, observe: bool) -> Result<Option<String>> {
+    use crossterm::{cursor, style};
+    use std::io::Write;
+    let key = workspaces::runtime_key(session);
+    let mut attempts = 0;
+    let mut next = Instant::now();
+    let mut probe: Option<mpsc::Receiver<Result<Option<Session>>>> = None;
+    let mut shown = String::new();
+    // Modes the remote tmux client set and could not undo (mouse, focus, paste,
+    // modifyOtherKeys): reports they would send are not keys for this loop.
+    let quiet = |out: &mut io::Stdout| -> io::Result<()> {
+        out.write_all(
+            b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[>4m\x1b[?25l",
+        )?;
+        out.flush()
+    };
+    terminal::enable_raw_mode()?;
+    quiet(&mut io::stdout())?;
+    loop {
+        let now = Instant::now();
+        let text = reconnect_banner(probe.is_none().then(|| next.saturating_duration_since(now)));
+        if text != shown {
+            let (_, rows) = terminal::size()?;
+            let mut out = io::stdout();
+            crossterm::queue!(
+                out,
+                cursor::SavePosition,
+                cursor::MoveTo(0, rows.saturating_sub(1)),
+                terminal::Clear(terminal::ClearType::CurrentLine),
+                style::SetAttribute(style::Attribute::Dim),
+                style::Print(&text),
+                style::SetAttribute(style::Attribute::Reset),
+                cursor::RestorePosition
+            )?;
+            out.flush()?;
+            shown = text;
+        }
+        if let Some(rx) = &probe {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                Ok(Ok(Some(fresh))) => {
+                    probe = None;
+                    terminal::disable_raw_mode()?;
+                    match sessions::attach(device, &fresh, observe) {
+                        Ok(()) => return Ok(None),
+                        Err(e) if e.is::<sessions::Dropped>() => {
+                            terminal::enable_raw_mode()?;
+                            quiet(&mut io::stdout())?;
+                            shown.clear();
+                            attempts = 1;
+                            next = Instant::now();
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(Ok(None)) => {
+                    return Ok(Some(format!(
+                        "Session ended on {} while disconnected",
+                        identity(device)
+                    )))
+                }
+                Ok(Err(e))
+                    if matches!(
+                        e.downcast_ref::<transport::ConnectionFailure>(),
+                        Some(
+                            transport::ConnectionFailure::Authentication
+                                | transport::ConnectionFailure::HostKey
+                                | transport::ConnectionFailure::MissingHelper
+                        )
+                    ) =>
+                {
+                    return Err(e.context("connection lost"))
+                }
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    probe = None;
+                    attempts += 1;
+                    next = Instant::now() + reconnect_backoff(attempts);
+                }
+            }
+        } else if now >= next {
+            let (tx, rx) = mpsc::channel();
+            let (device, key) = (device.clone(), key.clone());
+            std::thread::spawn(move || {
+                let _ = transport::prewarm_blocking(&device);
+                let found = transport::request(&device, Operation::Sessions)
+                    .and_then(|v| Ok(serde_json::from_value::<Vec<Session>>(v)?))
+                    .map(|list| list.into_iter().find(|s| workspaces::runtime_key(s) == key));
+                let _ = tx.send(found);
+            });
+            probe = Some(rx);
+        }
+        if event::poll(Duration::from_millis(100))? {
+            if let Event::Key(k) = event::read()? {
+                let leave = k.code == KeyCode::Esc
+                    || (k.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(k.code, KeyCode::Char('\\' | '4')));
+                if leave && k.kind != KeyEventKind::Release {
+                    return Ok(Some(format!(
+                        "Left {} · connection lost · the session keeps running there",
+                        identity(device)
+                    )));
+                }
+            }
+        }
+    }
+}
+/// The frame an attach lands on (`App::landing`), alone on a cleared frame.
+fn draw_landing(screen: &mut Screen, app: &App, key: &str, area: Rect) -> Result<()> {
+    let vm = viewmodel::ViewModel::from(app);
+    if let Some(buf) = app.landing(&vm, key, area) {
+        screen.draw(|f| f.buffer_mut().merge(&buf))?;
+    }
+    Ok(())
+}
 /// DEC private mode 2026: begin / end synchronized update.
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
@@ -510,6 +651,9 @@ pub(super) fn loop_wait(app: &App, now: Instant, frame_wait: Option<Duration>) -
     }
     if let Some(next) = app.motion.wait(now) {
         wait = wait.min(next);
+    }
+    if app.expanding(now) {
+        wait = wait.min(FRAME_INTERVAL);
     }
     for deadline in [app.press_deadline()].into_iter().flatten() {
         wait = wait.min(deadline.saturating_duration_since(now));
@@ -1778,7 +1922,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             }
             dirty = true;
         }
-        if let Some(d) = app.pending_ptrace.take() {
+        if let Some((d, session)) = app.pending_ptrace.take() {
             cleanup_native_preview(&mut screen, &mut native_preview)?;
             let device = app.devices[d].clone();
             let name = if device.target.is_none() {
@@ -1796,13 +1940,19 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             screen.resume()?;
             last_interaction = Instant::now();
             match result {
-                Ok(_) => {
+                Ok(status) if status["adoption"] == "enabled (no prompt)" => {
+                    // The move continues by itself once the device reports the relay.
                     app.providers.remove(&d);
-                    app.check_providers(d);
-                    app.set_notice(
-                        "Terminal moving is set up · select the terminal again to move it".into(),
-                    );
+                    app.provider_loading.remove(&d);
+                    app.adopt_external_session(d, session);
                 }
+                Ok(status) => app.set_notice_as(
+                    NoticeKind::Error,
+                    safe_text(&format!(
+                        "Setup finished but moving is still unavailable: {}",
+                        status["reason"].as_str().unwrap_or("relay not verified")
+                    )),
+                ),
                 Err(e) => app.set_notice_as(
                     NoticeKind::Error,
                     safe_text(&format!("Setup did not complete: {e:#}")),
@@ -1927,7 +2077,26 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             }
             dirty = true;
         }
-        if app.pending_attach.is_some() && carried.is_empty() {
+        // The attach is prepared off the loop while the tile grows (its local tmux
+        // settings, the command line), dropped if the attach is.
+        if app.pending_attach.is_none() {
+            app.attach_prep = None;
+        } else if app.attach_prep.is_none() && app.expand.as_ref().is_some_and(|e| e.grow) {
+            let (d, s, observe) = app.pending_attach.clone().unwrap();
+            let device = app.devices[d].clone();
+            app.attach_prep = Some((
+                workspaces::runtime_key(&s),
+                std::thread::spawn(move || sessions::attach_command(&device, &s, observe)),
+            ));
+        }
+        // The grow plays until it lands (about three quarters of EXPAND), then hands
+        // off; a remote attach starts a round trip early, while its last frames play
+        // (no byte of it can come back sooner).
+        let size = screen.terminal.size()?;
+        let full = Rect::new(0, 0, size.width, size.height);
+        let now = Instant::now();
+        let expanding = app.attach_waits(now, full) && !app.attach_starts_early(now, full);
+        if app.pending_attach.is_some() && carried.is_empty() && !expanding {
             // Typed input stays cx-owned: a queued key, paste, click or wheel is
             // handled first and may cancel the attachment. Passive reports
             // (pointer motion, button release, focus, resize) never postpone it.
@@ -1937,29 +2106,76 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                 resume_input();
             }
         }
-        if app.pending_attach.is_some() && carried.is_empty() {
+        if app.pending_attach.is_some() && carried.is_empty() && !expanding {
             let (d, session, observe) = app.pending_attach.take().unwrap();
+            let grow = app.expand.take().filter(|e| e.grow);
+            let key = workspaces::runtime_key(&session);
+            let prepared = app
+                .attach_prep
+                .take()
+                .filter(|(k, _)| *k == key)
+                .and_then(|(_, h)| h.join().ok());
             cleanup_native_preview(&mut screen, &mut native_preview)?;
             app.stop_watches();
-            // The tmux client paints over the frame it shows: the live screen.
-            if app.show_attach_frame(&session) {
-                let size = screen.terminal.size()?;
-                screen.draw(|frame| {
-                    session_preview::render_attach_frame(
-                        frame,
-                        &app,
-                        Rect::new(0, 0, size.width, size.height),
-                    )
-                })?;
+            // The frame the tmux client paints over: the landed screen (the live
+            // screen when cx holds it), on a cleared frame. Frames still due (an early
+            // remote start) play first.
+            let spawnable = matches!(prepared, Some(Ok(Some(_))));
+            let pending = grow
+                .clone()
+                .filter(|e| spawnable && Instant::now() < e.lands_at(full));
+            let landing = app.show_attach_frame(&session) || grow.is_some();
+            if pending.is_none() && landing {
+                draw_landing(&mut screen, &app, &key, full)?;
             }
             screen.hand_off()?;
             // The drain's pause ends here; hand_off holds its own until resume.
             resume_input();
-            let result = sessions::attach(&app.devices[d], &session, observe);
+            let result = match prepared {
+                Some(Ok(Some(mut c))) => match c.spawn() {
+                    Ok(mut child) => {
+                        if let Some(e) = pending {
+                            app.expand = Some(e.clone());
+                            let end = e.lands_at(full);
+                            while Instant::now() < end {
+                                screen.draw(|f| rendering::render_with_native(f, &app, None))?;
+                                std::thread::sleep(
+                                    end.saturating_duration_since(Instant::now())
+                                        .min(FRAME_INTERVAL),
+                                );
+                            }
+                            app.expand = None;
+                            draw_landing(&mut screen, &app, &key, full)?;
+                        }
+                        child
+                            .wait()
+                            .context("native terminal attachment failed")
+                            .and_then(|status| sessions::attach_ended(&app.devices[d], status))
+                    }
+                    Err(e) => {
+                        Err(anyhow::Error::from(e).context("native terminal attachment failed"))
+                    }
+                },
+                Some(Err(e)) => Err(e),
+                _ => sessions::attach(&app.devices[d], &session, observe),
+            };
+            // A dropped connection stays in the session and reconnects (Esc leaves).
+            let (result, left) = match result {
+                Err(e) if e.is::<sessions::Dropped>() => {
+                    match reconnect(&app.devices[d], &session, observe) {
+                        Ok(left) => (Ok(()), left),
+                        Err(e) => (Err(e), None),
+                    }
+                }
+                result => (result, None),
+            };
             screen.resume()?;
             last_interaction = Instant::now();
             app.returned_from(d, &session);
             let returned = result.is_ok();
+            if returned {
+                app.start_expand(d, &session, false);
+            }
             app.set_notice_as(
                 if result.is_err() {
                     NoticeKind::Error
@@ -1967,10 +2183,12 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                     NoticeKind::Info
                 },
                 match result {
-                    Ok(()) => format!(
-                        "Returned from {} · session remains on execution host",
-                        identity(&app.devices[d])
-                    ),
+                    Ok(()) => left.unwrap_or_else(|| {
+                        format!(
+                            "Returned from {} · session remains on execution host",
+                            identity(&app.devices[d])
+                        )
+                    }),
                     Err(e) => safe_text(&format!("Attachment failed: {e:#}")),
                 },
             );
@@ -2046,6 +2264,14 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         let sel = app.map_selection();
         app.motion.track(sel.as_deref(), now);
         dirty |= app.motion.animating(now);
+        // The expand / shrink draws every frame while it plays; once done, one plain
+        // frame (a grow whose attach is due hands off instead: no flash of the tiles).
+        if app.expanding(now) {
+            dirty = true;
+        } else if app.expand.is_some() && app.pending_attach.is_none() {
+            app.expand = None;
+            dirty = true;
+        }
         dirty |= app.tick_press(now);
         dirty |= app.files_tick(now);
         // Coalesce bursts (key repeat, reply floods) to at most ~60 fps.

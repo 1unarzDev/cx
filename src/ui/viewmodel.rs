@@ -52,6 +52,7 @@ impl From<&App> for ViewModel {
             }),
             notifications: notices(app),
             transfers: transfers(app),
+            ended: ended(app),
             palette: (app.input == Some(Input::Palette)).then(|| palette(app)),
         };
         let view = screen(app, &state, &mut caps);
@@ -189,7 +190,8 @@ fn status(app: &App, d: usize) -> (DeviceStatus, String, u32) {
         u32::try_from(transport::now().saturating_sub(last)).unwrap_or(u32::MAX - 1)
     };
     let listed = || {
-        let n = w.sessions.len();
+        // Outside terminals are offered for adoption, not managed sessions.
+        let n = w.sessions.iter().filter(|s| !outside_tmux(s)).count();
         // Within the refresh's own minute it says "just now": a seconds counter would
         // redraw an idle screen every second.
         let when = if age < 60 {
@@ -203,7 +205,16 @@ fn status(app: &App, d: usize) -> (DeviceStatus, String, u32) {
         format!("{n} session{} listed {when}", if n == 1 { "" } else { "s" })
     };
     if let Some(e) = &w.error {
-        return (DeviceStatus::Down, safe_label(e), secs);
+        let seen = if last == 0 {
+            "never seen".to_string()
+        } else {
+            format!("last seen {} ago", super::views::fmt::age(secs))
+        };
+        return (
+            DeviceStatus::Down,
+            format!("{} · {seen}", safe_label(reason(e))),
+            secs,
+        );
     }
     if w.fetched == 0 {
         let word = if w.loading {
@@ -250,6 +261,15 @@ fn devices(app: &App) -> Vec<LabDevice> {
             if d.target.is_some() && app.device_policy(i).access == store::AccessMode::Directed {
                 evidence.push_str(" · single-direction");
             }
+            // Reached on a remembered address because its own name failed: said quietly.
+            let via = d
+                .target
+                .as_deref()
+                .and_then(store::via)
+                .map(|v| safe_label(&v));
+            if let Some(v) = &via {
+                evidence.push_str(&format!(" · via {v}"));
+            }
             let vitals = app.vitals.get(&d.id);
             // The link as measured: last round trip, its jitter and any loss.
             if let Some((Some(ms), _, loss, jitter)) = vitals.map(|v| v.link()) {
@@ -271,6 +291,13 @@ fn devices(app: &App) -> Vec<LabDevice> {
                 host: safe_label(&d.host),
                 status,
                 evidence,
+                why: app.work[i]
+                    .error
+                    .as_deref()
+                    .map(short_reason)
+                    .unwrap_or_default()
+                    .into(),
+                via,
                 observed_secs,
                 // Live figures only while the device answers.
                 metrics: vitals
@@ -288,6 +315,27 @@ fn devices(app: &App) -> Vec<LabDevice> {
                     .collect(),
                 joined_via: None,
                 core: app.device_policy(i).access == store::AccessMode::Core,
+                caps: app.providers.get(&i).map_or_else(Vec::new, |(caps, _)| {
+                    let has = |c: &str| caps.iter().any(|x| x == c);
+                    let mut v = vec!["shell".to_string()];
+                    v.extend(
+                        [
+                            ("claude", "claude"),
+                            ("codex", "codex"),
+                            ("containers-v1", "containers"),
+                        ]
+                        .iter()
+                        .filter(|(c, _)| has(c))
+                        .map(|(_, w)| w.to_string()),
+                    );
+                    v
+                }),
+                recent: app
+                    .launch_items(i)
+                    .1
+                    .iter()
+                    .map(|p| safe_label(&tilde(p, &d.account, d.target.is_none())))
+                    .collect(),
             }
         })
         .collect()
@@ -483,7 +531,7 @@ fn sessions(app: &App) -> Vec<LabSession> {
         .map(|(d, s)| (d, workspaces::runtime_key(&s)));
     let mut out = Vec::new();
     for d in 0..app.work.len().min(app.devices.len()) {
-        for s in app.slot_sessions(d) {
+        for (s, slot) in app.slot_keys(d) {
             let key = workspaces::runtime_key(s);
             let (screen, cols) = if live.as_ref() == Some(&(d, key.clone()))
                 && !app.session_preview_lines().is_empty()
@@ -502,7 +550,26 @@ fn sessions(app: &App) -> Vec<LabSession> {
             if s.container.is_some() && s.provider == "shell" {
                 title = format!("{title} · {}", menus::session_label(app, d, s));
             }
+            let external = outside_tmux(s);
+            let note = if app.work[d].error.is_some() {
+                Some(status(app, d).1)
+            } else if external {
+                Some(external_note(app, d))
+            } else {
+                None
+            };
+            // An outside terminal's age (it has no tmux activity clock): its start on the
+            // device's own uptime clock.
+            let age = external
+                .then(|| {
+                    let ticks: u64 = s.started.strip_prefix("ext:")?.parse().ok()?;
+                    let up = app.vitals.get(&app.devices[d].id)?.uptime_now()?;
+                    Some(up.saturating_sub(ticks / 100).min(u64::from(u32::MAX)) as u32)
+                })
+                .flatten();
             out.push(LabSession {
+                external,
+                note,
                 title,
                 device: dev_id(d),
                 provider: match s.provider.as_str() {
@@ -522,8 +589,9 @@ fn sessions(app: &App) -> Vec<LabSession> {
                     ))
                 },
                 command: safe_label(&s.provider),
-                last_activity_secs: s.idle_seconds.unwrap_or(0).min(u64::from(u32::MAX)) as u32,
-                age_secs: 0,
+                last_activity_secs: age
+                    .unwrap_or(s.idle_seconds.unwrap_or(0).min(u64::from(u32::MAX)) as u32),
+                age_secs: age.unwrap_or(0),
                 activity: app
                     .session_list
                     .levels(&app.devices[d], s, transport::now()),
@@ -532,10 +600,98 @@ fn sessions(app: &App) -> Vec<LabSession> {
                 screen,
                 screen_cols: cols,
                 id: key,
+                key: slot,
             });
         }
     }
     out
+}
+
+/// What an outside terminal's tile says: how Enter adopts it into cx (or exactly why it
+/// cannot yet), and why there is no screen.
+fn external_note(app: &App, d: usize) -> String {
+    let caps = app
+        .providers
+        .get(&d)
+        .map(|(caps, _)| caps.as_slice())
+        .unwrap_or(&[]);
+    let has = |c: &str| caps.iter().any(|x| x == c);
+    let action = if has("adopt-reptyr-v1") {
+        "outside cx · ⏎ adopt".to_string()
+    } else if has("adopt-session-v1") {
+        match app.adoption_unavailable.get(&d) {
+            // (Yama scope 3: no relay can help; say so instead of offering one.)
+            Some(why) if !why.contains("install") => format!("outside cx · cannot adopt: {why}"),
+            _ => "outside cx · ⏎ installs cx-reptyr (release asset) to adopt".to_string(),
+        }
+    } else if caps.is_empty() {
+        "outside cx · checking whether it can be adopted".to_string()
+    } else {
+        "outside cx · update cx on this device to adopt".to_string()
+    };
+    format!("{action}\nno preview: cx cannot read a plain terminal's screen")
+}
+
+/// A failure in a word, for the map's quiet row under a device.
+fn short_reason(e: &str) -> &'static str {
+    let e = e.to_ascii_lowercase();
+    if e.contains("does not resolve") {
+        "dns"
+    } else if e.contains("refused") {
+        "refused"
+    } else if e.contains("timed out") {
+        "timeout"
+    } else if e.contains("host identity") || e.contains("host key") {
+        "host key"
+    } else if e.contains("authentication") {
+        "auth"
+    } else if e.contains("helper unavailable") {
+        "no helper"
+    } else {
+        "down"
+    }
+}
+
+/// The newest session that ended on each device with nothing running (its launch
+/// panel's resume row).
+fn ended(app: &App) -> Vec<LabSession> {
+    let now = transport::now();
+    (0..app.devices.len().min(app.work.len()))
+        .filter_map(|d| {
+            let (s, at) = app.launch_items(d).0?;
+            Some(LabSession {
+                id: workspaces::runtime_key(s),
+                title: session_preview::label(s),
+                device: dev_id(d),
+                provider: match s.provider.as_str() {
+                    "claude" => Provider::Claude,
+                    "codex" => Provider::Codex,
+                    _ => Provider::Shell,
+                },
+                state: SessionState::Exited,
+                cwd: if s.directory.is_empty() {
+                    "? folder".into()
+                } else {
+                    safe_label(&tilde(
+                        &s.directory,
+                        &s.account,
+                        app.devices[d].target.is_none(),
+                    ))
+                },
+                command: safe_label(&s.provider),
+                last_activity_secs: now.saturating_sub(at).min(u64::from(u32::MAX)) as u32,
+                age_secs: 0,
+                activity: Vec::new(),
+                clients: 0,
+                unread: false,
+                screen: Vec::new(),
+                screen_cols: 0,
+                external: false,
+                note: None,
+                key: None,
+            })
+        })
+        .collect()
 }
 
 /// A session's folder with its home as `~`: this host's $HOME, or the account's usual
@@ -804,10 +960,10 @@ fn palette(app: &App) -> Vec<PaletteRow> {
             let (keys, device) = match &item.target {
                 PaletteTarget::Session(d, key) => {
                     let slot = app
-                        .slot_sessions(*d)
-                        .iter()
-                        .position(|s| workspaces::runtime_key(s) == *key)
-                        .and_then(|n| super::views::mission::SLOTS.get(n));
+                        .slot_keys(*d)
+                        .into_iter()
+                        .find(|(s, _)| workspaces::runtime_key(s) == *key)
+                        .and_then(|(_, k)| k);
                     let keys = match (letter(*d), slot) {
                         (Some(l), Some(s)) => format!("{l} {s}"),
                         _ => String::new(),

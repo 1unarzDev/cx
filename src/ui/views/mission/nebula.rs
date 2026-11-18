@@ -273,7 +273,8 @@ struct Try {
 
 /// Lay the map out in `band` (only its width and at most its height are used, so a
 /// band of the drawing's own height lays out the same).
-fn plan<'a>(cx: &Cx<'a>, band: Rect, root: &str, sel: &str) -> Plan<'a> {
+/// `tall`: rows the map may grow into (a screen with nothing running), else 0.
+fn plan<'a>(cx: &Cx<'a>, band: Rect, root: &str, sel: &str, tall: u16) -> Plan<'a> {
     let mut nodes = nodes_of(orbit::tree(cx, root, 3));
     let mut cls = cluster(cx, &mut nodes);
     let focus = nodes.iter().find(|n| n.d.id == sel).map(|n| n.cl);
@@ -293,6 +294,10 @@ fn plan<'a>(cx: &Cx<'a>, band: Rect, root: &str, sel: &str) -> Plan<'a> {
     } else {
         cap
     };
+    // A screen with nothing running grows the orbits into its free rows instead of
+    // leaving them empty around a small map. (Given apart from the band, so a band of
+    // the drawing's own height still lays out the same.)
+    let cap = cap.max(((f32::from(tall) - 2.0) / (2.0 * RING[1])).min(14.0));
     let mut ladder: Vec<(Mode, usize)> = Vec::new();
     if !cx.touch() {
         // Narrow but tall (95x50) still has room for folded clusters' letter rows.
@@ -668,13 +673,17 @@ fn ev_w(cx: &Cx, v: &[(String, Style)]) -> i32 {
 fn evidence(cx: &Cx, d: &LabDevice, up: Option<&LabEdge>, linked: bool) -> Vec<(String, Style)> {
     let mut v = Vec::new();
     if !cx.up(d) {
-        let t = if d.status == DeviceStatus::Unknown {
+        let mut t = if d.status == DeviceStatus::Unknown {
             "not probed".to_string()
         } else if d.observed_secs == crate::ui::views::NEVER_SEEN {
             "never seen".to_string()
         } else {
             format!("seen {}", super::fmt::age(d.observed_secs))
         };
+        // Why, in a word, before when.
+        if !d.why.is_empty() {
+            t = format!("{} {} {t}", d.why, cx.g("·", "-"));
+        }
         v.push((t, cx.ink(Tok::Err, 0.8)));
         return v;
     }
@@ -855,13 +864,14 @@ impl Pat {
 
 impl Pat {
     /// A link's distance between dots along its curve, in sub-cell dots (as wide as
-    /// they are tall on screen): dots fall evenly whatever the slope, a cell or more
-    /// apart, never a continuous braille line.
+    /// they are tall on screen): dots fall evenly whatever the slope, about a cell
+    /// apart (as the approved mockup), each with a clear dot of gap: never a
+    /// continuous braille line.
     fn gap(self) -> f32 {
         match self {
-            Pat::Dots => 4.0,
-            Pat::Sparse => 6.0,
-            Pat::Quiet | Pat::Ring => 10.0,
+            Pat::Dots => 2.0,
+            Pat::Sparse => 3.0,
+            Pat::Quiet | Pat::Ring => 6.0,
         }
     }
 }
@@ -1339,8 +1349,7 @@ fn label_rect(it: &It) -> R {
 
 /// Rows the map's drawing takes in `band`: the most any selection needs (a cluster
 /// blooming never moves the rows under the map).
-pub(super) fn height(cx: &Cx, band: Rect) -> u16 {
-    let root = cx.s.viewer.as_str();
+pub(super) fn height(cx: &Cx, band: Rect, root: &str, tall: u16) -> u16 {
     let mut ids = vec![root.to_string()];
     let tree = orbit::tree(cx, root, 3);
     let mut nodes = nodes_of(tree);
@@ -1348,7 +1357,7 @@ pub(super) fn height(cx: &Cx, band: Rect) -> u16 {
         ids.extend(cl.members.first().map(|&m| nodes[m].d.id.clone()));
     }
     ids.iter()
-        .map(|sel| rows_of(&plan(cx, band, root, sel)))
+        .map(|sel| rows_of(&plan(cx, band, root, sel, tall)))
         .max()
         .unwrap_or(1) as u16
 }
@@ -1380,8 +1389,10 @@ fn rings(cx: &Cx, p: &Plan) -> Vec<(f32, f32)> {
     if !ringed(cx, p.mode) || p.ring_k <= 0.0 {
         return Vec::new();
     }
+    // (A ring squeezed under three rows tall crowds its dots into solid runs.)
     (1..=p.hops.min(2))
         .map(|h| (p.r0 + p.rx * ring(h), p.ry * ring(h) * p.ring_k))
+        .filter(|&(_, ry)| ry >= 3.0)
         .collect()
 }
 
@@ -1420,25 +1431,37 @@ fn order_ids(cx: &Cx) -> Vec<String> {
     out
 }
 
-/// Draw the hub's map in `band`, `sel` selected (`focus`: the map has the keys).
-pub(super) fn draw(cx: &Cx, buf: &mut Buffer, band: Rect, sel: &str, focus: bool) {
+/// Draw the map seen from `root` (the hub's: the viewer; a device's LINKS: that
+/// device) in `band`, `sel` selected (`focus`: the map has the keys).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw(
+    cx: &Cx,
+    buf: &mut Buffer,
+    band: Rect,
+    root: &str,
+    sel: &str,
+    focus: bool,
+    tall: u16,
+) {
+    // (A picker's band on a tiny screen can reach past it.)
+    let band = band.intersection(cx.area);
     if band.width < 12 || band.height < 1 {
         return;
     }
     let s = cx.s;
-    let root = s.viewer.as_str();
     let rootd = s.device(root);
-    let p = plan(cx, band, root, sel);
+    let p = plan(cx, band, root, sel, tall);
     let mo = cx.c.motion;
+    // (The glide is the hub's: its selection moves between the viewer's nodes.)
     let from = mo
         .from
         .and_then(|i| s.devices.get(usize::from(i)))
         .map(|d| d.id.as_str())
-        .filter(|f| *f != sel && mo.moving());
+        .filter(|f| *f != sel && mo.moving() && root == s.viewer);
     let t = ease(mo.at());
     let mut items = scene(&p, rootd);
     if let Some(f) = from {
-        let q = plan(cx, band, root, f);
+        let q = plan(cx, band, root, f, tall);
         let prev = scene(&q, rootd);
         if prev.iter().map(|x| &x.key).ne(items.iter().map(|x| &x.key))
             || prev.iter().zip(&items).any(|(a, b)| a.dot != b.dot)
@@ -1717,7 +1740,10 @@ fn label(cx: &Cx, buf: &mut Buffer, p: &Plan, it: &It, r: R, pick: Option<bool>,
             let st = faded(cx, Tok::Fg, 1.0, sel_k).add_modifier(Modifier::BOLD);
             orbit::name(cx, buf, x + 2, y, d, 16, st, true);
             if p.mode == Mode::Full {
-                let mut ev = vec![("you".to_string(), cx.st(Tok::Accent))];
+                let mut ev = Vec::new();
+                if d.id == cx.s.viewer {
+                    ev.push(("you".to_string(), cx.st(Tok::Accent)));
+                }
                 ev.extend(evidence(cx, d, None, true));
                 let ew = ev_w(cx, &ev);
                 let mut xx = (it.dot.0 - ew as f32 / 2.0).round().max(0.0) as u16;
@@ -2017,14 +2043,15 @@ mod tests {
                 })
                 .collect();
             assert!(dots.len() >= 4, "{b:?}");
-            // Every dot's nearest neighbour sits 3 to 5 sub-cell dots away.
+            // Every dot's nearest neighbour sits 2 to 3 sub-cell dots away: about a
+            // cell apart, never touching.
             for &(x, y) in &dots {
                 let near = dots
                     .iter()
                     .filter(|&&q| q != (x, y))
                     .map(|&(qx, qy)| (((qx - x).pow(2) + (qy - y).pow(2)) as f32).sqrt())
                     .fold(f32::MAX, f32::min);
-                assert!((2.9..=5.0).contains(&near), "{b:?}: {near} at {x},{y}");
+                assert!((1.9..=3.0).contains(&near), "{b:?}: {near} at {x},{y}");
             }
         }
     }

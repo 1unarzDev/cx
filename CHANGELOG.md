@@ -4,6 +4,36 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 ## Unreleased
 
+## v0.3.5
+
+A hotfix on v0.3.4.
+
+### Fixes
+- **A connection blip no longer throws you out of a remote terminal.** When the connection to a device drops while you are attached (ssh lost, reset or timed out), cx stays in the session: its last screen stays up with a quiet `connection lost · reconnecting (2s) · esc to leave` line, and cx reattaches the same session by itself (at once, then after 0.5, 1, 2, 4 and every 5 s), reusing the device's warm connection or opening a new one, on an address seen working if its name stops resolving. You are back in the terminal with no keypress. Esc gives up and returns to the hub with that tile selected; if the session ended meanwhile, cx says so. Ctrl+\ and the `⏏ detach` chip still return to the hub at once, and local sessions are unchanged.
+- **Short outages do not drop a terminal at all.** Terminal connections (and the shared connection they ride) now tolerate about a minute of silence (ssh keepalives every 10 s, six missed, TCP keepalive off), so a Wi-Fi hiccup or a brief network switch passes without a reconnect. Background status checks still notice a dead device within seconds.
+
+## v0.3.4
+
+A hotfix on v0.3.3.
+
+### Fixes
+- **A device's LINKS is the hub's map.** The links graph at the bottom of a device screen, the link editor and the send-to picker now draw with the hub's nebula: the same dotted, bowed links with evenly spaced dots, colours, clusters, names and state markers, seen from that device.
+- **Denser links.** Every link on the hub and in a device's LINKS has about one dot per cell along its curve, as in the approved mockup, each dot with a clear gap.
+- **Screens with nothing running are filled, not empty.** A device with no sessions shows a launch row (`c claude`, `x codex`, `n shell`) right under its header and gives the rest of the screen to its links map, which grows to fill it; the hub with nothing running grows its map into the free rows, and a lone device sits in the welcome page's orbits. Every session tile has its own stable key (home row first, then numbers, `/ +N more` past them), recent sessions can be resumed, and recent folders are one key away.
+- **Attaching grows the tile to the screen.** A short eased expand from the tile (and a shrink back on detach) that adds at most about 40 ms to an attach; any key skips it, and it is off with reduced motion, on phones and on slow links.
+- **Adopt a terminal from another device.** Enter on an `outside cx · ⏎ adopt` tile of a remote device now moves that terminal into cx there and attaches to it, without logging in to that device first. A device that can only move terminals through a sudo prompt (which cannot reach it over SSH) no longer offers a move that fails: its tile offers the one-time setup instead (Enter installs the signed cx-reptyr with cap_sys_ptrace on that device, with one sudo password), and the move then continues by itself. Later moves on that device ask for nothing. When moving is impossible, the tile says exactly why (for example `kernel.yama.ptrace_scope=3`, which only an admin and a reboot can lower).
+- **No more "taking unusually long" while you type a password.** A move that asks for your sudo password waits for it (one prompt per move) and only then gives the move its time; it no longer fails while you are typing, which also made a retry ask again.
+- **cx-reptyr is found for unreleased builds.** Setting up moving from a cx build whose own release is not published (a hotfix deployed early) takes cx-reptyr from the latest signed release instead of failing with "cx-reptyr download unavailable" or "artifact unavailable".
+
+## v0.3.3
+
+A hotfix on v0.3.2.
+
+### Fixes
+- **An unreachable device says why, at once.** Its hub node, its strip and every one of its tiles name the reason (its name does not resolve, connection refused, no route or timed out, host key, authentication) and when it was last seen, within the connect timeout, whichever request found out. No tile stays blank and loading.
+- **Devices are reached on addresses seen working.** When a device's own name does not resolve or connect, cx tries, in order, your ssh config's `HostName` for its name, its last overlay (WARP, Tailscale) and LAN addresses from its own interfaces, then `<host>.local`. Each must present the host key already pinned for the original name (strict `HostKeyAlias`), and the one that answers is remembered and shown quietly on the device (`via 100.96.0.12`). cx never changes networking or DNS.
+- **Outside terminals on remote devices.** Agent terminals running outside cx's tmux on another device now appear on its screen and the hub as tiles marked `outside cx · ⏎ adopt`, with their agent, folder and age; Enter moves them into cx, or the tile says exactly why it cannot yet. They are not counted as managed sessions.
+
 ## v0.3.2
 
 A hotfix on v0.3.1.

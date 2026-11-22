@@ -3,6 +3,7 @@
 use super::*;
 use crate::ui::hitmap::Hit;
 use crate::ui::keymap::Cmd;
+use ratatui::buffer::Buffer;
 
 fn draw(a: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -614,6 +615,209 @@ fn idle_frames_send_nothing_and_cursor_changes_send_only_the_cursor() {
     assert!(frame_payload(&moved, &mut tail).is_none());
 }
 
+/// A terminal for what `encode` emits: CUP, CHA, ECH and SGR. Cells keep the
+/// symbol and the SGR state they were written with (as crossterm spells it).
+struct Replay {
+    width: u16,
+    cells: Vec<(String, [String; 3], Modifier)>,
+}
+impl Replay {
+    fn new(width: u16, height: u16) -> Self {
+        let blank = (" ".to_string(), Default::default(), Modifier::empty());
+        Replay {
+            width,
+            cells: vec![blank; width as usize * height as usize],
+        }
+    }
+    fn feed(&mut self, bytes: &[u8]) {
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let (mut x, mut y, mut style, mut modifier) =
+            (0u16, 0u16, <[String; 3]>::default(), Modifier::empty());
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            if let Some(seq) = rest.strip_prefix("\x1b[") {
+                let end = seq.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+                let (params, cmd) = (&seq[..end], &seq[end..=end]);
+                let n = |i: usize| {
+                    params
+                        .split(';')
+                        .nth(i)
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .unwrap_or(1)
+                };
+                match cmd {
+                    "H" => (y, x) = (n(0) - 1, n(1) - 1),
+                    "G" => x = n(0) - 1,
+                    "X" => {
+                        for k in x..x + n(0) {
+                            self.cells[(y * self.width + k) as usize] = (
+                                " ".into(),
+                                [String::new(), style[1].clone(), String::new()],
+                                Modifier::empty(),
+                            );
+                        }
+                    }
+                    "m" => {
+                        let mut parts = params.split(';').peekable();
+                        while let Some(p) = parts.next() {
+                            let color = |parts: &mut std::iter::Peekable<std::str::Split<char>>,
+                                         head: &str| {
+                                let k = if parts.peek() == Some(&"5") { 2 } else { 4 };
+                                std::iter::once(head.to_string())
+                                    .chain(parts.take(k).map(str::to_string))
+                                    .collect::<Vec<_>>()
+                                    .join(";")
+                            };
+                            match p {
+                                "38" => style[0] = color(&mut parts, p),
+                                "48" => style[1] = color(&mut parts, p),
+                                "58" => style[2] = color(&mut parts, p),
+                                "39" => style[0] = String::new(),
+                                "49" => style[1] = String::new(),
+                                "59" => style[2] = String::new(),
+                                "0" => (style, modifier) = (Default::default(), Modifier::empty()),
+                                "1" => modifier |= Modifier::BOLD,
+                                "2" => modifier |= Modifier::DIM,
+                                "3" => modifier |= Modifier::ITALIC,
+                                "4" => modifier |= Modifier::UNDERLINED,
+                                "7" => modifier |= Modifier::REVERSED,
+                                "9" => modifier |= Modifier::CROSSED_OUT,
+                                "22" => modifier -= Modifier::BOLD | Modifier::DIM,
+                                "23" => modifier -= Modifier::ITALIC,
+                                "24" => modifier -= Modifier::UNDERLINED,
+                                "27" => modifier -= Modifier::REVERSED,
+                                "29" => modifier -= Modifier::CROSSED_OUT,
+                                other => panic!("unexpected SGR {other}"),
+                            }
+                        }
+                    }
+                    other => panic!("unexpected CSI {other}"),
+                }
+                rest = &seq[end + 1..];
+            } else {
+                let end = rest.find('\x1b').unwrap_or(rest.len());
+                for g in ratatui::text::Span::raw(&rest[..end]).styled_graphemes(Style::default()) {
+                    self.cells[(y * self.width + x) as usize] =
+                        (g.symbol.to_string(), style.clone(), modifier);
+                    x += ratatui::text::Span::raw(g.symbol).width() as u16;
+                }
+                rest = &rest[end..];
+            }
+        }
+    }
+    /// Every cell matches `want` (cells under a wide symbol aside; a blank cell's
+    /// foreground does not show).
+    fn assert_shows(&self, want: &Buffer) {
+        fn spelled(c: Color, command: impl crossterm::Command) -> String {
+            let mut out = String::new();
+            if c != Color::Reset {
+                command.write_ansi(&mut out).unwrap();
+            }
+            out.trim_start_matches("\x1b[")
+                .trim_end_matches('m')
+                .to_string()
+        }
+        let width = |s: &str| ratatui::text::Span::raw(s).width();
+        let mut covered = false;
+        for (i, (cell, got)) in want.content.iter().zip(&self.cells).enumerate() {
+            if !std::mem::replace(&mut covered, width(cell.symbol()) > 1) {
+                let style = [
+                    spelled(
+                        cell.fg,
+                        crossterm::style::SetForegroundColor(cell.fg.into()),
+                    ),
+                    spelled(
+                        cell.bg,
+                        crossterm::style::SetBackgroundColor(cell.bg.into()),
+                    ),
+                    spelled(
+                        cell.underline_color,
+                        crossterm::style::SetUnderlineColor(cell.underline_color.into()),
+                    ),
+                ];
+                let blank = cell.symbol() == " " && cell.modifier.is_empty();
+                assert_eq!(got.0, cell.symbol(), "symbol at {i}");
+                assert_eq!(got.1[1], style[1], "background at {i}");
+                assert_eq!(got.2, cell.modifier, "modifiers at {i}");
+                if !blank {
+                    assert_eq!(got.1, style, "colours at {i}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn encoded_frames_show_exactly_the_buffer_in_fewer_bytes() {
+    use ratatui::backend::Backend as _;
+    use ratatui::style::Stylize;
+    let area = Rect::new(0, 0, 40, 6);
+    // Varied rows: colour and attribute changes, wide symbols, gaps and long blanks.
+    let frame = |seed: u64| {
+        let mut buffer = Buffer::empty(area);
+        let mut state = seed;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for y in 0..area.height {
+            let mut x = next() % 6;
+            while x < 36 {
+                let word = ["ab", "漢字", "│ ", "x", "  ", "▌n"][next() % 6];
+                let style = [
+                    Style::new(),
+                    Style::new().blue(),
+                    Style::new().fg(Color::Indexed(8)).bold(),
+                    Style::new().fg(Color::Rgb(1, 2, 3)).on_red(),
+                    Style::new()
+                        .dim()
+                        .underlined()
+                        .underline_color(Color::Green),
+                    Style::new().reversed().italic(),
+                ][next() % 6];
+                buffer.set_string(x as u16, y, word, style);
+                x += word.chars().count() + next() % 9;
+            }
+        }
+        buffer
+    };
+    for seed in 0..60 {
+        let (before, after) = (frame(seed), frame(seed + 1000));
+        let mut screen = Replay::new(area.width, area.height);
+        let mut first = Vec::new();
+        encode(&mut first, Buffer::empty(area).diff(&before)).unwrap();
+        screen.feed(&first);
+        screen.assert_shows(&before);
+        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+        encode(&mut ours, before.diff(&after)).unwrap();
+        ratatui::backend::CrosstermBackend::new(&mut theirs)
+            .draw(before.diff(&after).into_iter())
+            .unwrap();
+        assert!(
+            ours.len() <= theirs.len(),
+            "seed {seed}: {} > {}",
+            ours.len(),
+            theirs.len()
+        );
+        screen.feed(&ours);
+        screen.assert_shows(&after);
+    }
+    // A long blank run is erased in place, a jump along the row moves by column.
+    let mut wide = Buffer::empty(area);
+    wide.set_string(0, 0, "x".repeat(30), Style::new());
+    let mut bytes = Vec::new();
+    encode(&mut bytes, wide.diff(&Buffer::empty(area))).unwrap();
+    assert!(bytes.starts_with(b"\x1b[1;1H\x1b[30X"), "{bytes:?}");
+    let mut gap = Buffer::empty(area);
+    gap.set_string(2, 1, "a", Style::new());
+    gap.set_string(9, 1, "b", Style::new());
+    bytes.clear();
+    encode(&mut bytes, Buffer::empty(area).diff(&gap)).unwrap();
+    assert!(bytes.starts_with(b"\x1b[2;3Ha\x1b[10Gb"), "{bytes:?}");
+}
+
 #[test]
 fn secrets_render_everywhere_and_never_move_the_session_selection() {
     let (mut a, _rx) = queued_app();
@@ -1173,7 +1377,11 @@ fn help_is_the_table_of_the_screen_below() {
     }
     let text = draw(&a, 120, 40);
     assert!(text.contains("IN A DEVICE"), "{text}");
-    assert!(text.contains("b E X") && text.contains("w p t"), "{text}");
+    assert!(
+        text.contains("C X") && text.contains("resume claude"),
+        "{text}"
+    );
+    assert!(text.contains("b E D") && text.contains("w p t"), "{text}");
     // Files is yazi's: `~` opens its help, the keymap with the user's prepends first.
     let (mut a, _rx) = file_app();
     press(&mut a, '~');
@@ -2232,4 +2440,196 @@ fn a_lone_device_starts_from_the_hub_with_one_key() {
         .try_iter()
         .any(|t| matches!(&t.op, Operation::Create(c) if c.provider == "codex"));
     assert!(started || matches!(&a.dialog, Some(Dialog::SessionChooser(0, _))));
+}
+
+/// `⌫` on the hub's sessions zone and in peek asks visibly (the next key used to
+/// cancel a question only the device view drew); a second `⌫` stops. From the map,
+/// where no session is in view, `⌫` asks nothing.
+#[test]
+fn hub_and_peek_show_the_stop_question_and_a_second_backspace_stops() {
+    let (mut a, rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    a.go_hub();
+    a.hub_sessions = false;
+    bksp(&mut a);
+    assert!(a.stop_armed.is_none(), "the map has no session in view");
+    a.hub_sessions = true;
+    let _ = rx.try_iter().count();
+    bksp(&mut a);
+    let (_, armed) = a.stop_armed.clone().expect("armed");
+    let screen = draw(&a, 160, 48);
+    assert!(
+        screen.contains(&format!("stop shell {} · /tmp/cx-disposable?", armed.name))
+            && screen.contains("again to stop"),
+        "{screen}"
+    );
+    assert!(screen.contains("stop it"), "footer: {screen}");
+    bksp(&mut a);
+    assert!(rx
+        .try_iter()
+        .any(|t| matches!(t.op, Operation::StopSession { id, .. } if id == armed.id)));
+
+    press(&mut a, ' ');
+    assert!(a.peek);
+    bksp(&mut a);
+    let (_, armed) = a.stop_armed.clone().expect("armed in peek");
+    let screen = draw(&a, 160, 48);
+    assert!(
+        screen.contains(&format!("stop shell {} · /tmp/cx-disposable?", armed.name))
+            && screen.contains("stop it"),
+        "{screen}"
+    );
+    bksp(&mut a);
+    assert!(rx
+        .try_iter()
+        .any(|t| matches!(t.op, Operation::StopSession { id, .. } if id == armed.id)));
+}
+
+/// A remote capability check older than a minute no longer costs a third `⌫`: the
+/// question is asked at once while Info refreshes, and only an answer that says
+/// "unsupported" refuses at the confirm.
+#[test]
+fn one_double_backspace_stops_a_remote_session_with_a_stale_check() {
+    let (mut a, rx) = queued_app();
+    let mut s = disposable_shell();
+    s.provider = "claude".into();
+    a.work[1].sessions = vec![s];
+    a.work[1].fetched = transport::now();
+    a.providers.insert(
+        1,
+        (vec!["stop-agent-session-v1".into()], transport::now() - 120),
+    );
+    a.open_device(1);
+    let _ = rx.try_iter().count();
+    bksp(&mut a);
+    assert!(a.stop_armed.is_some(), "asked at once");
+    bksp(&mut a);
+    let ops: Vec<_> = rx.try_iter().map(|t| t.op).collect();
+    assert!(ops.iter().any(|o| matches!(o, Operation::Info)), "{ops:?}");
+    assert!(
+        ops.iter().any(
+            |o| matches!(o, Operation::StopAgentSession { provider, .. } if provider == "claude")
+        ),
+        "{ops:?}"
+    );
+    // An old helper: the refreshed answer arrives between the two presses.
+    a.providers
+        .insert(1, (vec!["claude".into()], transport::now() - 120));
+    bksp(&mut a);
+    assert!(a.stop_armed.is_some());
+    a.providers
+        .insert(1, (vec!["claude".into()], transport::now()));
+    bksp(&mut a);
+    assert!(!rx
+        .try_iter()
+        .any(|t| matches!(t.op, Operation::StopAgentSession { .. })));
+}
+
+/// An agent in a terminal outside tmux stops through StopExternal (identity checked
+/// on its host) when that host's cx can; otherwise the old refusal stays.
+#[test]
+fn backspace_stops_an_outside_agent_through_stop_external() {
+    let (mut a, rx) = queued_app();
+    let outside: Session = serde_json::from_value(serde_json::json!({
+        "id":"ext-0123456789abcdef","name":"claude · proj","directory":"/proj","provider":"claude",
+        "host":"laptop","account":"peace","pid":700,"started":"ext:900","boot_id":"boot",
+        "external":true,"socket":null,
+        "origin":{"kind":"terminal","tty":"/dev/pts/4","leader":{"pid":700,"start_ticks":"900"},
+                  "holder":{"pid":699,"start_ticks":"899"}}
+    }))
+    .unwrap();
+    a.work[1].sessions = vec![outside];
+    a.work[1].fetched = transport::now();
+    a.providers
+        .insert(1, (vec!["stop-agent-session-v1".into()], transport::now()));
+    a.open_device(1);
+    let _ = rx.try_iter().count();
+    bksp(&mut a);
+    assert!(a.stop_armed.is_none(), "an older helper cannot stop it");
+    a.providers
+        .insert(1, (vec!["stop-external-v1".into()], transport::now()));
+    bksp(&mut a);
+    let screen = draw(&a, 160, 48);
+    assert!(screen.contains("stop proj claude · /proj?"), "{screen}");
+    bksp(&mut a);
+    assert!(rx.try_iter().any(|t| matches!(t.op,
+        Operation::StopExternal { id, origin, boot_id }
+            if id == "ext-0123456789abcdef" && origin.leader.pid == 700 && boot_id == "boot")));
+    // A shell outside tmux is not an agent: nothing to stop.
+    a.work[1].sessions[0].provider = "shell".into();
+    bksp(&mut a);
+    assert!(a.stop_armed.is_none());
+}
+
+/// The hub says where its bare `c x n` start, quietly on the SESSIONS rule, at every
+/// size (phones included), the folder cut from the left; a tap on its key launches as
+/// the key does.
+#[test]
+fn hub_shows_where_bare_launch_keys_start_at_every_size() {
+    let (tx, rx) = mpsc::sync_channel(64);
+    let mut devices = app().devices;
+    let mut remote = devices[0].clone();
+    remote.id = "remote".into();
+    remote.name = "laptop".into();
+    remote.target = Some("laptop".into());
+    devices.push(remote);
+    let mut a = App::new(devices, tx);
+    a.onboarding_dismissed = true;
+    a.here = Some("/srv/work/projects/robot-arm".into());
+    a.go_hub();
+    for (w, h) in [(120, 40), (80, 24), (60, 30), (40, 20), (36, 40)] {
+        let text = draw(&a, w, h);
+        let row = text
+            .lines()
+            .find(|l| l.contains("SESSIONS"))
+            .unwrap_or_else(|| panic!("{w}x{h}: no SESSIONS rule\n{text}"));
+        assert!(row.contains("here "), "{w}x{h}: {row}\n{text}");
+        assert!(row.contains("robot-arm"), "{w}x{h}: {row}");
+        if std::env::var_os("CX_PRINT").is_some() {
+            println!("{w}x{h}\n{text}\n");
+        }
+    }
+    // Wide: the whole folder and the keys (this device selected and idle: its launch
+    // row under the rule shows the keys, so the rule shows the folder alone).
+    let text = draw(&a, 120, 40);
+    assert!(text.contains("here /srv/work/projects/robot-arm"), "{text}");
+    assert!(text.contains(" c  claude"), "{text}");
+    // With sessions, the rule carries the keys as well, and each taps as its key.
+    sessions(&mut a, 1, 2);
+    for (w, h) in [(120, 40), (80, 24), (40, 20)] {
+        let text = draw(&a, w, h);
+        let row = text.lines().find(|l| l.contains("SESSIONS")).unwrap();
+        assert!(
+            row.contains(" n  here ") && row.contains("robot-arm"),
+            "{w}x{h}: {row}\n{text}"
+        );
+        if std::env::var_os("CX_PRINT").is_some() {
+            println!("{w}x{h}\n{text}\n");
+        }
+    }
+    let text = draw(&a, 120, 40);
+    let (y, row) = text
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("SESSIONS"))
+        .unwrap();
+    let x = row.chars().collect::<String>().find(" n  here").unwrap();
+    let x = row[..x].chars().count() as u16 + 1;
+    let _ = rx.try_iter().count();
+    click(&mut a, x, y as u16, Rect::new(0, 0, 120, 40));
+    assert!(
+        rx.try_iter().any(|t| matches!(&t.op, Operation::Create(c)
+            if c.provider == "shell" && c.directory == "/srv/work/projects/robot-arm")),
+        "a tap on the rule's n starts a shell here"
+    );
+    a.creating = false;
+    // This device's screen: its launch row says it too, where the row has room.
+    a.open_device(0);
+    for (w, h) in [(120, 40), (80, 24)] {
+        let text = draw(&a, w, h);
+        assert!(text.contains("robot-arm"), "{w}x{h}\n{text}");
+        if std::env::var_os("CX_PRINT").is_some() {
+            println!("{w}x{h}\n{text}\n");
+        }
+    }
 }

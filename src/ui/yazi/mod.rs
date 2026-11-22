@@ -91,9 +91,12 @@ pub(super) enum Y {
     NotInCx(&'static str),
     /// cx's own: the send-to popup (kept from the earlier Files view).
     SendTo,
-    /// cx's own: a new agent or shell session in this folder (`!`, free in yazi; `T`
-    /// stays cx's transfers, as everywhere else).
+    /// cx's own: `!` `<Enter>` (and `n` outside a find), the full new-session chooser for
+    /// this folder (`!` is free in yazi; `T` stays cx's transfers, as everywhere else).
     NewSession,
+    /// cx's own: `!` then `c`/`x`/`n` starts Claude, Codex or a shell in this folder, in
+    /// its last mode (a device screen's `c`/`x`/`n`).
+    Launch(&'static str),
 }
 
 impl Y {
@@ -360,7 +363,22 @@ pub(super) fn keymap() -> &'static [Bind] {
                 "Switch this tab to another device (its hub letter)"
             ),
             b!(["e"], SendTo, "Send selected files to a device (picker)"),
-            b!(["!"], NewSession, "New session in this folder"),
+            b!(
+                ["!", "c"],
+                Launch("claude"),
+                "New claude in this folder, last mode"
+            ),
+            b!(
+                ["!", "x"],
+                Launch("codex"),
+                "New codex in this folder, last mode"
+            ),
+            b!(["!", "n"], Launch("shell"), "New shell in this folder"),
+            b!(
+                ["!", "<Enter>"],
+                NewSession,
+                "New session in this folder: the chooser"
+            ),
         ]
     })
 }
@@ -1170,6 +1188,15 @@ impl App {
             }
             SendTo => self.send_pick = true,
             NewSession => self.session_shortcut(),
+            Launch(provider) => match self.browser.as_ref() {
+                // A container's folder: its chooser (its agents run inside it).
+                Some(b) if b.container.is_some() => self.session_shortcut(),
+                Some(b) => {
+                    let (d, path) = (b.device, b.path.clone());
+                    self.quick_launch(d, path, provider, false);
+                }
+                None => {}
+            },
         }
     }
 
@@ -1817,7 +1844,7 @@ impl App {
             } else {
                 Some("No items".into())
             },
-            size_max: b.entries.iter().map(|e| e.size).max().unwrap_or(0),
+            size_max: all.size_max(),
             rows: rows_vec,
         };
         // Parent column, from the listing cache.
@@ -1848,29 +1875,20 @@ impl App {
                 let listed = self
                     .browser_cache
                     .get(&(device, e.path.clone(), scope.clone()))
-                    .map(|c| (c.entries.clone(), c.selected))
-                    .or_else(|| {
-                        b.peek
-                            .as_ref()
-                            .filter(|p| p.path == e.path && !p.loading)
-                            .map(|p| (p.entries.clone(), p.selected))
-                    });
+                    .or_else(|| b.peek.as_deref().filter(|p| p.path == e.path && !p.loading));
                 v.preview = Some(match listed {
-                    Some((entries, sel)) => {
-                        let shown: Vec<&Entry> = entries
-                            .iter()
-                            .filter(|x| b.show_hidden || !x.hidden)
-                            .collect();
-                        let sel = sel.min(shown.len().saturating_sub(1));
-                        let off = scrolled(0, sel, shown.len(), rows);
+                    Some(c) => {
+                        // Its index, not a filtered copy: a 100k listing is O(1) a frame.
+                        let shown = c.index.borrow_mut().visible(&c.entries, b.show_hidden, "");
+                        let len = shown.len();
+                        let sel = c.selected.min(len.saturating_sub(1));
+                        let off = scrolled(0, sel, len, rows);
                         Preview::Folder(Column {
-                            hovered: (!shown.is_empty()).then(|| sel - off),
-                            empty: shown.is_empty().then(|| "No items".into()),
+                            hovered: (len > 0).then(|| sel - off),
+                            empty: (len == 0).then(|| "No items".into()),
                             size_max: 0,
-                            rows: shown
-                                .iter()
-                                .skip(off)
-                                .take(rows)
+                            rows: (off..(off + rows).min(len))
+                                .filter_map(|i| shown.get(i))
                                 .map(|x| to_row(x, Mark::None))
                                 .collect(),
                         })

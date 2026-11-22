@@ -746,6 +746,12 @@ fn inspect_observed(
         })
         .unwrap_or_else(|| "unknown".into());
     let started = format!("{}:{process_start}", observed.created);
+    if let Some(p) = prior
+        .as_ref()
+        .filter(|p| p.pid != pid || p.started != started)
+    {
+        heal_adopted(&name, p, pid, &started);
+    }
     let original_provider = prior
         .as_ref()
         .map(|s| s.provider.as_str())
@@ -1228,6 +1234,16 @@ fn origin(terminal: &crate::adoption::Terminal) -> crate::model::ExternalOrigin 
     }
 }
 fn external_terminals() -> Vec<crate::adoption::Terminal> {
+    // Debug builds are test builds: they list terminals only inside tests/isolate.sh
+    // (a pid namespace not the machine's first one, inode 0xEFFFFFFC, whose private
+    // /dev/shm holds its marker; a container's own namespace has none), so a fixture
+    // viewer or helper can never offer a real terminal. tests/isolation.py is the twin.
+    let private = std::fs::read_link("/proc/self/ns/pid")
+        .is_ok_and(|ns| ns != std::path::Path::new("pid:[4026531836]"))
+        && std::path::Path::new("/dev/shm/cx-isolated").exists();
+    if cfg!(debug_assertions) && !private {
+        return vec![];
+    }
     // This install, and its replaced copies other viewers may still run after an update.
     let mut executables = vec![];
     if let Ok(exe) = crate::self_exe() {
@@ -1273,7 +1289,8 @@ fn external_terminals() -> Vec<crate::adoption::Terminal> {
     .0
 }
 
-fn session_lock(root: &std::path::Path) -> Result<fs::File> {
+/// The session lock; `wait: false` gives up at once when another holder has it.
+fn session_lock(root: &std::path::Path, wait: bool) -> Result<fs::File> {
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1281,10 +1298,29 @@ fn session_lock(root: &std::path::Path) -> Result<fs::File> {
         .write(true)
         .mode(0o600)
         .open(root.join("sessions.lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+    let flags = if wait {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_EX | libc::LOCK_NB
+    };
+    if unsafe { libc::flock(lock.as_raw_fd(), flags) } != 0 {
         bail!("session lock unavailable");
     }
     Ok(lock)
+}
+/// Replace a session's record atomically (a temporary file, then rename).
+fn write_record(root: &std::path::Path, name: &str, session: &Session) -> Result<()> {
+    let temp = root.join(format!("{name}.tmp"));
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temp)?;
+    f.write_all(&serde_json::to_vec(session)?)?;
+    f.sync_all()?;
+    fs::rename(&temp, root.join(format!("{name}.json")))?;
+    Ok(())
 }
 
 /// Move a terminal started outside CX into the managed tmux server.
@@ -1311,7 +1347,7 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
     let relay = crate::adoption::reptyr().map_err(anyhow::Error::msg)?;
     phase("tool-check");
     let root = state()?;
-    let _lock = session_lock(&root)?;
+    let _lock = session_lock(&root, true)?;
     let name = format!(
         "cx-{:x}",
         Sha256::digest(format!(
@@ -1424,8 +1460,10 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
         return Err(error);
     }
     phase("pane");
-    // Success is observed, not assumed: the relay holds the master, the
-    // previous holder no longer does, and the relay dropped its capabilities.
+    // Success is observed, not assumed: the pane (the relay) lives on, the leader
+    // is unchanged and the previous holder no longer holds the master. The relay
+    // itself is not read: a setcap or sudo relay is non-dumpable, so its
+    // descriptors are hidden from this user.
     // The steal has 10 s from when the relay runs: while sudo still waits for the
     // password (its askpass gives up after 300 s) the clock does not start.
     let sudo = relay.privilege == crate::adoption::Privilege::Sudo;
@@ -1439,11 +1477,11 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
             .ok()
             .and_then(|p| p.parse::<u32>().ok());
         if let Some(pane) = pane.filter(|_| !dead) {
-            // The master now lives under the pane (the relay, possibly beneath
-            // sudo) and no longer in the previous holder.
-            let moved = crate::adoption::holds_master(pane, terminal.index)
-                || crate::adoption::descendant_holds_master(pane, terminal.index);
-            if moved && !crate::adoption::holds_master(holder.process.pid, terminal.index) {
+            if crate::adoption::moved(
+                &leader.identity(),
+                &holder.process.identity(),
+                terminal.index,
+            ) {
                 break pane;
             }
             if sudo
@@ -1484,25 +1522,15 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
         let mut session = inspect(true, &name)?;
         session.pid = relay_pid;
         session.origin = Some(origin.clone());
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temp)?;
-        f.write_all(&serde_json::to_vec(&session)?)?;
-        f.sync_all()?;
-        fs::rename(&temp, &record)?;
+        write_record(&root, &name, &session)?;
         set_managed_status(&session, viewer_ascii())?;
         Ok(session)
     };
     let outcome = finish();
     phase("register");
     if outcome.is_ok() {
-        // The source window is now empty; close it if it was single-window.
-        if let Some(h) = origin.holder.as_ref() {
-            crate::adoption::close_empty_holder(h, &origin.kind);
-        }
+        // The source window is now empty: kill it if it was single-window.
+        settle_adopted(&name, origin);
     }
     outcome.map_err(|error| {
         // The moved terminal ended immediately (its relay exits with it).
@@ -1514,6 +1542,50 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
             error.context("terminal unavailable after moving")
         }
     })
+}
+
+/// A verified move's leftovers: the relay's error file and the emptied source window.
+fn settle_adopted(name: &str, origin: &crate::model::ExternalOrigin) {
+    if let Ok(root) = state() {
+        let _ = fs::remove_file(root.join(format!("{name}.adopt")));
+    }
+    if let Some(h) = origin.holder.as_ref() {
+        crate::adoption::close_empty_holder(h, &origin.kind);
+    }
+}
+/// Finish a move whose success check gave up: its record still carries the
+/// identity from before the move (`ext:` start, the old leader pid), so stop
+/// refuses it, and its frozen source window could still kill it. Once the move
+/// is verifiable (the leader is unchanged, the old holder holds no master) the
+/// record takes the live pane's identity. The pane is the relay for this record
+/// by construction: CX started it under the session lock, named after this
+/// origin, and the relay exits when a steal fails or its terminal closes. The
+/// relay's own descriptors are never needed (a setcap/sudo relay hides them).
+/// Idempotent; runs only while a record differs from its live pane.
+fn heal_adopted(name: &str, prior: &Session, pid: u32, started: &str) {
+    let Some(origin) = prior.origin.as_ref() else {
+        return;
+    };
+    let (Some(holder), Ok(index)) = (origin.holder.as_ref(), adopted_index(origin)) else {
+        return;
+    };
+    if !crate::adoption::moved(&origin.leader, holder, index) {
+        return;
+    }
+    let mut healed = prior.clone();
+    healed.pid = pid;
+    healed.started = started.to_string();
+    // Under the session lock, never waiting for it: a move or stop in progress
+    // holds it (an adopt's own listing included), and the next listing heals.
+    let Ok(root) = state() else {
+        return;
+    };
+    let Ok(_lock) = session_lock(&root, false) else {
+        return;
+    };
+    if write_record(&root, name, &healed).is_ok() {
+        settle_adopted(name, origin);
+    }
 }
 
 fn adopted_index(origin: &crate::model::ExternalOrigin) -> Result<u32> {
@@ -1747,9 +1819,105 @@ pub fn reset() -> Result<serde_json::Value> {
     }))
 }
 
+/// End the agent of a terminal outside tmux after re-checking every identity
+/// `adopt` checks (boot, leader, holder, terminal): SIGHUP to the agent's
+/// process group, SIGKILL to what is left of it after 3 s. The window itself is
+/// left to its terminal app.
+pub fn stop_external(
+    id: &str,
+    origin: &crate::model::ExternalOrigin,
+    boot_id: &str,
+) -> Result<serde_json::Value> {
+    let (_, _, boot) = identity();
+    anyhow::ensure!(
+        !boot.is_empty() && boot == boot_id,
+        "execution device restarted; refresh sessions"
+    );
+    let terminal = external_terminals()
+        .into_iter()
+        .find(|t| {
+            t.tty() == origin.tty
+                && t.leader.pid == origin.leader.pid
+                && t.leader.start_ticks == origin.leader.start_ticks
+        })
+        .context("terminal changed or closed; refresh sessions")?;
+    anyhow::ensure!(
+        id == crate::adoption::session_id(&boot, &terminal),
+        "invalid external session identity"
+    );
+    let holder = terminal.holder.as_ref().map(|h| h.process.identity());
+    anyhow::ensure!(
+        holder.as_ref().map(|h| (h.pid, &h.start_ticks))
+            == origin.holder.as_ref().map(|h| (h.pid, &h.start_ticks)),
+        "terminal owner changed; refresh sessions"
+    );
+    let (_, agent) = foreground_provider(terminal.leader.pid)
+        .context("no agent runs in this terminal; nothing was stopped")?;
+    let (group, _, _) = terminal_group(agent.pid).context("agent ended; refresh sessions")?;
+    anyhow::ensure!(
+        group > 0 && group == terminal.foreground,
+        "agent changed; refresh sessions"
+    );
+    let members = crate::adoption::group_members(group, terminal.leader.pid as i32);
+    let signalled = crate::adoption::reap(&members, libc::SIGHUP, Duration::from_secs(3));
+    Ok(serde_json::json!({"status": "stopped", "signalled": signalled}))
+}
+
+/// The stop request for a listed session, with the helper capability it needs:
+/// a shell or agent session CX manages, or an agent in a terminal outside tmux.
+/// The execution host re-checks every identity it carries.
+pub fn stop_operation(s: &Session) -> Result<(crate::model::Operation, &'static str)> {
+    use crate::model::Operation;
+    if s.external {
+        let origin = s
+            .origin
+            .clone()
+            .filter(|_| ["codex", "claude"].contains(&s.provider.as_str()))
+            .context("only CX sessions and agents outside tmux can be stopped")?;
+        return Ok((
+            Operation::StopExternal {
+                id: s.id.clone(),
+                origin,
+                boot_id: s.boot_id.clone(),
+            },
+            "stop-external-v1",
+        ));
+    }
+    match s.provider.as_str() {
+        "shell" => Ok((
+            Operation::StopSession {
+                id: s.id.clone(),
+                pid: s.pid,
+                started: s.started.clone(),
+                boot_id: s.boot_id.clone(),
+                all_panes: true,
+            },
+            "stop-session-v1",
+        )),
+        "codex" | "claude" => Ok((
+            Operation::StopAgentSession {
+                id: s.id.clone(),
+                pid: s.pid,
+                started: s.started.clone(),
+                boot_id: s.boot_id.clone(),
+                provider: s.provider.clone(),
+                all_panes: true,
+            },
+            "stop-agent-session-v1",
+        )),
+        _ => bail!("only CX sessions and agents outside tmux can be stopped"),
+    }
+}
+
 /// Stop the exact CX-owned runtime shown at confirmation; preserve external sessions.
-pub fn stop_shell(id: &str, pid: u32, started: &str, boot_id: &str) -> Result<serde_json::Value> {
-    stop_managed(id, pid, started, boot_id, "shell")
+pub fn stop_shell(
+    id: &str,
+    pid: u32,
+    started: &str,
+    boot_id: &str,
+    all_panes: bool,
+) -> Result<serde_json::Value> {
+    stop_managed(id, pid, started, boot_id, "shell", all_panes)
 }
 pub fn stop_agent(
     id: &str,
@@ -1757,12 +1925,13 @@ pub fn stop_agent(
     started: &str,
     boot_id: &str,
     provider: &str,
+    all_panes: bool,
 ) -> Result<serde_json::Value> {
     anyhow::ensure!(
         ["codex", "claude"].contains(&provider),
         "unsupported agent stop profile"
     );
-    stop_managed(id, pid, started, boot_id, provider)
+    stop_managed(id, pid, started, boot_id, provider, all_panes)
 }
 fn stop_managed(
     id: &str,
@@ -1770,6 +1939,7 @@ fn stop_managed(
     started: &str,
     boot_id: &str,
     provider: &str,
+    all_panes: bool,
 ) -> Result<serde_json::Value> {
     if id.len() != 67
         || !id.starts_with("cx-")
@@ -1799,12 +1969,17 @@ fn stop_managed(
         &fs::read(root.join(format!("{id}.json")))
             .context("session ownership record unavailable")?,
     )?;
+    // The record pins the tmux session generation (`started` is
+    // "<session_created>:<pane start>"); the pane shown is checked live below,
+    // since the active pane of a split session need not be the first one.
+    let created = |s: &str| s.split_once(':').map(|(c, _)| c.to_string());
     if record.id != id
         || record.external
         || !["shell", "codex", "claude"].contains(&record.provider.as_str())
         || (provider == "shell" && record.provider != "shell")
-        || record.pid != pid
-        || record.started != started
+        || created(&record.started).is_none()
+        || created(&record.started) != created(started)
+        || (record.origin.is_some() && (record.pid != pid || record.started != started))
         || record.boot_id != boot_id
     {
         bail!("session ownership or runtime identity changed; refresh sessions");
@@ -1822,12 +1997,16 @@ fn stop_managed(
     let Some(target) = target else {
         return Ok(serde_json::json!({"status": "already_stopped"}));
     };
-    // Refuse expanded terminals: stopping a whole session must not kill unshown work.
-    let mut panes = tmux(true)?;
-    panes.args(["list-panes", "-s", "-t", &target, "-F", "#{pane_id}"]);
-    if output(panes)?.lines().count() != 1 {
-        bail!("session has multiple panes; stop it from its terminal instead");
-    }
+    // Every pane goes with the session (the confirm counts them); a shell stop
+    // still refuses when any pane runs an agent.
+    let panes = || -> Result<Vec<u32>> {
+        let mut c = tmux(true)?;
+        c.args(["list-panes", "-s", "-t", &target, "-F", "#{pane_pid}"]);
+        Ok(output(c)?
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect())
+    };
     let current = inspect(true, &target)?;
     if current.id != id
         || current.pid != pid
@@ -1838,15 +2017,24 @@ fn stop_managed(
         bail!("session provider or identity changed; refresh sessions");
     }
     if provider == "shell" {
-        reject_provider_descendants(pid)?;
+        for pane in panes()? {
+            reject_provider_descendants(pane)?;
+        }
     }
-    // Check again immediately before submitting an atomic tmux identity/shape guard.
+    // Check again immediately before submitting an atomic tmux identity guard.
     let current = inspect(true, &target)?;
     if current.pid != pid || current.started != started || current.provider != provider {
         bail!("session changed while confirming; refresh sessions");
     }
+    let panes = panes()?;
+    // Older viewers never said a split session goes whole: refuse it for them.
+    if panes.len() != 1 && !all_panes {
+        bail!("session has multiple panes; stop it from its terminal instead");
+    }
     if provider == "shell" {
-        reject_provider_descendants(pid)?;
+        for pane in &panes {
+            reject_provider_descendants(*pane)?;
+        }
     }
     if let Some(scope) = &record.container {
         crate::containers::stop_terminal(scope, id)?;
@@ -1863,7 +2051,6 @@ fn stop_managed(
     }
     let runtime_guard =
         format!("#{{&&:#{{==:#{{pane_pid}},{pid}}},#{{==:#{{session_created}},{created}}}}}");
-    let shape_guard = "#{&&:#{==:#{session_windows},1},#{==:#{window_panes},1}}";
     // tmux checks its current command again in the same command queue as the kill.
     // This narrows (but cannot completely eliminate) concurrent provider-start races.
     let provider_guard =
@@ -1873,9 +2060,11 @@ fn stop_managed(
     } else {
         "1"
     };
-    let guard = format!(
-        "#{{&&:#{{&&:{runtime_guard},{shape_guard}}},#{{&&:{provider_guard},#{{==:#{{session_name}},{id}}}}}}}"
-    );
+    let guard =
+        format!("#{{&&:{runtime_guard},#{{&&:{provider_guard},#{{==:#{{session_name}},{id}}}}}}}");
+    // Snapshot the whole tree first: kill-session only hangs up the panes, and a
+    // descendant that left their session or ignores SIGHUP would live on.
+    let tree = crate::adoption::descendants(&panes);
     let mut stop = tmux(true)?;
     stop.args([
         "if-shell",
@@ -1894,7 +2083,16 @@ fn stop_managed(
     if ids(true)?.iter().any(|session| session == &target) {
         bail!("session stop was not confirmed; refresh sessions before retrying");
     }
-    Ok(serde_json::json!({"status": "stopped"}))
+    // Survivors of the hang-up (given a moment to exit on their own) that are
+    // still exactly the processes snapshotted.
+    let settle = std::time::Instant::now() + Duration::from_millis(500);
+    while tree.iter().any(|(p, s)| crate::adoption::alive(*p, s))
+        && std::time::Instant::now() < settle
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let reaped = crate::adoption::reap(&tree, libc::SIGTERM, Duration::from_secs(3));
+    Ok(serde_json::json!({"status": "stopped", "panes": panes.len(), "reaped": reaped}))
 }
 
 fn reject_provider_descendants(pane: u32) -> Result<()> {
@@ -1958,29 +2156,149 @@ pub fn launch_shell() -> Result<String> {
     Ok(shell)
 }
 
+/// What `Info` last found runnable in a launch shell (state file `providers.json`).
+/// A launch within [`PROBE_TTL`] seconds trusts its "available" instead of starting
+/// login shells again; "unavailable" is always rechecked, so an install shows at once.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProviderProbe {
+    shell: String,
+    at: u64,
+    claude: bool,
+    codex: bool,
+    codex_no_daemon: bool,
+    /// The codex executable that has `--no-daemon` ([`executable_identity`]): a launch
+    /// trusts the record only while that file is unchanged (an update or downgrade).
+    #[serde(default)]
+    codex_binary: Option<(String, String)>,
+}
+const PROBE_TTL: u64 = 600;
+const PROBE_FILE: &str = "providers.json";
+impl ProviderProbe {
+    fn available(&self, provider: &str) -> bool {
+        match provider {
+            "claude" => self.claude,
+            "codex" => self.codex,
+            _ => false,
+        }
+    }
+    /// Whether what it says about codex's `--no-daemon` still holds for the file on disk.
+    fn current(&self) -> bool {
+        !self.codex_no_daemon
+            || self
+                .codex_binary
+                .as_ref()
+                .is_some_and(|(path, id)| executable_identity(path).as_ref() == Some(id))
+    }
+}
+/// A file's identity for change detection: device, inode, size and modification time.
+fn executable_identity(path: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path).ok()?;
+    Some(format!(
+        "{}:{}:{}:{}.{}",
+        m.dev(),
+        m.ino(),
+        m.size(),
+        m.mtime(),
+        m.mtime_nsec()
+    ))
+}
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+/// Probe every provider in `shell` at once (each a bounded login shell of its own) and
+/// record the result for launches.
+fn probe_providers(shell: &str) -> ProviderProbe {
+    let (claude, codex, codex_binary) = thread::scope(|scope| {
+        let claude = scope.spawn(|| provider_available(shell, "claude --version"));
+        let codex = scope.spawn(|| provider_available(shell, "codex --version"));
+        let no_daemon = codex_supports_no_daemon(shell);
+        (
+            claude.join().unwrap_or(false),
+            codex.join().unwrap_or(false),
+            no_daemon,
+        )
+    });
+    let probe = ProviderProbe {
+        shell: shell.into(),
+        at: now_secs(),
+        claude,
+        codex,
+        codex_no_daemon: codex && codex_binary.is_some(),
+        codex_binary: codex_binary.filter(|_| codex),
+    };
+    let _ = crate::store::write_state(PROBE_FILE, &probe, 4096);
+    probe
+}
+/// The recorded probe of `shell`, when it is younger than [`PROBE_TTL`].
+fn recorded_probe(shell: &str) -> Option<ProviderProbe> {
+    let probe: ProviderProbe = crate::store::read_state(PROBE_FILE, 4096).ok().flatten()?;
+    let age = now_secs().checked_sub(probe.at)?;
+    (probe.shell == shell && age < PROBE_TTL).then_some(probe)
+}
+
 /// This is runtime availability, not provider authentication or model-route health.
 /// No output from shell configuration or providers enters metadata/logs.
 pub fn available_providers() -> Result<Vec<&'static str>> {
-    let shell = launch_shell()?;
-    let mut available = Vec::new();
-    for (provider, probe) in [("claude", "claude --version"), ("codex", "codex --version")] {
-        if provider_available(&shell, probe) {
-            available.push(provider);
-        }
-    }
-    Ok(available)
+    let probe = probe_providers(&launch_shell()?);
+    Ok(["claude", "codex"]
+        .into_iter()
+        .filter(|p| probe.available(p))
+        .collect())
 }
 
 /// Probe in the same selected login shell as the eventual launcher. Never
 /// assume version support or edit provider configuration; older CLIs fall back.
-fn codex_supports_no_daemon(shell: &str) -> bool {
-    provider_available(
+/// Supported: the executable's path and identity (None when either is unknown,
+/// which a launch treats as unsupported only after probing again).
+fn codex_supports_no_daemon(shell: &str) -> Option<(String, String)> {
+    const MARK: &str = "CX-CODEX-PATH";
+    let out = provider_output(
         shell,
-        "codex --help 2>/dev/null | command head -c 65536 | command grep -Fq -- '  --no-daemon'",
-    )
+        &format!("codex --help 2>/dev/null | command head -c 65536 | command grep -Fq -- '  --no-daemon' && echo {MARK} && command -v codex"),
+    )?;
+    let text = String::from_utf8_lossy(&out);
+    // Startup files may print too: the path is the line after the last mark.
+    let path = text
+        .rsplit(MARK)
+        .next()?
+        .lines()
+        .find(|l| !l.is_empty())?
+        .trim();
+    if !path.starts_with('/') {
+        return None;
+    }
+    Some((path.to_owned(), executable_identity(path)?))
 }
 
 fn provider_available(shell: &str, probe: &str) -> bool {
+    bounded_provider_check(provider_probe(shell, probe), Duration::from_secs(3))
+}
+/// A provider probe's standard output when it succeeds (at most 64 KiB).
+fn provider_output(shell: &str, probe: &str) -> Option<Vec<u8>> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    // SAFETY: both ends are fresh descriptors owned here.
+    let (mut read, write) =
+        unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) };
+    let ok = bounded_run(
+        provider_probe(shell, probe),
+        Duration::from_secs(3),
+        write.into(),
+    );
+    // The writers are gone (the probe's group was killed); never wait on an escapee.
+    unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) };
+    let mut out = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut read, 65536), &mut out);
+    ok.then_some(out)
+}
+fn provider_probe(shell: &str, probe: &str) -> Command {
     let mut command = Command::new(shell);
     let shell_name = std::path::Path::new(shell)
         .file_name()
@@ -1995,7 +2313,7 @@ fn provider_available(shell: &str, probe: &str) -> bool {
         probe.into()
     };
     command.args(["-l", "-i", "-c", &fixed_probe]);
-    bounded_provider_check(command, Duration::from_secs(3))
+    command
 }
 
 // Fish runs init commands after its normal configuration. These tmux-supported
@@ -2018,7 +2336,10 @@ function __cx_command_label --on-event fish_preexec
 end
 "#;
 
-fn bounded_provider_check(mut command: Command, timeout: Duration) -> bool {
+fn bounded_provider_check(command: Command, timeout: Duration) -> bool {
+    bounded_run(command, timeout, Stdio::null())
+}
+fn bounded_run(mut command: Command, timeout: Duration, stdout: Stdio) -> bool {
     use std::os::unix::process::CommandExt;
     // A session of its own (so also a group of its own, signalled below) and no
     // controlling terminal: an interactive bash or sh started from a terminal-run cx
@@ -2034,13 +2355,16 @@ fn bounded_provider_check(mut command: Command, timeout: Duration) -> bool {
     }
     let Ok(mut child) = command
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(Stdio::null())
         .spawn()
     else {
         return false;
     };
-    let deadline = std::time::Instant::now() + timeout;
+    // The parent's copy of `stdout` (a pipe's write end) closes with the command.
+    drop(command);
+    let started = std::time::Instant::now();
+    let deadline = started + timeout;
     // Observe exit without reaping: the zombie pins the owned group ID until
     // descendants have been terminated, preventing a recycled-PID signal race.
     let completed = loop {
@@ -2065,7 +2389,14 @@ fn bounded_provider_check(mut command: Command, timeout: Duration) -> bool {
         if std::time::Instant::now() >= deadline {
             break false;
         }
-        thread::sleep(Duration::from_millis(10));
+        // Fine steps first: a version probe ends within a few ms, and a server start
+        // asks three (10 ms steps made `cx new` wait 10 ms on each).
+        let step = if started.elapsed() < Duration::from_millis(50) {
+            1
+        } else {
+            10
+        };
+        thread::sleep(Duration::from_millis(step));
     };
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -2242,25 +2573,37 @@ pub fn refresh_provider_environment() -> Result<()> {
         "ANTHROPIC_CUSTOM_HEADERS",
     ];
     let injected = std::env::var(SESSION_SECRETS).unwrap_or_default();
+    // One tmux run for all of them: commands separated by `;` arguments (no shell).
+    let mut command = tmux(true)?;
+    let mut first = true;
     for name in VARS
         .iter()
         .filter(|name| !injected.split(',').any(|v| v == **name))
     {
-        let mut command = tmux(true)?;
+        if !std::mem::take(&mut first) {
+            command.arg(";");
+        }
         command.args(["set-environment", "-g"]);
         match std::env::var(name) {
-            Ok(value) => {
-                command.arg(*name).arg(value);
-            }
-            Err(_) => {
-                command.args(["-u", *name]);
-            }
+            Ok(value) => command.arg(*name).arg(tmux_literal(value)),
+            Err(_) => command.args(["-u", *name]),
         };
-        command
-            .status()
-            .with_context(|| format!("refreshing managed tmux variable {name}"))?;
     }
+    if first {
+        return Ok(());
+    }
+    command
+        .status()
+        .context("refreshing managed tmux provider variables")?;
     Ok(())
+}
+/// An argument tmux takes as it is in a `;`-separated command list: an argument ending
+/// in `;` ends a command unless it ends in `\;` (one backslash is then removed).
+fn tmux_literal(mut value: String) -> String {
+    if value.ends_with(';') {
+        value.insert(value.len() - 1, '\\');
+    }
+    value
 }
 fn server_responds(attempts: u32) -> Result<bool> {
     for _ in 0..attempts {
@@ -2526,6 +2869,15 @@ fn create_with_permissions(
     yolo: bool,
     container: Option<&crate::model::ContainerScope>,
 ) -> Result<Session> {
+    // CX_CREATE_TIMINGS=1: each phase's milliseconds on stderr (fixtures and diagnosis).
+    let timed = std::env::var_os("CX_CREATE_TIMINGS").is_some();
+    let mut last = std::time::Instant::now();
+    let mut phase = |name: &str| {
+        if timed {
+            eprintln!("create-phase {name} {}", last.elapsed().as_millis());
+        }
+        last = std::time::Instant::now();
+    };
     let mut agent_command =
         provider_command(&request.provider, yolo, request.resume, request.resume_pick)?;
     if request.key.is_empty() || request.key.len() > 1024 {
@@ -2565,6 +2917,7 @@ fn create_with_permissions(
         bail!("session lock unavailable");
     }
     let name = format!("cx-{:x}", Sha256::digest(request.key.as_bytes()));
+    phase("lock");
     let launch = LaunchIntent {
         provider: request.provider.clone(),
         resume: request.resume,
@@ -2602,25 +2955,25 @@ fn create_with_permissions(
     if root.join(format!("{name}.json")).exists() {
         bail!("original session has ended; use a new creation key to start replacement work");
     }
+    phase("existing-check");
     let shell = launch_shell()?;
-    if container.is_none()
-        && request.provider != "shell"
-        && !provider_available(
-            &shell,
-            match request.provider.as_str() {
-                "claude" => "claude --version",
-                _ => "codex --version",
-            },
-        )
-    {
-        bail!(
-            "{} is not launchable on this execution device; choose an available profile",
-            request.provider
-        );
+    if container.is_none() && request.provider != "shell" {
+        // Info's recent probe when it found the provider; a fresh probe otherwise. A
+        // provider gone since then fails in its pane, which stays to show why.
+        let probe = recorded_probe(&shell)
+            .filter(|p| p.available(&request.provider) && p.current())
+            .unwrap_or_else(|| probe_providers(&shell));
+        if !probe.available(&request.provider) {
+            bail!(
+                "{} is not launchable on this execution device; choose an available profile",
+                request.provider
+            );
+        }
+        if request.provider == "codex" && probe.codex_no_daemon {
+            agent_command.push_str(" --no-daemon --config 'tui.terminal_title=[\"thread-name\"]'");
+        }
     }
-    if container.is_none() && request.provider == "codex" && codex_supports_no_daemon(&shell) {
-        agent_command.push_str(" --no-daemon --config 'tui.terminal_title=[\"thread-name\"]'");
-    }
+    phase("provider-check");
     // Secrets marked "expose to sessions" go only to sessions this device's own viewer or CLI starts, never one a
     // helper starts for another device, and not into containers.
     let exposed =
@@ -2629,9 +2982,12 @@ fn create_with_permissions(
         } else {
             Vec::new()
         };
+    phase("secrets");
     ensure_server()?;
+    phase("server");
     refresh_provider_environment()?;
     let (host, account, boot_id) = identity();
+    phase("environment");
     let pending = Session {
         terminal: None,
         id: name.clone(),
@@ -2656,13 +3012,14 @@ fn create_with_permissions(
         container: container.cloned(),
     };
     // Persist intent before starting: an interrupted helper response must never lose the launcher identity.
+    // No fsync for these records: they describe a running terminal only, and no terminal outlives
+    // a power loss; a crashed or killed process loses nothing it wrote.
     let mut intent = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .open(root.join(format!("{name}.json")))?;
     intent.write_all(&serde_json::to_vec(&pending)?)?;
-    intent.sync_all()?;
     let mut launch_file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -2670,14 +3027,13 @@ fn create_with_permissions(
         .custom_flags(libc::O_NOFOLLOW)
         .open(root.join(format!("{name}.launch")))?;
     launch_file.write_all(&serde_json::to_vec(&launch)?)?;
-    launch_file.sync_all()?;
     let mut permissions = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .open(permissions_file)?;
     permissions.write_all(if yolo { b"yolo" } else { b"default" })?;
-    permissions.sync_all()?;
+    phase("intent");
     // A single safely quoted shell-command works on tmux 2.7 as well as newer
     // versions; multi-argument new-session and -e were added later.
     let mut launcher = vec![shell.clone()];
@@ -2749,49 +3105,48 @@ fn create_with_permissions(
     c.args(["new-session", "-d", "-s", &name, "-n", "work", "-c"])
         .arg(directory)
         .arg(command);
+    if request.provider != "shell" && tmux_at_least(3, 3) {
+        // The viewer attaches while the terminal starts. An agent launch that fails (a
+        // provider gone since Info's probe, a broken shell setup) keeps its pane, saying so with
+        // its status (tmux may drop a dying pane's last output), for STARTUP_GRACE; then
+        // tmux removes it. A program still running by then ends as usual. (`##` defers
+        // the format to the timer.)
+        let window = format!("={name}:work");
+        c.args([";", "set-option", "-w", "-t", &window, "remain-on-exit", "failed"])
+            .args([";", "set-option", "-w", "-t", &window, "remain-on-exit-format"])
+            .arg(STARTUP_FAILED)
+            .args([";", "run-shell", "-b", "-d", STARTUP_GRACE, "-C"])
+            .arg(format!(
+                "if-shell -F -t {window} '##{{pane_dead}}' 'kill-session -t ={name}' 'set-option -w -t {window} remain-on-exit off'"
+            ));
+    }
     output(c)?;
-    let mut session = inspect(true, &name).context("terminal unavailable during startup")?;
+    phase("new-session");
+    let mut session = match inspect(true, &name) {
+        Ok(session) => session,
+        Err(error) => {
+            // Ended before the reply: no viewer will show its pane, so say how it ended.
+            let ended = field(true, &name, "#{pane_dead} #{pane_dead_status}").unwrap_or_default();
+            if let Some(status) = ended.strip_prefix("1 ") {
+                let mut kill = tmux(true)?;
+                kill.args(["kill-session", "-t", &format!("={name}")]);
+                let _ = output(kill);
+                bail!("terminal exited during startup (status {status})");
+            }
+            return Err(error.context("terminal unavailable during startup"));
+        }
+    };
+    phase("inspect");
     session.name = display_name;
     session.provider = request.provider.clone();
-    let temp = root.join(format!("{name}.tmp"));
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temp)?;
-    f.write_all(&serde_json::to_vec(&session)?)?;
-    f.sync_all()?;
-    fs::rename(temp, root.join(format!("{name}.json")))?;
+    write_record(&root, &name, &session)?;
     set_managed_status(&session, viewer_ascii()).context("terminal unavailable during startup")?;
-    wait_for_first_screen(&name).context("terminal unavailable during startup")?;
+    phase("record");
     Ok(session)
 }
-
-/// Creation already runs on the helper worker. Keep the viewer visible while
-/// the detached terminal initializes, without sending input or guessing prompts.
-/// Silent programs must remain attachable, so this is a bounded presentation wait.
-fn wait_for_first_screen(id: &str) -> Result<()> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if field(true, id, "#{pane_dead}")? == "1" {
-            bail!("terminal exited during startup; inspect the session before retrying");
-        }
-        let mut capture = tmux(true)?;
-        // Only inspect the first 40 visible rows, never history. The text is
-        // discarded immediately and never stored, logged or used as metadata.
-        capture.args(["capture-pane", "-p", "-t", id, "-S", "0", "-E", "39"]);
-        let visible = output(capture)?;
-        if visible
-            .chars()
-            .any(|c| !c.is_whitespace() && !c.is_control())
-            || std::time::Instant::now() >= deadline
-        {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(80));
-    }
-}
+/// Seconds a launch that failed keeps its pane on screen (tmux 3.3+), and what it says.
+const STARTUP_GRACE: &str = "30";
+const STARTUP_FAILED: &str = "cx: the launch failed (exit status #{pane_dead_status}#{?#{==:#{pane_dead_status},127},: command not found,}). Detach to go back.";
 
 // Codex uses ANSI bright-black (index8) for prompt/answer backgrounds when
 // terminal background discovery is unavailable. User palettes may make that an
@@ -5207,6 +5562,95 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         assert!(start.elapsed() < Duration::from_secs(1));
     }
     #[test]
+    fn launches_trust_a_recent_probe_of_the_same_shell_only() {
+        crate::store::isolate_test_state();
+        let record = |shell: &str, at: u64| {
+            let probe = ProviderProbe {
+                shell: shell.into(),
+                at,
+                claude: true,
+                codex: false,
+                codex_no_daemon: false,
+                codex_binary: None,
+            };
+            crate::store::write_state(PROBE_FILE, &probe, 4096).unwrap();
+        };
+        assert!(
+            recorded_probe("/bin/bash").is_none(),
+            "nothing recorded yet"
+        );
+        record("/bin/bash", now_secs() - 5);
+        let probe = recorded_probe("/bin/bash").expect("recent probe");
+        assert!(probe.available("claude") && !probe.available("codex"));
+        assert!(!probe.available("shell"));
+        // Another launch shell, an expired record or a clock gone backwards: probe again.
+        assert!(recorded_probe("/usr/bin/fish").is_none());
+        record("/bin/bash", now_secs() - PROBE_TTL);
+        assert!(recorded_probe("/bin/bash").is_none());
+        record("/bin/bash", now_secs() + 60);
+        assert!(recorded_probe("/bin/bash").is_none());
+        // `--no-daemon` holds only for the codex file that was probed.
+        let dir = tempfile::tempdir().unwrap();
+        let codex = dir.path().join("codex");
+        fs::write(&codex, "new").unwrap();
+        let path = codex.to_str().unwrap().to_owned();
+        let mut probe = ProviderProbe {
+            shell: "/bin/bash".into(),
+            at: now_secs(),
+            claude: false,
+            codex: true,
+            codex_no_daemon: true,
+            codex_binary: Some((path.clone(), executable_identity(&path).unwrap())),
+        };
+        assert!(probe.current());
+        fs::write(&codex, "older").unwrap();
+        assert!(!probe.current(), "a replaced codex is probed again");
+        probe.codex_binary = None;
+        assert!(!probe.current());
+        probe.codex_no_daemon = false;
+        assert!(probe.current(), "without the flag any codex launches");
+    }
+    #[test]
+    fn tmux_list_arguments_keep_a_trailing_semicolon() {
+        assert_eq!(tmux_literal("plain".into()), "plain");
+        assert_eq!(tmux_literal("in;side".into()), "in;side");
+        assert_eq!(tmux_literal("end;".into()), "end\\;");
+        assert_eq!(tmux_literal("end\\;".into()), "end\\\\;");
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        // What tmux makes of them in a `;` list (a private server, never cx's).
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s");
+        let tmux = || {
+            let mut c = Command::new("tmux");
+            c.arg("-S").arg(&sock).arg("-f").arg("/dev/null");
+            c
+        };
+        assert!(tmux()
+            .args(["set", "-g", "exit-empty", "off", ";", "start-server"])
+            .status()
+            .unwrap()
+            .success());
+        let values = ["end;", "end\\;", "in;side", "plain"];
+        let mut set = tmux();
+        for (i, v) in values.iter().enumerate() {
+            set.args(["set-environment", "-g", &format!("V{i}")])
+                .arg(tmux_literal(v.to_string()))
+                .arg(";");
+        }
+        set.args(["set-environment", "-g", "LAST", "ok"]);
+        let ok = set.status().unwrap().success();
+        let shown = tmux().args(["show-environment", "-g"]).output().unwrap();
+        let _ = tmux().arg("kill-server").status();
+        assert!(ok);
+        let shown = String::from_utf8_lossy(&shown.stdout);
+        for (i, v) in values.iter().enumerate() {
+            assert!(shown.lines().any(|l| l == format!("V{i}={v}")), "{v}");
+        }
+        assert!(shown.lines().any(|l| l == "LAST=ok"));
+    }
+    #[test]
     fn fish_palette_reset_is_after_config_before_command() {
         if !std::path::Path::new("/usr/bin/fish").exists() {
             return;
@@ -5318,5 +5762,22 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         assert!(start.elapsed() < Duration::from_secs(1));
         let pid = fs::read_to_string(pid_path).unwrap();
         assert!(!PathBuf::from(format!("/proc/{}", pid.trim())).exists());
+    }
+
+    #[test]
+    fn stop_external_refuses_a_changed_boot_or_an_unlisted_terminal() {
+        let origin: crate::model::ExternalOrigin = serde_json::from_value(serde_json::json!({
+            "kind": "terminal", "tty": "/dev/pts/4",
+            "leader": {"pid": std::process::id(), "start_ticks": "1"},
+            "holder": {"pid": 1, "start_ticks": "1"}
+        }))
+        .unwrap();
+        let boot = identity().2;
+        let e = stop_external("ext-0123456789abcdef", &origin, "other-boot").unwrap_err();
+        assert!(e.to_string().contains("restarted"), "{e}");
+        // (Outside tests/isolate.sh a debug build lists no terminal at all; inside, this
+        // leader identity matches none.)
+        let e = stop_external("ext-0123456789abcdef", &origin, &boot).unwrap_err();
+        assert!(e.to_string().contains("terminal changed or closed"), "{e}");
     }
 }

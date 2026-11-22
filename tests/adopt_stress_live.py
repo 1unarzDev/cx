@@ -62,7 +62,12 @@ def _reexec_sandbox():
         print(json.dumps(dict(result='SKIP', reason='user namespace mapping unavailable')))
         sys.exit(0)
     os.environ['CX_ADOPT_NS'] = '1'
-    os.execvp('unshare', ['unshare', '-U', *maps, sys.executable, *sys.argv])
+    # Its own pid namespace and /proc too, with tests/isolate.sh's marker in a private
+    # /dev/shm: discovery sees only this fixture's terminals (a debug build lists none
+    # without the marker, tests/isolation.py).
+    os.execvp('unshare', ['unshare', '-U', *maps, '--pid', '--fork', '--mount', '--mount-proc',
+                          'sh', '-c', 'mount -t tmpfs tmpfs /dev/shm && : >/dev/shm/cx-isolated && exec "$@"',
+                          'sh', sys.executable, *sys.argv])
 
 
 if (os.geteuid() != 0 and os.environ.get('CX_ADOPT_CAPABLE') != '1'
@@ -241,14 +246,14 @@ with tempfile.TemporaryDirectory(prefix='cx-adopt-stress-') as temporary:
             _, leader, _ = emulate(f'exit{i}', stub)
             tty = os.readlink(f'/proc/{leader}/fd/0')
             found = wait_for(lambda: row(tty), 5, 'row')
-            records = len([n for n in os.listdir(root) if n.endswith('.json')])
+            records = len([n for n in os.listdir(root) if n.startswith('cx-') and n.endswith('.json')])
             killer = threading.Timer(random.uniform(0, 0.2), lambda: os.kill(leader, signal.SIGTERM))
             killer.start()
             result = helper('adopt_session', dict(id=found['id'], origin=found['origin'], boot_id=boot))
             killer.join()
             moved = result['error'] is None
             outcomes['moved' if moved else 'refused'] += 1
-            after = len([n for n in os.listdir(root) if n.endswith('.json')])
+            after = len([n for n in os.listdir(root) if n.startswith('cx-') and n.endswith('.json')])
             assert after == records + (1 if moved else 0), (i, result, records, after)
             close_emulators()
             assert_clean(f'exit race {i}')
@@ -279,7 +284,13 @@ with tempfile.TemporaryDirectory(prefix='cx-adopt-stress-') as temporary:
                     pass
             worker.join()
             time.sleep(0.3)
-            if emulator.poll() is None and alive(leader):
+            # A steal now often completes within the kill's 0-30 ms: the master left the
+            # holder (whose emptied window cx then closes), so the kill ends the moved
+            # terminal, as closing any moved terminal's relay does. Only a kill before
+            # that point must leave the original terminal and agent intact.
+            error = outcome['r']['error'] or ''
+            completed = not error or 'closed while it was being moved' in error
+            if completed or (emulator.poll() is None and alive(leader)):
                 holders_ok += 1
             os.kill(leader, signal.SIGTERM)
             close_emulators()

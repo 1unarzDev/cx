@@ -778,6 +778,163 @@ impl FrameControl {
         Ok(true)
     }
 }
+/// The terminal backend: crossterm's, except that cells are drawn by `encode`.
+pub(super) struct FrameBackend(CrosstermBackend<FrameWriter>);
+impl io::Write for FrameBackend {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        io::Write::flush(&mut self.0)
+    }
+}
+impl ratatui::backend::Backend for FrameBackend {
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        encode(&mut self.0, content.collect())
+    }
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        self.0.append_lines(n)
+    }
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.0.hide_cursor()
+    }
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.0.show_cursor()
+    }
+    fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
+        self.0.get_cursor_position()
+    }
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+        &mut self,
+        position: P,
+    ) -> io::Result<()> {
+        self.0.set_cursor_position(position)
+    }
+    fn clear(&mut self) -> io::Result<()> {
+        self.0.clear()
+    }
+    fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> io::Result<()> {
+        self.0.clear_region(clear_type)
+    }
+    fn size(&self) -> io::Result<ratatui::layout::Size> {
+        self.0.size()
+    }
+    fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+        self.0.window_size()
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        ratatui::backend::Backend::flush(&mut self.0)
+    }
+}
+/// Cells as ratatui's crossterm backend draws them, in fewer bytes: a jump along the
+/// row moves by column only (CHA), a run of blank cells is erased in place (ECH) when
+/// that is shorter than spaces, and a colour change sends only the colour that changed.
+/// Ends with the backend's reset (`frame_reset`), as ratatui's does.
+pub(super) fn encode(
+    w: &mut impl io::Write,
+    cells: Vec<(u16, u16, &ratatui::buffer::Cell)>,
+) -> io::Result<()> {
+    use crossterm::style::{
+        Attribute, Color as C, SetAttribute, SetBackgroundColor, SetColors, SetForegroundColor,
+        SetUnderlineColor,
+    };
+    let (mut fg, mut bg, mut underline) = (Color::Reset, Color::Reset, Color::Reset);
+    let mut modifier = Modifier::empty();
+    // Where the cursor is: one cell past the last one printed (ratatui's own step; a wide
+    // symbol's next cell is never adjacent in a diff), or where an erase left it.
+    let mut cursor = None;
+    let mut i = 0;
+    while let Some(&(x, y, cell)) = cells.get(i) {
+        match cursor {
+            Some(at) if at == (x, y) => {}
+            Some((_, row)) if row == y => write!(w, "\x1b[{}G", x + 1)?,
+            _ => crossterm::queue!(w, crossterm::cursor::MoveTo(x, y))?,
+        }
+        // Blank cells look erased only on the default background without attributes.
+        let blank = |c: &ratatui::buffer::Cell| {
+            c.symbol() == " " && c.bg == Color::Reset && c.modifier.is_empty()
+        };
+        let run = cells[i..]
+            .iter()
+            .zip(x..)
+            .take_while(|((cx, cy, c), want)| *cy == y && cx == want && blank(c))
+            .count();
+        if run > 0 && bg == Color::Reset && modifier.is_empty() {
+            let end = x + run as u16;
+            let erase = format!("\x1b[{run}X");
+            let resume = match cells.get(i + run) {
+                Some(&(nx, ny, _)) if (nx, ny) == (end, y) => format!("\x1b[{}G", end + 1).len(),
+                _ => 0,
+            };
+            if erase.len() + resume < run {
+                w.write_all(erase.as_bytes())?;
+                cursor = Some((x, y));
+                i += run;
+                continue;
+            }
+        }
+        if cell.modifier != modifier {
+            let removed = modifier - cell.modifier;
+            let mut added = cell.modifier - modifier;
+            for (gone, attribute) in [
+                (Modifier::REVERSED, Attribute::NoReverse),
+                (Modifier::BOLD | Modifier::DIM, Attribute::NormalIntensity),
+                (Modifier::ITALIC, Attribute::NoItalic),
+                (Modifier::UNDERLINED, Attribute::NoUnderline),
+                (Modifier::CROSSED_OUT, Attribute::NotCrossedOut),
+                (
+                    Modifier::SLOW_BLINK | Modifier::RAPID_BLINK,
+                    Attribute::NoBlink,
+                ),
+            ] {
+                if removed.intersects(gone) {
+                    crossterm::queue!(w, SetAttribute(attribute))?;
+                    // Normal intensity ends bold and dim alike: the kept one comes back.
+                    added |= cell.modifier & gone;
+                }
+            }
+            for (new, attribute) in [
+                (Modifier::REVERSED, Attribute::Reverse),
+                (Modifier::BOLD, Attribute::Bold),
+                (Modifier::ITALIC, Attribute::Italic),
+                (Modifier::UNDERLINED, Attribute::Underlined),
+                (Modifier::DIM, Attribute::Dim),
+                (Modifier::CROSSED_OUT, Attribute::CrossedOut),
+                (Modifier::SLOW_BLINK, Attribute::SlowBlink),
+                (Modifier::RAPID_BLINK, Attribute::RapidBlink),
+            ] {
+                if added.contains(new) {
+                    crossterm::queue!(w, SetAttribute(attribute))?;
+                }
+            }
+            modifier = cell.modifier;
+        }
+        match (cell.fg != fg, cell.bg != bg) {
+            (true, true) => crossterm::queue!(
+                w,
+                SetColors(crossterm::style::Colors::new(
+                    cell.fg.into(),
+                    cell.bg.into()
+                ))
+            )?,
+            (true, false) => crossterm::queue!(w, SetForegroundColor(cell.fg.into()))?,
+            (false, true) => crossterm::queue!(w, SetBackgroundColor(cell.bg.into()))?,
+            (false, false) => {}
+        }
+        (fg, bg) = (cell.fg, cell.bg);
+        if cell.underline_color != underline {
+            crossterm::queue!(w, SetUnderlineColor(C::from(cell.underline_color)))?;
+            underline = cell.underline_color;
+        }
+        w.write_all(cell.symbol().as_bytes())?;
+        cursor = Some((x + 1, y));
+        i += 1;
+    }
+    w.write_all(frame_reset())
+}
 /// OSC 52: put `text` on the system clipboard (tmux passes it on with `set-clipboard on`).
 fn osc52(text: &str) -> Vec<u8> {
     use base64::Engine;
@@ -801,7 +958,7 @@ fn frame_writer() -> (FrameWriter, FrameControl) {
     )
 }
 pub(super) struct Screen {
-    terminal: Terminal<CrosstermBackend<FrameWriter>>,
+    terminal: Terminal<FrameBackend>,
     frames: FrameControl,
     active: bool,
     mouse: bool,
@@ -815,7 +972,7 @@ impl Screen {
             return Err(e.into());
         }
         let (writer, frames) = frame_writer();
-        let terminal = match Terminal::new(CrosstermBackend::new(writer)) {
+        let terminal = match Terminal::new(FrameBackend(CrosstermBackend::new(writer))) {
             Ok(t) => t,
             Err(e) => {
                 let _ = terminal::disable_raw_mode();
@@ -1208,6 +1365,34 @@ pub(super) fn start_update_check(tx: &mpsc::Sender<UpdateEvent>, force: bool) {
         let _ = tx.send(UpdateEvent::Checked(force, result));
     });
 }
+/// Where `task` joins the queue: what the user just asked for (start, stop or move a
+/// session) runs next on its lane, ahead of queued refreshes and probes, in order among
+/// such requests; everything else at the end. (A request already running finishes first.)
+pub(super) fn queue_position(
+    tasks: &VecDeque<Task>,
+    task: &Task,
+    lane: impl Fn(&Task) -> String,
+) -> usize {
+    let urgent = |t: &Task| {
+        matches!(
+            t.op,
+            Operation::Create(_)
+                | Operation::CreateYolo(_)
+                | Operation::StopSession { .. }
+                | Operation::StopAgentSession { .. }
+                | Operation::StopExternal { .. }
+                | Operation::AdoptSession { .. }
+        )
+    };
+    if !urgent(task) {
+        return tasks.len();
+    }
+    let own = lane(task);
+    tasks
+        .iter()
+        .position(|t| !urgent(t) && lane(t) == own)
+        .unwrap_or(tasks.len())
+}
 // Eight workers permit independent hosts and lanes to progress while preserving FIFO per
 // lane. A device has up to seven lanes (metadata, capabilities, bulk, interactive, panel,
 // files, hover), and opening a lane's helper channel blocks its worker for a handshake:
@@ -1238,7 +1423,7 @@ pub(super) fn start_task_workers<W: From<Reply> + Send + 'static>(
         // File browsing reads have their own lane and helper channel too: a listing
         // never waits for a container burst, a transfer or the startup inventory.
         let files = class == transport::Channel::Files;
-        if matches!(task.op, Operation::Info) {
+        if class == transport::Channel::Capabilities {
             return format!(
                 "capabilities:{}",
                 task.execution.target.as_deref().unwrap_or("<local>")
@@ -1288,7 +1473,8 @@ pub(super) fn start_task_workers<W: From<Reply> + Send + 'static>(
             while queue.tasks.len() >= 32 {
                 queue = changed.wait(queue).unwrap();
             }
-            queue.tasks.push_back(task);
+            let at = queue_position(&queue.tasks, &task, endpoint);
+            queue.tasks.insert(at, task);
             changed.notify_all();
         }
         lock.lock().unwrap().closed = true;
@@ -1645,6 +1831,10 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
     });
     let mut last_inventory_check = Instant::now();
     let mut app = App::new(devices, tx);
+    // `cx` started in a folder: `c x n` on the hub start there.
+    app.here = std::env::current_dir()
+        .ok()
+        .map(|p| crate::files::encode_path(&p));
     app.motion = super::motion::Clock::for_terminal();
     load_cache(&mut app);
     app.pins = store::session_pins().unwrap_or_default();
@@ -2199,6 +2389,9 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
                     .and_then(|t| t.checked_sub(notifications::TRANSITION));
             }
             app.refresh_work();
+            // The vitals fell due while attached: a sample now would redraw the frame
+            // just painted on return (a new rtt point) a round trip later.
+            last_vitals = Instant::now();
             dirty = true;
         }
         dirty |= app.expire_notice(Instant::now());

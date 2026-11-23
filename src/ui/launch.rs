@@ -28,7 +28,7 @@ impl App {
         self.ended.truncate(32);
     }
     /// What a device with nothing running offers besides new sessions (the launch
-    /// panel, in key order from `a`): the newest session that ended there, then recent
+    /// panel, in slot order from `s`): the newest session that ended there, then recent
     /// folders (other ended sessions', pinned ones', the last Files folder; at most five).
     pub(super) fn launch_items(&self, d: usize) -> (Option<(&Session, u64)>, Vec<String>) {
         let id = &self.devices[d].id;
@@ -73,7 +73,7 @@ impl App {
         let skip = usize::from(resume.is_some());
         match (i, resume) {
             (0, Some((provider, dir))) => {
-                let agent = provider == "claude" || provider == "codex";
+                let agent = crate::model::agent(&provider).is_some();
                 let provider = if agent { provider.as_str() } else { "shell" };
                 self.quick_launch(d, dir, provider, agent);
             }
@@ -89,9 +89,9 @@ impl App {
     pub(super) fn provider_choices(&self, device: usize) -> Vec<&'static str> {
         let mut choices = vec!["shell"];
         if let Some((available, _)) = self.providers.get(&device) {
-            for provider in ["claude", "codex"] {
-                if available.iter().any(|p| p == provider) {
-                    choices.push(provider);
+            for agent in crate::model::AGENTS {
+                if available.iter().any(|p| p == agent.id) {
+                    choices.push(agent.id);
                 }
             }
             if available.iter().any(|p| p == "containers-v1") {
@@ -372,6 +372,18 @@ impl App {
         if self.launch_blocked(d) {
             return;
         }
+        // The device's Info from the last minute says the agent is missing: nothing
+        // starts (it would only fail in its pane). Older or no Info: the device decides.
+        if crate::model::agent(provider).is_some()
+            && self.providers.get(&d).is_some_and(|(caps, checked)| {
+                transport::now().saturating_sub(*checked) < 60
+                    && !caps.iter().any(|c| c == provider)
+            })
+        {
+            let name = safe_text(&self.devices[d].name);
+            self.set_notice(format!("{provider} isn't installed on {name}"));
+            return;
+        }
         let yolo = provider != "shell" && self.last_yolo(d, provider);
         let then = PendingLaunch {
             device: d,
@@ -494,7 +506,7 @@ impl App {
         resume: bool,
         pick: bool,
     ) {
-        if provider == "claude" || provider == "codex" {
+        if crate::model::agent(&provider).is_some() {
             if let Err(e) = store::set_launch_yolo(&self.devices[d].id, &provider, yolo) {
                 let e = safe_text(&format!("{e:#}"));
                 self.set_notice_as(NoticeKind::Warning, format!("Mode not remembered: {e}"));

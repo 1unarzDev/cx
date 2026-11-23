@@ -5,53 +5,44 @@ use super::{
 };
 
 pub(super) struct SessionChoice {
-    pub label: &'static str,
+    pub label: String,
     pub provider: &'static str,
     pub key: char,
 }
-pub(super) const HOST: &[SessionChoice] = &[
+fn choice(key: char, name: &str, provider: &'static str) -> SessionChoice {
     SessionChoice {
-        label: "[c] Claude",
-        provider: "claude",
-        key: 'c',
-    },
-    SessionChoice {
-        label: "[x] Codex",
-        provider: "codex",
-        key: 'x',
-    },
-    SessionChoice {
-        label: "[n] Shell",
-        provider: "shell",
-        key: 'n',
-    },
-    SessionChoice {
-        label: "[d] Devcontainer",
-        provider: "container",
-        key: 'd',
-    },
-];
-pub(super) const CONTAINER: &[SessionChoice] = &[
-    SessionChoice {
-        label: "[n] Shell",
-        provider: "shell",
-        key: 'n',
-    },
-    SessionChoice {
-        label: "[c] Claude",
-        provider: "claude",
-        key: 'c',
-    },
-    SessionChoice {
-        label: "[x] Codex",
-        provider: "codex",
-        key: 'x',
-    },
-];
+        label: format!("[{key}] {name}"),
+        provider,
+        key,
+    }
+}
+/// The host chooser: every agent, then a shell and a devcontainer.
+pub(super) static HOST: std::sync::LazyLock<Vec<SessionChoice>> = std::sync::LazyLock::new(|| {
+    crate::model::AGENTS
+        .iter()
+        .map(|a| choice(a.key, a.label, a.id))
+        .chain([
+            choice('n', "Shell", "shell"),
+            choice('d', "Devcontainer", "container"),
+        ])
+        .collect()
+});
+/// A container's chooser: a shell, then the agents offered inside containers.
+pub(super) static CONTAINER: std::sync::LazyLock<Vec<SessionChoice>> =
+    std::sync::LazyLock::new(|| {
+        std::iter::once(choice('n', "Shell", "shell"))
+            .chain(
+                crate::model::AGENTS
+                    .iter()
+                    .filter(|a| a.container)
+                    .map(|a| choice(a.key, a.label, a.id)),
+            )
+            .collect()
+    });
 pub(super) fn session_choices(dialog: &Dialog) -> Option<&'static [SessionChoice]> {
     match dialog {
-        Dialog::SessionChooser(..) => Some(HOST),
-        Dialog::ContainerProvider(..) => Some(CONTAINER),
+        Dialog::SessionChooser(..) => Some(HOST.as_slice()),
+        Dialog::ContainerProvider(..) => Some(CONTAINER.as_slice()),
         _ => None,
     }
 }
@@ -98,7 +89,15 @@ pub(super) fn render_session_chooser(
             .iter()
             .collect(),
     };
-    let columns = if area.width < 68 { 2 } else { choices.len() };
+    // One row of up to four; five or six (every agent, a shell, a devcontainer) in two.
+    let columns = if area.width < 68 {
+        2
+    } else if choices.len() > 4 {
+        choices.len().div_ceil(2)
+    } else {
+        choices.len()
+    }
+    .max(1);
     let rows = choices.len().div_ceil(columns);
     let rect = popup(area, 78, (7 + rows * 3) as u16);
     frame.render_widget(Clear, rect);
@@ -140,7 +139,7 @@ pub(super) fn render_session_chooser(
             Dialog::ContainerProvider(device, scope) if choice.provider == "shell" => {
                 format!("[{}] {}", choice.key, container_label(app, *device, scope))
             }
-            _ => choice.label.to_string(),
+            _ => choice.label.clone(),
         };
         frame.render_widget(
             Paragraph::new(label)
@@ -164,12 +163,18 @@ pub(super) fn render_session_chooser(
             cell,
         );
     }
+    // The quick keys of the choices shown, so a device without an agent drops its key.
+    let keys = choices
+        .iter()
+        .map(|c| c.key.to_string())
+        .collect::<Vec<_>>()
+        .join("/");
     let help = if !host {
-        "c/x/s choose · Enter · Esc cancel"
+        format!("{keys} choose · Enter · Esc cancel")
     } else if columns == 2 {
-        "h/l choose · Enter start · Esc cancel"
+        "h/l choose · Enter start · Esc cancel".to_string()
     } else {
-        "c/x/s/d quick pick · h/l choose · Enter · Esc"
+        format!("{keys} quick pick · h/l choose · Enter · Esc")
     };
     frame.render_widget(
         Paragraph::new(help).style(muted()),

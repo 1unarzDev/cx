@@ -340,42 +340,70 @@ fn process_identity(pane: u32, provider: &str) -> Option<ProcessIdentity> {
 }
 fn running_provider(pid: u32) -> Option<&'static str> {
     let executable = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    executable_agent(crate::model::AGENTS, &executable, &mut |n| {
+        leading_arguments(pid, n)
+    })
+}
+/// The agent `executable` runs, given its first `n` arguments on request (argv[0]
+/// first). Only the executable/script arguments are examined, never prompts or tool
+/// inputs. An executable replaced while it runs reads as `NAME (deleted)`.
+fn executable_agent(
+    agents: &[crate::model::Agent],
+    executable: &std::path::Path,
+    arguments: &mut dyn FnMut(usize) -> Option<Vec<Vec<u8>>>,
+) -> Option<&'static str> {
+    let name = executable.file_name()?.to_str()?;
+    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    // Not a helper process of the agent's binary: its first argument after `at`.
+    let is_agent = |agent: &crate::model::Agent,
+                    at: usize,
+                    arguments: &mut dyn FnMut(usize) -> Option<Vec<Vec<u8>>>| {
+        agent.not_agent_args.is_empty()
+            || !arguments(at + 1).is_some_and(|args| {
+                args.get(at).is_some_and(|arg| {
+                    agent
+                        .not_agent_args
+                        .iter()
+                        .any(|helper| helper.as_bytes() == arg.as_slice())
+                })
+            })
+    };
     // Claude's native installer uses a version-numbered executable behind claude.
     if executable.parent()?.file_name()?.to_str()? == "versions"
         && executable.parent()?.parent()?.file_name()?.to_str()? == "claude"
-        && executable
-            .file_name()?
-            .to_str()?
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'.')
+        && name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
     {
-        return Some("claude");
+        let claude = agents.iter().find(|a| a.id == "claude")?;
+        return is_agent(claude, 1, arguments).then_some(claude.id);
     }
-    match executable.file_name()?.to_str()? {
-        "claude" => Some("claude"),
-        "codex" => Some("codex"),
-        "node" | "nodejs" | "bun" => {
-            // Only examine the executable/script arguments, never prompts or tool inputs.
-            use std::io::{BufRead, BufReader, Read};
-            let file = fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
-            let mut reader = BufReader::with_capacity(128, file.take(4096));
-            let mut script = Vec::new();
-            reader.read_until(0, &mut script).ok()?;
-            script.clear();
-            reader.read_until(0, &mut script).ok()?;
-            if script.pop()? != 0 {
-                return None;
-            }
-            if script.ends_with(b"/@anthropic-ai/claude-code/cli.js") {
-                Some("claude")
-            } else if script.ends_with(b"/@openai/codex/bin/codex.js") {
-                Some("codex")
-            } else {
-                None
-            }
+    if let Some(agent) = agents.iter().find(|a| a.exe == name) {
+        return is_agent(agent, 1, arguments).then_some(agent.id);
+    }
+    if !["node", "nodejs", "bun"].contains(&name) {
+        return None;
+    }
+    let script = arguments(2)?.pop()?;
+    let agent = agents.iter().find(|a| {
+        a.script
+            .is_some_and(|suffix| script.ends_with(suffix.as_bytes()))
+    })?;
+    is_agent(agent, 2, arguments).then_some(agent.id)
+}
+/// A process's first `n` arguments (within the first 4 KiB), each complete.
+fn leading_arguments(pid: u32, n: usize) -> Option<Vec<Vec<u8>>> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut reader = BufReader::with_capacity(128, file.take(4096));
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut arg = Vec::new();
+        reader.read_until(0, &mut arg).ok()?;
+        if arg.pop()? != 0 {
+            return None;
         }
-        _ => None,
+        out.push(arg);
     }
+    Some(out)
 }
 fn terminal_group(pid: u32) -> Option<(i32, i64, i32)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -1323,13 +1351,28 @@ fn write_record(root: &std::path::Path, name: &str, session: &Session) -> Result
     Ok(())
 }
 
+/// A finished move: the session, and what became of its source window
+/// (`adoption::Window`: replaced, closed or kept). Serializes as the session
+/// with one extra `window` field, which older viewers ignore.
+#[derive(Debug, serde::Serialize)]
+pub struct Adopted {
+    #[serde(flatten)]
+    pub session: Session,
+    pub window: &'static str,
+}
+
 /// Move a terminal started outside CX into the managed tmux server.
 ///
 /// The guarded relay steals the terminal's master from its current holder, so
 /// the running processes, their PIDs, threads and child tools are untouched;
 /// only where the terminal is displayed changes. Every identity CX observed is
 /// re-verified under the session lock, and failure leaves the original holder.
-pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> Result<Session> {
+pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> Result<Adopted> {
+    // An already-moved terminal: its window was dealt with by that move.
+    let unchanged = |session| Adopted {
+        session,
+        window: crate::adoption::Window::Kept.as_str(),
+    };
     // CX_ADOPT_TIMINGS=1: each phase's milliseconds on stderr (fixtures and diagnosis).
     let timed = std::env::var_os("CX_ADOPT_TIMINGS").is_some();
     let mut last = std::time::Instant::now();
@@ -1358,7 +1401,7 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
     let mut exists = tmux(true)?;
     exists.args(["has-session", "-t", &format!("={name}")]);
     if exists.output().is_ok_and(|o| o.status.success()) {
-        return inspect(true, &name);
+        return inspect(true, &name).map(unchanged);
     }
     let terminal = external_terminals()
         .into_iter()
@@ -1430,7 +1473,7 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
     // a stale one from an interrupted move is cleared and the move proceeds.
     if record.exists() {
         if managed_target(&name)?.is_some() {
-            return inspect(true, &name);
+            return inspect(true, &name).map(unchanged);
         }
         let _ = fs::remove_file(&record);
     }
@@ -1528,10 +1571,24 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
     };
     let outcome = finish();
     phase("register");
+    let mut window = crate::adoption::Window::Kept;
     if outcome.is_ok() {
-        // The source window is now empty: kill it if it was single-window.
-        settle_adopted(&name, origin);
+        // The source window is now empty: reopen its emulator attached to the moved
+        // session (`cx attach`, on this machine), then kill it if it was single-window.
+        let leader = leader.identity();
+        let replace = crate::self_exe()
+            .ok()
+            .map(|exe| crate::adoption::Replacement {
+                leader: &leader,
+                command: vec![exe.into(), "attach".into(), name.clone().into()],
+            });
+        window = settle_adopted(&name, origin, replace.as_ref());
+        phase("window");
     }
+    let outcome = outcome.map(|session| Adopted {
+        session,
+        window: window.as_str(),
+    });
     outcome.map_err(|error| {
         // The moved terminal ended immediately (its relay exits with it).
         if field(true, &name, "#{pane_dead}").map_or(true, |d| d != "0") {
@@ -1544,13 +1601,19 @@ pub fn adopt(id: &str, origin: &crate::model::ExternalOrigin, boot_id: &str) -> 
     })
 }
 
-/// A verified move's leftovers: the relay's error file and the emptied source window.
-fn settle_adopted(name: &str, origin: &crate::model::ExternalOrigin) {
+/// A verified move's leftovers: the relay's error file and the emptied source
+/// window, which `replace` (when given) reopens attached to the moved session.
+fn settle_adopted(
+    name: &str,
+    origin: &crate::model::ExternalOrigin,
+    replace: Option<&crate::adoption::Replacement>,
+) -> crate::adoption::Window {
     if let Ok(root) = state() {
         let _ = fs::remove_file(root.join(format!("{name}.adopt")));
     }
-    if let Some(h) = origin.holder.as_ref() {
-        crate::adoption::close_empty_holder(h, &origin.kind);
+    match origin.holder.as_ref() {
+        Some(h) => crate::adoption::close_empty_holder(h, &origin.kind, replace),
+        None => crate::adoption::Window::Kept,
     }
 }
 /// Finish a move whose success check gave up: its record still carries the
@@ -1584,7 +1647,7 @@ fn heal_adopted(name: &str, prior: &Session, pid: u32, started: &str) {
         return;
     };
     if write_record(&root, name, &healed).is_ok() {
-        settle_adopted(name, origin);
+        settle_adopted(name, origin, None);
     }
 }
 
@@ -1872,7 +1935,7 @@ pub fn stop_operation(s: &Session) -> Result<(crate::model::Operation, &'static 
         let origin = s
             .origin
             .clone()
-            .filter(|_| ["codex", "claude"].contains(&s.provider.as_str()))
+            .filter(|_| crate::model::agent(&s.provider).is_some())
             .context("only CX sessions and agents outside tmux can be stopped")?;
         return Ok((
             Operation::StopExternal {
@@ -1894,7 +1957,7 @@ pub fn stop_operation(s: &Session) -> Result<(crate::model::Operation, &'static 
             },
             "stop-session-v1",
         )),
-        "codex" | "claude" => Ok((
+        p if crate::model::agent(p).is_some() => Ok((
             Operation::StopAgentSession {
                 id: s.id.clone(),
                 pid: s.pid,
@@ -1928,7 +1991,7 @@ pub fn stop_agent(
     all_panes: bool,
 ) -> Result<serde_json::Value> {
     anyhow::ensure!(
-        ["codex", "claude"].contains(&provider),
+        crate::model::agent(provider).is_some(),
         "unsupported agent stop profile"
     );
     stop_managed(id, pid, started, boot_id, provider, all_panes)
@@ -1975,7 +2038,7 @@ fn stop_managed(
     let created = |s: &str| s.split_once(':').map(|(c, _)| c.to_string());
     if record.id != id
         || record.external
-        || !["shell", "codex", "claude"].contains(&record.provider.as_str())
+        || (record.provider != "shell" && crate::model::agent(&record.provider).is_none())
         || (provider == "shell" && record.provider != "shell")
         || created(&record.started).is_none()
         || created(&record.started) != created(started)
@@ -2053,12 +2116,10 @@ fn stop_managed(
         format!("#{{&&:#{{==:#{{pane_pid}},{pid}}},#{{==:#{{session_created}},{created}}}}}");
     // tmux checks its current command again in the same command queue as the kill.
     // This narrows (but cannot completely eliminate) concurrent provider-start races.
-    let provider_guard =
-        "#{&&:#{!=:#{pane_current_command},claude},#{!=:#{pane_current_command},codex}}";
     let provider_guard = if provider == "shell" {
-        provider_guard
+        no_agent_command_guard(crate::model::AGENTS)
     } else {
-        "1"
+        "1".into()
     };
     let guard =
         format!("#{{&&:{runtime_guard},#{{&&:{provider_guard},#{{==:#{{session_name}},{id}}}}}}}");
@@ -2095,6 +2156,18 @@ fn stop_managed(
     Ok(serde_json::json!({"status": "stopped", "panes": panes.len(), "reaped": reaped}))
 }
 
+/// A tmux condition that the pane's current command is none of `agents`' executables.
+fn no_agent_command_guard(agents: &[crate::model::Agent]) -> String {
+    match agents {
+        [] => "1".into(),
+        [last] => format!("#{{!=:#{{pane_current_command}},{}}}", last.exe),
+        [first, rest @ ..] => format!(
+            "#{{&&:#{{!=:#{{pane_current_command}},{}}},{}}}",
+            first.exe,
+            no_agent_command_guard(rest)
+        ),
+    }
+}
 fn reject_provider_descendants(pane: u32) -> Result<()> {
     let mut queue = std::collections::VecDeque::from([(pane, 0)]);
     let mut visited = 0;
@@ -2159,49 +2232,108 @@ pub fn launch_shell() -> Result<String> {
 /// What `Info` last found runnable in a launch shell (state file `providers.json`).
 /// A launch within [`PROBE_TTL`] seconds trusts its "available" instead of starting
 /// login shells again; "unavailable" is always rechecked, so an install shows at once.
+/// A record of another shape (an older cx) does not parse, so it is probed again.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ProviderProbe {
     shell: String,
     at: u64,
-    claude: bool,
-    codex: bool,
+    /// Each agent found, by id, with the executable it resolved to when that is a file
+    /// (a wrapper function or alias has none).
+    available: std::collections::BTreeMap<String, Option<ProbedBinary>>,
+    /// Codex's executable has `--no-daemon` (it is then always a known file).
     codex_no_daemon: bool,
-    /// The codex executable that has `--no-daemon` ([`executable_identity`]): a launch
-    /// trusts the record only while that file is unchanged (an update or downgrade).
-    #[serde(default)]
-    codex_binary: Option<(String, String)>,
+}
+/// An executable's identity for change detection (an update or downgrade).
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug)]
+struct ProbedBinary {
+    path: String,
+    dev: u64,
+    inode: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+impl ProbedBinary {
+    fn of(path: &str) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if !path.starts_with('/') {
+            return None;
+        }
+        let m = fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.into(),
+            dev: m.dev(),
+            inode: m.ino(),
+            size: m.size(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+        })
+    }
+    fn unchanged(&self) -> bool {
+        Self::of(&self.path).as_ref() == Some(self)
+    }
 }
 const PROBE_TTL: u64 = 600;
 const PROBE_FILE: &str = "providers.json";
+const PROBE_LIMIT: usize = 16384;
 impl ProviderProbe {
     fn available(&self, provider: &str) -> bool {
-        match provider {
-            "claude" => self.claude,
-            "codex" => self.codex,
-            _ => false,
-        }
+        self.available.contains_key(provider)
     }
-    /// Whether what it says about codex's `--no-daemon` still holds for the file on disk.
-    fn current(&self) -> bool {
-        !self.codex_no_daemon
-            || self
-                .codex_binary
-                .as_ref()
-                .is_some_and(|(path, id)| executable_identity(path).as_ref() == Some(id))
+    /// Whether what it found for `id` still holds: its executable is the file probed (an
+    /// update of another agent, such as agy's auto-update, does not matter here).
+    fn current_for(&self, id: &str) -> bool {
+        self.available
+            .get(id)
+            .is_some_and(|binary| binary.as_ref().is_none_or(ProbedBinary::unchanged))
+            && (id != "codex"
+                || !self.codex_no_daemon
+                || matches!(self.available.get("codex"), Some(Some(_))))
+    }
+    /// The record with `id` probed again (`found`: None when not launchable; for codex
+    /// also whether it has `--no-daemon`). Its age stays the full probe's.
+    fn with_agent(
+        mut self,
+        id: &str,
+        found: Option<Option<ProbedBinary>>,
+        no_daemon: Option<bool>,
+    ) -> Self {
+        match found {
+            Some(binary) => {
+                self.available.insert(id.to_string(), binary);
+            }
+            None => {
+                self.available.remove(id);
+            }
+        }
+        if id == "codex" {
+            self.codex_no_daemon =
+                no_daemon.unwrap_or(false) && matches!(self.available.get("codex"), Some(Some(_)));
+        }
+        self
     }
 }
-/// A file's identity for change detection: device, inode, size and modification time.
-fn executable_identity(path: &str) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let m = fs::metadata(path).ok()?;
-    Some(format!(
-        "{}:{}:{}:{}.{}",
-        m.dev(),
-        m.ino(),
-        m.size(),
-        m.mtime(),
-        m.mtime_nsec()
-    ))
+/// What a launch of `id` in `shell` goes by: a recent record that found it, unchanged;
+/// else that record with `id` alone probed again (other agents keep theirs); with no
+/// recent record, every agent probed.
+fn launch_probe(shell: &str, id: &str) -> ProviderProbe {
+    let Some(probe) = recorded_probe(shell) else {
+        return probe_providers(shell);
+    };
+    if probe.current_for(id) {
+        return probe;
+    }
+    let Some(agent) = crate::model::agent(id) else {
+        return probe;
+    };
+    let (found, no_daemon) = thread::scope(|scope| {
+        let found = scope.spawn(|| agent_executable(shell, agent.exe));
+        let no_daemon = (id == "codex").then(|| codex_supports_no_daemon(shell));
+        (found.join().ok().flatten(), no_daemon)
+    });
+    let probe = probe.with_agent(id, found, no_daemon);
+    let _ = crate::store::write_state(PROBE_FILE, &probe, PROBE_LIMIT);
+    probe
 }
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -2212,30 +2344,32 @@ fn now_secs() -> u64 {
 /// Probe every provider in `shell` at once (each a bounded login shell of its own) and
 /// record the result for launches.
 fn probe_providers(shell: &str) -> ProviderProbe {
-    let (claude, codex, codex_binary) = thread::scope(|scope| {
-        let claude = scope.spawn(|| provider_available(shell, "claude --version"));
-        let codex = scope.spawn(|| provider_available(shell, "codex --version"));
+    let (found, no_daemon) = thread::scope(|scope| {
+        let agents: Vec<_> = crate::model::AGENTS
+            .iter()
+            .map(|a| (a.id, scope.spawn(|| agent_executable(shell, a.exe))))
+            .collect();
         let no_daemon = codex_supports_no_daemon(shell);
-        (
-            claude.join().unwrap_or(false),
-            codex.join().unwrap_or(false),
-            no_daemon,
-        )
+        let found: std::collections::BTreeMap<_, _> = agents
+            .into_iter()
+            .filter_map(|(id, probe)| Some((id.to_string(), probe.join().ok()??)))
+            .collect();
+        (found, no_daemon)
     });
     let probe = ProviderProbe {
         shell: shell.into(),
         at: now_secs(),
-        claude,
-        codex,
-        codex_no_daemon: codex && codex_binary.is_some(),
-        codex_binary: codex_binary.filter(|_| codex),
+        codex_no_daemon: no_daemon && matches!(found.get("codex"), Some(Some(_))),
+        available: found,
     };
-    let _ = crate::store::write_state(PROBE_FILE, &probe, 4096);
+    let _ = crate::store::write_state(PROBE_FILE, &probe, PROBE_LIMIT);
     probe
 }
 /// The recorded probe of `shell`, when it is younger than [`PROBE_TTL`].
 fn recorded_probe(shell: &str) -> Option<ProviderProbe> {
-    let probe: ProviderProbe = crate::store::read_state(PROBE_FILE, 4096).ok().flatten()?;
+    let probe: ProviderProbe = crate::store::read_state(PROBE_FILE, PROBE_LIMIT as u64)
+        .ok()
+        .flatten()?;
     let age = now_secs().checked_sub(probe.at)?;
     (probe.shell == shell && age < PROBE_TTL).then_some(probe)
 }
@@ -2244,34 +2378,37 @@ fn recorded_probe(shell: &str) -> Option<ProviderProbe> {
 /// No output from shell configuration or providers enters metadata/logs.
 pub fn available_providers() -> Result<Vec<&'static str>> {
     let probe = probe_providers(&launch_shell()?);
-    Ok(["claude", "codex"]
-        .into_iter()
+    Ok(crate::model::AGENTS
+        .iter()
+        .map(|a| a.id)
         .filter(|p| probe.available(p))
         .collect())
 }
 
-/// Probe in the same selected login shell as the eventual launcher. Never
-/// assume version support or edit provider configuration; older CLIs fall back.
-/// Supported: the executable's path and identity (None when either is unknown,
-/// which a launch treats as unsupported only after probing again).
-fn codex_supports_no_daemon(shell: &str) -> Option<(String, String)> {
-    const MARK: &str = "CX-CODEX-PATH";
+/// Whether `exe --version` succeeds in the launch shell: None when it does not, else
+/// the file it resolves to (None for a wrapper function or alias).
+fn agent_executable(shell: &str, exe: &str) -> Option<Option<ProbedBinary>> {
+    const MARK: &str = "CX-AGENT-PATH";
     let out = provider_output(
         shell,
-        &format!("codex --help 2>/dev/null | command head -c 65536 | command grep -Fq -- '  --no-daemon' && echo {MARK} && command -v codex"),
+        &format!("{exe} --version >/dev/null 2>&1 && echo {MARK} && command -v {exe}"),
     )?;
-    let text = String::from_utf8_lossy(&out);
-    // Startup files may print too: the path is the line after the last mark.
-    let path = text
-        .rsplit(MARK)
-        .next()?
-        .lines()
-        .find(|l| !l.is_empty())?
-        .trim();
-    if !path.starts_with('/') {
-        return None;
-    }
-    Some((path.to_owned(), executable_identity(path)?))
+    Some(marked_path(&out, MARK).and_then(|path| ProbedBinary::of(&path)))
+}
+/// The line after the last `mark` (startup files may print too).
+fn marked_path(out: &[u8], mark: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(out);
+    let line = text.rsplit(mark).next()?.lines().find(|l| !l.is_empty())?;
+    Some(line.trim().to_owned())
+}
+
+/// Probe in the same selected login shell as the eventual launcher. Never
+/// assume version support or edit provider configuration; older CLIs fall back.
+fn codex_supports_no_daemon(shell: &str) -> bool {
+    provider_available(
+        shell,
+        "codex --help 2>/dev/null | command head -c 65536 | command grep -Fq -- '  --no-daemon'",
+    )
 }
 
 fn provider_available(shell: &str, probe: &str) -> bool {
@@ -2571,6 +2708,11 @@ pub fn refresh_provider_environment() -> Result<()> {
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_CUSTOM_HEADERS",
+        // Antigravity's Vertex routing; not secrets. Its API keys (GEMINI_API_KEY,
+        // GOOGLE_API_KEY) never pass here (tmux argv): `cx secrets set gemini.api_key`
+        // and "expose to sessions" give them to new sessions instead.
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_GENAI_USE_VERTEXAI",
     ];
     let injected = std::env::var(SESSION_SECRETS).unwrap_or_default();
     // One tmux run for all of them: commands separated by `;` arguments (no shell).
@@ -2742,30 +2884,52 @@ fn provider_command(provider: &str, yolo: bool, resume: bool, pick: bool) -> Res
     if !resume && pick {
         bail!("a session picker applies only when resuming");
     }
+    if provider == "shell" {
+        if resume {
+            bail!("resume is available only for Codex or Claude sessions");
+        }
+        if yolo {
+            bail!("YOLO applies only to Codex or Claude sessions");
+        }
+        return Ok("shell".into());
+    }
+    let agent = crate::model::agent(provider).context("unsupported launch profile")?;
     // Resume either the most recent session (--last / --continue) or the
     // provider's own interactive picker (codex resume / claude --resume).
-    let base = match (provider, resume, pick) {
-        ("codex", false, _) => "codex",
-        ("codex", true, false) => "codex resume --last",
-        ("codex", true, true) => "codex resume",
-        ("claude", false, _) => "claude",
-        ("claude", true, false) => "claude --continue",
-        ("claude", true, true) => "claude --resume",
-        // Fall through to the YOLO check so shell + YOLO is still rejected.
-        ("shell", false, false) => "shell",
-        ("shell", _, _) => {
-            bail!("resume is available only for Codex or Claude sessions")
-        }
-        _ => bail!("unsupported launch profile"),
+    let base = match (resume, pick) {
+        (false, _) => agent.new,
+        (true, false) => agent.resume_last,
+        (true, true) => match agent.resume_pick {
+            Some(pick) => pick,
+            None => bail!(
+                "{}",
+                agent
+                    .pick_hint
+                    .unwrap_or("this agent has no session picker; resume the last session")
+            ),
+        },
     };
-    let flag = match (provider, yolo) {
-        (_, false) => "",
-        ("codex", true) => " --dangerously-bypass-approvals-and-sandbox",
-        ("claude", true) => " --dangerously-skip-permissions",
-        ("shell", true) => bail!("YOLO applies only to Codex or Claude sessions"),
-        _ => bail!("unsupported launch profile"),
-    };
-    Ok(format!("{base}{flag}"))
+    let mut words = base.to_vec();
+    if yolo {
+        words.extend(agent.yolo);
+    }
+    // The login shell parses this line: a word with anything but plain flag characters
+    // (agy's JSON settings) is single-quoted, the same in sh, bash, zsh and fish. Plain
+    // words stay bare, so a user's `claude` alias or function still applies.
+    Ok(words
+        .iter()
+        .map(|w| {
+            if !w.is_empty()
+                && w.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@+".contains(&b))
+            {
+                (*w).to_owned()
+            } else {
+                quote(w)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 pub fn create_container(
     request: &CreateSession,
@@ -2883,7 +3047,7 @@ fn create_with_permissions(
     if request.key.is_empty() || request.key.len() > 1024 {
         bail!("creation key must be 1–1024 bytes");
     }
-    if !["shell", "claude", "codex"].contains(&request.provider.as_str()) {
+    if request.provider != "shell" && crate::model::agent(&request.provider).is_none() {
         bail!("unsupported launch profile");
     }
     let execution_directory = if container.is_some() {
@@ -2958,11 +3122,10 @@ fn create_with_permissions(
     phase("existing-check");
     let shell = launch_shell()?;
     if container.is_none() && request.provider != "shell" {
-        // Info's recent probe when it found the provider; a fresh probe otherwise. A
-        // provider gone since then fails in its pane, which stays to show why.
-        let probe = recorded_probe(&shell)
-            .filter(|p| p.available(&request.provider) && p.current())
-            .unwrap_or_else(|| probe_providers(&shell));
+        // Info's recent probe when it found the provider unchanged; that provider probed
+        // again otherwise. A provider gone since then fails in its pane, which stays to
+        // show why.
+        let probe = launch_probe(&shell, &request.provider);
         if !probe.available(&request.provider) {
             bail!(
                 "{} is not launchable on this execution device; choose an available profile",
@@ -3084,8 +3247,16 @@ fn create_with_permissions(
         && launcher
             .iter()
             .any(|arg| arg.contains("tui.terminal_title="));
+    // opencode: mouse capture on for this session (an inline cli.json layer, merged over
+    // the user's file per opencode's docs), so the wheel scrolls its transcript in-app.
+    // No secret; the same string every time.
+    let agent_env = if container.is_none() && request.provider == crate::model::OPENCODE.id {
+        format!("OPENCODE_CLI_CONFIG_CONTENT={} ", quote(OPENCODE_MOUSE))
+    } else {
+        String::new()
+    };
     let command = format!(
-        "{}exec env {}{marker}CX_VIEWER_THEME=1 CX_TMUX_BIN={} CX_MANAGED_SOCKET={} CX_MANAGED_SESSION={} {}",
+        "{}exec env {}{agent_env}{marker}CX_VIEWER_THEME=1 CX_TMUX_BIN={} CX_MANAGED_SOCKET={} CX_MANAGED_SESSION={} {}",
         if title_tracking { "printf '\\033]0;CX awaiting native title\\007'; " } else { "" },
         if title_tracking { "CX_CODEX_TITLE=thread-name-v1 " } else { "" },
         quote(
@@ -3144,6 +3315,8 @@ fn create_with_permissions(
     phase("record");
     Ok(session)
 }
+/// opencode's inline cli config for cx's sessions (`OPENCODE_CLI_CONFIG_CONTENT`).
+const OPENCODE_MOUSE: &str = r#"{"mouse":true}"#;
 /// Seconds a launch that failed keeps its pane on screen (tmux 3.3+), and what it says.
 const STARTUP_GRACE: &str = "30";
 const STARTUP_FAILED: &str = "cx: the launch failed (exit status #{pane_dead_status}#{?#{==:#{pane_dead_status},127},: command not found,}). Detach to go back.";
@@ -3292,13 +3465,15 @@ fn set_managed_status(session: &Session, ascii: bool) -> Result<()> {
     output(command)?;
     Ok(())
 }
+// The foreground agent that takes a stale-policy wheel as SGR mouse bytes: one whose
+// table row says it parses them then (`Agent::sgr_wheel_fallback`, Codex only today).
 // Codex can spawn an editor in its own foreground process group. A provider
 // ancestor is not enough: another process on this PTY must retain input.
 // Conservatively reject same-group children even with redirected stdin; they
 // may open /dev/tty independently.
-pub(crate) fn wheel_codex_owner(pane: u32) -> Option<ProcessIdentity> {
+pub(crate) fn wheel_owner(pane: u32) -> Option<ProcessIdentity> {
     let (provider, identity) = foreground_provider(pane)?;
-    if provider != "codex" {
+    if !crate::model::agent(provider).is_some_and(|a| a.sgr_wheel_fallback) {
         return None;
     }
     let (_, terminal, foreground) = terminal_group(pane)?;
@@ -3319,7 +3494,7 @@ pub(crate) fn wheel_codex_owner(pane: u32) -> Option<ProcessIdentity> {
         if pid != pane
             && terminal_group(pid)
                 .is_some_and(|(group, tty, _)| group == foreground && tty == terminal)
-            && running_provider(pid) != Some("codex")
+            && running_provider(pid) != Some(provider)
         {
             readers.push(pid);
         }
@@ -3410,7 +3585,7 @@ pub fn native_wheel(pane: &str, direction: &str, x: u16, y: u16, client: u32) ->
         .and_then(|b| serde_json::from_slice::<Session>(&b).ok())
         .filter(|s| !s.external && s.pid == pid && s.id == fields[0]);
     let owner = || {
-        wheel_codex_owner(pid).or_else(|| {
+        wheel_owner(pid).or_else(|| {
             container_record
                 .as_ref()
                 .and_then(|s| s.container.as_ref())
@@ -3750,8 +3925,49 @@ fn attach_predicate(executable: &std::path::Path, payload: &str) -> Result<Strin
         quote(payload)
     ))
 }
+/// `cx native-attach-checked`: a terminal found gone exits with GONE_EXIT, the one
+/// status a viewer reads as "ended" (every other failure exits 1, as older helpers
+/// do for everything).
 pub fn native_attach_checked(payload: &str) -> Result<()> {
-    let mut request = parse_attach_payload(payload)?;
+    match checked_attach(payload) {
+        Err(e) if e.is::<Gone>() => {
+            eprintln!("cx: {e}");
+            std::process::exit(GONE_EXIT)
+        }
+        result => result,
+    }
+}
+/// The checked attach on this host; a failure is Gone only on evidence that the
+/// terminal no longer exists (`terminal_gone`).
+fn checked_attach(payload: &str) -> Result<()> {
+    let request = parse_attach_payload(payload)?;
+    checked_attach_request(parse_attach_payload(payload)?).map_err(|e| {
+        if terminal_gone(&request) {
+            Gone.into()
+        } else {
+            e
+        }
+    })
+}
+/// Evidence that the terminal a checked attach names is gone: the device restarted,
+/// its tmux server exited or was replaced, or that server answers without it.
+fn terminal_gone(request: &CheckedAttach) -> bool {
+    let Some(t) = &request.session.terminal else {
+        return false;
+    };
+    if identity().2 != request.session.boot_id
+        || process_start_ticks(t.server_pid).as_ref() != Some(&t.server_start)
+    {
+        return true;
+    }
+    snapshot(!request.session.external).is_ok_and(|rows| {
+        rows.iter().any(|r| r.server_pid == t.server_pid)
+            && !rows.iter().any(|r| {
+                r.server_pid == t.server_pid && r.id == t.session_id && r.created == t.created
+            })
+    })
+}
+fn checked_attach_request(mut request: CheckedAttach) -> Result<()> {
     anyhow::ensure!(request.guard.is_none(), "attachment guard is internal");
     let expected = request
         .session
@@ -3853,6 +4069,18 @@ impl std::fmt::Display for Dropped {
     }
 }
 impl std::error::Error for Dropped {}
+/// The device's checked attach found the terminal gone (ended, or its server
+/// replaced or restarted): the viewer drops its tile. Never for any other failure.
+#[derive(Debug)]
+pub struct Gone;
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(ATTACH_REFUSED)
+    }
+}
+impl std::error::Error for Gone {}
+/// `cx native-attach-checked`'s exit status for Gone.
+pub const GONE_EXIT: i32 = 86;
 /// ssh's own failure status (255: connection lost, reset or timed out, or the remote
 /// cx killed) or the ssh client killed by a signal. Never for a local attach.
 fn dropped(device: &Device, status: std::process::ExitStatus) -> bool {
@@ -3903,13 +4131,24 @@ fn attach_terminal_session(device: &Device, session: &Session, observe: bool) ->
         let status = command
             .status()
             .context("checked remote attachment failed")?;
-        if dropped(device, status) {
-            return Err(Dropped.into());
-        }
-        anyhow::ensure!(status.success(), ATTACH_REFUSED);
-        return Ok(());
+        return remote_attach_ended(device, status);
     }
-    native_attach_checked(&payload)
+    checked_attach(&payload)
+}
+/// How a remote checked attach ended: Dropped, Gone (only the helper's GONE_EXIT),
+/// or a plain failure.
+fn remote_attach_ended(device: &Device, status: std::process::ExitStatus) -> Result<()> {
+    if dropped(device, status) {
+        return Err(Dropped.into());
+    }
+    if status.code() == Some(GONE_EXIT) {
+        return Err(Gone.into());
+    }
+    anyhow::ensure!(
+        status.success(),
+        "checked remote attachment ended with {status}"
+    );
+    Ok(())
 }
 fn attach_tmux_command(device: &Device, session: &Session, observe: bool) -> Result<Command> {
     if session.external {
@@ -4552,7 +4791,8 @@ panes=1
 [ "$dead" = 1 ] && pane=
 case "$op" in
 list-sessions)
-    if [ "$last" = '#{session_id}' ]; then printf '$1\n'
+    if [ -n "$CX_INVENTORY_GONE" ]; then printf '$2\t%s\t100\t%%2\t0\t%s\t1\t1\t1700000000\n' "$pane" "$server"
+    elif [ "$last" = '#{session_id}' ]; then printf '$1\n'
     else printf '$1\t%s\t100\t%%1\t%s\t%s\t1\t%s\t1700000000\n' "$pane" "$dead" "$server" "$panes"; fi;;
 display-message)
     case "$last" in
@@ -4657,7 +4897,16 @@ esac
                 session.socket = None;
                 assert!(session.terminal.is_some());
                 let device = crate::store::local_device();
-                assert!(attach(&device, &session, false).is_err(), "a tmux command that never passes the generation guard must not report successful attachment");
+                let failed = attach(&device, &session, false).unwrap_err();
+                assert!(
+                    !failed.is::<Gone>(),
+                    "a listed session's failed attach is not its end: {failed:#}"
+                );
+                // The server lists other sessions but not this one: it ended.
+                std::env::set_var("CX_INVENTORY_GONE", "1");
+                let gone = attach(&device, &session, false).unwrap_err();
+                std::env::remove_var("CX_INVENTORY_GONE");
+                assert!(gone.is::<Gone>(), "{gone:#}");
                 let ops = fs::read_to_string(
                     PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmux-ops"),
                 )
@@ -4797,7 +5046,8 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
 
                 let mut stale = session;
                 stale.boot_id = "different-boot".into();
-                assert!(native_attach_checked(
+                // (A restarted device: its terminals are gone.)
+                assert!(checked_attach(
                     &attach_payload(&CheckedAttach {
                         session: stale,
                         observe: false,
@@ -4806,7 +5056,8 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
                     })
                     .unwrap()
                 )
-                .is_err());
+                .unwrap_err()
+                .is::<Gone>());
             }
             "identity" => {
                 assert_eq!(sessions.len(), 1);
@@ -4944,6 +5195,28 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
     #[test]
     fn checked_attach_requires_guard_success_and_preserves_external_config() {
         inventory_fixture("checked");
+    }
+
+    /// Only the device's dedicated refusal status means the terminal is gone; an older
+    /// helper's plain failure, a missing or replaced cx (127), or a broken terminal
+    /// is an attach failure. A dropped connection stays Dropped.
+    #[test]
+    fn remote_checked_attach_maps_only_the_gone_status_to_gone() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut remote = crate::store::local_device();
+        remote.target = Some("robot".into());
+        let status = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+        assert!(remote_attach_ended(&remote, status(0)).is_ok());
+        assert!(remote_attach_ended(&remote, status(GONE_EXIT))
+            .unwrap_err()
+            .is::<Gone>());
+        for code in [1, 2, 126, 127] {
+            let e = remote_attach_ended(&remote, status(code)).unwrap_err();
+            assert!(!e.is::<Gone>() && !e.is::<Dropped>(), "{code}: {e:#}");
+        }
+        assert!(remote_attach_ended(&remote, status(255))
+            .unwrap_err()
+            .is::<Dropped>());
     }
 
     #[test]
@@ -5300,6 +5573,322 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         );
         assert!(provider_command("shell", true, false, false).is_err());
     }
+    /// The table gives exactly the commands the per-provider matches gave before it.
+    #[test]
+    fn provider_commands_from_the_table_match_the_old_strings() {
+        let old = |provider: &str, yolo: bool, resume: bool, pick: bool| -> Option<String> {
+            if !resume && pick {
+                return None;
+            }
+            let base = match (provider, resume, pick) {
+                ("codex", false, _) => "codex",
+                ("codex", true, false) => "codex resume --last",
+                ("codex", true, true) => "codex resume",
+                ("claude", false, _) => "claude",
+                ("claude", true, false) => "claude --continue",
+                ("claude", true, true) => "claude --resume",
+                ("shell", false, false) => "shell",
+                _ => return None,
+            };
+            let flag = match (provider, yolo) {
+                (_, false) => "",
+                ("codex", true) => " --dangerously-bypass-approvals-and-sandbox",
+                ("claude", true) => " --dangerously-skip-permissions",
+                _ => return None,
+            };
+            Some(format!("{base}{flag}"))
+        };
+        for provider in ["claude", "codex", "shell", "bash", ""] {
+            for bits in 0..8 {
+                let (yolo, resume, pick) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                assert_eq!(
+                    provider_command(provider, yolo, resume, pick).ok(),
+                    old(provider, yolo, resume, pick),
+                    "{provider} yolo={yolo} resume={resume} pick={pick}"
+                );
+            }
+        }
+    }
+    /// Antigravity and opencode from the table: agy always full screen through its
+    /// per-run `--settings` (one single-quoted word, so the login shell passes the JSON
+    /// intact), opencode with its own server; neither has a picker cx can start.
+    #[test]
+    fn agy_and_opencode_commands_come_from_the_table() {
+        let agy = r#"agy --settings '{"altScreenMode":"always"}'"#;
+        assert_eq!(provider_command("agy", false, false, false).unwrap(), agy);
+        assert_eq!(
+            provider_command("agy", false, true, false).unwrap(),
+            format!("{agy} -c")
+        );
+        assert_eq!(
+            provider_command("agy", true, false, false).unwrap(),
+            format!("{agy} --dangerously-skip-permissions")
+        );
+        assert_eq!(
+            provider_command("agy", true, true, false).unwrap(),
+            format!("{agy} -c --dangerously-skip-permissions")
+        );
+        assert_eq!(
+            provider_command("opencode", false, false, false).unwrap(),
+            "opencode --standalone"
+        );
+        assert_eq!(
+            provider_command("opencode", false, true, false).unwrap(),
+            "opencode --standalone -c"
+        );
+        assert_eq!(
+            provider_command("opencode", true, false, false).unwrap(),
+            "opencode --standalone --auto"
+        );
+        for (id, hint) in [
+            ("agy", "/resume inside agy"),
+            ("opencode", "/sessions inside opencode"),
+        ] {
+            let e = provider_command(id, false, true, true)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(hint), "{e}");
+            assert!(provider_command(id, false, false, true).is_err());
+        }
+        // The quoted word is what a POSIX shell reads back as one argument.
+        let out = Command::new("sh")
+            .args(["-c", &format!("printf '%s\\n' {}", &agy[4..])])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "--settings\n{\"altScreenMode\":\"always\"}\n"
+        );
+    }
+    /// Only Codex is known to parse SGR wheel bytes while its mouse flag looks stale;
+    /// agy and opencode (and claude) get nothing then, never arrow keys.
+    #[test]
+    fn only_codex_takes_the_stale_wheel_fallback() {
+        let fallback: Vec<&str> = crate::model::AGENTS
+            .iter()
+            .filter(|a| a.sgr_wheel_fallback)
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(fallback, ["codex"]);
+    }
+    /// The real table: agy's updater and daemons, `opencode serve` and opencode's other
+    /// non-interactive commands are not agents; an updated binary (` (deleted)`) and the
+    /// npm wrapper are.
+    #[test]
+    fn agy_and_opencode_processes_are_told_from_their_helpers() {
+        use std::path::Path;
+        let found = |exe: &str, argv: &[&str]| {
+            let argv: Vec<Vec<u8>> = argv.iter().map(|a| a.as_bytes().to_vec()).collect();
+            executable_agent(crate::model::AGENTS, Path::new(exe), &mut |n| {
+                (argv.len() >= n).then(|| argv[..n].to_vec())
+            })
+        };
+        let agy = "/home/u/.local/bin/agy";
+        assert_eq!(found(agy, &["agy"]), Some("agy"));
+        assert_eq!(found(agy, &["agy", "--settings", "{}", "-c"]), Some("agy"));
+        assert_eq!(found(&format!("{agy} (deleted)"), &["agy"]), Some("agy"));
+        for helper in [
+            "--bg-updater",
+            "remote-control",
+            "acp",
+            "agentapi",
+            "mic-serve",
+            "update",
+        ] {
+            assert_eq!(found(agy, &["agy", helper]), None, "{helper}");
+            assert_eq!(found(&format!("{agy} (deleted)"), &["agy", helper]), None);
+        }
+        // A prompt that says "update" later on is still the agent.
+        assert_eq!(found(agy, &["agy", "-c", "update"]), Some("agy"));
+        let oc = "/usr/bin/opencode";
+        assert_eq!(found(oc, &["opencode", "--standalone"]), Some("opencode"));
+        assert_eq!(
+            found(&format!("{oc} (deleted)"), &["opencode"]),
+            Some("opencode")
+        );
+        assert_eq!(found(oc, &["opencode", "serve", "--service"]), None);
+        assert_eq!(found(oc, &["opencode", "run", "hi"]), None);
+        let wrapper = "/n/lib/node_modules/@opencode/cli/bin/opencode.cjs";
+        assert_eq!(
+            found("/usr/bin/node", &["node", wrapper, "--standalone"]),
+            Some("opencode")
+        );
+        assert_eq!(found("/usr/bin/node", &["node", wrapper, "serve"]), None);
+    }
+    /// One opencode session is one agent: the npm wrapper (node running opencode.cjs)
+    /// and the native child it starts both read as opencode, and `foreground_provider`
+    /// walks breadth-first from the pane, so the outermost (the wrapper) answers for both.
+    #[test]
+    fn the_opencode_wrapper_and_its_child_are_one_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("lib/node_modules/@opencode/cli/bin");
+        fs::create_dir_all(&module).unwrap();
+        let wrapper = module.join("opencode.cjs");
+        // A stand-in `node` (a copied sh) running the wrapper's path as its script, which
+        // starts a stand-in native `opencode` (a copied sleep).
+        let node = dir.path().join("node");
+        fs::copy("/bin/sh", &node).unwrap();
+        let native = dir.path().join("opencode");
+        fs::copy("/bin/sleep", &native).unwrap();
+        for f in [&node, &native] {
+            fs::set_permissions(f, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(&wrapper, format!("{} 30 & wait\n", native.display())).unwrap();
+        let mut child = Command::new(&node).arg(&wrapper).spawn().unwrap();
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let kid = loop {
+            let kids =
+                fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+            if let Some(k) = kids.split_whitespace().next() {
+                break k.parse::<u32>().unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline, "no child");
+            thread::sleep(Duration::from_millis(10));
+        };
+        // (Exec of the stand-in may lag its fork.)
+        while running_provider(kid) != Some("opencode") {
+            assert!(std::time::Instant::now() < deadline, "child never opencode");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(running_provider(pid), Some("opencode"));
+        let _ = Command::new("kill").arg(kid.to_string()).status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    /// A shell stop (an old viewer's StopSession on a pane it draws as a shell) is
+    /// refused when the pane runs an agent under node, though tmux's pane command then
+    /// reads `node`, not the agent's name: the descendant walk is script-aware.
+    #[test]
+    fn a_shell_stop_refuses_a_node_run_agent_in_the_pane() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("lib/node_modules/@opencode/cli/bin");
+        fs::create_dir_all(&module).unwrap();
+        let wrapper = module.join("opencode.cjs");
+        // (Not `exec`: the stand-in node must stay the process.)
+        fs::write(&wrapper, "sleep 30; :\n").unwrap();
+        let node = dir.path().join("node");
+        fs::copy("/bin/sh", &node).unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o700)).unwrap();
+        // The pane's shell, with the npm opencode as its child.
+        let mut shell = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("{} {} & wait", node.display(), wrapper.display()),
+            ])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pane = shell.id();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while fs::read_to_string(format!("/proc/{pane}/task/{pane}/children"))
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        {
+            assert!(std::time::Instant::now() < deadline, "no child");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let refused = reject_provider_descendants(pane);
+        unsafe { libc::kill(-(pane as i32), libc::SIGKILL) };
+        let _ = shell.wait();
+        let e = refused.expect_err("a node-run opencode under the shell was not refused");
+        assert!(e.to_string().contains("running an agent"), "{e}");
+        // A plain shell tree is not refused.
+        let mut plain = Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .unwrap();
+        assert!(reject_provider_descendants(plain.id()).is_ok());
+        let _ = plain.kill();
+        let _ = plain.wait();
+    }
+    #[test]
+    fn running_agents_are_found_by_executable_or_script_only() {
+        use crate::model::{Agent, CLAUDE};
+        use std::path::Path;
+        const DAEMONED: Agent = Agent {
+            id: "tool",
+            exe: "tool",
+            script: Some("/tool/cli.js"),
+            not_agent_args: &["serve", "--bg-updater"],
+            ..CLAUDE
+        };
+        let agents: &[Agent] = &[crate::model::CLAUDE, crate::model::CODEX, DAEMONED];
+        let found = |exe: &str, argv: &[&str]| {
+            let argv: Vec<Vec<u8>> = argv.iter().map(|a| a.as_bytes().to_vec()).collect();
+            executable_agent(agents, Path::new(exe), &mut |n| {
+                (argv.len() >= n).then(|| argv[..n].to_vec())
+            })
+        };
+        assert_eq!(found("/usr/bin/codex", &["codex"]), Some("codex"));
+        assert_eq!(found("/usr/bin/codex (deleted)", &["codex"]), Some("codex"));
+        assert_eq!(
+            found("/h/.local/share/claude/versions/2.1.3", &["claude"]),
+            Some("claude")
+        );
+        assert_eq!(
+            found(
+                "/h/.local/share/claude/versions/2.1.3 (deleted)",
+                &["claude"]
+            ),
+            Some("claude")
+        );
+        assert_eq!(found("/h/other/versions/2.1.3", &["x"]), None);
+        assert_eq!(
+            found(
+                "/usr/bin/node",
+                &["node", "/lib/@openai/codex/bin/codex.js", "hi"]
+            ),
+            Some("codex")
+        );
+        assert_eq!(
+            found(
+                "/usr/bin/bun",
+                &["bun", "/x/@anthropic-ai/claude-code/cli.js"]
+            ),
+            Some("claude")
+        );
+        assert_eq!(found("/usr/bin/node", &["node", "/srv/app.js"]), None);
+        assert_eq!(found("/usr/bin/node", &["node"]), None);
+        assert_eq!(found("/usr/bin/python3", &["python3", "codex"]), None);
+        // A helper process of an agent's binary (an updater, a daemon) is not the agent;
+        // only the first argument decides, so a prompt saying "serve" never does.
+        assert_eq!(found("/opt/tool", &["tool"]), Some("tool"));
+        assert_eq!(found("/opt/tool", &["tool", "fix", "serve"]), Some("tool"));
+        assert_eq!(found("/opt/tool", &["tool", "serve"]), None);
+        assert_eq!(
+            found("/opt/tool (deleted)", &["tool", "--bg-updater"]),
+            None
+        );
+        assert_eq!(
+            found("/usr/bin/node", &["node", "/a/tool/cli.js"]),
+            Some("tool")
+        );
+        assert_eq!(
+            found("/usr/bin/node", &["node", "/a/tool/cli.js", "serve"]),
+            None
+        );
+    }
+    #[test]
+    fn a_shell_stop_guard_names_every_agent_executable() {
+        assert_eq!(
+            no_agent_command_guard(&crate::model::AGENTS[..2]),
+            "#{&&:#{!=:#{pane_current_command},claude},#{!=:#{pane_current_command},codex}}"
+        );
+        assert_eq!(
+            no_agent_command_guard(crate::model::AGENTS),
+            "#{&&:#{!=:#{pane_current_command},claude},#{&&:#{!=:#{pane_current_command},codex},#{&&:#{!=:#{pane_current_command},agy},#{!=:#{pane_current_command},opencode}}}}"
+        );
+        assert_eq!(
+            no_agent_command_guard(&crate::model::AGENTS[..1]),
+            "#{!=:#{pane_current_command},claude}"
+        );
+        assert_eq!(no_agent_command_guard(&[]), "1");
+    }
     fn assert_probe_child_stopped(pid: &str) {
         let deadline = std::time::Instant::now() + Duration::from_millis(250);
         loop {
@@ -5568,12 +6157,10 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             let probe = ProviderProbe {
                 shell: shell.into(),
                 at,
-                claude: true,
-                codex: false,
+                available: [("claude".to_string(), None)].into(),
                 codex_no_daemon: false,
-                codex_binary: None,
             };
-            crate::store::write_state(PROBE_FILE, &probe, 4096).unwrap();
+            crate::store::write_state(PROBE_FILE, &probe, PROBE_LIMIT).unwrap();
         };
         assert!(
             recorded_probe("/bin/bash").is_none(),
@@ -5583,32 +6170,119 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         let probe = recorded_probe("/bin/bash").expect("recent probe");
         assert!(probe.available("claude") && !probe.available("codex"));
         assert!(!probe.available("shell"));
+        assert!(
+            probe.current_for("claude"),
+            "a wrapper without a file is trusted"
+        );
         // Another launch shell, an expired record or a clock gone backwards: probe again.
         assert!(recorded_probe("/usr/bin/fish").is_none());
         record("/bin/bash", now_secs() - PROBE_TTL);
         assert!(recorded_probe("/bin/bash").is_none());
         record("/bin/bash", now_secs() + 60);
         assert!(recorded_probe("/bin/bash").is_none());
-        // `--no-daemon` holds only for the codex file that was probed.
+        // An older cx's record (one field per agent) is stale: probed again.
+        let old = serde_json::json!({"shell": "/bin/bash", "at": now_secs() - 5,
+            "claude": true, "codex": false, "codex_no_daemon": false});
+        crate::store::write_state(PROBE_FILE, &old, PROBE_LIMIT).unwrap();
+        assert!(recorded_probe("/bin/bash").is_none());
+        // What it found holds only for the files that were probed, for every agent.
         let dir = tempfile::tempdir().unwrap();
-        let codex = dir.path().join("codex");
-        fs::write(&codex, "new").unwrap();
-        let path = codex.to_str().unwrap().to_owned();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, "new").unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let (codex, claude) = (file("codex"), file("claude"));
         let mut probe = ProviderProbe {
             shell: "/bin/bash".into(),
             at: now_secs(),
-            claude: false,
-            codex: true,
+            available: [
+                ("codex".to_string(), ProbedBinary::of(&codex)),
+                ("claude".to_string(), ProbedBinary::of(&claude)),
+            ]
+            .into(),
             codex_no_daemon: true,
-            codex_binary: Some((path.clone(), executable_identity(&path).unwrap())),
         };
-        assert!(probe.current());
+        assert!(probe.current_for("claude") && probe.current_for("codex"));
+        fs::write(&claude, "updated").unwrap();
+        assert!(
+            !probe.current_for("claude"),
+            "an updated claude is probed again"
+        );
+        probe
+            .available
+            .insert("claude".into(), ProbedBinary::of(&claude));
+        assert!(probe.current_for("claude"));
         fs::write(&codex, "older").unwrap();
-        assert!(!probe.current(), "a replaced codex is probed again");
-        probe.codex_binary = None;
-        assert!(!probe.current());
+        assert!(
+            !probe.current_for("codex"),
+            "a replaced codex is probed again"
+        );
+        probe.available.insert("codex".into(), None);
+        assert!(
+            !probe.current_for("codex"),
+            "--no-daemon holds only for a known file"
+        );
         probe.codex_no_daemon = false;
-        assert!(probe.current(), "without the flag any codex launches");
+        assert!(
+            probe.current_for("codex"),
+            "without the flag any codex launches"
+        );
+        assert!(!probe.current_for("agy"), "not found: probed again");
+        assert_eq!(ProbedBinary::of("codex"), None, "never a relative path");
+        let marked = b"motd CX-AGENT-PATH noise\nCX-AGENT-PATH\n/usr/bin/claude\n";
+        assert_eq!(
+            marked_path(marked, "CX-AGENT-PATH").as_deref(),
+            Some("/usr/bin/claude")
+        );
+    }
+    /// An agent's auto-update (agy replaces its binary while it runs) makes only that
+    /// agent's record stale: the next Claude launch keeps trusting the probe, and the
+    /// changed agent alone is probed again and merged in.
+    #[test]
+    fn an_updated_agent_makes_only_its_own_probe_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, "v1").unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let (claude, codex, agy) = (file("claude"), file("codex"), file("agy"));
+        let probe = ProviderProbe {
+            shell: "/bin/bash".into(),
+            at: now_secs() - 30,
+            available: [
+                ("claude".to_string(), ProbedBinary::of(&claude)),
+                ("codex".to_string(), ProbedBinary::of(&codex)),
+                ("agy".to_string(), ProbedBinary::of(&agy)),
+                ("opencode".to_string(), None),
+            ]
+            .into(),
+            codex_no_daemon: true,
+        };
+        fs::write(&agy, "v2, updated").unwrap();
+        for id in ["claude", "codex", "opencode"] {
+            assert!(probe.current_for(id), "{id} stays trusted");
+        }
+        assert!(!probe.current_for("agy"));
+        let at = probe.at;
+        let probe = probe.with_agent("agy", ProbedBinary::of(&agy).map(Some), None);
+        assert!(probe.current_for("agy") && probe.current_for("claude"));
+        assert_eq!(probe.at, at, "a partial probe never extends the record");
+        assert_eq!(probe.available["claude"], ProbedBinary::of(&claude));
+        // Gone since: no longer available, the others kept.
+        let probe = probe.with_agent("agy", None, None);
+        assert!(!probe.available("agy") && probe.available("claude"));
+        // Codex's file changed: only codex is stale, its --no-daemon decided again.
+        fs::write(&codex, "v2").unwrap();
+        assert!(!probe.current_for("codex") && probe.current_for("claude"));
+        let probe = probe.with_agent("codex", Some(ProbedBinary::of(&codex)), Some(false));
+        assert!(probe.current_for("codex") && !probe.codex_no_daemon);
+        let probe = probe.with_agent("codex", Some(None), Some(true));
+        assert!(
+            !probe.codex_no_daemon,
+            "--no-daemon holds only for a known file"
+        );
     }
     #[test]
     fn tmux_list_arguments_keep_a_trailing_semicolon() {

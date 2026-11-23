@@ -1138,15 +1138,16 @@ impl App {
             }
             KeyCode::Char('G') => false,
             KeyCode::Char('g') if self.device_for_letter('g').is_none() => false,
-            // Never device letters: claude, codex, a shell (`C X` resume) on this device,
-            // where cx was started.
-            KeyCode::Char(c @ ('c' | 'x' | 'n' | 'C' | 'X')) => {
-                let p = match c.to_ascii_lowercase() {
-                    'c' => "claude",
-                    'x' => "codex",
-                    _ => "shell",
-                };
-                self.launch_here(p, c.is_ascii_uppercase());
+            // Never device letters: an agent (its resume key resumes), a shell, on this
+            // device, where cx was started.
+            KeyCode::Char('n') => {
+                self.launch_here("shell", false);
+                true
+            }
+            KeyCode::Char(c) if crate::model::agent_for_key(c).is_some() => {
+                if let Some((agent, resume)) = crate::model::agent_for_key(c) {
+                    self.launch_here(agent.id, resume);
+                }
                 true
             }
             KeyCode::Char(c) if c.is_ascii_lowercase() => {
@@ -1190,24 +1191,16 @@ impl App {
                 None if self.work[d].sessions.is_empty() && self.launch_item(d, c) => true,
                 None => !c.is_ascii_digit(),
             },
-            KeyCode::Char('c') => {
-                self.new_session(d, "claude");
-                true
-            }
-            KeyCode::Char('x') => {
-                self.new_session(d, "codex");
-                true
-            }
             KeyCode::Char('n') => {
                 self.new_session(d, "shell");
                 true
             }
-            KeyCode::Char('C') => {
-                self.resume_session(d, "claude");
-                true
-            }
-            KeyCode::Char('X') => {
-                self.resume_session(d, "codex");
+            KeyCode::Char(c) if crate::model::agent_for_key(c).is_some() => {
+                match crate::model::agent_for_key(c) {
+                    Some((agent, true)) => self.resume_session(d, agent.id),
+                    Some((agent, false)) => self.new_session(d, agent.id),
+                    None => {}
+                }
                 true
             }
             KeyCode::Char('f') => {
@@ -1688,14 +1681,22 @@ impl App {
             }
             ("lane", None, _) => self.edge_lane(),
             ("skip", None, _) => self.onboarding_dismissed = true,
-            (verb @ ("new-claude" | "new-codex" | "new-shell"), None, _) => {
+            (verb, None, _)
+                if verb
+                    .strip_prefix("new-")
+                    .is_some_and(|p| p == "shell" || crate::model::agent(p).is_some()) =>
+            {
                 let p = verb.trim_start_matches("new-");
                 match current {
                     Some(d) => self.new_session(d, p),
                     None => self.launch_here(p, false),
                 }
             }
-            (verb @ ("resume-claude" | "resume-codex"), None, _) => {
+            (verb, None, _)
+                if verb
+                    .strip_prefix("resume-")
+                    .is_some_and(|p| crate::model::agent(p).is_some()) =>
+            {
                 let p = verb.trim_start_matches("resume-");
                 match current {
                     Some(d) => self.resume_session(d, p),
@@ -1809,16 +1810,18 @@ mod slot_tests {
     fn a_session_keeps_its_key_until_it_ends_and_new_ones_take_the_first_free() {
         let ids = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let a = assign_slots(&[], &ids(&["1", "2", "3"]));
-        assert_eq!(keys(&a), "asd");
-        // `1` ended: `2` and `3` keep `s` and `d`; the next new one takes `a`.
+        assert_eq!(keys(&a), "sdg");
+        // `1` ended: `2` and `3` keep `d` and `g`; the next new one takes `s`.
         let b = assign_slots(&a, &ids(&["2", "3"]));
-        assert_eq!(keys(&b), "sd");
+        assert_eq!(keys(&b), "dg");
         let c = assign_slots(&b, &ids(&["2", "3", "4"]));
-        assert_eq!(c.iter().find(|(k, _)| k == "4").unwrap().1, 'a');
-        // Past the 21 keys a session has none.
+        assert_eq!(c.iter().find(|(k, _)| k == "4").unwrap().1, 's');
+        // Past the 19 keys a session has none (`a` and `o` start agents).
         let many: Vec<String> = (0..25).map(|i| i.to_string()).collect();
         let d = assign_slots(&[], &many);
-        assert_eq!(d.len(), 21);
-        assert_eq!(keys(&d), "asdgquioyzvm123456789");
+        assert_eq!(d.len(), 19);
+        assert_eq!(keys(&d), "sdgquiyzvm123456789");
+        assert_eq!(super::HOME, ['s', 'd', 'g']);
+        assert!(super::SLOTS.iter().all(|c| !"ecxaonACXO".contains(*c)));
     }
 }

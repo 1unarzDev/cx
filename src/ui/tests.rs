@@ -1,6 +1,7 @@
 use super::*;
 use ratatui::backend::TestBackend;
 mod container_agent_tests;
+mod dead_tests;
 mod nav_tests;
 mod workspace_tests;
 fn app() -> App {
@@ -5014,9 +5015,11 @@ fn failed_session_refresh_preserves_stale_cache_and_rechecks_attachment() {
         )),
     });
     assert_eq!(a.work[1].sessions.len(), 1);
+    // An unreachable device's cached tile only says why (decision 2026-11-23).
     a.open_session(1, disposable_shell(), false);
     assert!(a.pending_attach.is_none());
-    assert!(a.attach_check.is_some());
+    assert!(a.attach_check.is_none());
+    assert!(a.notice.starts_with("Not attached · "), "{}", a.notice);
     assert_eq!(a.work[1].fetched, 0);
     assert!(a.work[1].error.is_some());
 }
@@ -7833,7 +7836,16 @@ fn files_bang_then_c_x_n_starts_in_the_folder_in_the_last_mode() {
     press(&mut a, '!');
     assert!(a.dialog.is_none());
     let text = draw_text(&a);
-    assert!(text.contains("New claude in this folder"), "{text}");
+    // Every `!` row fits the which-key panel, none cut.
+    for row in [
+        "New claude here",
+        "New codex here",
+        "New agy here",
+        "New opencode here",
+        "New shell here",
+    ] {
+        assert!(text.contains(row), "{row}: {text}");
+    }
     press(&mut a, 'c');
     let (d, yolo, c) = launched(&rx);
     assert_eq!(
@@ -7859,4 +7871,170 @@ fn files_bang_then_c_x_n_starts_in_the_folder_in_the_last_mode() {
     press(&mut a, 'n');
     assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(0, p)) if p == "/files"));
     // Files' folder is where a remote device's keys start next (`file_locations`).
+}
+
+#[test]
+fn a_move_reports_what_became_of_its_source_window() {
+    for (window, note) in [
+        (
+            Some("replaced"),
+            Some("its window was reopened attached to cx"),
+        ),
+        (Some("closed"), Some("its old window was closed")),
+        (Some("kept"), None),
+        (None, None),
+    ] {
+        let (mut a, _rx) = queued_app();
+        let mut s = disposable_shell();
+        s.id = "cx-moved".into();
+        let mut value = serde_json::to_value(&s).unwrap();
+        if let Some(window) = window {
+            value["window"] = window.into();
+        }
+        a.notice.clear();
+        a.apply(Reply {
+            device_id: None,
+            execution_target: None,
+            preview: None,
+            device: 0,
+            op: Operation::AdoptSession {
+                id: "ext-1".into(),
+                origin: crate::model::ExternalOrigin {
+                    kind: "terminal".into(),
+                    tty: "/dev/pts/1".into(),
+                    leader: crate::model::ProcessIdentity {
+                        pid: 42,
+                        start_ticks: "1".into(),
+                        native_id: None,
+                    },
+                    holder: None,
+                },
+                boot_id: "test-boot".into(),
+            },
+            generation: 0,
+            result: Ok(value),
+        });
+        assert!(
+            a.work[0].sessions.iter().any(|row| row.id == "cx-moved"),
+            "{window:?}"
+        );
+        match note {
+            Some(note) => assert!(a.notice.contains(note), "{window:?}: {}", a.notice),
+            None => assert!(
+                !a.notice.contains("Moved into cx"),
+                "{window:?}: {}",
+                a.notice
+            ),
+        }
+    }
+}
+/// Antigravity and opencode are offered only where the device's Info lists them, as
+/// `[a] Antigravity` and `[o] opencode`; a container's chooser never offers them; their
+/// chooser has no "pick a past conversation" row (they pick inside the app).
+#[test]
+fn agy_and_opencode_are_offered_only_where_info_lists_them() {
+    let (mut a, _rx) = queued_app();
+    a.providers.insert(
+        1,
+        (
+            ["claude", "codex", "agy", "opencode", "containers-v1"]
+                .map(String::from)
+                .to_vec(),
+            transport::now(),
+        ),
+    );
+    a.providers
+        .insert(0, (vec!["claude".into(), "codex".into()], transport::now()));
+    assert_eq!(
+        a.provider_choices(1),
+        vec!["shell", "claude", "codex", "agy", "opencode", "container"]
+    );
+    assert!(!a.provider_choices(0).contains(&"agy"));
+    assert!(!a.provider_choices(0).contains(&"opencode"));
+    let labels: Vec<&str> = a
+        .host_session_choices(1)
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect();
+    assert!(labels.contains(&"[a] Antigravity") && labels.contains(&"[o] opencode"));
+    assert!(a
+        .host_session_choices(0)
+        .iter()
+        .all(|c| !matches!(c.provider, "agy" | "opencode")));
+    assert!(super::menus::CONTAINER
+        .iter()
+        .all(|c| !matches!(c.provider, "agy" | "opencode")));
+    // The chooser fits with all six, and its quick keys are the ones shown.
+    a.open_session_chooser(1, "/folder".into());
+    for (w, h) in [(120, 40), (80, 24), (40, 20)] {
+        let text = draw_h(&a, w, h);
+        if w >= 80 {
+            assert!(
+                text.contains("[a] Antigravity") && text.contains("[o] opencode"),
+                "{text}"
+            );
+        }
+        if w >= 120 {
+            assert!(text.contains("c/x/a/o/n/d quick pick"), "{text}");
+        }
+    }
+    a.dialog = Some(Dialog::SessionChooser(0, "/folder".into()));
+    let text = draw_h(&a, 120, 40);
+    assert!(
+        !text.contains("Antigravity") && text.contains("c/x/n quick pick"),
+        "{text}"
+    );
+    // No picker row: agy's chooser goes straight to the mode.
+    assert!(!container_agents::has_history(None, "agy"));
+    assert!(!container_agents::has_history(None, "opencode"));
+    assert!(container_agents::has_history(None, "codex"));
+    a.dialog = None;
+    a.start_at(1, "/folder".into(), "agy".into());
+    assert!(matches!(a.dialog, Some(Dialog::Permissions(1, _, ref p, false, false)) if p == "agy"));
+}
+/// A bare agent key where the device's fresh Info says the agent is missing starts
+/// nothing and says so quietly; with stale or unknown caps it still tries (the device
+/// answers), as before.
+#[test]
+fn an_agent_key_for_a_missing_agent_starts_nothing_while_info_is_fresh() {
+    let (mut a, rx) = queued_app();
+    let name = a.devices[0].name.clone();
+    a.providers
+        .insert(0, (vec!["claude".into(), "codex".into()], transport::now()));
+    let _ = rx.try_iter().count();
+    a.go_hub();
+    press(&mut a, 'a');
+    assert!(
+        !rx.try_iter()
+            .any(|t| matches!(t.op, Operation::Create(_) | Operation::CreateYolo(_))),
+        "agy launched though Info lacks it"
+    );
+    assert_eq!(a.notice, format!("agy isn't installed on {name}"));
+    // A device screen's `a` and `O` too.
+    a.open_device(0);
+    let _ = rx.try_iter().count();
+    press(&mut a, 'O');
+    assert!(!rx
+        .try_iter()
+        .any(|t| matches!(t.op, Operation::Create(_) | Operation::CreateYolo(_))));
+    assert_eq!(a.notice, format!("opencode isn't installed on {name}"));
+    // Listed: it starts.
+    a.creating = false;
+    a.providers
+        .insert(0, (vec!["agy".into()], transport::now()));
+    a.go_hub();
+    press(&mut a, 'a');
+    assert!(rx
+        .try_iter()
+        .any(|t| matches!(&t.op, Operation::Create(c) if c.provider == "agy")));
+    // Stale caps (over a minute): it tries, as before.
+    a.creating = false;
+    a.providers.insert(
+        0,
+        (vec!["claude".into()], transport::now().saturating_sub(120)),
+    );
+    press(&mut a, 'o');
+    assert!(rx
+        .try_iter()
+        .any(|t| matches!(&t.op, Operation::Create(c) if c.provider == "opencode")));
 }

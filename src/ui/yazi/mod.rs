@@ -365,20 +365,18 @@ pub(super) fn keymap() -> &'static [Bind] {
             b!(["e"], SendTo, "Send selected files to a device (picker)"),
             b!(
                 ["!", "c"],
-                Launch("claude"),
-                "New claude in this folder, last mode"
+                Launch(crate::model::CLAUDE.id),
+                "New claude here"
             ),
+            b!(["!", "x"], Launch(crate::model::CODEX.id), "New codex here"),
+            b!(["!", "a"], Launch(crate::model::AGY.id), "New agy here"),
             b!(
-                ["!", "x"],
-                Launch("codex"),
-                "New codex in this folder, last mode"
+                ["!", "o"],
+                Launch(crate::model::OPENCODE.id),
+                "New opencode here"
             ),
-            b!(["!", "n"], Launch("shell"), "New shell in this folder"),
-            b!(
-                ["!", "<Enter>"],
-                NewSession,
-                "New session in this folder: the chooser"
-            ),
+            b!(["!", "n"], Launch("shell"), "New shell here"),
+            b!(["!", "<Enter>"], NewSession, "New session here: chooser"),
         ]
     })
 }
@@ -2296,6 +2294,18 @@ pub(super) mod openers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bang_then_an_agent_key_launches_that_agent() {
+        for agent in crate::model::AGENTS {
+            let key = agent.key.to_string();
+            assert!(
+                keymap().iter().any(|b| b.on == ["!", key.as_str()]
+                    && matches!(b.run, Y::Launch(p) if p == agent.id)),
+                "! {key}"
+            );
+        }
+    }
 
     /// The user's keymap.toml prepends (a fixture copy) resolve to what cx runs.
     #[test]

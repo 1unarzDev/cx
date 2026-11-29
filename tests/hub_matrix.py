@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-app hub screenshot matrix: the real cx viewer on a PTY, its devices served by real
+"""Real-app device picker (`H`, the hub before v0.6.0) screenshot matrix: the real cx viewer on a PTY, its devices served by real
 `cx helper` processes, across device counts, meshes, states, sizes and colour tiers.
 
 usage: hub_matrix.py BINARY [--configs a,b] [--sizes WxH,...] [--tiers dark,light,16,ascii]
@@ -436,6 +436,11 @@ def capture_config(binary, cfg, tiers, sizes, out, lab):
                 here.mkdir(parents=True, exist_ok=True)
                 pty = pty_lib.Pty([binary], fleet.tier_env(tier), here, *big)
                 try:
+                    # (cx opens on this device, v0.6.0: `H` is the device picker, the map.)
+                    end = time.monotonic() + 20
+                    while time.monotonic() < end and 'cx ›' not in pty.text():
+                        pty.read(0.1)
+                    pty.write(b'H')
                     end = time.monotonic() + 40
                     while time.monotonic() < end and not ready(fleet, pty.text()):
                         pty.read(0.2)

@@ -19,6 +19,8 @@ mod sessions;
 #[allow(dead_code)]
 #[path = "../src/store.rs"]
 mod store;
+#[path = "../src/wm.rs"]
+mod wm;
 /// These sessions are local, which the edge guard always allows.
 mod edges {
     pub fn interactive_ssh(d: &crate::model::Device) -> anyhow::Result<std::process::Command> {

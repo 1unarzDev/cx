@@ -2,6 +2,14 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.7.1
+
+A moved terminal's new window looks and sits like the old one.
+
+### Fixes
+- **The new window keeps your terminal's colours.** After cx moves a terminal, its new window now starts through that terminal's own shell (fish, bash, zsh, …), interactively, and then hands over to `cx attach`. Whatever your setup does for every new terminal, such as Caelestia's or pywal's palette sequences, applies to it too, instead of the emulator's default colours.
+- **On Hyprland it opens where the old window was.** cx asks Hyprland where the old window sat and opens the new one on that workspace (without switching you there) and, if it floated, at the same position and size, instead of wherever the cursor or focus was. Hyprland 0.57's Lua dispatch and the older rule syntax both work. Other window managers place it as before.
+
 ## v0.7.0
 
 Every device a letter away from any device, agents that ask where, and a device map that goes somewhere.

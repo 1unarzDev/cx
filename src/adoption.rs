@@ -570,9 +570,17 @@ pub fn close_empty_holder(
     while alive(holder.pid, &holder.start_ticks) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Where the old window was, through its compositor; else as before, where the
+    // compositor puts new windows.
     let replaced = !alive(holder.pid, &holder.start_ticks)
         && window.is_some_and(|w| {
-            spawn_window(&w.program, &w.args, &w.env, &w.cwd, w.scope.as_deref()).is_ok()
+            let placed = w.placement.as_ref().is_some_and(|p| {
+                let argv: Vec<std::ffi::OsString> = std::iter::once(w.program.clone().into())
+                    .chain(w.args.iter().cloned())
+                    .collect();
+                crate::wm::spawn_placed(p, &argv, &w.env, &w.cwd).is_ok()
+            });
+            placed || spawn_window(&w.program, &w.args, &w.env, &w.cwd, w.scope.as_deref()).is_ok()
         });
     if replaced {
         Window::Replaced
@@ -617,6 +625,8 @@ const DISPLAY_KEYS: &[&str] = &[
     "XAUTHORITY",
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
+    // (Hyprland's: where the old window was is asked of it, `wm::locate`.)
+    "HYPRLAND_INSTANCE_SIGNATURE",
 ];
 /// Variables kept from CX's own environment: a minimal login environment plus
 /// where CX keeps its state, so `cx attach` finds the same managed server.
@@ -658,6 +668,49 @@ pub fn window_env(
         }
     }
     env
+}
+/// `command` run through a terminal's shell, interactive, so what every new terminal
+/// does at start (a theme's palette sequences, pywal's, a prompt) happens first; the
+/// shell then execs `command`. `shell`: the old terminal's session leader when it is
+/// a shell (its emulator's configured shell), else the login shell. The command's
+/// words pass as positional parameters, never inside the script. An unknown or
+/// missing shell runs `command` directly.
+pub fn through_shell(
+    shell: Option<&Path>,
+    command: &[std::ffi::OsString],
+) -> Vec<std::ffi::OsString> {
+    let script = shell
+        .filter(|s| s.is_absolute())
+        .and_then(|s| match s.file_name()?.to_str()? {
+            "fish" => Some("exec $argv"),
+            "bash" | "zsh" | "sh" | "dash" | "ksh" | "mksh" => Some("exec \"$0\" \"$@\""),
+            _ => None,
+        });
+    match (shell, script) {
+        (Some(shell), Some(script)) if !command.is_empty() => {
+            let mut v: Vec<std::ffi::OsString> =
+                vec![shell.into(), "-i".into(), "-c".into(), script.into()];
+            v.extend(command.iter().cloned());
+            v
+        }
+        _ => command.to_vec(),
+    }
+}
+/// The shell a replacement window starts through (`through_shell`): the terminal's
+/// leader when it runs a shell, else `$SHELL`; only a program `trusted_program` allows.
+fn terminal_shell(leader: &ProcessIdentity, login: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    const SHELLS: &[&str] = &["fish", "bash", "zsh", "sh", "dash", "ksh", "mksh"];
+    let is_shell = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| SHELLS.contains(&n))
+    };
+    let own = alive(leader.pid, &leader.start_ticks)
+        .then(|| fs::read_link(format!("/proc/{}/exe", leader.pid)).ok())
+        .flatten()
+        .filter(|p| is_shell(p));
+    own.or_else(|| login.map(PathBuf::from).filter(|p| is_shell(p)))
+        .filter(|p| trusted_program(p))
 }
 /// argv after the program for `form` running `command`.
 pub fn emulator_args(form: &[&str], command: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
@@ -718,6 +771,8 @@ struct NewWindow {
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     cwd: PathBuf,
     scope: Option<PathBuf>,
+    /// Where the old window was, when its compositor says (`wm::locate`).
+    placement: Option<crate::wm::Placement>,
 }
 /// None when a new window cannot be opened safely.
 fn prepare(
@@ -763,9 +818,13 @@ fn prepare(
             .find(|c| c.is_absolute() && executable_file(c))
     });
     let scope = systemd_run.filter(|_| user_bus(&env));
+    let shell = terminal_shell(replace.leader, std::env::var_os("SHELL").as_deref());
+    // (Asked while the old window still exists.)
+    let placement = crate::wm::locate(holder.pid, &env, path.as_deref());
     Some(NewWindow {
+        placement,
         program,
-        args: emulator_args(form, &replace.command),
+        args: emulator_args(form, &through_shell(shell.as_deref(), &replace.command)),
         env,
         cwd,
         scope,
@@ -1588,6 +1647,74 @@ mod tests {
         assert!(EMULATORS
             .iter()
             .all(|(n, _)| !["emacs", "code", "tmux", "screen", "sshd"].contains(n)));
+    }
+
+    /// The replacement runs through the terminal's shell, interactive, so a theme's
+    /// start-up palette (Caelestia's, pywal's sequences) colours it as any new window;
+    /// the command's words are positional, never in the script.
+    #[test]
+    fn a_replacement_runs_through_the_terminals_interactive_shell() {
+        let cmd: Vec<std::ffi::OsString> =
+            ["/x/cx", "attach", "cx-1"].iter().map(Into::into).collect();
+        let words = |v: Vec<std::ffi::OsString>| -> Vec<String> {
+            v.iter().map(|w| w.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(
+            words(through_shell(Some(Path::new("/usr/bin/fish")), &cmd)),
+            [
+                "/usr/bin/fish",
+                "-i",
+                "-c",
+                "exec $argv",
+                "/x/cx",
+                "attach",
+                "cx-1"
+            ]
+        );
+        assert_eq!(
+            words(through_shell(Some(Path::new("/bin/bash")), &cmd)),
+            [
+                "/bin/bash",
+                "-i",
+                "-c",
+                "exec \"$0\" \"$@\"",
+                "/x/cx",
+                "attach",
+                "cx-1"
+            ]
+        );
+        // Unknown, relative or no shell: the command itself, as before.
+        for shell in [
+            Some(Path::new("/usr/bin/nu")),
+            Some(Path::new("fish")),
+            None,
+        ] {
+            assert_eq!(through_shell(shell, &cmd), cmd, "{shell:?}");
+        }
+        // A real shell runs its interactive start-up, then the command with its words.
+        let out = std::process::Command::new("/bin/sh")
+            .args(
+                &through_shell(
+                    Some(Path::new("/bin/sh")),
+                    &["/bin/echo".into(), "a b".into(), "$HOME".into()],
+                )[1..],
+            )
+            .env("ENV", "/dev/null")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a b $HOME\n");
+        // The shell: the terminal's leader when it is one, else $SHELL; never a stranger.
+        let me = ProcessIdentity {
+            pid: std::process::id(),
+            start_ticks: start_ticks(std::process::id()).unwrap(),
+            native_id: None,
+        };
+        // (This test process is no shell: the login shell is used.)
+        assert_eq!(
+            terminal_shell(&me, Some("/bin/sh".as_ref())),
+            Some(PathBuf::from("/bin/sh"))
+        );
+        assert_eq!(terminal_shell(&me, Some("/usr/bin/python3".as_ref())), None);
     }
 
     #[test]

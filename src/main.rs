@@ -26,6 +26,7 @@ mod transfers;
 mod transport;
 mod ui;
 mod update;
+mod wm;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use model::*;

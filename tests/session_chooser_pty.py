@@ -61,6 +61,13 @@ with tempfile.TemporaryDirectory(prefix='cx-session-chooser-') as tmp:
   send(b'\x03');proc.wait(timeout=5);assert proc.returncode==0 and termios.tcgetattr(slave)==before
  finally:
   if proc.poll() is None:proc.kill();proc.wait()
-  subprocess.run(['tmux','-S',str(state/'managed.sock'),'kill-server'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  # Its server and panes are gone before the folder is removed: an exiting shell
+  # still writes its history there.
+  sock=['tmux','-S',str(state/'managed.sock')]
+  ours=subprocess.run(sock+['list-panes','-a','-F','#{pane_pid}'],capture_output=True,text=True).stdout.split()
+  ours+=subprocess.run(sock+['display','-p','#{pid}'],capture_output=True,text=True).stdout.split()
+  subprocess.run(sock+['kill-server'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  end=time.monotonic()+5
+  while time.monotonic()<end and any(os.path.exists(f'/proc/{p}') for p in ours):time.sleep(.05)
   os.close(master);os.close(slave)
 print(json.dumps(dict(result='PASS',checks='Files n filters unavailable profiles, shell quick launch at home, native command, one detach, w read-only watch/input refusal and termios',scope='private CX state/tmux and owned shell')))

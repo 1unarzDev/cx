@@ -86,13 +86,17 @@ def main():
             strip = next((y for y, line in enumerate(viewer.screen.display)
                           if re.match(r'  (home|north|east|south|west)  ', line)), 20)
             for y, line in enumerate(viewer.screen.display[:strip]):
+                if y == 0:
+                    continue  # (the top bar)
                 m = re.search(rf'(?<![\w@]){name}(?![\w@])', line)
                 if m:
                     return y, m.start()
             raise AssertionError(f'{name} is not on the map:\n{text()}')
 
         settle(lambda: 'tile-5' in text(), "this device's screen never drew its tiles", 15)
-        press(b'H', lambda: all(n in text() for n in NAMES) and picked() == 'home',
+        # (The picker's own title: a device screen also shows `  home  ` and the names.)
+        press(b'H', lambda: 'cx › network' in viewer.screen.display[0]
+              and all(n in text() for n in NAMES) and picked() == 'home',
               'the device picker never drew its map')
         home = where('home')
         steps = 0

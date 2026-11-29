@@ -10,7 +10,7 @@ own HOME and an `ssh` wrapper on its PATH that points the remote `cx helper` and
 HOME, SSH trust, tmux or networking.
 
 Checks, in one viewer attached to the device's session:
-- detach: Ctrl+\\ returns to the hub at once, with no reconnect banner;
+- detach: Ctrl+\\ returns to the device's screen at once, with no reconnect banner;
 - master lost: every sshd connection process is killed (the shared master dies with
   the terminal): the banner shows, the viewer reattaches the same session (pane pid
   unchanged) within a few seconds over a new master, and typed input reaches it;
@@ -236,9 +236,10 @@ try:
         typed_input_works(case)
         return took
 
-    settle(lambda: 'rc-session' in v.text(), 'the hub never listed the remote session', 25)
-    v.write(b'\t')
-    settle(lambda: '▌SESSIONS' in v.text(), 'Tab did not focus the tiles', 10)
+    # (cx opens on this device, v0.6.0: zephyr's letter opens its screen, tiles focused.)
+    v.write(b'z')
+    settle(lambda: 'rc-session' in v.text(), "zephyr's screen never listed the remote session", 25)
+    settle(lambda: '▌SESSIONS' in v.text(), 'the tiles are not focused', 10)
     attach()
     pid_target = session_pane()[0]
     pid_before = pane_pid()

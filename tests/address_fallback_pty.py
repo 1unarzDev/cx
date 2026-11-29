@@ -14,7 +14,7 @@ and `ssh -G` through. Nothing touches the caller's HOME, SSH trust, tmux or netw
 Checks:
 - fallback: the device's target name does not resolve (`*.invalid`); its recorded LAN
   address (127.0.0.1) is tried, presents the key pinned under the original name
-  (HostKeyAlias), and is remembered: the hub lists the device's session, the device
+  (HostKeyAlias), and is remembered: the device's screen lists its session, the device
   strip says `via 127.0.0.1`, and the outside agent terminal is a tile marked
   `outside cx`, not counted as a managed session;
 - strict keys: the same, with a different key pinned under the name: the fallback is
@@ -165,7 +165,9 @@ try:
     target = f'{ACCOUNT}@{NAME}'
     home, v = viewer('fallback', target, 'host', {'lan': '127.0.0.1'})
     started = time.monotonic()
-    settle(v, lambda: 'fb-session' in v.text(), 'the hub never listed the session via the fallback', 25)
+    # (cx opens on this device, v0.6.0: the device's letter opens its screen.)
+    v.write(b'z')
+    settle(v, lambda: 'fb-session' in v.text(), 'the device never listed the session via the fallback', 25)
     listed_after = round(time.monotonic() - started, 1)
     book = json.loads((home / 'state/cx/addresses.json').read_text())
     assert book[target]['via'] == '127.0.0.1', book
@@ -173,7 +175,6 @@ try:
     probes = [json.loads(l) for l in log.read_text().splitlines()]
     assert any(f'HostKeyAlias=[{NAME}]:{port}' in a and 'StrictHostKeyChecking=yes' in a
                and 'HostName=127.0.0.1' in a for a in probes), 'no strict alias probe'
-    v.write(b'z')
     settle(v, lambda: 'via 127.0.0.1' in v.text(), 'the device never said via 127.0.0.1', 10)
     settle(v, lambda: 'outside cx' in v.text(), 'the outside agent terminal is not a tile', 20)
     assert '1 session listed' in v.text(), v.text()

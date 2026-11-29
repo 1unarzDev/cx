@@ -1,6 +1,6 @@
 # Development
 
-Work from an isolated branch/worktree as described in [AGENTS.md](../AGENTS.md).
+Work from an isolated branch or worktree.
 
 ## Build and test
 
@@ -10,9 +10,9 @@ cargo test --locked
 tests/run_regressions.sh [--with-ssh] [--with-docker]
 ```
 
-`tests/run_regressions.sh` builds cx and runs the offline fixture set (the one list CI and release run); see [tests/REGRESSIONS.md](../tests/REGRESSIONS.md). `tests/mesh_worker.mjs` needs Node >= 22.13 for `node:sqlite`, and is a SKIP without it.
+`tests/run_regressions.sh` builds cx and runs the offline fixture set (the one list CI and release run). `tests/mesh_worker.mjs` needs Node >= 22.13 for `node:sqlite`, and is a SKIP without it.
 
-GitHub workers test builds and installer fixtures across distributions. Rocky Linux supplies the RHEL-compatible CI fixture; RHEL itself requires access to a licensed environment. See [validation](../VALIDATION.md) for actual test results and remaining limits, and [status](../STATUS.md) for outstanding work.
+GitHub workers test builds and installer fixtures across distributions. Rocky Linux supplies the RHEL-compatible CI fixture; RHEL itself requires access to a licensed environment.
 
 ## Releases
 
@@ -67,8 +67,6 @@ Emit notifications through `App::set_notice` (Info) or `App::set_notice_as` with
 ## Architecture and current limits
 
 Network observation and SSH jump routes work. Internet sharing, full trust/revocation and full uninstall are not release-ready. No public hostnames or mesh provider are required. See [robot mesh sharing](robot-mesh-sharing.md) for access policy, sharing previews and their acceptance requirements, and [robot execution and updates](robot-tools.md) for platform-specific tooling.
-
-For session naming research, see [Codex session identity](../research/codex-session-names.md).
 
 Sessions are pushed, not polled. The event loop blocks on one channel fed by the input thread (parked for every terminal handoff), task replies and helper events. Each capable device (`watch-v1`) holds one `Watch` on its interactive helper channel: the reply carries the selected screen, then `evt:<n>` frames push the session list and that screen. In the helper, `src/sessions/control.rs` runs one `tmux -C` client per managed server (tmux >= 3.2, `ignore-size`, parked in the hidden `cxctl` session). `%output` only wakes a capture, which runs through the client at most 60 times a second, and keystrokes go through it as `send-keys -H`. Captures are never written to disk. tmux < 3.2, a refused watch or `CX_TMUX_CONTROL=0` uses the polling path. Helper channels are interactive, capabilities, metadata and bulk, all over one SSH master, and the task workers use the same lanes. `tests/perf_harness.py` (`instant_*`) measures the latency targets (`create_agent`: a key to the new agent's first frame, with `CX_CREATE_TIMINGS=1` printing each creation phase as `CX_ADOPT_TIMINGS` does for a move), and `tests/session_watch_live.py` covers control-client loss, attach cycles and old/new protocol mixes.
 

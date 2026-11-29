@@ -2,7 +2,7 @@
 """Bounded public-CLI session regressions. Live tmux mode is root-run only.
 
 No personal sockets, provider history, terminal capture, Docker daemon, SSH
-network, or services are used. See session_adversarial.md for the matrix.
+network, or services are used.
 """
 import argparse
 import json

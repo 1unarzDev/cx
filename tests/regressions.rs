@@ -1,4 +1,4 @@
-//! Black-box regression guards for previously fixed bugs (see tests/REGRESSIONS.md).
+//! Black-box regression guards for previously fixed bugs.
 //!
 //! Every test drives the real `cx helper` binary over its framed stdin
 //! protocol with a private HOME/XDG_STATE_HOME and, where tmux is involved, a

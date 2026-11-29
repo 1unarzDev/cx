@@ -17,8 +17,7 @@ def render(tag: str, changelog: str) -> str:
         raise ValueError(f"{tag} has no described changes")
     return matches[0] + "\n\n" + (
         "Linux x86_64 and ARM64 builds; Ubuntu, Rocky Linux (RHEL-compatible) and Arch installation checks.\n\n"
-        "cx is under active development. See [validation](https://github.com/1unarzDev/cx/blob/"
-        + tag + "/VALIDATION.md) for tested behavior and known limitations.\n\n"
+        "cx is under active development.\n\n"
         "Downloads are signed: verify against the pinned release-key.pem. SHA256SUMS alone is not an authenticity check.\n"
     )
 

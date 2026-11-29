@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build cx and run the offline regression set described in tests/REGRESSIONS.md.
+# Build cx and run the offline regression set.
 #
 #   tests/run_regressions.sh [--quick] [--no-rust] [--with-ssh] [--with-docker] [--only NAME...] [--list]
 #

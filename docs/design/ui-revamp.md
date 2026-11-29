@@ -331,7 +331,7 @@ See section 10 for rendering. **L (200x60)**:
 ```
 
 - Values are always masked as dots with the length in parentheses. No partial characters, not even the last 4. `v` reveals for 10 s and only while the Secrets panel stays focused. The value is drawn in the alternate screen only, so it never reaches scrollback. Capture tests never invoke reveal.
-- SSH identities show path and fingerprint only, never key material. Provider credentials (Claude/Codex) are listed as "present / absent" only and are never read (AGENTS.md: never alter provider credentials).
+- SSH identities show path and fingerprint only, never key material. Provider credentials (Claude/Codex) are listed as "present / absent" only and are never read.
 - **Cloudflare onboarding**: `[ Create token ↗ ]` opens `https://dash.cloudflare.com/profile/api-tokens` with a prefilled template (`?permissionGroupKeys=[…]&name=cx-mesh`), built from the permission list in `docs/mesh.md`. It uses the viewer's existing browser opener. With no `DISPLAY`/`WAYLAND_DISPLAY` (SSH, phones), it shows the URL as an OSC 8 hyperlink plus `[c Copy URL]` (OSC 52). `[ Paste token ]` opens a masked input, and Enter verifies it through the mesh util's existing token check, then stores it with `Secrets::set("cloudflare.api_token")` (src/secrets.rs, docs/secrets.md: OS keyring, else the age file), which `cx mesh` passes to the util. SOURCE shows that secret's backend (`keyring` / `file`). The exact permission-group keys must be checked against Cloudflare's current list during implementation; see section 14.
 
 ### 6.6 Command palette

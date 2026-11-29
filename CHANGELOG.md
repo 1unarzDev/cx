@@ -167,7 +167,7 @@ Fixes from using v0.2.1 every day: half terminals, transparent terminals, the ne
 
 ## v0.2.1
 
-The strict review of v0.2.0, issue by issue: 159 confirmed findings, fixed or recorded in STATUS.md.
+The strict review of v0.2.0, issue by issue: 159 confirmed findings, fixed or tracked.
 
 ### Fixes
 - **Sessions.** An attached session no longer streams its screen to the viewer underneath: the watch ends at every terminal handoff and resumes on return, so detach stays instant after a long attach. A replaced watch's late frame never hides the new first screen. Pushed session lists refresh every 3 s again (titles, running commands, agent state); the watched screen recovers after a failed capture instead of staying "unavailable"; an oversized control-mode capture fails whole instead of dropping rows. `cx orphans` sees cx's tmux control clients, and the attach ticket is one file.
@@ -190,7 +190,7 @@ The strict review of v0.2.0, issue by issue: 159 confirmed findings, fixed or re
 
 ## v0.2.0
 
-A new interface and a faster core. Everything below is new since v0.1.95. Numbers are medians of interleaved A/B runs against the v0.1.95 release binary on the same host (release builds, local fixtures, 120x40 PTY); see STATUS.md for the full table.
+A new interface and a faster core. Everything below is new since v0.1.95. Numbers are medians of interleaved A/B runs against the v0.1.95 release binary on the same host (release builds, local fixtures, 120x40 PTY).
 
 ### Features
 - **The hub.** `cx` opens on the network around this device: a calm radial map (this device in the middle, peers around it, devices behind a relay further out; colour is the network, the stroke the access policy), the selected device's vitals, live session tiles ranked by what needs you, and a one-line ticker that pairs each problem with the keys that fix it. One grammar everywhere: a device letter (underlined in its name), then a session slot `a s d g` or a verb (`c x n` new Claude/Codex/shell attached at once, `f` files, `r` retry, `e` + letter the link editor, Backspace twice stops). `` ` `` or Esc Esc returns to the hub, `-` re-attaches the last session, `/` finds anything, `?` shows the keys for the screen you are on. Phones get an indented device tree. The sidebar, Actions panel, view tabs and Network tree are gone.
@@ -911,4 +911,4 @@ v0.1.39 was left unpublished after a final host/container resume-scope correctio
 - User-level bootstrap with signature verification, static Linux x86_64/ARM64 binaries and Ubuntu, Rocky Linux (RHEL-compatible) and Arch installation checks.
 
 ### Limits
-- Network sharing, full trust/revocation and owned-resource uninstall are not release-ready. Network observation is available; see VALIDATION.md for actual acceptance evidence.
+- Network sharing, full trust/revocation and owned-resource uninstall are not release-ready. Network observation is available.

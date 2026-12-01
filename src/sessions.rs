@@ -1768,7 +1768,17 @@ pub fn list() -> Result<Vec<Session>> {
     let host_identity = identity();
     let mut seen = std::collections::BTreeSet::new();
     for managed in [true, false] {
-        for observed in snapshot(managed)? {
+        let observed_all = snapshot(managed)?;
+        // A server from before v0.7.2 runs its sessions at 200: once per process.
+        static CALMED: std::sync::Once = std::sync::Once::new();
+        if let Some(server) = observed_all
+            .first()
+            .filter(|_| managed)
+            .map(|o| o.server_pid)
+        {
+            CALMED.call_once(|| calm_oom(server));
+        }
+        for observed in observed_all {
             let runtime = (
                 observed.server_pid,
                 observed.server_start.clone(),
@@ -2701,8 +2711,53 @@ pub fn configure_managed() -> Result<()> {
         .args([";", "display-message", "-p", "#{pid}"]);
     if let Ok(pid) = output(c)?.trim().parse() {
         let _ = control::record_configured(pid);
+        calm_oom(pid);
     }
     Ok(())
+}
+
+/// The OOM priority a session's processes may have at most: the user manager's own
+/// (`user@.service`'s 100), the lowest an unprivileged process can set.
+const OOM_ADJ: i32 = 100;
+
+/// Bring the managed server and every process under it down to [`OOM_ADJ`]. systemd
+/// gives user units `oom_score_adj` 200 (`DefaultOOMScoreAdjust`), twice the user
+/// manager's, so an OOM killer (the kernel's, earlyoom's) took cx's sessions before
+/// anything else: an agent in a terminal window has 0. New servers start at 100 (the
+/// unit's `OOMScoreAdjust`); this lowers one started before, in place, never
+/// restarting it. Only our own processes above the limit are touched; at most 4096.
+fn calm_oom(server: u32) {
+    use std::os::unix::fs::MetadataExt;
+    let mut todo = vec![server];
+    let mut seen = 0;
+    while let Some(pid) = todo.pop() {
+        seen += 1;
+        if seen > 4096 {
+            break;
+        }
+        let dir = PathBuf::from(format!("/proc/{pid}"));
+        if fs::metadata(&dir).map(|m| m.uid()).ok() != Some(unsafe { libc::geteuid() }) {
+            continue;
+        }
+        let adj = dir.join("oom_score_adj");
+        let high = fs::read_to_string(&adj)
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .is_some_and(|v| v > OOM_ADJ);
+        if high {
+            let _ = fs::write(&adj, OOM_ADJ.to_string());
+        }
+        // Every thread's children: a process forks from any of its threads.
+        if let Ok(tasks) = fs::read_dir(dir.join("task")) {
+            for t in tasks.flatten() {
+                let kids = fs::read_to_string(t.path().join("children")).unwrap_or_default();
+                todo.extend(
+                    kids.split_whitespace()
+                        .filter_map(|k| k.parse::<u32>().ok()),
+                );
+            }
+        }
+    }
 }
 
 /// Refresh the allowlisted Anthropic variables in tmux's server environment.
@@ -2831,6 +2886,8 @@ fn ensure_server() -> Result<()> {
                 "--collect",
                 &format!("--unit={unit}"),
                 "--property=Restart=no",
+                // (Not systemd's 200 for user units: see `calm_oom`.)
+                &format!("--property=OOMScoreAdjust={OOM_ADJ}"),
             ])
             .arg(tmux_executable())
             .arg("-u")
@@ -4701,6 +4758,50 @@ fn stopped_command_choice(fd: i32, pid: libc::pid_t) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    /// A server started before v0.7.2 ran its sessions at systemd's 200: they are
+    /// lowered to 100 in place, the whole tree, and nothing below 100 is raised.
+    #[test]
+    fn calm_oom_lowers_the_whole_tree_and_never_raises() {
+        let mut parent = Command::new("sh")
+            .args(["-c", "sleep 30 & sleep 30 & wait"])
+            .spawn()
+            .unwrap();
+        let pid = parent.id();
+        let kids = |pid: u32| -> Vec<u32> {
+            fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|k| k.parse().ok())
+                .collect()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while kids(pid).len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let children = kids(pid);
+        assert_eq!(children.len(), 2);
+        let adj = |p: u32| -> i32 {
+            fs::read_to_string(format!("/proc/{p}/oom_score_adj"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        // (Raising is unprivileged: the parent as systemd's user unit default, one
+        // child left where the test runner put it.)
+        let before = adj(children[1]);
+        fs::write(format!("/proc/{pid}/oom_score_adj"), "200").unwrap();
+        fs::write(format!("/proc/{}/oom_score_adj", children[0]), "300").unwrap();
+        calm_oom(pid);
+        assert_eq!((adj(pid), adj(children[0])), (OOM_ADJ, OOM_ADJ));
+        assert_eq!(adj(children[1]), before.min(OOM_ADJ), "never raised");
+        let _ = parent.kill();
+        let _ = parent.wait();
+        for c in children {
+            unsafe { libc::kill(c as i32, libc::SIGKILL) };
+        }
+    }
+
     use super::*;
 
     /// A remote attach's ssh failing on its own (255) or killed is a dropped

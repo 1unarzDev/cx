@@ -29,6 +29,8 @@ A device screen in clear panels, sessions you can rename, links that copy what t
 - **Quitting an agent soon after it started no longer leaves a blank screen for 30 s.** tmux 3.4 (Ubuntu 24.04) can miss an agent's exit during its first 30 s, when cx waits for the exit status to tell a launch failure; the viewer then sat on an empty pane until the 30 s ran out. cx now has tmux collect any missed exit every 2 s, so you are back on cx's screen within 2 s, and a terminal that ends before creation replies says `terminal exited during startup`, not "unavailable".
 - **tmux can no longer move you to another session when yours ends**: cx's server and its own control clients always detach (`detach-on-destroy on`), whatever `~/.tmux.conf` says.
 
+- **cx's sessions are no longer the first thing an out-of-memory killer takes** (v0.7.2's fix, which was not published on its own; see v0.7.2 below).
+
 ### Known
 - Quitting an agent in a terminal moved into cx returns to that terminal's own shell (its session is the whole old terminal); `exit` there ends it.
 - Devices on an older cx cannot rename sessions or follow a link they are copied from; cx says which update they need.

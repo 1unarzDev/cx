@@ -2491,9 +2491,9 @@ fn backspace_stops_an_outside_agent_through_stop_external() {
     a.providers
         .insert(1, (vec!["stop-agent-session-v1".into()], transport::now()));
     a.open_device(1);
-    // Outside-cx terminals are OUTSIDE CX rows, never tiles: Down opens it on its row.
+    // Outside-cx terminals are OUTSIDE CX rows, never tiles: Ctrl+j opens it on its row.
     assert!(a.slot_sessions(1).is_empty());
-    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
     assert!(a.outside_focused());
     assert!(a.slot_sessions(1).is_empty());
     assert!(a
@@ -2633,9 +2633,9 @@ fn outside_terminals_list_in_their_own_panel_never_tiles() {
     assert!(!draw(&a, 120, 40).contains("~/api"));
 }
 
-/// Tab and Shift+Tab walk the device screen's panels, round; Up out of the first
-/// OUTSIDE CX row is the tiles again; Space on a row explains instead of peeking; a
-/// new outside terminal arriving never takes the focus.
+/// Only Ctrl+j/k (and Tab, Shift+Tab) change panel, round; arrows and `j k` stay in
+/// theirs, at its ends too; a Ctrl chord is never its plain key; Space on a row
+/// explains instead of peeking; a new outside terminal never takes the focus.
 #[test]
 fn tab_cycles_panels_and_the_focus_is_never_lost() {
     let (mut a, _rx) = queued_app();
@@ -2654,12 +2654,41 @@ fn tab_cycles_panels_and_the_focus_is_never_lost() {
     a.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
     assert_eq!(a.panel(), Panel::Sessions);
     assert_eq!(a.selected_session().map(|(_, s)| s.id), tile);
-    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    assert_eq!(a.panel(), Panel::Outside, "Down from the tiles");
-    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-    assert_eq!(a.panel(), Panel::Sessions, "Up out of OUTSIDE CX");
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    for _ in 0..4 {
+        a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        press(&mut a, 'j');
+        assert_eq!(a.panel(), Panel::Sessions, "Down and j stay on the tiles");
+    }
+    for _ in 0..4 {
+        press(&mut a, 'k');
+        assert_eq!(
+            a.panel(),
+            Panel::Sessions,
+            "k at the top stays on the tiles"
+        );
+    }
+    // (Chords are the keymap's: Ctrl+s is not the session on `s`.)
+    a.key(ctrl('s'));
+    assert!(a.pending_attach.is_none() && a.view == View::Work);
+    a.key(ctrl('j'));
+    assert_eq!(a.panel(), Panel::Outside, "Ctrl+j: the next panel");
+    for key in [
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Char('k'),
+        KeyCode::Char('j'),
+    ] {
+        a.key(KeyEvent::new(key, KeyModifiers::NONE));
+        assert_eq!(a.panel(), Panel::Outside, "{key:?} stays in OUTSIDE CX");
+    }
+    a.key(ctrl('k'));
+    assert_eq!(a.panel(), Panel::Sessions, "Ctrl+k: the panel before");
+    assert_eq!(
+        a.selected_session().map(|(_, s)| s.id),
+        tile,
+        "on the tile left"
+    );
     // Nothing selected (no tile yet), a new outside terminal does not take the focus.
     a.selected = a.session_rows().len();
     let mut first = external_agent();
@@ -3085,4 +3114,74 @@ fn file_actions_show_at_once_and_relist() {
         names(&a)
     );
     assert_eq!(selected(&a).as_deref(), Some("bravo.txt"));
+}
+
+/// `j` and `k` scroll the tiles a whole row at a time, onto rows scrolled out of view,
+/// and stop at the first and last: they never leave SESSIONS (Ctrl+j/k do).
+#[test]
+fn j_k_scroll_every_tile_row_and_never_leave_the_panel() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 30);
+    let mut outside = external_agent();
+    outside.host = a.devices[0].name.clone();
+    a.work[0].sessions.push(outside);
+    a.go_home();
+    let order: Vec<String> = a.slot_sessions(0).iter().map(|s| s.name.clone()).collect();
+    let at = |a: &App| {
+        let name = a.selected_session().map(|(_, s)| s.name).unwrap();
+        order.iter().position(|n| *n == name).unwrap()
+    };
+    let mut text = draw(&a, 120, 40);
+    let cols = a.tile_cols.get();
+    assert!(cols > 1, "a grid at 120x40");
+    let mut seen = vec![at(&a)];
+    for _ in 0..40 {
+        press(&mut a, 'j');
+        text = draw(&a, 120, 40);
+        assert_eq!(a.panel(), Panel::Sessions, "j left the tiles\n{text}");
+        let name = a.selected_session().map(|(_, s)| s.name).unwrap();
+        assert!(text.contains(&name), "the selection is out of view\n{text}");
+        seen.push(at(&a));
+    }
+    // Each j went a row down, in its column (or onto the last tile of a short last
+    // row), then stayed.
+    let last_row = (order.len() - 1) / cols;
+    assert_eq!(
+        *seen.last().unwrap() / cols,
+        last_row,
+        "reached the last row: {seen:?}"
+    );
+    assert!(
+        seen.windows(2).all(|w| w[1] == w[0]
+            || w[1] == w[0] + cols
+            || (w[1] == order.len() - 1 && w[1] > w[0])),
+        "{seen:?}"
+    );
+    for _ in 0..40 {
+        press(&mut a, 'k');
+        assert_eq!(a.panel(), Panel::Sessions);
+    }
+    assert!(at(&a) < cols, "k climbed back to the top row");
+    let _ = text;
+}
+
+/// An outside terminal cx cannot move in (its owner is not accessible) is not shown:
+/// no OUTSIDE CX rule, no `U`, no count; Ctrl+j skips to LINKS or stays.
+#[test]
+fn inaccessible_outside_terminals_are_not_shown() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    let mut outside = external_agent();
+    outside.host = a.devices[0].name.clone();
+    outside.origin.as_mut().unwrap().holder = None;
+    a.work[0].sessions.push(outside);
+    a.go_home();
+    let text = draw(&a, 160, 40);
+    assert!(
+        !text.contains("OUTSIDE CX") && !text.contains("outside"),
+        "{text}"
+    );
+    assert!(a.outside_rows(0).is_empty() && a.outside_count(0) == 0);
+    a.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+    assert_ne!(a.panel(), Panel::Outside);
 }

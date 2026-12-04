@@ -454,9 +454,10 @@ impl App {
     }
     /// Tab in Files: the two locations of a transfer take turns.
     pub(super) fn cycle_focus(&mut self, reverse: bool) {
-        let _ = reverse;
         if self.view == View::Files && self.other_browser.is_some() {
             self.switch_pane();
+        } else if self.view == View::Work && self.device > 0 && !self.peek {
+            self.cycle_panel(self.device - 1, if reverse { -1 } else { 1 });
         }
     }
     pub(super) fn mouse(&mut self, mouse: MouseEvent, area: Rect) -> bool {

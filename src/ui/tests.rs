@@ -7367,7 +7367,7 @@ fn hidden_toggle_onto_a_folder_prefetches_its_listing() {
 }
 fn external_agent() -> Session {
     serde_json::from_value(serde_json::json!({"id":"ext-0123456789abcdef","name":"claude · api","directory":"/home/peace/api","provider":"claude","host":"laptop","account":"peace","pid":4321,"started":"ext:12345","boot_id":"b","external":true,"socket":null,
-        "origin":{"kind":"terminal","tty":"/dev/pts/3","leader":{"pid":4321,"start_ticks":"12345"},"holder":null}})).unwrap()
+        "origin":{"kind":"terminal","tty":"/dev/pts/3","leader":{"pid":4321,"start_ticks":"12345"},"holder":{"pid":4300,"start_ticks":"12300"}}})).unwrap()
 }
 fn reply(a: &App, device: usize, op: Operation, result: Result<Value>) -> Reply {
     Reply {
@@ -7464,7 +7464,14 @@ fn remote_outside_terminals_are_marked_tiles_not_managed_sessions() {
             Some("ptrace is disabled on this host (Yama scope 3)"),
         )),
     ));
-    assert!(draw_h(&a, 120, 30).contains("cannot adopt: ptrace is disabled"));
+    // No relay can help (ptrace disabled): it cannot be moved or previewed, so it is
+    // not shown at all (no OUTSIDE CX rule, no `U`).
+    let screen = draw_h(&a, 120, 30);
+    assert!(
+        !screen.contains("OUTSIDE CX") && !screen.contains("cannot adopt"),
+        "{screen}"
+    );
+    assert!(a.outside_rows(1).is_empty());
     // Enter there says why instead of starting a setup that cannot help.
     a.adopt_external_session(1, external_agent());
     assert!(a.pending_ptrace.is_none());

@@ -638,6 +638,8 @@ struct App {
     dialog_back: Option<(Dialog, usize)>,
     dialog_scroll: u16,
     dialog_scroll_max: std::cell::Cell<u16>,
+    /// Session tiles per row as last drawn (`Drawn::tile_cols`): a row for up and down.
+    tile_cols: std::cell::Cell<usize>,
     launch_provider: Option<String>,
     submitted: HashMap<String, crate::model::TransferSpec>,
     submitted_clipboards: HashMap<String, String>,
@@ -876,6 +878,7 @@ impl App {
             dialog_back: None,
             dialog_scroll: 0,
             dialog_scroll_max: std::cell::Cell::new(4096),
+            tile_cols: std::cell::Cell::new(1),
             launch_provider: None,
             submitted: HashMap::new(),
             submitted_clipboards: HashMap::new(),

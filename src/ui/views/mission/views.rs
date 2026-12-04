@@ -88,6 +88,11 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                     if cx.size() >= Size::M {
                         items.push((cx.g("←↑↓→", "hjkl"), "move", ""));
                         items.push(("␣", "peek", "peek"));
+                        // Another panel below (the arrows never leave the tiles).
+                        if d.is_some_and(|d| d.outside > 0 || cx.s.edges_of(&d.id).next().is_some())
+                        {
+                            items.push(("ctrl+j/k", "panel", ""));
+                        }
                     }
                 }
                 if retry {
@@ -126,7 +131,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                     (cx.ret(), "move in", "attach"),
                     (cx.g("↑↓", "jk"), "move", ""),
                     ("⌫", "stop", "stop"),
-                    ("tab", "next", ""),
+                    ("ctrl+j/k", "panel", ""),
                     ("U", "hide", ""),
                     ("esc", "sessions", "back"),
                 ];
@@ -136,7 +141,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                 items = vec![
                     (cx.ret(), "open", "attach"),
                     (arrows, "move", ""),
-                    ("tab", "next", ""),
+                    ("ctrl+j/k", "panel", ""),
                     ("esc", "sessions", "back"),
                     ("H", "devices", "hub"),
                 ];
@@ -682,6 +687,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     } else if sz == Size::Xs {
         // The links keep a row each plus their zone rule; the rest goes to the tiles.
         let reserve = outside_h + if links_n > 0 { links_n + 1 } else { 0 };
+        cx.tile_cols.set(1);
         let (used, n, first) = device_sessions_rows(cx, buf, main, &list, sel, reserve, d);
         shown = n;
         above = first;
@@ -689,6 +695,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     } else {
         let tiles_n = list.len() as u16;
         let cols = if sz == Size::S { 2 } else { 3 }.min(tiles_n);
+        cx.tile_cols.set(usize::from(cols));
         let gap = 2u16;
         let sw = (main.width + gap) / cols - gap;
         let rows_n = tiles_n.div_ceil(cols);
@@ -3793,17 +3800,17 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                         },
                     ),
                     (
-                        k("tab"),
+                        k("ctrl+j ctrl+k"),
                         if wide {
-                            "next panel: sessions, outside cx, links (esc: sessions)"
+                            "next / previous panel: sessions, outside cx, links (also tab; esc: sessions)"
                         } else {
-                            "next panel"
+                            "next / previous panel"
                         },
                     ),
                     (
                         k("U"),
                         if wide {
-                            "show terminals outside cx (again: hide)"
+                            "show terminals outside cx that can move in (again: hide)"
                         } else {
                             "outside cx"
                         },
@@ -3885,12 +3892,12 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                     (
                         k("h j k l"),
                         if wide {
-                            "tiles or links, by place (or the arrows)"
+                            "within a panel, by place; scrolls the tiles (or the arrows)"
                         } else {
-                            "between tiles"
+                            "within a panel"
                         },
                     ),
-                    (k("tab"), "tiles / links"),
+                    (k("ctrl+j ctrl+k"), "change panel"),
                     (k("esc"), "back to this device"),
                     (k("-"), "last session"),
                 ],

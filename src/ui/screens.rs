@@ -340,23 +340,27 @@ impl App {
     fn close_invite(&mut self) -> bool {
         self.invite.take().is_some()
     }
-    /// Outside-cx terminals listed on device `d` (shown or not).
+    /// Outside-cx terminals on device `d` that cx could move in (shown or not).
     pub(super) fn outside_count(&self, d: usize) -> usize {
-        self.work.get(d).map_or(0, |w| {
-            w.sessions
-                .iter()
-                .filter(|s| super::is_discovered_external(s))
-                .count()
-        })
+        self.outside_rows(d).len()
+    }
+    /// An outside terminal worth listing: one cx could move in. Its owner (the
+    /// terminal holding it) is known, and the device has not said moving is impossible
+    /// there (a missing cx-reptyr or an old cx is fixable: ⏎ says how). The rest cannot
+    /// be previewed or moved, so they are not shown at all.
+    fn movable(&self, d: usize, s: &Session) -> bool {
+        super::is_discovered_external(s)
+            && s.origin.as_ref().is_some_and(|o| o.holder.is_some())
+            && self
+                .adoption_unavailable
+                .get(&d)
+                .is_none_or(|why| why.contains("install"))
     }
     /// The open device's outside-cx terminals, newest first: the OUTSIDE CX panel's
     /// rows (never tiles, never keys).
     pub(super) fn outside_rows(&self, d: usize) -> Vec<&Session> {
         let mut v: Vec<&Session> = self.work.get(d).map_or_else(Vec::new, |w| {
-            w.sessions
-                .iter()
-                .filter(|s| super::is_discovered_external(s))
-                .collect()
+            w.sessions.iter().filter(|s| self.movable(d, s)).collect()
         });
         let ticks = |s: &Session| {
             s.started
@@ -458,9 +462,9 @@ impl App {
             ));
         }
     }
-    /// Tab (`step` 1) or Shift+Tab (-1): the next panel the screen has, SESSIONS,
-    /// OUTSIDE CX, LINKS, round.
-    fn cycle_panel(&mut self, d: usize, step: isize) {
+    /// Ctrl+j / Tab (`step` 1) or Ctrl+k / Shift+Tab (-1): the next panel the screen
+    /// has, SESSIONS, OUTSIDE CX, LINKS, round.
+    pub(super) fn cycle_panel(&mut self, d: usize, step: isize) {
         let mut order = vec![Panel::Sessions];
         if !self.outside_rows(d).is_empty() {
             order.push(Panel::Outside);
@@ -476,7 +480,9 @@ impl App {
         }
         let at = order.iter().position(|p| *p == self.panel()).unwrap_or(0) as isize;
         let next = (at + step).rem_euclid(order.len() as isize) as usize;
-        self.focus_panel(d, order[next], step < 0);
+        if next as isize != at {
+            self.focus_panel(d, order[next], step < 0);
+        }
     }
     /// Move the focus to panel `p` (entering a list from its end when `from_below`).
     fn focus_panel(&mut self, d: usize, p: Panel, from_below: bool) {
@@ -501,13 +507,40 @@ impl App {
             .selected_session()
             .and_then(|(_, s)| rows.iter().position(|k| *k == workspaces::runtime_key(&s)))
             .unwrap_or(0);
-        if dy < 0 && at == 0 {
-            self.focus_sessions(d);
-        } else if dy > 0 && at + 1 >= rows.len() {
-            self.focus_links(d);
+        // (Its ends stay put: Ctrl+k or Esc goes back to the tiles, Ctrl+j on to LINKS.)
+        if (dy < 0 && at == 0) || (dy > 0 && at + 1 >= rows.len()) {
         } else if dy != 0 {
             let next = if dy < 0 { at - 1 } else { at + 1 };
             self.reconcile_session_selection(Some((d, rows[next].clone())));
+        }
+    }
+    /// `step` tiles along a device's order, never past the first or last. A `row` step
+    /// (a whole row of tiles) from the top row goes nowhere; down into a shorter last
+    /// row lands on its last tile.
+    fn tile_step(&mut self, step: isize, row: bool) {
+        let d = self.device.saturating_sub(1);
+        let slots: Vec<String> = self
+            .slot_sessions(d)
+            .iter()
+            .map(|s| workspaces::runtime_key(s))
+            .collect();
+        let Some(at) = self.selected_session().and_then(|(_, s)| {
+            let k = workspaces::runtime_key(&s);
+            slots.iter().position(|x| *x == k)
+        }) else {
+            return;
+        };
+        let (n, cols) = (slots.len() as isize, step.unsigned_abs().max(1) as isize);
+        let target = at as isize + step;
+        let next = if !row {
+            target.clamp(0, n - 1)
+        } else if target < 0 || (target >= n && at as isize / cols == (n - 1) / cols) {
+            return;
+        } else {
+            target.min(n - 1)
+        } as usize;
+        if next != at {
+            self.reconcile_session_selection(Some((d, slots[next].clone())));
         }
     }
     /// A device's sessions (its letter from the picker, a node tap).
@@ -581,28 +614,25 @@ impl App {
             Some(true) => return,
             // Not drawn (no frame yet, or scrolled off): along the order. (With no
             // session at all, only the panels remain.)
-            None if self.device_link.is_none() && self.selected_session().is_some() => {
+            None if self.view != View::Work
+                && self.device_link.is_none()
+                && self.selected_session().is_some() =>
+            {
                 return self.screen_move((dx + dy) as isize)
             }
             _ => {}
         }
         if self.view == View::Work {
-            // A device's panels, top to bottom: SESSIONS, OUTSIDE CX, LINKS. Nothing
-            // drawn that way: down goes on to the next panel, up from LINKS back to the
-            // one above; left and right step along the tiles' order (never past them).
-            let d = self.device.saturating_sub(1);
-            match (self.panel(), dy.signum()) {
-                (Panel::Sessions, 1) => {
-                    if !self.focus_outside(d, false) {
-                        self.focus_links(d);
-                    }
-                }
-                (Panel::Links, -1) => {
-                    if self.outside_open != Some(d) || !self.focus_outside(d, true) {
-                        self.focus_sessions(d);
-                    }
-                }
-                (Panel::Sessions, 0) if dx != 0 => self.screen_move(dx as isize),
+            // Nothing drawn that way: arrows stay in their panel (Ctrl+j/k and Tab
+            // change it). In SESSIONS a row scrolled out of view comes into it (up and
+            // down by a whole row of tiles, left and right along their order), and the
+            // first and last tiles are the ends.
+            match self.panel() {
+                Panel::Sessions if dy != 0 => self.tile_step(
+                    dy.signum() as isize * self.tile_cols.get().max(1) as isize,
+                    true,
+                ),
+                Panel::Sessions => self.tile_step(dx.signum() as isize, false),
                 _ => {}
             }
             return;
@@ -1444,8 +1474,9 @@ impl App {
                 }
                 true
             }
-            // Tab and Shift+Tab between the panels (SESSIONS, OUTSIDE CX, LINKS);
-            // arrows and `h j k l` on screen.
+            // Only these change panel (and Ctrl+j/k: chords are the keymap's, see
+            // `screen_key`): SESSIONS, OUTSIDE CX, LINKS, round. Arrows and `h j k l`
+            // stay inside the panel, scrolling its tiles.
             KeyCode::Tab => {
                 self.cycle_panel(d, 1);
                 true

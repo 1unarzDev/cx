@@ -229,6 +229,14 @@ pub(super) const BINDINGS: &[Binding] = &[
     // A device's sessions.
     bind!(
         Device,
+        [ctrl('j')],
+        "Ctrl+j / Ctrl+k · Tab",
+        Cmd::NextPanel,
+        "Next / previous panel: SESSIONS, OUTSIDE CX, LINKS (arrows and h j k l stay inside one)"
+    ),
+    alias!(Device, [ctrl('k')], "Ctrl+k", Cmd::PrevPanel, "Previous panel"),
+    bind!(
+        Device,
         [code(Enter)],
         "Enter · s d g …",
         Cmd::View("attach"),
@@ -756,7 +764,7 @@ pub(super) fn context_menu(app: &App) -> Vec<(&'static str, &'static str, Cmd)> 
         for binding in BINDINGS.iter().filter(|b| b.ctx == ctx && !b.fold) {
             if matches!(
                 binding.cmd,
-                Cmd::Motion | Cmd::Back | Cmd::Left | Cmd::Right
+                Cmd::Motion | Cmd::Back | Cmd::Left | Cmd::Right | Cmd::NextPanel | Cmd::PrevPanel
             ) || !available(app, binding)
                 || out.iter().any(|(_, _, c)| *c == binding.cmd)
             {
@@ -805,13 +813,68 @@ mod tests {
         }
     }
     #[test]
-    fn ctrl_hjkl_no_longer_moves_focus() {
-        for c in ['h', 'j', 'k', 'l'] {
+    fn ctrl_h_and_l_are_unbound_and_ctrl_j_k_only_change_panel() {
+        // Ctrl+j/k change panel on a device's screen (arrows stay inside one); Ctrl+h
+        // is Backspace on many terminals and Ctrl+l stays free.
+        for c in ['h', 'l'] {
             let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
             assert!(BINDINGS
                 .iter()
                 .all(|b| !b.keys.iter().any(|k| k.matches(&key))));
         }
+        for c in ['j', 'k'] {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+            let bound: Vec<_> = BINDINGS
+                .iter()
+                .filter(|b| b.keys.iter().any(|k| k.matches(&key)))
+                .collect();
+            assert!(
+                !bound.is_empty()
+                    && bound.iter().all(|b| b.ctx == Ctx::Device
+                        && matches!(b.cmd, Cmd::NextPanel | Cmd::PrevPanel)),
+                "Ctrl+{c}"
+            );
+            // (A plain j or k is never matched as its Ctrl form, nor the reverse.)
+            assert!(bound.iter().all(|b| !b
+                .keys
+                .iter()
+                .any(|k| k.matches(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))));
+        }
+    }
+    /// No key means two things at once: in one context, two rows that share a key run
+    /// the same command, or each says when it applies (`when`).
+    #[test]
+    fn no_key_is_bound_twice_in_one_context() {
+        let keys = |b: &Binding| -> Vec<KeyEvent> {
+            b.keys
+                .iter()
+                .map(|k| {
+                    let mut m = KeyModifiers::NONE;
+                    if k.ctrl {
+                        m |= KeyModifiers::CONTROL;
+                    }
+                    if k.alt {
+                        m |= KeyModifiers::ALT;
+                    }
+                    KeyEvent::new(k.code, m)
+                })
+                .collect()
+        };
+        let mut clashes = Vec::new();
+        for (i, a) in BINDINGS.iter().enumerate() {
+            for b in &BINDINGS[i + 1..] {
+                if a.ctx != b.ctx || a.cmd == b.cmd || (a.when.is_some() && b.when.is_some()) {
+                    continue;
+                }
+                if keys(a)
+                    .iter()
+                    .any(|k| b.keys.iter().any(|kb| kb.matches(k)))
+                {
+                    clashes.push(format!("{:?}: {} / {}", a.ctx, a.label, b.label));
+                }
+            }
+        }
+        assert!(clashes.is_empty(), "{clashes:#?}");
     }
     #[test]
     fn every_agent_has_its_new_and_resume_keys_on_the_device_screen() {

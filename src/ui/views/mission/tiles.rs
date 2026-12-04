@@ -385,6 +385,29 @@ pub(super) fn addr(cx: &Cx, buf: &mut Buffer, x: u16, y: u16, s: &LabSession) ->
     w + cx.keycap(buf, x + w, y, 3, &k.to_string(), cx.key_style())
 }
 
+/// A pinned session's mark (`P`), before its title on its tile, phone row and palette
+/// row: `✦` / `pin`, in the accent and bold, so it reads without colour too.
+pub(super) fn pin_mark(cx: &Cx) -> (&'static str, Style) {
+    (
+        cx.g("✦", "pin"),
+        cx.st(Tok::Accent).add_modifier(Modifier::BOLD),
+    )
+}
+
+/// Draws the pin mark and a space at (x, y) when `x` is pinned; returns the width used.
+fn put_pin(cx: &Cx, buf: &mut Buffer, x: u16, y: u16, max: u16, s: &LabSession) -> u16 {
+    if !s.pinned {
+        return 0;
+    }
+    let (g, st) = pin_mark(cx);
+    let w = super::width(g, cx.uni()) + 1;
+    if max < w + 4 {
+        return 0;
+    }
+    cx.put(buf, x, y, w, g, st);
+    w
+}
+
 /// A session as a two-row thumb target (phones): its address, title and state, then the
 /// provider and the screen's most informative line. What needs you is tinted warn.
 pub(super) fn session_row(cx: &Cx, buf: &mut Buffer, r: Rect, x: &LabSession, pick: Pick) {
@@ -408,6 +431,7 @@ pub(super) fn session_row(cx: &Cx, buf: &mut Buffer, r: Rect, x: &LabSession, pi
         g.to_string()
     };
     let tw = super::width(&tail, cx.uni());
+    xx += put_pin(cx, buf, xx, r.y, right.saturating_sub(xx + tw + 1), x);
     let room = right.saturating_sub(xx + tw + 1);
     cx.put(
         buf,
@@ -534,6 +558,9 @@ pub(super) fn thumb_with(
     let show_state = r.width >= 30;
     let sw = super::width(&state, cx.uni()) + 2;
     let room = right.saturating_sub(hx + if show_state { sw + 1 } else { 2 });
+    let pw = put_pin(cx, buf, hx, r.y, room, x);
+    hx += pw;
+    let room = room - pw;
     let tst = if pick == Some(true) {
         cx.st(Tok::Accent).add_modifier(Modifier::BOLD)
     } else {

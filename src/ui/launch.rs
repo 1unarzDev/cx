@@ -499,6 +499,47 @@ impl App {
         self.open_host_browser(d, dir);
         self.focus = Focus::Workspace;
     }
+    /// Enter on an ended pin in Ctrl+P: back to its place. Its agent (a shell for
+    /// anything else) starts fresh in its folder on its device by the quick launch, never
+    /// resumed by recency. Still running: it attaches. Not confirmed ended (an old or
+    /// failed listing): the attach check decides, as a tile's Enter does. In a
+    /// container: the saved-work dialog (a container is never retargeted by name). An
+    /// unknown folder starts nothing.
+    pub(super) fn relaunch_pin(&mut self, d: usize, key: &str) {
+        let Some(s) = self
+            .pins
+            .iter()
+            .find(|p| {
+                workspaces::device_matches(&p.device, &self.devices[d])
+                    && workspaces::runtime_key(&p.session) == key
+            })
+            .map(|p| p.session.clone())
+        else {
+            return;
+        };
+        if !self.pin_ended(d, &s) {
+            self.open_device(d);
+            self.reconcile_session_selection(Some((d, key.to_string())));
+            return self.open_session(d, s, false);
+        }
+        if s.directory.is_empty() {
+            self.open_device(d);
+            return self.set_notice("Its folder was never known · nothing started".into());
+        }
+        if s.container.is_some() {
+            self.open_device(d);
+            self.dialog = Some(Dialog::PinnedEnded(d, s));
+            self.dialog_selected = 0;
+            return;
+        }
+        let provider = if crate::model::agent(&s.provider).is_some() {
+            s.provider.as_str()
+        } else {
+            "shell"
+        };
+        self.open_device(d);
+        self.quick_launch(d, s.directory.clone(), provider, false);
+    }
     /// The folder a typed path names and the fragment after it (`where_path_query`),
     /// while the palette asks where on device `d`.
     pub(super) fn where_path(&self) -> Option<(usize, String, String)> {

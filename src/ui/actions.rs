@@ -420,6 +420,10 @@ pub(super) enum PaletteTarget {
     Neighbor(usize, String),
     /// Run the typed command (palette run mode).
     Run,
+    /// A pinned session whose runtime this device's listing no longer shows (or has
+    /// not confirmed): Enter starts the same agent fresh in its folder there
+    /// (`App::relaunch_pin`). Device index and the pin's runtime key.
+    Relaunch(usize, String),
     /// Start the agent the palette asks for (`launch_where`) in this folder (as
     /// `launch_dir` spells it: `~` or an encoded path).
     Launch(usize, String),
@@ -435,8 +439,9 @@ pub(super) struct PaletteItem {
     pub id: String,
 }
 /// Section order on equal scores (spec 6.6: switcher first, then actions).
-const PALETTE_SECTIONS: [&str; 7] = [
+const PALETTE_SECTIONS: [&str; 8] = [
     "Start in",
+    "Pinned",
     "Sessions",
     "Actions",
     "Go to",
@@ -464,23 +469,25 @@ impl App {
                 })
                 .collect();
         }
-        let mut items = Vec::new();
+        let mut items = self.palette_pins();
         let mut folders: Vec<(usize, String)> = Vec::new();
         for (d, cache) in self.work.iter().enumerate() {
             for s in &cache.sessions {
                 let key = workspaces::runtime_key(s);
-                items.push(PaletteItem {
-                    section: "Sessions",
-                    label: session_preview::label(s),
-                    detail: format!(
-                        "{} · {}",
-                        safe_label(&self.devices[d].name),
-                        session_folder_label(&s.directory)
-                    ),
-                    key: "Enter".into(),
-                    id: format!("session:{}:{key}", self.devices[d].id),
-                    target: PaletteTarget::Session(d, key),
-                });
+                if !self.pinned(d, s) {
+                    items.push(PaletteItem {
+                        section: "Sessions",
+                        label: session_preview::label(s),
+                        detail: format!(
+                            "{} · {}",
+                            safe_label(&self.devices[d].name),
+                            session_folder_label(&s.directory)
+                        ),
+                        key: "Enter".into(),
+                        id: format!("session:{}:{key}", self.devices[d].id),
+                        target: PaletteTarget::Session(d, key),
+                    });
+                }
                 if !s.directory.is_empty() && s.container.is_none() {
                     folders.push((d, s.directory.clone()));
                 }
@@ -605,6 +612,56 @@ impl App {
         }
         items
     }
+    /// The Pinned section: every pin on a listed device in the order it was pinned, a
+    /// running one as its session (Enter attaches), one whose runtime is gone as a way
+    /// back to its place (Enter starts its agent again there; nothing starts unasked).
+    fn palette_pins(&self) -> Vec<PaletteItem> {
+        let mut pins: Vec<&store::SessionPin> = self.pins.iter().collect();
+        pins.sort_by_key(|p| p.pinned_at);
+        pins.into_iter()
+            .filter_map(|p| {
+                let d = self
+                    .devices
+                    .iter()
+                    .position(|x| workspaces::device_matches(x, &p.device))
+                    .filter(|d| *d < self.work.len())?;
+                let key = workspaces::runtime_key(&p.session);
+                let live = self.work[d]
+                    .sessions
+                    .iter()
+                    .find(|s| workspaces::runtime_key(s) == key);
+                let s = live.unwrap_or(&p.session);
+                let state = match live {
+                    Some(_) => String::new(),
+                    None if self.pin_ended(d, s) => format!(
+                        " · ended · Enter starts {} here",
+                        if crate::model::agent(&s.provider).is_some() {
+                            safe_label(&s.provider)
+                        } else {
+                            "a shell".into()
+                        }
+                    ),
+                    None => " · not seen".into(),
+                };
+                Some(PaletteItem {
+                    section: "Pinned",
+                    label: session_preview::label(s),
+                    detail: format!(
+                        "{} · {}{state}",
+                        safe_label(&self.devices[d].name),
+                        session_folder_label(&s.directory)
+                    ),
+                    key: "Enter".into(),
+                    id: format!("pinned:{}:{key}", self.devices[d].id),
+                    target: if live.is_some() {
+                        PaletteTarget::Session(d, key)
+                    } else {
+                        PaletteTarget::Relaunch(d, key)
+                    },
+                })
+            })
+            .collect()
+    }
     /// Ranked palette rows for the current query: fuzzy score plus recency,
     /// grouped by section (sections ordered by their best row).
     pub(super) fn palette_view(&self) -> Vec<PaletteItem> {
@@ -636,9 +693,16 @@ impl App {
                     .palette_mru
                     .iter()
                     .position(|id| *id == item.id)
-                    .filter(|_| self.launch_where.is_none())
+                    .filter(|_| self.launch_where.is_none() && item.section != "Pinned")
                     .map_or(0, |at| (PALETTE_MRU - at.min(PALETTE_MRU)) as i64 * 2);
-                Some((score + recency, order, item))
+                // Pins lead an empty palette (in pin order) and outrank other matches
+                // of about the same strength.
+                let pinned = match (item.section, query.is_empty()) {
+                    ("Pinned", true) => 1000,
+                    ("Pinned", false) => 40,
+                    _ => 0,
+                };
+                Some((score + recency + pinned, order, item))
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -704,6 +768,11 @@ impl App {
                 if let Some((d, s)) = self.selected_session() {
                     self.open_session(d, s, false);
                 }
+            }
+            PaletteTarget::Relaunch(device, key) => {
+                self.input = None;
+                self.text.clear();
+                self.relaunch_pin(device, &key);
             }
             PaletteTarget::Folder(device, path) => {
                 self.input = None;

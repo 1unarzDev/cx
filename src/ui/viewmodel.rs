@@ -615,6 +615,7 @@ fn sessions(app: &App) -> Vec<LabSession> {
                 id: key,
                 key: slot,
                 outside_row,
+                pinned: app.pinned(d, s),
             });
         }
     }
@@ -700,6 +701,7 @@ fn ended(app: &App) -> Vec<LabSession> {
                 note: None,
                 key: None,
                 outside_row: false,
+                pinned: app.pinned(d, s),
             })
         })
         .collect()

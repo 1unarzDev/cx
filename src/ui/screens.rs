@@ -840,11 +840,24 @@ impl App {
         }
     }
     /// Retry a device the ticker names (`s r`), or the current one.
+    /// `R`: reload a device: what it can start, its sessions and its terminals outside
+    /// cx (its vitals poll on their own), at once.
     fn retry(&mut self, d: usize) {
-        if d < self.devices.len() && !self.work[d].loading {
+        // (A listing in flight already answers for its sessions: never a second.)
+        if d < self.devices.len() {
+            let adopts = self
+                .providers
+                .get(&d)
+                .is_some_and(|(caps, _)| caps.iter().any(|c| c == "adopt-session-v1"));
             self.providers.remove(&d);
-            self.work[d].loading = self.send_explicit(d, Operation::Sessions);
-            self.set_notice(format!("Checking {}…", identity(&self.devices[d])));
+            self.check_providers(d);
+            if !self.work[d].loading {
+                self.work[d].loading = self.send_explicit(d, Operation::Sessions);
+            }
+            if adopts {
+                self.request_externals(d);
+            }
+            self.set_notice(format!("Reloading {}…", identity(&self.devices[d])));
         }
     }
     pub(super) fn open_secrets(&mut self) {
@@ -1443,6 +1456,12 @@ impl App {
                 self.primary_here();
                 true
             }
+            // F2 renames the selected tile (`r` is a session key here; in peek it
+            // renames).
+            KeyCode::F(2) if self.panel() == Panel::Sessions => {
+                self.start_session_rename();
+                true
+            }
             KeyCode::Char(' ') if self.panel() == Panel::Outside => {
                 self.set_notice("Outside terminals can't be previewed · ⏎ moves it into cx".into());
                 true
@@ -1475,6 +1494,9 @@ impl App {
     fn peek_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Enter => self.attach_selected(),
+            // Rename the peeked session (Tab, `r`, … names them one after another);
+            // ahead of a device lettered `r` (`H r` still opens it).
+            KeyCode::Char('r') | KeyCode::F(2) => self.start_session_rename(),
             KeyCode::Tab => self.peek_next(1),
             KeyCode::BackTab => self.peek_next(-1),
             KeyCode::Backspace => self.arm_stop(),
@@ -1681,6 +1703,55 @@ impl App {
         } else {
             self.back();
         }
+    }
+    /// The rename field for the selected session, filled with its name now: Enter
+    /// saves (empty gives the name back to its agent), Esc keeps it.
+    pub(super) fn start_session_rename(&mut self) {
+        let Some((d, s)) = self.selected_session() else {
+            return;
+        };
+        if super::is_discovered_external(&s) {
+            return self.set_notice("Move it into cx (⏎) to rename it".into());
+        }
+        let can = self
+            .providers
+            .get(&d)
+            .is_some_and(|(caps, _)| caps.iter().any(|c| c == "session-rename-v1"));
+        if !can {
+            return self.set_notice_as(
+                NoticeKind::Warning,
+                format!(
+                    "{} needs cx 0.8 or newer to rename sessions (cx update --device {})",
+                    self.devices[d].name, self.devices[d].name
+                ),
+            );
+        }
+        self.text = session_preview::label(&s);
+        self.rename_cursor = self.text.len();
+        self.session_rename = Some((d, s));
+        self.input = Some(Input::Rename);
+    }
+    /// Send the rename the field holds (`None` when emptied: the agent's name again).
+    pub(super) fn submit_session_rename(&mut self) {
+        let Some((d, s)) = self.session_rename.take() else {
+            return;
+        };
+        let name = self.text.trim().to_string();
+        self.input = None;
+        self.text.clear();
+        if name == session_preview::label(&s) {
+            return self.set_notice_as(NoticeKind::Warning, "Name unchanged".into());
+        }
+        self.send(
+            d,
+            Operation::RenameSession {
+                id: s.id.clone(),
+                pid: s.pid,
+                started: s.started.clone(),
+                boot_id: s.boot_id.clone(),
+                name: (!name.is_empty()).then_some(name),
+            },
+        );
     }
     /// The `LINKS` rule's tap: LINKS, or back to the tiles.
     fn toggle_zone(&mut self) {

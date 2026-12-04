@@ -661,6 +661,13 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
             ref boot_id,
             all_panes,
         } => sessions::stop_shell(id, pid, started, boot_id, all_panes),
+        Operation::RenameSession {
+            ref id,
+            pid,
+            ref started,
+            ref boot_id,
+            ref name,
+        } => sessions::rename_session(id, pid, started, boot_id, name.as_deref()),
         Operation::CommandPanel {
             ref request,
             cols,

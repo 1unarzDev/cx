@@ -332,8 +332,8 @@ pub(super) const BINDINGS: &[Binding] = &[
         [ch('R')],
         "R",
         Cmd::View("retry"),
-        "Retry / refresh this device",
-        hint("Retry")
+        "Reload this device (sessions, outside cx, what it can start)",
+        hint("Reload")
     ),
     bind!(
         Device,

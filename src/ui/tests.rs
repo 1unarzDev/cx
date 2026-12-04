@@ -1027,8 +1027,8 @@ fn failed_cached_session_keeps_refresh_visible_at_small_widths() {
     a.open_device(0);
     for width in [48, 80, 120] {
         let text = capture_app(&a, width);
-        // The device view says why and offers its retry verb at every width.
-        assert!(text.contains("retry"), "{width}: {text}");
+        // The device view says why and offers its reload verb at every width.
+        assert!(text.contains("reload"), "{width}: {text}");
         if width >= 80 {
             assert!(text.contains("unreachable"), "{width}: {text}");
         }

@@ -680,6 +680,8 @@ struct App {
     pending_edit: Option<usize>,
     clipboard: Option<Clipboard>,
     rename_target: Option<(usize, Entry)>,
+    /// The session the rename field names (`r` in peek, F2 on a tile).
+    session_rename: Option<(usize, Session)>,
     rename_cursor: usize,
     file_queue: VecDeque<(usize, Operation)>,
     file_busy: bool,
@@ -910,6 +912,7 @@ impl App {
             pending_edit: None,
             clipboard: None,
             rename_target: None,
+            session_rename: None,
             rename_cursor: 0,
             file_queue: VecDeque::new(),
             file_busy: false,
@@ -1726,6 +1729,7 @@ fn command_panel_session(panel: &CommandPanel) -> Session {
     Session {
         id: panel.id.clone(),
         name: panel.label.clone(),
+        named: false,
         directory: String::new(),
         provider: "shell".into(),
         host: String::new(),

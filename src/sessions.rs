@@ -634,17 +634,19 @@ fn legacy_generated_shell_name(prior: &Session) -> bool {
 }
 
 fn automatically_named(prior: &Session) -> bool {
-    prior.name.trim().is_empty()
-        || prior.name == default_session_name(&prior.provider, &prior.directory)
-        || prior.name == workspace_session_name(&prior.provider, &prior.directory)
-        || legacy_generated_shell_name(prior)
+    !prior.named
+        && (prior.name.trim().is_empty()
+            || prior.name == default_session_name(&prior.provider, &prior.directory)
+            || prior.name == workspace_session_name(&prior.provider, &prior.directory)
+            || legacy_generated_shell_name(prior))
 }
 
 /// Whether the live provider title replaces the saved name. An adopted terminal's
-/// saved name is the title it had when it moved (cx has no session rename), so a
-/// later rename in the agent must still win; the saved name is only the fallback.
+/// saved name is the title it had when it moved, so a later rename in the agent must
+/// still win (the saved name is only the fallback); a rename in cx (`named`) wins over
+/// both until it is cleared.
 fn follows_provider_title(prior: &Session) -> bool {
-    automatically_named(prior) || prior.origin.is_some()
+    !prior.named && (automatically_named(prior) || prior.origin.is_some())
 }
 
 fn current_session_name(prior: &Session, provider: &str, directory: &str) -> String {
@@ -951,6 +953,7 @@ fn inspect_observed(
         terminal,
         id: if managed { name } else { observed.id.clone() },
         name: display_name,
+        named: prior.as_ref().is_some_and(|s| s.named),
         directory: prior
             .as_ref()
             .and_then(|s| s.container.as_ref())
@@ -1237,6 +1240,7 @@ fn external_terminal(terminal: &crate::adoption::Terminal) -> Option<Session> {
         terminal: None,
         id: crate::adoption::session_id(&boot_id, terminal),
         name,
+        named: false,
         directory,
         provider: provider.into(),
         host,
@@ -2013,14 +2017,15 @@ pub fn stop_agent(
     );
     stop_managed(id, pid, started, boot_id, provider, all_panes)
 }
-fn stop_managed(
+/// Managed session `id`'s ownership record, read under the sessions lock (returned:
+/// hold it while acting), after the runtime check every mutation of it makes: the
+/// boot, the tmux session generation and a moved terminal's own process.
+fn owned_record(
     id: &str,
     pid: u32,
     started: &str,
     boot_id: &str,
-    provider: &str,
-    all_panes: bool,
-) -> Result<serde_json::Value> {
+) -> Result<(fs::File, std::path::PathBuf, Session)> {
     if id.len() != 67
         || !id.starts_with("cx-")
         || !id[3..].bytes().all(|b| b.is_ascii_hexdigit())
@@ -2032,7 +2037,7 @@ fn stop_managed(
     }
     let current_boot = identity().2;
     if boot_id.is_empty() || current_boot.is_empty() || boot_id != current_boot {
-        bail!("execution device restarted; refresh sessions before stopping work");
+        bail!("execution device restarted; refresh sessions before changing work");
     }
     let root = state()?;
     let lock = fs::OpenOptions::new()
@@ -2050,17 +2055,74 @@ fn stop_managed(
             .context("session ownership record unavailable")?,
     )?;
     // The record pins the tmux session generation (`started` is
-    // "<session_created>:<pane start>"); the pane shown is checked live below,
-    // since the active pane of a split session need not be the first one.
+    // "<session_created>:<pane start>"); the pane shown is checked live by the
+    // caller, since the active pane of a split session need not be the first one.
     let created = |s: &str| s.split_once(':').map(|(c, _)| c.to_string());
     if record.id != id
         || record.external
-        || (record.provider != "shell" && crate::model::agent(&record.provider).is_none())
-        || (provider == "shell" && record.provider != "shell")
         || created(&record.started).is_none()
         || created(&record.started) != created(started)
         || (record.origin.is_some() && (record.pid != pid || record.started != started))
         || record.boot_id != boot_id
+    {
+        bail!("session ownership or runtime identity changed; refresh sessions");
+    }
+    Ok((lock, root, record))
+}
+/// Rename managed session `id` (`Some`: the user's own name, which wins over the
+/// agent's title) or give it back to its agent (`None`), after the same runtime check
+/// a stop makes; its status line (`@cx_title`) follows at once. Returns the session's
+/// name now.
+pub fn rename_session(
+    id: &str,
+    pid: u32,
+    started: &str,
+    boot_id: &str,
+    name: Option<&str>,
+) -> Result<serde_json::Value> {
+    let (_lock, root, mut record) = owned_record(id, pid, started, boot_id)?;
+    // Display text only: no control, bidi or `#` (tmux formats), and short.
+    let clean: String = name
+        .unwrap_or("")
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && *c != '#'
+                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(64)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        record.name = default_session_name(&record.provider, &record.directory);
+        record.named = false;
+    } else {
+        record.name = clean.to_string();
+        record.named = true;
+    }
+    write_record(&root, id, &record)?;
+    for session_id in ids(true)? {
+        if field(true, &session_id, "#{session_name}")? == id {
+            let mut c = tmux(true)?;
+            c.args(["set-option", "-t", &session_id, "@cx_title", &record.name]);
+            // Best effort: the record holds the name; the next listing shows it.
+            let _ = output(c);
+            break;
+        }
+    }
+    Ok(serde_json::json!({"name": record.name, "named": record.named}))
+}
+fn stop_managed(
+    id: &str,
+    pid: u32,
+    started: &str,
+    boot_id: &str,
+    provider: &str,
+    all_panes: bool,
+) -> Result<serde_json::Value> {
+    let (_lock, _root, record) = owned_record(id, pid, started, boot_id)?;
+    if (record.provider != "shell" && crate::model::agent(&record.provider).is_none())
+        || (provider == "shell" && record.provider != "shell")
     {
         bail!("session ownership or runtime identity changed; refresh sessions");
     }
@@ -3219,6 +3281,7 @@ fn create_with_permissions(
         terminal: None,
         id: name.clone(),
         name: display_name.clone(),
+        named: false,
         directory: container
             .map(|s| s.folder.clone())
             .unwrap_or_else(|| directory.to_string_lossy().into_owned()),
@@ -6148,6 +6211,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             terminal: None,
             id: "fixture".into(),
             name: "shell · scaling-law".into(),
+            named: false,
             directory: "/projects/scaling-law".into(),
             provider: "shell".into(),
             host: "host".into(),
@@ -6217,6 +6281,14 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             current_session_name(&session, "claude", "/projects/cx"),
             "crane-ml-e4"
         );
+        // A rename in cx wins over the agent's title, a moved-in terminal's too, until
+        // it is cleared; even a name that looks generated stays the user's.
+        session.named = true;
+        assert!(!follows_provider_title(&session));
+        session.name = default_session_name("claude", "/projects/cx");
+        assert!(!automatically_named(&session));
+        session.named = false;
+        session.name = "crane-ml-e4".into();
         let renamed = crate::session_titles::NativeMetadata {
             title: Some("renamed-in-claude".into()),
             ..Default::default()

@@ -36,6 +36,7 @@ impl App {
                 }
                 self.input = None;
                 self.text.clear();
+                self.session_rename = None;
                 self.yz.creating = false;
                 self.yz.cd = false;
                 self.yz.search = None;
@@ -172,6 +173,7 @@ impl App {
                     self.filter_restore = None;
                     self.input = None;
                 }
+                Input::Rename if self.session_rename.is_some() => self.submit_session_rename(),
                 Input::Rename if self.yazi_rename_enter() => {}
                 Input::Mkdir if self.yazi_input_enter() => {}
                 Input::Rename => {

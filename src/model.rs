@@ -30,6 +30,10 @@ pub struct TerminalIdentity {
 pub struct Session {
     pub id: String,
     pub name: String,
+    /// `name` is the user's own (a rename in cx): it wins over the agent's title, a
+    /// moved-in terminal's too. Omitted when false; older helpers drop it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub named: bool,
     pub directory: String,
     pub provider: String,
     pub host: String,

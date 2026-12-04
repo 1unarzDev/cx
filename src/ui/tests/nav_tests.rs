@@ -2918,3 +2918,80 @@ fn footer_matches_panel() {
         "{f}"
     );
 }
+
+/// `r` in peek renames the peeked session (filled with its name; empty gives it back
+/// to its agent), peek stays open so Tab and `r` name the next; a device without the
+/// helper for it says what to update, an outside terminal says to move it in first.
+#[test]
+fn rename_from_peek_sets_title_and_keeps_peek() {
+    let (mut a, rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    a.go_home();
+    a.providers
+        .insert(0, (vec!["session-rename-v1".into()], transport::now()));
+    press(&mut a, ' ');
+    assert!(a.peek);
+    let target = a.selected_session().unwrap().1;
+    press(&mut a, 'r');
+    assert_eq!(a.text, "nav 0 00", "the field starts with its name");
+    let screen = draw(&a, 120, 40);
+    assert!(screen.contains("Rename session"), "{screen}");
+    a.text = "deploy watcher".into();
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(a.peek && a.input.is_none(), "peek closed after a rename");
+    let sent: Vec<_> = rx.try_iter().map(|t| t.op).collect();
+    assert!(sent.iter().any(|op| matches!(op,
+        Operation::RenameSession { id, pid, name, .. }
+            if *id == target.id && *pid == target.pid && name.as_deref() == Some("deploy watcher"))));
+    // Tab, `r`, emptied: the agent's own name again (`None`).
+    a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    press(&mut a, 'r');
+    a.text.clear();
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(rx
+        .try_iter()
+        .any(|t| matches!(t.op, Operation::RenameSession { name: None, .. })));
+    // Esc in the field keeps the name and sends nothing.
+    press(&mut a, 'r');
+    a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(a.session_rename.is_none() && a.input.is_none());
+    assert!(!rx
+        .try_iter()
+        .any(|t| matches!(t.op, Operation::RenameSession { .. })));
+    // An older helper: nothing sent, the notice says what to update.
+    a.providers.insert(0, (vec![], transport::now()));
+    press(&mut a, 'r');
+    assert!(
+        a.input.is_none() && a.notice.contains("cx 0.8"),
+        "{}",
+        a.notice
+    );
+}
+
+/// `R` reloads the device: what it can start, its sessions and its outside terminals.
+#[test]
+fn r_upper_reloads_sessions_and_outside() {
+    let (mut a, rx) = queued_app();
+    sessions(&mut a, 0, 1);
+    a.go_home();
+    a.providers
+        .insert(0, (vec!["adopt-session-v1".into()], transport::now()));
+    a.work[0].loading = false;
+    let _ = rx.try_iter().count();
+    press(&mut a, 'R');
+    let ops: Vec<_> = rx.try_iter().map(|t| t.op).collect();
+    assert!(
+        ops.iter().any(|op| matches!(op, Operation::Sessions)),
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Operation::ExternalSessions)),
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(op, Operation::Info)),
+        "{ops:?}"
+    );
+    assert!(a.notice.contains("Reloading"), "{}", a.notice);
+}

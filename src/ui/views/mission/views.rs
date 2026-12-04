@@ -69,7 +69,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                     items.push((slots.as_str(), "attach", "attach"));
                 }
                 if retry {
-                    items.push(("R", "retry", "retry"));
+                    items.push(("R", "reload", "retry"));
                 }
                 if !home {
                     items.push(("esc", "back", "back"));
@@ -91,7 +91,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                     }
                 }
                 if retry {
-                    items.push(("R", "retry", "retry"));
+                    items.push(("R", "reload", "retry"));
                 }
                 items.extend(reach.iter().copied());
                 if n > 0 {
@@ -1178,7 +1178,7 @@ pub(super) fn launch_panel(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) ->
             &fit(&t, room as usize, cx.uni()),
             cx.st(Tok::Muted),
         );
-        cx.chips(buf, x + 3, y, right, &[("R", "retry", "retry")]);
+        cx.chips(buf, x + 3, y, right, &[("R", "reload", "retry")]);
         y += 1;
     } else if y < r.bottom() {
         group(&mut y);
@@ -3868,7 +3868,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                             "then a letter: link"
                         },
                     ),
-                    (k("R"), "retry"),
+                    (k("R"), "reload"),
                     (
                         k("B E D"),
                         if wide {

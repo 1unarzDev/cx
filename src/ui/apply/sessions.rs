@@ -396,6 +396,15 @@ impl App {
                 }
             }
             Operation::PaneInput { .. } | Operation::PaneClose { .. } => {}
+            Operation::RenameSession { .. } => {
+                let name = value["name"].as_str().unwrap_or("");
+                self.set_notice(if value["named"].as_bool() == Some(true) {
+                    format!("Renamed {}", safe_text(name))
+                } else {
+                    "Name given back to its agent".into()
+                });
+                self.work[reply.device].loading = self.send(reply.device, Operation::Sessions);
+            }
             Operation::StopSession { .. }
             | Operation::StopAgentSession { .. }
             | Operation::StopExternal { .. } => {

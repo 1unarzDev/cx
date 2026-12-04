@@ -80,6 +80,7 @@ CORE=(
     "native_runtime_metadata_live||BIN"
     "codex_process_mode_live||BIN"
     "session_names_live||BIN"
+    "session_rename_live|pyte|BIN"
     "install_fixture|hostids|"
     "workflow_keys||"
     "device_policy_cli||BIN"

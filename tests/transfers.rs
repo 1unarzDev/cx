@@ -186,6 +186,7 @@ fn integrated_tree_and_resume() {
     std::fs::write(&changed, b"before").unwrap();
     let metadata = dispatch(model::Operation::FileInfo {
         path: changed.to_str().unwrap().into(),
+        follow: false,
     })
     .unwrap();
     std::fs::write(&changed, b"after changed").unwrap();
@@ -294,6 +295,7 @@ fn integrated_tree_and_resume() {
         std::fs::create_dir(&dir).unwrap();
         let metadata = dispatch(model::Operation::FileInfo {
             path: dir.to_str().unwrap().into(),
+            follow: false,
         })
         .unwrap();
         std::fs::rename(&dir, &moved).unwrap();
@@ -406,6 +408,7 @@ fn integrated_tree_and_resume() {
     std::fs::write(&changed_selection, b"before").unwrap();
     let selected = dispatch(model::Operation::FileInfo {
         path: changed_selection.to_str().unwrap().into(),
+        follow: false,
     })
     .unwrap();
     copy.key = "changed-clipboard-identity".into();

@@ -856,7 +856,7 @@ fn invoke_file(scope: &ContainerScope, operation: &Operation) -> Result<Value> {
         | Operation::ListPage { path, .. }
         | Operation::Preview { path }
         | Operation::PreviewPage { path, .. }
-        | Operation::FileInfo { path }
+        | Operation::FileInfo { path, .. }
         | Operation::ReadChunk { path, .. }
         | Operation::ReceivePrepare { path, .. }
         | Operation::ReceiveSymlink { path, .. }

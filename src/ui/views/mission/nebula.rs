@@ -271,6 +271,83 @@ struct Try {
     rx: f32,
 }
 
+thread_local! {
+    /// Where a glide's old map landed, by what it was laid out for: its later frames
+    /// put the old map's nodes there again instead of searching the layouts each frame.
+    static WAS: std::cell::RefCell<Option<Laid>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A plan's landed positions (node and cluster ids, then what layout gave them).
+#[allow(clippy::type_complexity)]
+struct Laid {
+    key: String,
+    nodes: Vec<(String, f32, (i32, i32), R)>,
+    cls: Vec<(String, i32, bool, f32, (i32, i32), R)>,
+    placed: Placed,
+}
+
+/// The map a glide leaves (`root` with `sel`), as [`plan`] lays it out: the search
+/// runs on the glide's first frame, later frames reuse where it put everything.
+fn plan_was<'a>(cx: &Cx<'a>, band: Rect, root: &str, sel: &str, tall: u16) -> Plan<'a> {
+    let key = format!(
+        "{root}\u{0}{sel}\u{0}{band:?}\u{0}{tall}\u{0}{:?}\u{0}{}\u{0}{}",
+        cx.area,
+        cx.s.devices.len(),
+        cx.s.edges.len()
+    );
+    let again = WAS.with(|w| {
+        let w = w.borrow();
+        let laid = w.as_ref().filter(|l| l.key == key)?;
+        let mut nodes = nodes_of(orbit::tree(cx, root, 3));
+        let mut cls = cluster(cx, &mut nodes);
+        let same = nodes.len() == laid.nodes.len()
+            && cls.len() == laid.cls.len()
+            && nodes.iter().zip(&laid.nodes).all(|(n, l)| n.d.id == l.0)
+            && cls.iter().zip(&laid.cls).all(|(c, l)| c.key == l.0);
+        if !same {
+            return None;
+        }
+        for (n, l) in nodes.iter_mut().zip(&laid.nodes) {
+            (n.phi, n.dot, n.lab) = (l.1, l.2, l.3);
+        }
+        for (c, l) in cls.iter_mut().zip(&laid.cls) {
+            (c.side, c.open, c.phi, c.dot, c.lab) = (l.1, l.2, l.3, l.4, l.5);
+        }
+        Some(finish(nodes, cls, laid.placed))
+    });
+    if let Some(p) = again {
+        return p;
+    }
+    let p = plan(cx, band, root, sel, tall);
+    let laid = Laid {
+        key,
+        nodes: p
+            .nodes
+            .iter()
+            .map(|n| (n.d.id.clone(), n.phi, n.dot, n.lab))
+            .collect(),
+        cls: p
+            .cls
+            .iter()
+            .map(|c| (c.key.clone(), c.side, c.open, c.phi, c.dot, c.lab))
+            .collect(),
+        placed: Placed {
+            mode: p.mode,
+            nmax: p.nmax,
+            a: p.a,
+            root: p.root,
+            rx: p.rx,
+            ry: p.ry,
+            r0: p.r0,
+            hops: p.hops,
+            ring_k: p.ring_k,
+            hidden: p.hidden,
+        },
+    };
+    WAS.with(|w| *w.borrow_mut() = Some(laid));
+    p
+}
+
 /// Lay the map out in `band` (only its width and at most its height are used, so a
 /// band of the drawing's own height lays out the same).
 /// `tall`: rows the map may grow into (a screen with nothing running), else 0.
@@ -350,6 +427,7 @@ fn plan<'a>(cx: &Cx<'a>, band: Rect, root: &str, sel: &str, tall: u16) -> Plan<'
     finish(nodes, cls, p)
 }
 
+#[derive(Clone, Copy)]
 struct Placed {
     mode: Mode,
     nmax: usize,
@@ -1186,6 +1264,13 @@ struct It<'a> {
     from: Option<usize>,
     edge: Option<&'a LabEdge>,
     bundle: Option<f32>,
+    /// How far its link is drawn toward its cluster's fork (0: not at all), by how far
+    /// its angle is from the cluster's: a cluster's outer links fan, its middle one and
+    /// a lone device's run straight.
+    pull: f32,
+    /// Its link's control point on screen (see [`settle`]): the midpoint draws it
+    /// straight. A glide moves it with the ends, so a link never changes shape mid-way.
+    ctrl: P,
     alpha: f32,
     ghost: bool,
     /// Coming or going (drawn as its dot and letter until it lands).
@@ -1205,6 +1290,8 @@ fn scene<'a>(p: &Plan<'a>, root: Option<&'a LabDevice>) -> Vec<It<'a>> {
         from: None,
         edge: None,
         bundle: None,
+        pull: 0.0,
+        ctrl: (p.ax(), p.cy()),
         alpha: 1.0,
         ghost: false,
         moving: false,
@@ -1218,11 +1305,19 @@ fn scene<'a>(p: &Plan<'a>, root: Option<&'a LabDevice>) -> Vec<It<'a>> {
             continue;
         }
         let cl = &p.cls[n.cl];
-        let tops = cl
+        let firsts: Vec<f32> = cl
             .members
             .iter()
             .filter(|&&m| p.nodes[m].parent.is_none() && p.nodes[m].up.is_some())
-            .count();
+            .map(|&m| (p.nodes[m].phi - cl.phi).abs())
+            .collect();
+        let tops = firsts.len();
+        let spread = firsts.iter().copied().fold(0.0, f32::max);
+        let pull = if tops >= 2 && spread > 1e-3 && n.parent.is_none() {
+            0.7 * ((n.phi - cl.phi).abs() / spread).min(1.0)
+        } else {
+            0.0
+        };
         let side = p.side(i);
         at[i] = Some(v.len());
         v.push(It {
@@ -1239,9 +1334,11 @@ fn scene<'a>(p: &Plan<'a>, root: Option<&'a LabDevice>) -> Vec<It<'a>> {
                 None
             },
             edge: n.up,
-            // Every first hop's curve heads for its cluster's fork, a lone one too, so
-            // a lone device's link bends like the bundles beside it.
+            // A first hop wears its cluster's hue; its curve heads for the cluster's
+            // fork by `pull`.
             bundle: (n.parent.is_none() && tops >= 1).then_some(cl.phi),
+            pull,
+            ctrl: (0.0, 0.0),
             alpha: 1.0,
             ghost: false,
             moving: false,
@@ -1261,13 +1358,93 @@ fn scene<'a>(p: &Plan<'a>, root: Option<&'a LabDevice>) -> Vec<It<'a>> {
             from: first.and_then(|n| n.up).map(|_| 0),
             edge: first.and_then(|n| n.up),
             bundle: None,
+            pull: 0.0,
+            ctrl: (0.0, 0.0),
             alpha: 1.0,
             ghost: false,
             moving: false,
             group: c,
         });
     }
+    settle(p, &mut v);
     v
+}
+
+/// Bows tried, away from the root, when a straight link would cross a label.
+const BOWS: [f32; 2] = [0.12, 0.24];
+
+/// Whether a link from `a` to `b` reads best straight whatever is around it: nearly
+/// level or upright on screen (within 10°), or short.
+fn plainly_straight(a: P, b: P) -> bool {
+    let (dx, dy) = ((b.0 - a.0).abs(), (b.1 - a.1).abs() * 2.0);
+    let deg = dy.atan2(dx).to_degrees();
+    dx.hypot(dy) < 6.0 || !(10.0..=80.0).contains(&deg)
+}
+
+/// A link's control point (right-half coordinates): straight (the chord's midpoint)
+/// when that reads well, drawn toward `fork` by its weight when it is part of a fanning
+/// bundle, and bowed (away from `away`, the root) only around a label in the way.
+/// Depends on the ends and the labels alone: the same ends always draw the same link.
+fn ctrl(a: P, b: P, away: P, fork: Option<(P, f32)>, blocked: impl Fn(&[P]) -> bool) -> P {
+    let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    if plainly_straight(a, b) {
+        return mid;
+    }
+    if let Some((f, w)) = fork.filter(|(_, w)| *w > 0.0) {
+        let c = lerp(mid, f, w);
+        // (A pull too slight to see draws straight, not as a sliver of a bend.)
+        let len = (b.0 - a.0).hypot((b.1 - a.1) * 2.0);
+        if (c.0 - mid.0).hypot((c.1 - mid.1) * 2.0) >= 0.05 * len && !blocked(&curve(a, c, b)) {
+            return c;
+        }
+    }
+    if !blocked(&[a, b]) {
+        return mid;
+    }
+    let far = |c: P| (c.0 - away.0).hypot((c.1 - away.1) * 2.0);
+    let bowed = |k: f32| {
+        let (p, n) = (bow(a, b, k), bow(a, b, -k));
+        if far(n) > far(p) {
+            n
+        } else {
+            p
+        }
+    };
+    BOWS.iter()
+        .map(|&k| bowed(k))
+        .find(|&c| !blocked(&curve(a, c, b)))
+        .unwrap_or_else(|| bowed(BOWS[0]))
+}
+
+/// Give every link its control point from where its ends land (see [`ctrl`]): the
+/// labels it would cross are every other item's.
+fn settle(p: &Plan, items: &mut [It]) {
+    let rects: Vec<R> = items.iter().map(label_rect).collect();
+    let away = (p.ax(), p.cy());
+    for i in 0..items.len() {
+        let Some(f) = items[i].from else { continue };
+        let side = items[i].side;
+        let a = p.mirror(side, items[f].dot);
+        let b = p.mirror(side, items[i].dot);
+        let fork = items[i].bundle.map(|phi| {
+            let at = (
+                p.ax() + phi.sin() * (p.r0 * 0.6 + p.rx * 0.45),
+                p.cy() - phi.cos() * p.ry * 0.45,
+            );
+            (at, items[i].pull)
+        });
+        let blocked = |pts: &[P]| {
+            let screen: Vec<P> = pts.iter().map(|&q| p.mirror(side, q)).collect();
+            Canvas::raster(&screen).into_iter().any(|(sx, sy)| {
+                let (x, y) = (sx.div_euclid(2), sy.div_euclid(4));
+                rects.iter().enumerate().any(|(j, r)| {
+                    j != i && j != f && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+                })
+            })
+        };
+        let c = ctrl(a, b, away, fork, blocked);
+        items[i].ctrl = p.mirror(side, c);
+    }
 }
 
 /// The scene part-way from `prev` to `cur`: shared items glide, new ones grow out of
@@ -1280,6 +1457,8 @@ fn tween<'a>(prev: &[It<'a>], cur: Vec<It<'a>>, t: f32, pcls: &Plan, ccls: &Plan
     };
     let find = |v: &[It], key: &str| v.iter().position(|x| x.key == key);
     let mut out = cur.clone();
+    // Links new to the scene: their bend grows in with them (below).
+    let mut fresh: Vec<String> = Vec::new();
     for it in out.iter_mut() {
         let start = find(prev, &it.key)
             .or_else(|| fold_of(pcls, &it.key).and_then(|k| find(prev, &k)))
@@ -1295,14 +1474,36 @@ fn tween<'a>(prev: &[It<'a>], cur: Vec<It<'a>>, t: f32, pcls: &Plan, ccls: &Plan
             Some(s) => {
                 let shared = prev[s].key == it.key;
                 it.dot = lerp(prev[s].dot, it.dot, t);
+                // The link's bend glides between its landed shapes at both ends, so it
+                // never changes shape part-way.
+                if shared && prev[s].from.is_some() {
+                    it.ctrl = lerp(prev[s].ctrl, it.ctrl, t);
+                } else {
+                    fresh.push(it.key.clone());
+                }
                 if !shared {
                     it.alpha = t;
                 }
             }
-            None => it.alpha = t,
+            None => {
+                it.alpha = t;
+                fresh.push(it.key.clone());
+            }
         }
         // (A node that only shifts keeps its label; one coming or going is brief.)
         it.moving = it.kind != Kind::Root && it.alpha < 1.0;
+    }
+    let mid = |a: P, b: P| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    for i in 0..out.len() {
+        let Some(f) = out[i].from.filter(|_| fresh.contains(&out[i].key)) else {
+            continue;
+        };
+        let off = {
+            let m = mid(cur[f].dot, cur[i].dot);
+            (cur[i].ctrl.0 - m.0, cur[i].ctrl.1 - m.1)
+        };
+        let m = mid(out[f].dot, out[i].dot);
+        out[i].ctrl = (m.0 + off.0 * t, m.1 + off.1 * t);
     }
     for g in prev.iter().filter(|g| find(&cur, &g.key).is_none()) {
         let to = fold_of(ccls, &g.key)
@@ -1317,6 +1518,15 @@ fn tween<'a>(prev: &[It<'a>], cur: Vec<It<'a>>, t: f32, pcls: &Plan, ccls: &Plan
         out.push(g);
     }
     out
+}
+
+/// A link's ends and control point (right-half coordinates, on the device's side):
+/// from item `f` to item `i`.
+fn link_geom(p: &Plan, items: &[It], i: usize, f: usize) -> (P, P, P) {
+    let it = &items[i];
+    let a = p.mirror(it.side, items[f].dot);
+    let b = p.mirror(it.side, it.dot);
+    (a, p.mirror(it.side, it.ctrl), b)
 }
 
 /// A label's cells on screen from its dot: right of it on the right half, left of it on
@@ -1452,16 +1662,38 @@ pub(super) fn draw(
     let rootd = s.device(root);
     let p = plan(cx, band, root, sel, tall);
     let mo = cx.c.motion;
-    // (The glide is the hub's: its selection moves between the viewer's nodes.)
+    // Between devices (a letter, the picker, Esc): the old map's centre slides out as
+    // this device's node slides into it.
+    let from_root = mo
+        .from_root
+        .and_then(|i| s.devices.get(usize::from(i)))
+        .map(|d| d.id.as_str())
+        .filter(|f| *f != root && mo.root_moving());
+    // (The highlight's glide is the picker's: its selection moves between the viewer's
+    // nodes.)
     let from = mo
         .from
         .and_then(|i| s.devices.get(usize::from(i)))
         .map(|d| d.id.as_str())
-        .filter(|f| *f != sel && mo.moving() && root == s.viewer);
-    let t = ease(mo.at());
+        .filter(|f| *f != sel && mo.moving() && root == s.viewer && from_root.is_none());
+    let t = ease(if from_root.is_some() {
+        mo.root_at()
+    } else {
+        mo.at()
+    });
     let mut items = scene(&p, rootd);
-    if let Some(f) = from {
-        let q = plan(cx, band, root, f, tall);
+    if let Some(r) = from_root {
+        // (The old map as it would show this device: its node opened.)
+        let q = plan_was(cx, band, r, root, tall);
+        let prev = scene(&q, s.device(r));
+        items = tween(&prev, items, t, &q, &p);
+        // Nearly every node travels: each shows as its dot and letter until it lands,
+        // so labels never pile up on the way (the new centre keeps its name).
+        for it in items.iter_mut().filter(|x| x.kind != Kind::Root) {
+            it.moving = true;
+        }
+    } else if let Some(f) = from {
+        let q = plan_was(cx, band, root, f, tall);
         let prev = scene(&q, rootd);
         if prev.iter().map(|x| &x.key).ne(items.iter().map(|x| &x.key))
             || prev.iter().zip(&items).any(|(a, b)| a.dot != b.dot)
@@ -1490,7 +1722,6 @@ pub(super) fn draw(
             cv.block(r.pad(pad));
         }
     }
-    let rl = |side: i32, q: P| p.mirror(side, q);
     let mut arrows: Vec<(Vec<P>, &'static str, Style)> = Vec::new();
     let mut taps: Vec<(P, &LabEdge)> = Vec::new();
     for (i, it) in items.iter().enumerate() {
@@ -1501,20 +1732,7 @@ pub(super) fn draw(
             continue;
         }
         let on = lit.contains(&i);
-        let a = rl(it.side, items[f].dot);
-        let b = rl(it.side, it.dot);
-        // A bundle: each device's curve is drawn toward its cluster's fork (most of
-        // the way), so a cluster's links leave the root together and fan out.
-        let c = match it.bundle {
-            Some(phi) => {
-                let fork = (
-                    p.ax() + phi.sin() * (p.r0 * 0.6 + p.rx * 0.45),
-                    p.cy() - phi.cos() * p.ry * 0.45,
-                );
-                lerp(bow(a, b, 0.12), fork, 0.7)
-            }
-            None => bow(a, b, 0.12),
-        };
+        let (a, c, b) = link_geom(&p, &items, i, f);
         let pts = curve(a, c, b);
         // A bundle's branches wear their cluster's hue until lit.
         let tok = if it.bundle.is_some() && !on {
@@ -2054,5 +2272,301 @@ mod tests {
                 assert!((1.9..=3.0).contains(&near), "{b:?}: {near} at {x},{y}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use crate::ui::views::{LabCaps, LabState, LabView, Motion};
+
+    /// How far a link's control point sits off its chord's middle, by the chord's length
+    /// (on screen): 0 is straight.
+    fn bend((a, c, b): (P, P, P)) -> f32 {
+        let m = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        let len = (b.0 - a.0).hypot((b.1 - a.1) * 2.0).max(0.01);
+        (c.0 - m.0).hypot((c.1 - m.1) * 2.0) / len
+    }
+
+    const FIXTURES: [&str; 7] = [
+        "small",
+        "typical",
+        "large",
+        "mirror",
+        "nebula-6",
+        "nebula-12",
+        "nebula-20",
+    ];
+    const SIZES: [(u16, u16, u16); 5] = [
+        (80, 24, 0),
+        (100, 30, 0),
+        (120, 40, 0),
+        (120, 40, 30),
+        (200, 60, 0),
+    ];
+
+    /// Every drawn link (key, ends and control point, whether its device is a lone first
+    /// hop) of every fixture's map from every root, at every size, for every selection.
+    fn each_link(mut f: impl FnMut(&str, &str, (u16, u16, u16), &str, &str, (P, P, P), bool)) {
+        let caps = LabCaps::default();
+        for fx in FIXTURES {
+            let s = LabState::fixture(fx).unwrap();
+            for &(w, h, tall) in &SIZES {
+                let cx = Cx::new(&s, &caps, Rect::new(0, 0, w, h));
+                let band = Rect::new(0, 2, w, h - 4);
+                for root in s.devices.iter().map(|d| d.id.as_str()) {
+                    for sel in s.devices.iter().map(|d| d.id.as_str()) {
+                        let p = plan(&cx, band, root, sel, tall);
+                        let items = scene(&p, s.device(root));
+                        for (i, it) in items.iter().enumerate() {
+                            let (Some(from), Some(_)) = (it.from, it.edge) else {
+                                continue;
+                            };
+                            let lone = match it.kind {
+                                Kind::Dev(n) if p.nodes[n].parent.is_none() => {
+                                    let cl = &p.cls[p.nodes[n].cl];
+                                    cl.members
+                                        .iter()
+                                        .filter(|&&m| {
+                                            p.nodes[m].parent.is_none() && p.nodes[m].up.is_some()
+                                        })
+                                        .count()
+                                        == 1
+                                }
+                                _ => false,
+                            };
+                            let g = link_geom(&p, &items, i, from);
+                            f(fx, root, (w, h, tall), sel, &it.key, g, lone);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A link between nearly level or upright nodes (or a short one) is a straight line,
+    /// never a curve (it used to bow by an eighth of its length whatever its slope).
+    #[test]
+    fn aligned_links_are_straight() {
+        let mut bad = Vec::new();
+        each_link(|fx, root, size, sel, key, g, _| {
+            if plainly_straight(g.0, g.2) && bend(g) > 1e-4 {
+                bad.push(format!(
+                    "{fx} {root} {size:?} sel {sel}: {key} bends {:.3}",
+                    bend(g)
+                ));
+            }
+        });
+        assert!(
+            bad.is_empty(),
+            "{} curved: {:?}",
+            bad.len(),
+            &bad[..bad.len().min(8)]
+        );
+    }
+
+    /// A device alone in its cluster has nothing to fan with: its link is straight (or
+    /// bowed clearly around a label), the same at every selection and fold. It used to
+    /// head for its own cluster's fork, which sits on its chord, so it drew as a sliver
+    /// of a bend that looked straight at one size and curved at another.
+    #[test]
+    fn lone_device_link_is_stable_across_selection_and_fold() {
+        let mut bad = Vec::new();
+        let mut seen = 0;
+        each_link(|fx, root, size, sel, key, g, lone| {
+            if !lone {
+                return;
+            }
+            seen += 1;
+            let b = bend(g);
+            if b > 1e-4 && b < 0.1 {
+                bad.push(format!(
+                    "{fx} {root} {size:?} sel {sel}: {key} bends {b:.3}"
+                ));
+            }
+        });
+        assert!(seen > 100, "{seen}");
+        assert!(
+            bad.is_empty(),
+            "{} slivers: {:?}",
+            bad.len(),
+            &bad[..bad.len().min(8)]
+        );
+    }
+
+    /// At one size, a link whose ends stay put keeps its shape whatever is selected
+    /// (selection folds and opens other clusters around it), and is either straight or
+    /// clearly bent: never a sliver.
+    #[test]
+    fn link_shape_constant_for_every_sel_at_fixed_size() {
+        let mut shapes: std::collections::HashMap<String, (P, P, P)> = Default::default();
+        let mut bad = Vec::new();
+        each_link(|fx, root, size, sel, key, g, _| {
+            let b = bend(g);
+            if b > 1e-4 && b < 0.05 {
+                bad.push(format!(
+                    "{fx} {root} {size:?} sel {sel}: {key} sliver {b:.3}"
+                ));
+            }
+            let k = format!("{fx} {root} {size:?} {key} {:?} {:?}", g.0, g.2);
+            let was = *shapes.entry(k).or_insert(g);
+            if (was.1 .0 - g.1 .0).abs() > 1e-3 || (was.1 .1 - g.1 .1).abs() > 1e-3 {
+                bad.push(format!(
+                    "{fx} {root} {size:?} sel {sel}: {key} changed shape"
+                ));
+            }
+        });
+        assert!(
+            bad.is_empty(),
+            "{} unstable: {:?}",
+            bad.len(),
+            &bad[..bad.len().min(8)]
+        );
+    }
+
+    /// A slanted link with a label in its straight way bows around it, away from the
+    /// root; with nothing in the way it stays straight.
+    #[test]
+    fn blocked_link_bows_away_from_root() {
+        let (a, b) = ((10.0, 10.0), (40.0, 22.0));
+        let root = (10.0, 10.0);
+        let mid = (25.0, 16.0);
+        assert_eq!(ctrl(a, b, root, None, |_| false), mid);
+        // Only the straight line is blocked: the first bow clears it.
+        let c = ctrl(a, b, (25.0, 0.0), None, |pts| pts.len() == 2);
+        assert!((bend((a, c, b)) - 0.12).abs() < 0.01, "{c:?}");
+        let far = |q: P| (q.0 - 25.0).hypot(q.1 * 2.0);
+        assert!(far(c) > far(mid), "bows away from the root: {c:?}");
+        // The other side's root: the other way.
+        let d = ctrl(a, b, (25.0, 40.0), None, |pts| pts.len() == 2);
+        assert!((d.1 - mid.1) * (c.1 - mid.1) < 0.0, "{c:?} {d:?}");
+        // Everything blocked: the first bow, deterministically.
+        assert_eq!(ctrl(a, b, (25.0, 0.0), None, |_| true), c);
+        // A level link stays straight even through a label (its ends are on its row).
+        assert_eq!(
+            ctrl((0.0, 5.0), (30.0, 5.5), root, None, |_| true),
+            (15.0, 5.25)
+        );
+    }
+
+    /// Mid-glide a shared link's control point is part-way between its landed ones
+    /// (never recomputed from moving dots, which flipped its shape part-way).
+    #[test]
+    fn glide_interpolates_control_point() {
+        let s = LabState::fixture("nebula-12").unwrap();
+        let caps = LabCaps::default();
+        let cx = Cx::new(&s, &caps, Rect::new(0, 0, 160, 50));
+        let band = Rect::new(0, 2, 160, 46);
+        let root = s.viewer.as_str();
+        let mut checked = 0;
+        for a in s.devices.iter().map(|d| d.id.as_str()) {
+            for b in s.devices.iter().map(|d| d.id.as_str()) {
+                let (q, p) = (plan(&cx, band, root, a, 0), plan(&cx, band, root, b, 0));
+                let (prev, cur) = (scene(&q, s.device(root)), scene(&p, s.device(root)));
+                let mid = tween(&prev, cur.clone(), 0.5, &q, &p);
+                for it in mid.iter().filter(|x| !x.ghost && x.from.is_some()) {
+                    let (Some(was), Some(now)) = (
+                        prev.iter().find(|x| x.key == it.key && x.from.is_some()),
+                        cur.iter().find(|x| x.key == it.key),
+                    ) else {
+                        continue;
+                    };
+                    let want = lerp(was.ctrl, now.ctrl, 0.5);
+                    assert!(
+                        (it.ctrl.0 - want.0).abs() < 1e-3 && (it.ctrl.1 - want.1).abs() < 1e-3,
+                        "{a}->{b} {}: {:?} != {want:?}",
+                        it.key,
+                        it.ctrl
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 50, "{checked}");
+    }
+
+    /// The old map of a glide, put back from where its first frame landed it, is the
+    /// map the search lays out (its frames do not search again).
+    #[test]
+    fn cached_old_plan_lays_out_the_same() {
+        let caps = LabCaps::default();
+        for fx in FIXTURES {
+            let s = LabState::fixture(fx).unwrap();
+            for &(w, h, tall) in &SIZES {
+                let cx = Cx::new(&s, &caps, Rect::new(0, 0, w, h));
+                let band = Rect::new(0, 2, w, h - 4);
+                for root in s.devices.iter().map(|d| d.id.as_str()).take(4) {
+                    let sel = s.devices.last().map_or(root, |d| d.id.as_str());
+                    let p = plan(&cx, band, root, sel, tall);
+                    let first = plan_was(&cx, band, root, sel, tall);
+                    let again = plan_was(&cx, band, root, sel, tall);
+                    for q in [&first, &again] {
+                        let (a, b) = (scene(&p, s.device(root)), scene(q, s.device(root)));
+                        let dots = |v: &[It]| -> Vec<(String, P, P)> {
+                            v.iter().map(|x| (x.key.clone(), x.dot, x.ctrl)).collect()
+                        };
+                        assert_eq!(dots(&a), dots(&b), "{fx} {root} {w}x{h}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn device_targets(t: &[crate::ui::views::LabTarget]) -> Vec<String> {
+        let mut v: Vec<String> = t
+            .iter()
+            .filter(|t| t.action.starts_with("device:"))
+            .map(|t| format!("{} {:?}", t.action, t.area))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn frame(
+        view: &LabView,
+        s: &LabState,
+        motion: Motion,
+        w: u16,
+        h: u16,
+    ) -> (Buffer, Vec<String>) {
+        let caps = LabCaps {
+            motion,
+            ..LabCaps::default()
+        };
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        let drawn = super::super::render(view, s, &caps, area, &mut buf);
+        (buf, device_targets(&drawn.nav))
+    }
+
+    /// A device switch glides its map (the frame part-way differs from the landed
+    /// one), lands exactly on the settled frame, and a key mid-glide acts on where
+    /// everything lands: the map's device targets are the settled ones all the way.
+    #[test]
+    fn key_during_glide_acts_on_end_state() {
+        let s = LabState::fixture("typical").unwrap();
+        let views = [LabView::DeviceFocus(s.viewer.clone()), LabView::Hub];
+        let mut glided = 0;
+        for view in &views {
+            for from in 0..s.devices.len() {
+                if s.devices[from].id == s.viewer {
+                    continue;
+                }
+                for (w, h) in [(120, 40), (200, 60)] {
+                    let (settled, targets) = frame(view, &s, Motion::default(), w, h);
+                    let at = |root_t| Motion {
+                        from_root: Some(from as u16),
+                        root_t,
+                        ..Motion::default()
+                    };
+                    let (mid, mid_targets) = frame(view, &s, at(400), w, h);
+                    assert_eq!(mid_targets, targets, "{view:?} from {from} {w}x{h}");
+                    glided += usize::from(mid != settled);
+                    let (done, _) = frame(view, &s, at(1000), w, h);
+                    assert_eq!(done, settled, "{view:?} from {from} {w}x{h}: lands");
+                }
+            }
+        }
+        assert!(glided > 4, "the glide shows part-way ({glided})");
     }
 }

@@ -1027,8 +1027,8 @@ fn failed_cached_session_keeps_refresh_visible_at_small_widths() {
     a.open_device(0);
     for width in [48, 80, 120] {
         let text = capture_app(&a, width);
-        // The device view says why and offers its retry verb at every width.
-        assert!(text.contains("retry"), "{width}: {text}");
+        // The device view says why and offers its reload verb at every width.
+        assert!(text.contains("reload"), "{width}: {text}");
         if width >= 80 {
             assert!(text.contains("unreachable"), "{width}: {text}");
         }
@@ -1177,8 +1177,8 @@ fn opening_remote_files_from_all_devices_keeps_execution_context_on_enter() {
 #[test]
 fn menu_navigation_counts_edges_and_text_ownership() {
     let (mut a, _rx) = queued_app();
-    // A device's sessions: counts move, `gg` / `G` reach the first tile and the
-    // new-session tile after the last one.
+    // A device's sessions: a digit is a session key (never a count, so `3` means the
+    // same whatever runs); Home and End reach the first and last tile.
     a.view = View::Work;
     a.device = 1;
     for i in 0..4 {
@@ -1189,12 +1189,15 @@ fn menu_navigation_counts_edges_and_text_ownership() {
     a.selected = 0;
     press(&mut a, '3');
     press(&mut a, 'j');
-    assert_eq!(a.selected, 3);
+    assert_eq!(a.selected, 1, "a digit nobody holds became a count");
     // (`g` is a session slot here; Home and End reach the ends.)
     a.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
     assert_eq!(a.selected, 0);
     a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-    assert_eq!(a.selected, 4, "the new-session tile");
+    assert_eq!(
+        a.selected, 3,
+        "End is the last tile, not a hidden stop after it"
+    );
     a.focus = Focus::Workspace;
     a.view = View::Containers;
     a.containers.insert(
@@ -7409,17 +7412,16 @@ fn remote_outside_terminals_are_marked_tiles_not_managed_sessions() {
     a.open_device(1);
     let screen = draw_h(&a, 120, 30);
     assert!(
-        screen.contains("+1 outside cx") && screen.contains("show"),
+        screen.contains("OUTSIDE CX") && screen.contains("1 · no preview"),
         "{screen}"
     );
     assert!(a.view_action("outside:1"));
     let vm = viewmodel::ViewModel::from(&a);
-    let tile = vm.state.sessions_on("1").next().unwrap();
-    assert!(tile.external);
+    let row = vm.state.sessions_on("1").next().unwrap();
+    assert!(row.external && row.outside_row && row.key.is_none());
     let screen = draw_h(&a, 120, 30);
-    assert!(screen.contains("outside cx"), "{screen}");
     assert!(
-        screen.contains("1 outside cx") && screen.contains("hide"),
+        screen.contains("OUTSIDE CX") && screen.contains("hide"),
         "{screen}"
     );
     assert!(screen.contains("installs cx-reptyr"), "{screen}");
@@ -7435,7 +7437,7 @@ fn remote_outside_terminals_are_marked_tiles_not_managed_sessions() {
             None,
         )),
     ));
-    assert!(draw_h(&a, 120, 30).contains("outside cx · ⏎ adopt"));
+    assert!(draw_h(&a, 120, 30).contains("1 · ⏎ adopt"));
     // No relay can help (ptrace disabled): exactly why.
     a.apply(reply(
         &a,
@@ -7891,6 +7893,44 @@ fn files_bang_then_c_x_n_starts_in_the_folder_in_the_last_mode() {
     press(&mut a, 'n');
     assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(0, p)) if p == "/files"));
     // Files' folder is where a remote device's keys start next (`file_locations`).
+}
+
+/// A moved agent runs in its old terminal's shell: the notice says quitting it
+/// returns there (`exit` then ends the session).
+#[test]
+fn a_moved_agent_says_quitting_returns_to_its_shell() {
+    let (mut a, _rx) = queued_app();
+    let mut s = disposable_shell();
+    s.id = "cx-moved".into();
+    s.provider = "claude".into();
+    let value = serde_json::to_value(&s).unwrap();
+    a.apply(Reply {
+        device_id: None,
+        execution_target: None,
+        preview: None,
+        device: 0,
+        op: Operation::AdoptSession {
+            id: "ext-1".into(),
+            origin: crate::model::ExternalOrigin {
+                kind: "terminal".into(),
+                tty: "/dev/pts/1".into(),
+                leader: crate::model::ProcessIdentity {
+                    pid: 42,
+                    start_ticks: "1".into(),
+                    native_id: None,
+                },
+                holder: None,
+            },
+            boot_id: "test-boot".into(),
+        },
+        generation: 0,
+        result: Ok(value),
+    });
+    assert!(
+        a.notice.contains("quitting the agent returns to its shell"),
+        "{}",
+        a.notice
+    );
 }
 
 #[test]

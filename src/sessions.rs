@@ -634,17 +634,19 @@ fn legacy_generated_shell_name(prior: &Session) -> bool {
 }
 
 fn automatically_named(prior: &Session) -> bool {
-    prior.name.trim().is_empty()
-        || prior.name == default_session_name(&prior.provider, &prior.directory)
-        || prior.name == workspace_session_name(&prior.provider, &prior.directory)
-        || legacy_generated_shell_name(prior)
+    !prior.named
+        && (prior.name.trim().is_empty()
+            || prior.name == default_session_name(&prior.provider, &prior.directory)
+            || prior.name == workspace_session_name(&prior.provider, &prior.directory)
+            || legacy_generated_shell_name(prior))
 }
 
 /// Whether the live provider title replaces the saved name. An adopted terminal's
-/// saved name is the title it had when it moved (cx has no session rename), so a
-/// later rename in the agent must still win; the saved name is only the fallback.
+/// saved name is the title it had when it moved, so a later rename in the agent must
+/// still win (the saved name is only the fallback); a rename in cx (`named`) wins over
+/// both until it is cleared.
 fn follows_provider_title(prior: &Session) -> bool {
-    automatically_named(prior) || prior.origin.is_some()
+    !prior.named && (automatically_named(prior) || prior.origin.is_some())
 }
 
 fn current_session_name(prior: &Session, provider: &str, directory: &str) -> String {
@@ -951,6 +953,7 @@ fn inspect_observed(
         terminal,
         id: if managed { name } else { observed.id.clone() },
         name: display_name,
+        named: prior.as_ref().is_some_and(|s| s.named),
         directory: prior
             .as_ref()
             .and_then(|s| s.container.as_ref())
@@ -1237,6 +1240,7 @@ fn external_terminal(terminal: &crate::adoption::Terminal) -> Option<Session> {
         terminal: None,
         id: crate::adoption::session_id(&boot_id, terminal),
         name,
+        named: false,
         directory,
         provider: provider.into(),
         host,
@@ -1768,7 +1772,17 @@ pub fn list() -> Result<Vec<Session>> {
     let host_identity = identity();
     let mut seen = std::collections::BTreeSet::new();
     for managed in [true, false] {
-        for observed in snapshot(managed)? {
+        let observed_all = snapshot(managed)?;
+        // A server from before v0.7.2 runs its sessions at 200: once per process.
+        static CALMED: std::sync::Once = std::sync::Once::new();
+        if let Some(server) = observed_all
+            .first()
+            .filter(|_| managed)
+            .map(|o| o.server_pid)
+        {
+            CALMED.call_once(|| calm_oom(server));
+        }
+        for observed in observed_all {
             let runtime = (
                 observed.server_pid,
                 observed.server_start.clone(),
@@ -2003,14 +2017,15 @@ pub fn stop_agent(
     );
     stop_managed(id, pid, started, boot_id, provider, all_panes)
 }
-fn stop_managed(
+/// Managed session `id`'s ownership record, read under the sessions lock (returned:
+/// hold it while acting), after the runtime check every mutation of it makes: the
+/// boot, the tmux session generation and a moved terminal's own process.
+fn owned_record(
     id: &str,
     pid: u32,
     started: &str,
     boot_id: &str,
-    provider: &str,
-    all_panes: bool,
-) -> Result<serde_json::Value> {
+) -> Result<(fs::File, std::path::PathBuf, Session)> {
     if id.len() != 67
         || !id.starts_with("cx-")
         || !id[3..].bytes().all(|b| b.is_ascii_hexdigit())
@@ -2022,7 +2037,7 @@ fn stop_managed(
     }
     let current_boot = identity().2;
     if boot_id.is_empty() || current_boot.is_empty() || boot_id != current_boot {
-        bail!("execution device restarted; refresh sessions before stopping work");
+        bail!("execution device restarted; refresh sessions before changing work");
     }
     let root = state()?;
     let lock = fs::OpenOptions::new()
@@ -2040,17 +2055,74 @@ fn stop_managed(
             .context("session ownership record unavailable")?,
     )?;
     // The record pins the tmux session generation (`started` is
-    // "<session_created>:<pane start>"); the pane shown is checked live below,
-    // since the active pane of a split session need not be the first one.
+    // "<session_created>:<pane start>"); the pane shown is checked live by the
+    // caller, since the active pane of a split session need not be the first one.
     let created = |s: &str| s.split_once(':').map(|(c, _)| c.to_string());
     if record.id != id
         || record.external
-        || (record.provider != "shell" && crate::model::agent(&record.provider).is_none())
-        || (provider == "shell" && record.provider != "shell")
         || created(&record.started).is_none()
         || created(&record.started) != created(started)
         || (record.origin.is_some() && (record.pid != pid || record.started != started))
         || record.boot_id != boot_id
+    {
+        bail!("session ownership or runtime identity changed; refresh sessions");
+    }
+    Ok((lock, root, record))
+}
+/// Rename managed session `id` (`Some`: the user's own name, which wins over the
+/// agent's title) or give it back to its agent (`None`), after the same runtime check
+/// a stop makes; its status line (`@cx_title`) follows at once. Returns the session's
+/// name now.
+pub fn rename_session(
+    id: &str,
+    pid: u32,
+    started: &str,
+    boot_id: &str,
+    name: Option<&str>,
+) -> Result<serde_json::Value> {
+    let (_lock, root, mut record) = owned_record(id, pid, started, boot_id)?;
+    // Display text only: no control, bidi or `#` (tmux formats), and short.
+    let clean: String = name
+        .unwrap_or("")
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && *c != '#'
+                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(64)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        record.name = default_session_name(&record.provider, &record.directory);
+        record.named = false;
+    } else {
+        record.name = clean.to_string();
+        record.named = true;
+    }
+    write_record(&root, id, &record)?;
+    for session_id in ids(true)? {
+        if field(true, &session_id, "#{session_name}")? == id {
+            let mut c = tmux(true)?;
+            c.args(["set-option", "-t", &session_id, "@cx_title", &record.name]);
+            // Best effort: the record holds the name; the next listing shows it.
+            let _ = output(c);
+            break;
+        }
+    }
+    Ok(serde_json::json!({"name": record.name, "named": record.named}))
+}
+fn stop_managed(
+    id: &str,
+    pid: u32,
+    started: &str,
+    boot_id: &str,
+    provider: &str,
+    all_panes: bool,
+) -> Result<serde_json::Value> {
+    let (_lock, _root, record) = owned_record(id, pid, started, boot_id)?;
+    if (record.provider != "shell" && crate::model::agent(&record.provider).is_none())
+        || (provider == "shell" && record.provider != "shell")
     {
         bail!("session ownership or runtime identity changed; refresh sessions");
     }
@@ -2701,8 +2773,53 @@ pub fn configure_managed() -> Result<()> {
         .args([";", "display-message", "-p", "#{pid}"]);
     if let Ok(pid) = output(c)?.trim().parse() {
         let _ = control::record_configured(pid);
+        calm_oom(pid);
     }
     Ok(())
+}
+
+/// The OOM priority a session's processes may have at most: the user manager's own
+/// (`user@.service`'s 100), the lowest an unprivileged process can set.
+const OOM_ADJ: i32 = 100;
+
+/// Bring the managed server and every process under it down to [`OOM_ADJ`]. systemd
+/// gives user units `oom_score_adj` 200 (`DefaultOOMScoreAdjust`), twice the user
+/// manager's, so an OOM killer (the kernel's, earlyoom's) took cx's sessions before
+/// anything else: an agent in a terminal window has 0. New servers start at 100 (the
+/// unit's `OOMScoreAdjust`); this lowers one started before, in place, never
+/// restarting it. Only our own processes above the limit are touched; at most 4096.
+fn calm_oom(server: u32) {
+    use std::os::unix::fs::MetadataExt;
+    let mut todo = vec![server];
+    let mut seen = 0;
+    while let Some(pid) = todo.pop() {
+        seen += 1;
+        if seen > 4096 {
+            break;
+        }
+        let dir = PathBuf::from(format!("/proc/{pid}"));
+        if fs::metadata(&dir).map(|m| m.uid()).ok() != Some(unsafe { libc::geteuid() }) {
+            continue;
+        }
+        let adj = dir.join("oom_score_adj");
+        let high = fs::read_to_string(&adj)
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .is_some_and(|v| v > OOM_ADJ);
+        if high {
+            let _ = fs::write(&adj, OOM_ADJ.to_string());
+        }
+        // Every thread's children: a process forks from any of its threads.
+        if let Ok(tasks) = fs::read_dir(dir.join("task")) {
+            for t in tasks.flatten() {
+                let kids = fs::read_to_string(t.path().join("children")).unwrap_or_default();
+                todo.extend(
+                    kids.split_whitespace()
+                        .filter_map(|k| k.parse::<u32>().ok()),
+                );
+            }
+        }
+    }
 }
 
 /// Refresh the allowlisted Anthropic variables in tmux's server environment.
@@ -2831,6 +2948,8 @@ fn ensure_server() -> Result<()> {
                 "--collect",
                 &format!("--unit={unit}"),
                 "--property=Restart=no",
+                // (Not systemd's 200 for user units: see `calm_oom`.)
+                &format!("--property=OOMScoreAdjust={OOM_ADJ}"),
             ])
             .arg(tmux_executable())
             .arg("-u")
@@ -3162,6 +3281,7 @@ fn create_with_permissions(
         terminal: None,
         id: name.clone(),
         name: display_name.clone(),
+        named: false,
         directory: container
             .map(|s| s.folder.clone())
             .unwrap_or_else(|| directory.to_string_lossy().into_owned()),
@@ -3288,11 +3408,15 @@ fn create_with_permissions(
         // provider gone since Info's probe, a broken shell setup) keeps its pane, saying so with
         // its status (tmux may drop a dying pane's last output), for STARTUP_GRACE; then
         // tmux removes it. A program still running by then ends as usual. (`##` defers
-        // the format to the timer.)
+        // the format to the timer.) Only a launch failure is held (126: not executable,
+        // 127: not found): an agent quit early with another status ends its pane at
+        // once, so the viewer returns to cx.
         let window = format!("={name}:work");
         c.args([";", "set-option", "-w", "-t", &window, "remain-on-exit", "failed"])
             .args([";", "set-option", "-w", "-t", &window, "remain-on-exit-format"])
             .arg(STARTUP_FAILED)
+            .args([";", "set-hook", "-w", "-t", &window, "pane-died"])
+            .arg(LAUNCH_FAILURE_ONLY)
             .args([";", "run-shell", "-b", "-d", STARTUP_GRACE, "-C"])
             .arg(format!(
                 "if-shell -F -t {window} '##{{pane_dead}}' 'kill-session -t ={name}' 'set-option -w -t {window} remain-on-exit off'"
@@ -4095,6 +4219,24 @@ fn dropped(device: &Device, status: std::process::ExitStatus) -> bool {
     device.target.is_some() && (status.code() == Some(255) || status.signal().is_some())
 }
 /// How a spawned attach (`attach_command`) ended.
+/// The `pane-died` hook of an agent's first STARTUP_GRACE: a pane held by
+/// `remain-on-exit failed` stays only for a launch failure (126/127); any other status
+/// closes it (`kill-pane` targets the dead pane, never a split's other panes).
+const LAUNCH_FAILURE_ONLY: &str =
+    "if-shell -F '#{&&:#{!=:#{pane_dead_status},126},#{!=:#{pane_dead_status},127}}' 'kill-pane'";
+/// After an attach returned: whether the session still runs, on evidence from this
+/// host's tmux server (Some), or None when that is not known here (another device, no
+/// terminal identity, tmux unreadable): the next listing decides then.
+pub fn still_running(device: &Device, session: &Session) -> Option<bool> {
+    if device.target.is_some() {
+        return None;
+    }
+    let t = session.terminal.as_ref()?;
+    let rows = snapshot(!session.external).ok()?;
+    Some(rows.iter().any(|r| {
+        r.server_pid == t.server_pid && r.id == t.session_id && r.created == t.created && !r.ended()
+    }))
+}
 pub fn attach_ended(device: &Device, result: std::process::ExitStatus) -> Result<()> {
     if dropped(device, result) {
         return Err(Dropped.into());
@@ -4701,6 +4843,50 @@ fn stopped_command_choice(fd: i32, pid: libc::pid_t) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    /// A server started before v0.7.2 ran its sessions at systemd's 200: they are
+    /// lowered to 100 in place, the whole tree, and nothing below 100 is raised.
+    #[test]
+    fn calm_oom_lowers_the_whole_tree_and_never_raises() {
+        let mut parent = Command::new("sh")
+            .args(["-c", "sleep 30 & sleep 30 & wait"])
+            .spawn()
+            .unwrap();
+        let pid = parent.id();
+        let kids = |pid: u32| -> Vec<u32> {
+            fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|k| k.parse().ok())
+                .collect()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while kids(pid).len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let children = kids(pid);
+        assert_eq!(children.len(), 2);
+        let adj = |p: u32| -> i32 {
+            fs::read_to_string(format!("/proc/{p}/oom_score_adj"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        // (Raising is unprivileged: the parent as systemd's user unit default, one
+        // child left where the test runner put it.)
+        let before = adj(children[1]);
+        fs::write(format!("/proc/{pid}/oom_score_adj"), "200").unwrap();
+        fs::write(format!("/proc/{}/oom_score_adj", children[0]), "300").unwrap();
+        calm_oom(pid);
+        assert_eq!((adj(pid), adj(children[0])), (OOM_ADJ, OOM_ADJ));
+        assert_eq!(adj(children[1]), before.min(OOM_ADJ), "never raised");
+        let _ = parent.kill();
+        let _ = parent.wait();
+        for c in children {
+            unsafe { libc::kill(c as i32, libc::SIGKILL) };
+        }
+    }
+
     use super::*;
 
     /// A remote attach's ssh failing on its own (255) or killed is a dropped
@@ -6025,6 +6211,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             terminal: None,
             id: "fixture".into(),
             name: "shell · scaling-law".into(),
+            named: false,
             directory: "/projects/scaling-law".into(),
             provider: "shell".into(),
             host: "host".into(),
@@ -6094,6 +6281,14 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             current_session_name(&session, "claude", "/projects/cx"),
             "crane-ml-e4"
         );
+        // A rename in cx wins over the agent's title, a moved-in terminal's too, until
+        // it is cleared; even a name that looks generated stays the user's.
+        session.named = true;
+        assert!(!follows_provider_title(&session));
+        session.name = default_session_name("claude", "/projects/cx");
+        assert!(!automatically_named(&session));
+        session.named = false;
+        session.name = "crane-ml-e4".into();
         let renamed = crate::session_titles::NativeMetadata {
             title: Some("renamed-in-claude".into()),
             ..Default::default()
@@ -6378,6 +6573,17 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             output.stdout,
             b"\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\AFTER"
         );
+    }
+    #[test]
+    fn an_ended_session_detaches_its_clients_and_only_launch_failures_are_held() {
+        // `exit` or a quit agent returns the viewer to cx, never onto another session.
+        assert!(managed_config()
+            .lines()
+            .any(|l| l.trim() == "set -g detach-on-destroy on"));
+        // The startup hold keeps a pane only for 126/127, and kills just that pane.
+        assert!(LAUNCH_FAILURE_ONLY.contains("#{!=:#{pane_dead_status},126}"));
+        assert!(LAUNCH_FAILURE_ONLY.contains("#{!=:#{pane_dead_status},127}"));
+        assert!(LAUNCH_FAILURE_ONLY.ends_with("'kill-pane'"));
     }
     #[test]
     fn managed_detach_is_ctrl_backslash_with_a_tappable_chip() {

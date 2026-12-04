@@ -12,6 +12,9 @@ once; nothing is contacted); the viewer runs on a 120x40 PTY.
     0 bytes once 400 ms have passed.
   * Left then Right (and Right then Left) return to the same device; every peer is
     reached by the arrows from this device.
+  * Switching devices (Enter on a peer's node, then Esc back to this device) shows the
+    new screen in the first frame after the key while its map glides, then stops: 0
+    bytes once the screen has settled; with reduced motion it is one burst or two.
   * CX_REDUCED_MOTION=1: a key draws exactly what it changes, in one frame burst.
 """
 import json, os, pathlib, sys, time
@@ -89,6 +92,39 @@ def press(viewer, key):
     return selected(viewer)
 
 
+def header(viewer):
+    """The first screen row (a device's screen names its device there)."""
+    return viewer.screen.display[0]
+
+
+def switch(viewer, reduced):
+    """From the picker with a peer selected: Enter opens that peer's screen (its map
+    glides from this device's), Esc returns to this device's (and glides back)."""
+    settle(viewer)
+    if selected(viewer) in (None, 'home-box'):
+        for k in KEYS:
+            if press(viewer, k) not in (None, 'home-box'):
+                break
+    peer = selected(viewer)
+    assert peer in PEERS, viewer.text()
+    settle(viewer)
+    for key, want in ((b'\r', peer), (b'\x1b', 'home-box')):
+        viewer.write(key)
+        t0 = time.monotonic()
+        while want not in header(viewer):
+            assert time.monotonic() - t0 < 0.3, f'{key!r} waited:\n' + viewer.text()
+            viewer.read(0.01)
+        early = time.monotonic() - t0
+        _, bursts = window(viewer, 0.35)
+        settle(viewer, quiet=1.0)
+        if reduced:
+            assert bursts <= 2, f'reduced motion drew {bursts} bursts switching to {want}'
+        else:
+            assert bursts >= 3, f'switching to {want} did not glide ({bursts} bursts)'
+        print(f'hub_motion: switch to {want} key->frame {early * 1000:.0f} ms, '
+              f'{bursts} bursts, settled')
+
+
 def main():
     pty_lib.isolate()
     env, viewer = start()
@@ -155,6 +191,7 @@ def main():
         assert bursts <= 0.35 * 62 + 2, f'{bursts} frames in 350 ms'
         print(f'hub_motion: key->frame {early * 1000:.0f} ms, transition {bursts} bursts '
               f'{moving} bytes, idle 0 bytes')
+        switch(viewer, reduced=False)
     finally:
         viewer.close()
         env.cleanup()
@@ -180,6 +217,7 @@ def main():
         assert bursts <= 2, f'reduced motion drew {bursts} bursts'
         assert window(viewer, 1.0)[0] == 0
         print(f'hub_motion: reduced motion {bursts} burst(s)')
+        switch(viewer, reduced=True)
     finally:
         viewer.close()
         env.cleanup()

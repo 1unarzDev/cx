@@ -1452,6 +1452,7 @@ mod nebula_tests {
                                 motion: crate::ui::views::Motion {
                                     from: Some(from as u16),
                                     t,
+                                    ..Default::default()
                                 },
                                 ..map_caps(sel)
                             };
@@ -1462,6 +1463,7 @@ mod nebula_tests {
                         motion: crate::ui::views::Motion {
                             from: Some(0),
                             t: 1000,
+                            ..Default::default()
                         },
                         ..map_caps(sel)
                     };

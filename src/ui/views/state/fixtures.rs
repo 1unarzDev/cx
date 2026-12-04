@@ -306,6 +306,7 @@ fn session(
         external: false,
         note: None,
         key: None,
+        outside_row: false,
     }
 }
 

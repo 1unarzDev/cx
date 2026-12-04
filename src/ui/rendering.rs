@@ -364,6 +364,8 @@ fn render_frame(
                             "Add by SSH address via {} · user@host",
                             safe_label(&app.pending_add_via.as_ref().unwrap().name)
                         )
+                    } else if input == Input::Rename && app.session_rename.is_some() {
+                        "Rename session · empty: the agent's own name".into()
                     } else {
                         match input {
                             Input::Search | Input::PreviewSearch => "Search",

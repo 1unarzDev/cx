@@ -1773,6 +1773,21 @@ pub fn run() -> Result<()> {
     run_restored(None)
 }
 pub fn run_restored(restore: Option<&str>) -> Result<()> {
+    run_with(restore, None)
+}
+/// An attach made outside the viewer (`cx claude`, `cx attach`, a moved terminal's new
+/// window) that returned: the device, the session and how it ended.
+pub struct Returned {
+    pub device: String,
+    pub session: Session,
+    pub result: Result<()>,
+}
+/// Open cx after an attach it did not make, as if the viewer had made it: on the
+/// session's device, its tile selected after a detach, or saying it ended.
+pub fn run_after(returned: Returned) -> Result<()> {
+    run_with(None, Some(returned))
+}
+fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
     let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     for sig in [
         signal_hook::consts::SIGTERM,
@@ -1866,6 +1881,27 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         app.open_startup_directory(std::env::current_dir()?);
     }
     app.start_view(restore.is_some());
+    if let Some(r) = returned {
+        if let Some(d) = app.devices.iter().position(|x| x.id == r.device) {
+            let running = r
+                .result
+                .as_ref()
+                .ok()
+                .and_then(|_| sessions::still_running(&app.devices[d], &r.session));
+            let key = workspaces::runtime_key(&r.session);
+            // Not listed yet: its tile shows now (the first listing reconciles it).
+            if running != Some(false)
+                && r.result.is_ok()
+                && !app.work[d]
+                    .sessions
+                    .iter()
+                    .any(|s| workspaces::runtime_key(s) == key)
+            {
+                app.work[d].sessions.push(r.session.clone());
+            }
+            app.attach_returned(d, &r.session, r.result, None, running);
+        }
+    }
     app.reload_edges();
     app.refresh_work();
     app.refresh_containers();
@@ -2360,7 +2396,11 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
             };
             screen.resume()?;
             last_interaction = Instant::now();
-            app.attach_finished(d, &session, result, left);
+            let running = result
+                .as_ref()
+                .ok()
+                .and_then(|_| sessions::still_running(&app.devices[d], &session));
+            app.attach_returned(d, &session, result, left, running);
             // The vitals fell due while attached: a sample now would redraw the frame
             // just painted on return (a new rtt point) a round trip later.
             last_vitals = Instant::now();
@@ -2428,6 +2468,7 @@ pub fn run_restored(restore: Option<&str>) -> Result<()> {
         // The map's transition: started by a new selection, drawn until it settles.
         let sel = app.map_selection();
         app.motion.track(sel.as_deref(), now);
+        app.motion.track_root(app.map_root().as_deref(), now);
         dirty |= app.motion.animating(now);
         // The expand / shrink draws every frame while it plays; once done, one plain
         // frame (a grow whose attach is due hands off instead: no flash of the tiles).

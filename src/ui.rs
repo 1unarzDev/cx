@@ -54,7 +54,7 @@ mod screens;
 mod viewmodel;
 mod views;
 mod vitals;
-pub use runtime::{run, run_restored};
+pub use runtime::{run, run_after, run_restored, Returned};
 
 use anyhow::{Context, Result};
 use crossterm::{
@@ -680,6 +680,8 @@ struct App {
     pending_edit: Option<usize>,
     clipboard: Option<Clipboard>,
     rename_target: Option<(usize, Entry)>,
+    /// The session the rename field names (`r` in peek, F2 on a tile).
+    session_rename: Option<(usize, Session)>,
     rename_cursor: usize,
     file_queue: VecDeque<(usize, Operation)>,
     file_busy: bool,
@@ -718,10 +720,12 @@ struct App {
     /// opened from (Esc goes back there); the device order the last frame drew.
     hub_device: Option<String>,
     hub_return: Option<usize>,
-    /// The device whose outside-cx terminals are shown as tiles (collapsed to one row
-    /// otherwise), and whether that row has the selection.
+    /// The device whose OUTSIDE CX panel is open (its rows listed; one folded rule
+    /// otherwise). A row has the focus when the selection is one of its terminals.
     outside_open: Option<usize>,
-    outside_focus: bool,
+    /// The tile the SESSIONS panel had when the focus left it (Tab, Down, `U`): where
+    /// Esc, Shift+Tab or Up come back to.
+    last_tile: Option<(usize, String)>,
     /// The palette asks where an agent starts: (device, agent, resume).
     launch_where: Option<(usize, &'static str, bool)>,
     /// Each device's zoxide folders (`RecentFolders`) and when they were asked for.
@@ -763,6 +767,10 @@ struct App {
     copy_out: Option<String>,
     /// The last session detached from, for `-`.
     last_session: Option<(usize, String)>,
+    /// A session just returned from whose end its device could not confirm (another
+    /// device): (device, runtime key, label). Its device's next listing says whether
+    /// it ended.
+    returned: Option<(usize, String, String)>,
     /// Sessions that ended while cx watched (device id, session, when), newest first;
     /// in memory only. A device with nothing running offers to resume them.
     ended: Vec<(String, Session, u64)>,
@@ -904,6 +912,7 @@ impl App {
             pending_edit: None,
             clipboard: None,
             rename_target: None,
+            session_rename: None,
             rename_cursor: 0,
             file_queue: VecDeque::new(),
             file_busy: false,
@@ -934,7 +943,7 @@ impl App {
             hub_device: None,
             hub_return: None,
             outside_open: None,
-            outside_focus: false,
+            last_tile: None,
             launch_where: None,
             recent_folders: BTreeMap::new(),
             device_link: None,
@@ -959,6 +968,7 @@ impl App {
             invite_thread: None,
             copy_out: None,
             last_session: None,
+            returned: None,
             ended: Vec::new(),
             expand: None,
             attach_prep: None,
@@ -1356,13 +1366,27 @@ impl App {
     }
     fn reconcile_session_selection(&mut self, identity: Option<(usize, String)>) {
         if let Some((device, id)) = identity {
-            self.selected = self
+            let at = self
                 .session_rows()
                 .iter()
-                .position(|(d, s)| *d == device && workspaces::runtime_key(s) == id)
-                .unwrap_or_else(|| self.session_rows().len());
+                .position(|(d, s)| *d == device && workspaces::runtime_key(s) == id);
+            match at {
+                Some(i) => self.selected = i,
+                // Gone from a device's screen: its tiles keep the focus (the last one
+                // left, else the first), never a selection nothing draws.
+                // (Unfiltered only: a search can hide every tile.)
+                None if self.view == View::Work
+                    && self.device == device + 1
+                    && self.device_link.is_none()
+                    && self.search.is_empty() =>
+                {
+                    self.focus_sessions(device)
+                }
+                None => self.selected = self.session_rows().len(),
+            }
         } else {
-            self.selected = self.selected.min(self.session_rows().len());
+            // Nothing was selected: a row that arrived since never takes the focus.
+            self.selected = self.session_rows().len();
         }
         if let Some(Dialog::AgentTasks(device_id, session)) = &self.dialog {
             let updated = self
@@ -1705,6 +1729,7 @@ fn command_panel_session(panel: &CommandPanel) -> Session {
     Session {
         id: panel.id.clone(),
         name: panel.label.clone(),
+        named: false,
         directory: String::new(),
         provider: "shell".into(),
         host: String::new(),

@@ -68,11 +68,20 @@ impl From<&App> for ViewModel {
                 }),
         };
         let view = screen(app, &state, &mut caps);
-        if view == LabView::Hub && caps.focus == Some(Pane::Graph) {
-            caps.motion = app.motion.motion(std::time::Instant::now(), |id| {
-                state.devices.iter().position(|d| d.id == id)
-            });
-        }
+        let motion = app.motion.motion(std::time::Instant::now(), |id| {
+            state.devices.iter().position(|d| d.id == id)
+        });
+        // The highlight's glide is the picker's; the root's (between devices) is every
+        // map's.
+        caps.motion = if view == LabView::Hub && caps.focus == Some(Pane::Graph) {
+            motion
+        } else {
+            views::Motion {
+                from: None,
+                t: 0,
+                ..motion
+            }
+        };
         ViewModel {
             view,
             palette: (app.input == Some(Input::Palette)).then(|| app.text.clone()),
@@ -521,7 +530,18 @@ fn sessions(app: &App) -> Vec<LabSession> {
         .map(|(d, s)| (d, workspaces::runtime_key(&s)));
     let mut out = Vec::new();
     for d in 0..app.work.len().min(app.devices.len()) {
-        for (s, slot) in app.slot_keys(d) {
+        // Its tiles, then (while OUTSIDE CX is open) its outside terminals' rows.
+        let outside = if app.outside_open == Some(d) {
+            app.outside_rows(d)
+        } else {
+            Vec::new()
+        };
+        let rows = app
+            .slot_keys(d)
+            .into_iter()
+            .map(|(s, k)| (s, k, false))
+            .chain(outside.into_iter().map(|s| (s, None, true)));
+        for (s, slot, outside_row) in rows {
             let key = workspaces::runtime_key(s);
             let (screen, cols) = if live.as_ref() == Some(&(d, key.clone()))
                 && !app.session_preview_lines().is_empty()
@@ -587,6 +607,7 @@ fn sessions(app: &App) -> Vec<LabSession> {
                 screen_cols: cols,
                 id: key,
                 key: slot,
+                outside_row,
             });
         }
     }
@@ -671,6 +692,7 @@ fn ended(app: &App) -> Vec<LabSession> {
                 external: false,
                 note: None,
                 key: None,
+                outside_row: false,
             })
         })
         .collect()

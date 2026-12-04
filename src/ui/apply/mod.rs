@@ -456,6 +456,7 @@ impl App {
                 | Operation::StopSession { .. }
                 | Operation::StopAgentSession { .. }
                 | Operation::StopExternal { .. }
+                | Operation::RenameSession { .. }
         ) {
             self.apply_session_reply(reply, value);
         } else if matches!(

@@ -2,6 +2,13 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.7.2
+
+cx's sessions are no longer the first thing an out-of-memory killer takes.
+
+### Fixes
+- **Sessions in cx were killed first when memory ran out.** cx runs its sessions under a systemd user service, and systemd gives user services an OOM bias of 200 (`oom_score_adj`), so the kernel's OOM killer and earlyoom picked cx's agents before anything else, even with earlyoom's `--avoid`; the same agent in a terminal window had 0. cx's tmux service now starts at 100, the lowest an unprivileged program may set (the user manager's own), and a server started by an earlier cx is lowered in place, with every session process under it, on the first listing after the update (nothing restarts). Moved-in sessions keep their own value; their `cx-reptyr` relays stay at 200 (privileged processes cx may not change).
+
 ## v0.7.1
 
 A moved terminal's new window looks and sits like the old one.

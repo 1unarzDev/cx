@@ -289,6 +289,13 @@ fn start() -> Result<Arc<Client>> {
 }
 fn start_in(target: &[&str]) -> Result<Arc<Client>> {
     let mut command = tmux(true)?;
+    // cx's own configuration, never the user's ~/.tmux.conf, should this client ever be
+    // the one that starts the server (a `detach-on-destroy off` there would move clients
+    // to another session when theirs ends).
+    let conf = state()?.join("tmux.conf");
+    if conf.is_file() {
+        command.arg("-f").arg(conf);
+    }
     command
         .args(["-C", "attach-session"])
         .args(target)

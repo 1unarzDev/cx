@@ -52,8 +52,9 @@ def cx(*args, cwd=proj):
 
 
 def attached(args, expect, cwd=proj):
-    """Run `cx ARGS` on a PTY until EXPECT shows, then detach with Ctrl+\\; the screen text."""
-    p = pty_lib.Pty([str(CX), *args], env, cwd, 100, 30)
+    """Run `cx ARGS --no-ui` on a PTY until EXPECT shows, then detach with Ctrl+\\; the
+    screen text. (Without --no-ui a detach opens cx: tests/exit_returns_pty.py.)"""
+    p = pty_lib.Pty([str(CX), *args, '--no-ui'], env, cwd, 100, 30)
     start, text = time.monotonic(), ''
     while time.monotonic() - start < 15:
         p.read(0.2)

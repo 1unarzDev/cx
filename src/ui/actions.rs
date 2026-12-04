@@ -611,6 +611,10 @@ impl App {
         if self.palette_run_mode() {
             return vec![self.palette_run_item()];
         }
+        // (A path typed where an agent starts lists that folder's folders.)
+        if let Some(rows) = self.where_path_rows() {
+            return rows;
+        }
         let query = self.text.trim();
         let mut scored: Vec<(i64, usize, PaletteItem)> = self
             .palette_sources()

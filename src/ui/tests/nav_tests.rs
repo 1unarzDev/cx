@@ -2879,6 +2879,200 @@ fn agent_keys_ask_where_and_list_the_devices_folders() {
     assert!(a.launch_where.is_none());
 }
 
+fn type_text(a: &mut App, text: &str) {
+    for c in text.chars() {
+        press(a, c);
+    }
+}
+/// The folders the "start in" palette asked for (warm `List` reads), in order.
+fn where_asked(rx: &mpsc::Receiver<Task>) -> Vec<(usize, String)> {
+    rx.try_iter()
+        .filter(|t| t.generation == WARM_GENERATION)
+        .filter_map(|t| match t.op {
+            Operation::List { path } => Some((t.device, path)),
+            _ => None,
+        })
+        .collect()
+}
+fn where_reply(a: &mut App, d: usize, asked: &str, listed: &str, entries: Value) {
+    a.apply(Reply {
+        device_id: None,
+        execution_target: None,
+        device: d,
+        generation: WARM_GENERATION,
+        preview: None,
+        op: Operation::List { path: asked.into() },
+        result: Ok(serde_json::json!({"path": listed, "entries": entries})),
+    });
+}
+fn folder(parent: &str, name: &str, kind: &str) -> Value {
+    serde_json::json!({"name": name, "path": format!("{parent}/{name}"), "kind": kind,
+        "hidden": name.starts_with('.')})
+}
+
+/// A path typed where an agent starts asks its device for the folder up to the last
+/// `/` (once per folder, however much is typed after it) and lists that folder's
+/// folders fuzzy-ranked by the rest: files and dot-folders left out, links to folders
+/// kept, the folder itself last; `⏎` starts the agent in the best match.
+#[test]
+fn a_typed_path_lists_its_folders_fuzzy_and_asks_once() {
+    let (mut a, rx) = queued_app();
+    a.go_home();
+    press(&mut a, 'c');
+    let _ = rx.try_iter().count();
+    type_text(&mut a, "/srv/ro");
+    // (The root as the first `/` is typed, then the folder.)
+    assert_eq!(
+        where_asked(&rx),
+        [(0, "/".to_string()), (0, "/srv".to_string())],
+        "asked once each"
+    );
+    type_text(&mut a, "b");
+    assert!(where_asked(&rx).is_empty(), "not again for the same folder");
+    let mut link = folder("/srv", "robin-link", "symlink");
+    link["target_kind"] = "directory".into();
+    where_reply(
+        &mut a,
+        0,
+        "/srv",
+        "/srv",
+        serde_json::json!([
+            folder("/srv", "nebula", "directory"),
+            folder("/srv", "robot-arm", "directory"),
+            folder("/srv", "rob.txt", "file"),
+            folder("/srv", ".robots", "directory"),
+            link,
+        ]),
+    );
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.contains(&"/srv/robot-arm".into()) && rows.contains(&"/srv/robin-link".into()));
+    assert_eq!(rows[2], "/srv");
+    // A dot typed after the `/` shows the dot-folders.
+    a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_text(&mut a, "/srv/.r");
+    assert!(where_asked(&rx).is_empty(), "the listing is kept");
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(rows[0], "/srv/.robots");
+    // Nothing after the `/`: the folder itself first, then its folders.
+    a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(
+        rows,
+        ["/srv", "/srv/nebula", "/srv/robot-arm", "/srv/robin-link"]
+    );
+    let text = draw(&a, 120, 40);
+    assert!(text.contains("tab complete"), "{text}");
+    type_text(&mut a, "rob");
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let c = rx
+        .try_iter()
+        .find_map(|t| match t.op {
+            Operation::Create(c) | Operation::CreateYolo(c) => Some(c),
+            _ => None,
+        })
+        .expect("claude started");
+    assert_eq!(c.directory, "/srv/robot-arm");
+}
+
+/// A listing that arrives after the query moved to another folder is not shown (and the
+/// folder is asked again if the query comes back to it).
+#[test]
+fn a_listing_for_a_folder_the_query_left_is_ignored() {
+    let (mut a, rx) = queued_app();
+    a.go_home();
+    press(&mut a, 'c');
+    let _ = rx.try_iter().count();
+    type_text(&mut a, "/old/");
+    a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_text(&mut a, "/new/");
+    assert_eq!(
+        where_asked(&rx),
+        [
+            (0, "/".to_string()),
+            (0, "/old".to_string()),
+            (0, "/new".to_string())
+        ]
+    );
+    where_reply(
+        &mut a,
+        0,
+        "/old",
+        "/old",
+        serde_json::json!([folder("/old", "stale", "directory")]),
+    );
+    assert!(!a.palette_view().iter().any(|i| i.label.starts_with("/old")));
+    where_reply(
+        &mut a,
+        0,
+        "/new",
+        "/new",
+        serde_json::json!([folder("/new", "fresh", "directory")]),
+    );
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(rows[..2], ["/new", "/new/fresh"]);
+    a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_text(&mut a, "/old/");
+    assert_eq!(where_asked(&rx), [(0, "/old".to_string())], "asked again");
+}
+
+/// `~/` on a remote device asks it for its own home (its helper expands `~`); the rows
+/// are spelled from that home, and Tab completes the selected folder as a shell does,
+/// listing it next.
+#[test]
+fn a_typed_home_path_lists_the_devices_home_and_tab_completes() {
+    let (mut a, rx) = queued_app();
+    a.open_where(1, "claude", false);
+    let _ = rx.try_iter().count();
+    type_text(&mut a, "~/");
+    assert_eq!(where_asked(&rx), [(1, "~".to_string())]);
+    where_reply(
+        &mut a,
+        1,
+        "~",
+        "/home/peace",
+        serde_json::json!([
+            folder("/home/peace", "notes", "directory"),
+            folder("/home/peace", "proj", "directory"),
+        ]),
+    );
+    type_text(&mut a, "pr");
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(rows[..2], ["~/proj", "~"]);
+    a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(a.text, "~/proj/");
+    assert!(a.launch_where.is_some(), "still asking where");
+    assert_eq!(where_asked(&rx), [(1, "~/proj".to_string())]);
+    // Right at the end of the query does the same.
+    where_reply(
+        &mut a,
+        1,
+        "~/proj",
+        "/home/peace/proj",
+        serde_json::json!([folder("/home/peace/proj", "cx", "directory")]),
+    );
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(a.text, "~/proj/cx/");
+}
+
+/// The palette and the device screen's start keys name agy as people do: `antigravity`.
+#[test]
+fn where_prompt_names_agy_antigravity() {
+    let (mut a, _rx) = queued_app();
+    a.providers.get_mut(&0).unwrap().0.push("agy".into());
+    a.work[0].fetched = transport::now();
+    a.open_device(0);
+    let text = draw(&a, 160, 40);
+    assert!(text.contains("antigravity"), "{text}");
+    a.open_where(0, "agy", false);
+    assert_eq!(a.launch_where, Some((0, "agy", false)));
+    let text = draw(&a, 120, 40);
+    assert!(text.contains("antigravity in "), "{text}");
+    assert!(!text.contains("agy in"), "{text}");
+}
+
 /// When the selected tile's session ends, its neighbour on screen takes the focus (the
 /// next tile, else the one before), never a list index nothing draws.
 #[test]

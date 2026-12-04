@@ -60,6 +60,9 @@ impl From<&App> for ViewModel {
                 .filter(|_| app.input == Some(Input::Palette))
                 .map(|(d, agent, resume)| {
                     let verb = if resume { "resume " } else { "" };
+                    // (The agent as people call it: `antigravity`, not `agy`.)
+                    let agent = crate::model::agent(agent)
+                        .map_or_else(|| agent.to_owned(), |a| a.label.to_lowercase());
                     if d == app.local_index() {
                         format!("{verb}{agent} in")
                     } else {

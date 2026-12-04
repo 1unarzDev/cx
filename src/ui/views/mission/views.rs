@@ -1388,32 +1388,34 @@ fn launch_keys(
     d: &LabDevice,
     kst: Style,
 ) -> u16 {
-    let items: Vec<(String, &str, Tok)> = super::offered(d)
+    // (Each agent's word is its name as people say it: `antigravity`, not `agy`.)
+    let items: Vec<(String, &str, String, Tok)> = super::offered(d)
         .map(|a| {
             let tok = super::provider_tok(crate::ui::views::Provider::of(a.id));
-            (a.key.to_string(), a.id, tok)
+            (a.key.to_string(), a.id, a.label.to_lowercase(), tok)
         })
-        .chain([("n".to_string(), "shell", Tok::Shell)])
+        .chain([("n".to_string(), "shell", "shell".to_string(), Tok::Shell)])
         .collect();
     let full: u16 = items
         .iter()
-        .map(|(_, w, _)| 6 + super::width(w, cx.uni()))
+        .map(|(_, _, w, _)| 6 + super::width(w, cx.uni()))
         .sum::<u16>()
         .saturating_sub(2);
     let words = x + full <= right;
-    for (k, word, tok) in items {
+    for (k, id, word, tok) in items {
         let k = k.as_str();
+        let ww = super::width(&word, cx.uni());
         if x + if words { 9 } else { 3 } > right {
             break;
         }
         let x1 = x;
         if words {
             x += cx.keycap(buf, x, y, 3, k, kst) + 1;
-            x += cx.put(buf, x, y, 8, word, cx.st(tok));
+            x += cx.put(buf, x, y, ww, &word, cx.st(tok));
         } else {
             x += cx.keycap(buf, x, y, 3, k, kst.patch(cx.st(tok)));
         }
-        cx.hit(Rect::new(x1, y, x - x1, 1), format!("new:{}:{word}", d.id));
+        cx.hit(Rect::new(x1, y, x - x1, 1), format!("new:{}:{id}", d.id));
         x += if words { 2 } else { 1 };
     }
     x
@@ -2663,7 +2665,8 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str, cursor: usize
     let mv = "↑↓";
     // (Phones tap a row, so their row keeps `esc close` in place of the arrows.)
     // (Nothing found: go and move would do nothing.)
-    // (Where an agent starts: `⏎` starts it there, Tab browses the folder instead.)
+    // (Where an agent starts: `⏎` starts it there, Tab browses the folder instead, or
+    // completes a typed path.)
     let start = cx.s.palette_prompt.is_some();
     let go = if start { "start" } else { "go" };
     let mut chips: Vec<(&str, &str, &str)> = if rows.is_empty() {
@@ -2678,7 +2681,9 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str, cursor: usize
         ]
     };
     if start && !rows.is_empty() && !cx.touch() {
-        chips.insert(2, ("tab", "files", ""));
+        // (A typed path: Tab completes the selected folder, as a shell does.)
+        let path = crate::ui::launch::where_path_query(q, "~").is_some();
+        chips.insert(2, ("tab", if path { "complete" } else { "files" }, ""));
     }
     cx.chips(buf, inner.x, hint_y, inner.right(), &chips);
     // One breathing row between the last result and the hint chips.

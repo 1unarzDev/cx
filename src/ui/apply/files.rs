@@ -489,6 +489,9 @@ impl App {
                     self.cache_listing(reply.device, &path, &value);
                 }
                 if reply.generation == WARM_GENERATION {
+                    // (Also how the "start in" palette lists a typed path.)
+                    let path = path.clone();
+                    self.where_listed(reply.device, &path, &reply.result);
                     // A warm-up read (`App::send_warm`): the cache was all it was for. It
                     // must not settle a prefetch of the same folder still in flight.
                     return true;

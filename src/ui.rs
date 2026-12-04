@@ -747,6 +747,9 @@ struct App {
     launch_where: Option<(usize, &'static str, bool)>,
     /// Each device's zoxide folders (`RecentFolders`) and when they were asked for.
     recent_folders: BTreeMap<usize, (Vec<String>, u64)>,
+    /// Folders a path typed where an agent starts lists: (device, folder as asked) →
+    /// its listing, asked for once per folder while the palette is open (`where_paths`).
+    where_listings: BTreeMap<(usize, String), launch::WhereListing>,
     /// A device's LINKS zone has focus, on the neighbour (view-model id) it selects.
     device_link: Option<String>,
     hub_order: std::cell::RefCell<Vec<String>>,
@@ -965,6 +968,7 @@ impl App {
             last_tile: None,
             launch_where: None,
             recent_folders: BTreeMap::new(),
+            where_listings: BTreeMap::new(),
             device_link: None,
             hub_order: Default::default(),
             nav: Default::default(),

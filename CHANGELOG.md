@@ -25,6 +25,7 @@ A device screen in clear panels, sessions you can rename, links that copy what t
 - **A moved terminal's new window opens on its old monitor.** Its monitor is named to Hyprland (special workspaces included), and a floating box is kept inside the monitor's real area (rotated and scaled ones too); a monitor unplugged since leaves just the workspace.
 - **A session that ended no longer says it "remains on the execution host"**, and a remote one says `‹name› ended` once its listing no longer has it.
 - **An agent that quits with an error closes its terminal.** Only a launch failure (exit 126 or 127) keeps the pane for 30 s, and only that pane.
+- **Quitting an agent soon after it started no longer leaves a blank screen for 30 s.** tmux 3.4 (Ubuntu 24.04) can miss an agent's exit during its first 30 s, when cx waits for the exit status to tell a launch failure; the viewer then sat on an empty pane until the 30 s ran out. cx now has tmux collect any missed exit every 2 s, so you are back on cx's screen within 2 s, and a terminal that ends before creation replies says `terminal exited during startup`, not "unavailable".
 - **tmux can no longer move you to another session when yours ends**: cx's server and its own control clients always detach (`detach-on-destroy on`), whatever `~/.tmux.conf` says.
 
 ### Known

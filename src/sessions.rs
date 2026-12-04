@@ -3421,19 +3421,49 @@ fn create_with_permissions(
             .arg(format!(
                 "if-shell -F -t {window} '##{{pane_dead}}' 'kill-session -t ={name}' 'set-option -w -t {window} remain-on-exit off'"
             ));
+        // While held, tmux waits for the pane's exit status before deciding, and tmux 3.4
+        // can miss that SIGCHLD: the quit agent stays a zombie and the viewer sits on a
+        // blank pane for the whole grace. Each no-op job's exit is a new SIGCHLD, whose
+        // handler reaps every exited child, so the pane closes (or is held) within 2 s.
+        for delay in REAP_NUDGES {
+            c.args([";", "run-shell", "-b", "-d", delay, "true"]);
+        }
     }
     output(c)?;
     phase("new-session");
+    // A terminal that already ended (and tmux removed) is not "unavailable".
+    let gone = || {
+        tmux(true).is_ok_and(|mut exists| {
+            exists.args(["has-session", "-t", &format!("={name}")]);
+            exists.output().is_ok_and(|o| !o.status.success())
+        })
+    };
     let mut session = match inspect(true, &name) {
         Ok(session) => session,
         Err(error) => {
             // Ended before the reply: no viewer will show its pane, so say how it ended.
-            let ended = field(true, &name, "#{pane_dead} #{pane_dead_status}").unwrap_or_default();
+            let read =
+                || field(true, &name, "#{pane_dead} #{pane_dead_status}").unwrap_or_default();
+            let mut ended = read();
+            if ended.trim() == "1" {
+                // Dead but its status unknown: tmux missed the SIGCHLD (see REAP_NUDGES).
+                // A job's exit reaps it; a quit that is not a launch failure then goes.
+                let mut nudge = tmux(true)?;
+                nudge.args(["run-shell", "true"]);
+                let _ = output(nudge);
+                ended = read();
+                if ended.is_empty() {
+                    bail!("terminal exited during startup");
+                }
+            }
             if let Some(status) = ended.strip_prefix("1 ") {
                 let mut kill = tmux(true)?;
                 kill.args(["kill-session", "-t", &format!("={name}")]);
                 let _ = output(kill);
                 bail!("terminal exited during startup (status {status})");
+            }
+            if gone() {
+                bail!("terminal exited during startup");
             }
             return Err(error.context("terminal unavailable during startup"));
         }
@@ -3442,7 +3472,12 @@ fn create_with_permissions(
     session.name = display_name;
     session.provider = request.provider.clone();
     write_record(&root, &name, &session)?;
-    set_managed_status(&session, viewer_ascii()).context("terminal unavailable during startup")?;
+    if let Err(error) = set_managed_status(&session, viewer_ascii()) {
+        if gone() {
+            bail!("terminal exited during startup");
+        }
+        return Err(error.context("terminal unavailable during startup"));
+    }
     phase("record");
     Ok(session)
 }
@@ -3450,6 +3485,10 @@ fn create_with_permissions(
 const OPENCODE_MOUSE: &str = r#"{"mouse":true}"#;
 /// Seconds a launch that failed keeps its pane on screen (tmux 3.3+), and what it says.
 const STARTUP_GRACE: &str = "30";
+/// Seconds into STARTUP_GRACE at which the server runs a no-op job (see `create`).
+const REAP_NUDGES: [&str; 15] = [
+    "1", "3", "5", "7", "9", "11", "13", "15", "17", "19", "21", "23", "25", "27", "29",
+];
 const STARTUP_FAILED: &str = "cx: the launch failed (exit status #{pane_dead_status}#{?#{==:#{pane_dead_status},127},: command not found,}). Detach to go back.";
 
 // Codex uses ANSI bright-black (index8) for prompt/answer backgrounds when
@@ -6584,6 +6623,14 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         assert!(LAUNCH_FAILURE_ONLY.contains("#{!=:#{pane_dead_status},126}"));
         assert!(LAUNCH_FAILURE_ONLY.contains("#{!=:#{pane_dead_status},127}"));
         assert!(LAUNCH_FAILURE_ONLY.ends_with("'kill-pane'"));
+        // A missed SIGCHLD during the hold is recovered within 2 s, for the whole grace.
+        let at: Vec<u32> = REAP_NUDGES.iter().map(|d| d.parse().unwrap()).collect();
+        let grace: u32 = STARTUP_GRACE.parse().unwrap();
+        assert!(at[0] <= 2 && grace - at[at.len() - 1] <= 2, "{at:?}");
+        assert!(
+            at.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 2),
+            "{at:?}"
+        );
     }
     #[test]
     fn managed_detach_is_ctrl_backslash_with_a_tappable_chip() {

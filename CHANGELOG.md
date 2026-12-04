@@ -2,6 +2,18 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.1
+
+Panels you leave on purpose, tiles you can read, and only the outside terminals cx can take.
+
+### Changes
+- **Only Ctrl+j and Ctrl+k change panel** on a device's screen (Tab and Shift+Tab too): Ctrl+j to the next of SESSIONS, OUTSIDE CX and LINKS, Ctrl+k to the one before. The arrows and `h j k l` never leave the panel they are in, so `j` and `k` scroll through every row of tiles, onto rows out of view, and stop at the first and last. The footer shows `ctrl+j/k panel` when there is another panel.
+- **Session tiles are tall enough to read**: at least nine rows (seven lines of the terminal), in two wide columns below 160 columns (three from 160). Many sessions scroll by whole rows instead of shrinking; the LINKS map gives up its room first, down to a small map, and stays on screen.
+- **OUTSIDE CX lists only terminals cx can move in.** A terminal whose owner cx cannot reach, or any on a device where moving is impossible (ptrace disabled), is no longer shown: it could neither be previewed nor moved. A device that only needs cx-reptyr or an update still lists its terminals, and ⏎ says how.
+
+### Fixes
+- **Tiles no longer spill into the LINKS map**: with many sessions the map vanished and left an empty band; only the rows that fit are drawn now.
+
 ## v0.8.0
 
 A device screen in clear panels, sessions you can rename, links that copy what they point to, and every way out of a session back on cx's screen.

@@ -57,6 +57,11 @@ pub struct Motion {
     pub from: Option<u16>,
     /// Progress in thousandths, already eased (1000 or no `from`: settled).
     pub t: u16,
+    /// The device whose map was on screen before this one (index into
+    /// `LabState::devices`): switching devices glides the map from its root to the new.
+    pub from_root: Option<u16>,
+    /// That glide's progress in thousandths (1000 or no `from_root`: settled).
+    pub root_t: u16,
 }
 
 impl Motion {
@@ -70,6 +75,17 @@ impl Motion {
     }
     pub fn moving(&self) -> bool {
         self.from.is_some() && self.t < 1000
+    }
+    /// The root glide's progress 0..=1 (1 when nothing moves).
+    pub fn root_at(&self) -> f32 {
+        if self.from_root.is_none() {
+            1.0
+        } else {
+            f32::from(self.root_t.min(1000)) / 1000.0
+        }
+    }
+    pub fn root_moving(&self) -> bool {
+        self.from_root.is_some() && self.root_t < 1000
     }
 }
 

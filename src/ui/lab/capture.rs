@@ -101,7 +101,21 @@ fn lab_capture() {
                         .position(|d| d.id == from)
                         .map(|i| i as u16),
                     t,
+                    ..Default::default()
                 };
+            }
+            // CX_LAB_ROOT_MOTION=<device id>:<thousandths>: a device switch part-way,
+            // the map gliding from that device's.
+            if let Some((from, t)) = env::var("CX_LAB_ROOT_MOTION").ok().and_then(|v| {
+                let (f, t) = v.rsplit_once(':')?;
+                Some((f.to_string(), t.parse::<u16>().ok()?))
+            }) {
+                caps.motion.from_root = state
+                    .devices
+                    .iter()
+                    .position(|d| d.id == from)
+                    .map(|i| i as u16);
+                caps.motion.root_t = t;
             }
             for view in &views {
                 for &(w, h) in &sizes {

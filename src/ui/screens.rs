@@ -274,6 +274,18 @@ impl App {
                 .unwrap_or_else(|| dev_id(self.local_index()))
         })
     }
+    /// The device whose map is on screen: the picker's centre (this device) or the
+    /// open device's (its LINKS); None off the maps or under an overlay. The animation
+    /// clock glides the map when it changes (a device letter, the picker, Esc).
+    pub(super) fn map_root(&self) -> Option<String> {
+        let clear =
+            !self.onboarding() && !self.help && self.invite.is_none() && self.edge.is_none();
+        match self.view {
+            View::Network if clear => Some(dev_id(self.local_index())),
+            View::Work if clear && self.device > 0 => Some(dev_id(self.device - 1)),
+            _ => None,
+        }
+    }
     // ------------------------------------------------------------------ navigation
 
     /// This device's screen (Esc Esc, Esc from another device, the start view).

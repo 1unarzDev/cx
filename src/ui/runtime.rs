@@ -2468,6 +2468,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
         // The map's transition: started by a new selection, drawn until it settles.
         let sel = app.map_selection();
         app.motion.track(sel.as_deref(), now);
+        app.motion.track_root(app.map_root().as_deref(), now);
         dirty |= app.motion.animating(now);
         // The expand / shrink draws every frame while it plays; once done, one plain
         // frame (a grow whose attach is due hands off instead: no flash of the tiles).

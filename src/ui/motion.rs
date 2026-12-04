@@ -1,7 +1,8 @@
-//! The hub map's animation clock. The event loop calls `track` once per pass with the
-//! selection the next frame draws; a change starts one short transition (the
-//! highlight glides, clusters bloom and fold, nodes fade) that the view draws part-way
-//! from `motion`. The state itself changes at once: a key never waits for an
+//! The map's animation clock. The event loop calls `track` once per pass with the
+//! selection the next frame draws, and `track_root` with the device whose map is on
+//! screen; a change starts one short transition (the highlight glides, clusters bloom
+//! and fold, nodes fade; or, between devices, the old map's centre slides out as the
+//! new device's node slides in) that the view draws part-way from `motion`. The state itself changes at once: a key never waits for an
 //! animation, and a key during one simply starts the next from where the eye is.
 //! Nothing ticks when nothing moves: `animating` is false once settled, so an idle hub
 //! draws no frame at all. No thread: the loop's own frame pacing (at most ~60 fps)
@@ -70,6 +71,10 @@ pub(super) struct Clock {
     shown: Option<String>,
     from: Option<String>,
     start: Option<Instant>,
+    /// The device whose map the last tracked frame drew (None: no map on screen).
+    root: Option<String>,
+    root_from: Option<String>,
+    root_start: Option<Instant>,
     reduced: bool,
 }
 
@@ -92,6 +97,9 @@ impl Clock {
             shown: None,
             from: None,
             start: None,
+            root: None,
+            root_from: None,
+            root_start: None,
             reduced,
         }
     }
@@ -131,16 +139,38 @@ impl Clock {
         }
     }
 
+    /// The device whose map the next frame draws (None: no map on screen, or one
+    /// under an overlay). A change between two devices starts the map's glide from the
+    /// old one, unless motion is reduced; leaving the map drops it.
+    pub(super) fn track_root(&mut self, root: Option<&str>, now: Instant) {
+        if self.root.as_deref() == root {
+            return;
+        }
+        let was = std::mem::replace(&mut self.root, root.map(str::to_string));
+        match (was, root) {
+            (Some(old), Some(_)) if !self.reduced => {
+                self.root_from = Some(old);
+                self.root_start = Some(now);
+            }
+            _ => {
+                self.root_from = None;
+                self.root_start = None;
+            }
+        }
+    }
+
     /// Progress 0..=1 of the transition in flight, None when settled.
     fn progress(&self, now: Instant) -> Option<f32> {
-        let start = self.start?;
-        let t = now.saturating_duration_since(start).as_secs_f32() / GLIDE.as_secs_f32();
-        (t < 1.0).then_some(t.max(0.0))
+        span(self.start, now)
+    }
+
+    fn root_progress(&self, now: Instant) -> Option<f32> {
+        span(self.root_start, now)
     }
 
     /// True while a transition is in flight (the loop keeps drawing until it settles).
     pub(super) fn animating(&self, now: Instant) -> bool {
-        self.progress(now).is_some()
+        self.progress(now).is_some() || self.root_progress(now).is_some()
     }
 
     /// How long the loop may sleep before the next frame is due (None: settled).
@@ -151,14 +181,23 @@ impl Clock {
 
     /// What the view draws now; `index` maps a device id to its view-model index.
     pub(super) fn motion(&self, now: Instant, index: impl Fn(&str) -> Option<usize>) -> Motion {
-        match (self.progress(now), self.from.as_deref()) {
-            (Some(t), Some(from)) => Motion {
-                from: index(from).and_then(|i| u16::try_from(i).ok()),
-                t: (t * 1000.0) as u16,
-            },
-            _ => Motion::default(),
+        let mut m = Motion::default();
+        if let (Some(t), Some(from)) = (self.progress(now), self.from.as_deref()) {
+            m.from = index(from).and_then(|i| u16::try_from(i).ok());
+            m.t = (t * 1000.0) as u16;
         }
+        if let (Some(t), Some(from)) = (self.root_progress(now), self.root_from.as_deref()) {
+            m.from_root = index(from).and_then(|i| u16::try_from(i).ok());
+            m.root_t = (t * 1000.0) as u16;
+        }
+        m
     }
+}
+
+/// Progress 0..1 of a glide started at `start`, None once done (or none started).
+fn span(start: Option<Instant>, now: Instant) -> Option<f32> {
+    let t = now.saturating_duration_since(start?).as_secs_f32() / GLIDE.as_secs_f32();
+    (t < 1.0).then_some(t.max(0.0))
 }
 
 #[cfg(test)]
@@ -233,6 +272,38 @@ mod tests {
             shrink.reach(t0 + SHRINK / 4).unwrap() < 0.6,
             "and leaves it at once"
         );
+    }
+
+    #[test]
+    fn letter_switch_starts_root_glide() {
+        let t0 = Instant::now();
+        let mut c = Clock::new(false);
+        c.track_root(Some("0"), t0);
+        assert!(!c.animating(t0), "the first map does not glide");
+        // A device letter: another device's map.
+        c.track_root(Some("1"), t0);
+        assert!(c.animating(t0));
+        let m = c.motion(t0 + GLIDE / 2, |id| id.parse().ok());
+        assert_eq!((m.from_root, m.from), (Some(0), None));
+        assert!((400..=600).contains(&m.root_t), "{m:?}");
+        assert!(m.root_moving());
+        let after = t0 + GLIDE + Duration::from_millis(1);
+        assert!(!c.animating(after));
+        assert_eq!(c.motion(after, |id| id.parse().ok()), Motion::default());
+        // Off the map (Files, an overlay) and back: no glide from before.
+        c.track_root(None, after);
+        c.track_root(Some("0"), after);
+        assert!(!c.animating(after));
+    }
+
+    #[test]
+    fn reduced_motion_skips_root_glide() {
+        let t0 = Instant::now();
+        let mut c = Clock::new(true);
+        c.track_root(Some("0"), t0);
+        c.track_root(Some("1"), t0);
+        assert!(!c.animating(t0));
+        assert_eq!(c.motion(t0, |id| id.parse().ok()), Motion::default());
     }
 
     #[test]

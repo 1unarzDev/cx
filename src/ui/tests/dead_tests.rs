@@ -46,7 +46,7 @@ fn refused_attach_stays_on_the_device_and_removes_the_tile() {
     a.open_device(1);
     let gone = a.selected_session().unwrap().1;
     assert_eq!(gone.id, "cx-one");
-    a.attach_finished(1, &gone, Err(refused()), None);
+    a.attach_returned(1, &gone, Err(refused()), None, None);
     assert_eq!(a.view, View::Work);
     assert_eq!(a.device, 2);
     assert!(a.work[1].sessions.iter().all(|s| s.id != "cx-one"));
@@ -68,7 +68,13 @@ fn other_attach_failures_report_without_navigating() {
     listed(&mut a, 1, &[shell("cx-one", "one")]);
     a.open_device(1);
     let s = a.work[1].sessions[0].clone();
-    a.attach_finished(1, &s, Err(anyhow::anyhow!("pty allocation failed")), None);
+    a.attach_returned(
+        1,
+        &s,
+        Err(anyhow::anyhow!("pty allocation failed")),
+        None,
+        None,
+    );
     assert_eq!((a.view, a.device), (View::Work, 2));
     assert_eq!(a.work[1].sessions.len(), 1);
     assert!(a.notice.contains("Attachment failed"), "{}", a.notice);
@@ -83,7 +89,7 @@ fn a_refusal_without_the_gone_status_keeps_the_tile() {
     a.open_device(1);
     let s = a.work[1].sessions[0].clone();
     let old = anyhow::anyhow!("Session changed or ended; refresh before attaching");
-    a.attach_finished(1, &s, Err(old), None);
+    a.attach_returned(1, &s, Err(old), None, None);
     assert_eq!((a.view, a.device), (View::Work, 2));
     assert_eq!(a.work[1].sessions.len(), 1);
     assert!(a.ended.is_empty());
@@ -97,7 +103,7 @@ fn detach_returns_to_the_device_with_the_tile_selected() {
     listed(&mut a, 1, &[shell("cx-one", "one"), shell("cx-two", "two")]);
     a.open_device(1);
     let s = a.work[1].sessions[1].clone();
-    a.attach_finished(1, &s, Ok(()), None);
+    a.attach_returned(1, &s, Ok(()), None, None);
     assert_eq!((a.view, a.device), (View::Work, 2));
     assert_eq!(
         a.selected_session().map(|(_, s)| s.id),
@@ -330,4 +336,64 @@ fn enter_on_an_unreachable_cached_tile_only_says_why() {
         assert_eq!((a.view, a.device), (View::Work, 2));
         assert!(a.notice.contains("refused"), "{}", a.notice);
     }
+}
+
+/// An `exit` (or a quit agent) ended the session while attached: back on its device,
+/// saying it ended, its tile gone, nothing for `-` to re-attach.
+#[test]
+fn attach_finished_ended_session_says_ended() {
+    let (mut a, _rx) = queued_app();
+    listed(&mut a, 1, &[shell("cx-one", "one"), shell("cx-two", "two")]);
+    a.open_device(1);
+    let s = a.work[1].sessions[0].clone();
+    a.attach_returned(1, &s, Ok(()), None, Some(false));
+    assert_eq!((a.view, a.device), (View::Work, 2));
+    assert!(a.notice.contains("ended"), "{}", a.notice);
+    assert!(!a.notice.contains("Returned"), "{}", a.notice);
+    assert!(a.work[1].sessions.iter().all(|x| x.id != "cx-one"));
+    assert!(a.last_session.is_none());
+}
+
+/// A detach (the session still runs): back on its device, the tile selected.
+#[test]
+fn attach_finished_live_session_says_returned() {
+    let (mut a, _rx) = queued_app();
+    listed(&mut a, 1, &[shell("cx-one", "one")]);
+    a.open_device(1);
+    let s = a.work[1].sessions[0].clone();
+    a.attach_returned(1, &s, Ok(()), None, Some(true));
+    assert!(a.notice.contains("Returned from"), "{}", a.notice);
+    assert!(!a.notice.contains("remains"), "{}", a.notice);
+    assert_eq!(
+        a.selected_session().map(|(_, s)| s.id),
+        Some("cx-one".into())
+    );
+    assert!(a.last_session.is_some());
+}
+
+/// Another device (not known at the return): the device's next listing that lacks the
+/// session says it ended, instead of "no longer observed".
+#[test]
+fn remote_return_then_listing_without_it_says_ended() {
+    let (mut a, _rx) = queued_app();
+    listed(&mut a, 1, &[shell("cx-one", "one"), shell("cx-two", "two")]);
+    a.open_device(1);
+    let s = a.work[1].sessions[0].clone();
+    a.attach_returned(1, &s, Ok(()), None, None);
+    assert!(a.notice.contains("Returned from"), "{}", a.notice);
+    listed(&mut a, 1, &[shell("cx-two", "two")]);
+    assert!(a.notice.contains("one ended"), "{}", a.notice);
+    assert!(!a.notice.contains("no longer observed"), "{}", a.notice);
+    assert!(a.last_session.is_none());
+}
+
+/// Opened after an attach cx did not make (`cx claude` then `exit`), before any listing:
+/// the device's screen says it ended.
+#[test]
+fn ended_before_listed_still_says_ended() {
+    let (mut a, _rx) = queued_app();
+    let s = shell("cx-new", "new");
+    a.attach_returned(1, &s, Ok(()), None, Some(false));
+    assert_eq!((a.view, a.device), (View::Work, 2));
+    assert!(a.notice.contains("new ended"), "{}", a.notice);
 }

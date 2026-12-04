@@ -2,19 +2,22 @@
 """Creation replies as soon as the terminal exists; an agent launch that fails keeps its pane.
 
 The viewer attaches while the terminal starts, so creation never waits for a first
-screen. A terminal whose launch fails (here: the launcher exits 7, or a provider the
-recorded probe still lists is gone) stays on screen with its error and status for the
-startup grace, unlisted, and tmux removes it afterwards (current tmux: 3.3 or later)."""
+screen. A terminal whose launch fails (here: the launcher exits 126 or 127, or a provider
+the recorded probe still lists is gone) stays on screen with its error and status for the
+startup grace, unlisted, and tmux removes it afterwards (current tmux: 3.3 or later). An
+agent that quits early with any other status closes at once, so the viewer returns."""
 import json, os, pathlib, shlex, shutil, subprocess, sys, tempfile, time
 binary = str(pathlib.Path(sys.argv[1]).resolve())
 GRACE = 30
 LAUNCHERS = {
     'silent': 'exec sleep 30\n',
-    'exit': 'sleep 0.3\nexit 7\n',
+    'exit': 'sleep 0.3\nexit 126\n',
+    # An agent that ran and quit with an error (not a launch failure): its pane goes at once.
+    'quit': 'sleep 0.3\nexit 7\n',
     # An agent launch (`-l -i -c COMMAND`) where the provider is no longer installed.
     'gone': 'sleep 0.3\nshift 3\nPATH=/var/empty exec /bin/sh -c "$1"\n',
     # Ended before the reply could go: creation says so (or, if the reply won, the pane shows it).
-    'instant': 'exit 7\n',
+    'instant': 'exit 127\n',
     # A shell that ends with an error is not a failed launch (the user's last command failed).
     'shell-exit': 'sleep 0.3\nexit 7\n',
 }
@@ -25,7 +28,7 @@ for case, body in LAUNCHERS.items():
         launch=root/'bash';launch.write_text('#!/bin/sh\n'+body);launch.chmod(0o700)
         (state/'launcher.json').write_text(json.dumps(str(launch)))
         provider = 'shell'
-        if case in ('exit', 'gone', 'instant'):
+        if case in ('exit', 'gone', 'instant', 'quit'):
             provider = 'claude'
             # Info found claude moments ago; the launch trusts that and does not probe.
             (state/'providers.json').write_text(json.dumps(dict(shell=str(launch), at=int(time.time()), available=dict(claude=None),
@@ -48,7 +51,7 @@ for case, body in LAUNCHERS.items():
             result=subprocess.run([binary,'new','--provider',provider,'--directory',tmp],env=env,capture_output=True,text=True,timeout=12)
             elapsed=time.monotonic()-start
             if case=='instant' and result.returncode!=0:
-                assert 'exited during startup (status 7)' in result.stderr,result.stderr[-500:]
+                assert 'exited during startup (status 127)' in result.stderr,result.stderr[-500:]
                 ids=tmux_out('list-sessions','-F','#{session_name}').stdout.split()
                 assert ids==['bootstrap'],'the ended terminal was left behind'
                 checks.append('a terminal that ends before the reply is reported with its status')
@@ -57,6 +60,14 @@ for case, body in LAUNCHERS.items():
             assert elapsed<1.5,(case,elapsed)
             session=json.loads(result.stdout)
             assert session['provider']==provider
+            if case=='quit':
+                deadline=time.monotonic()+5
+                while tmux_out('has-session','-t','='+session['id']).returncode==0:
+                    assert time.monotonic()<deadline,'an agent that quit with an error kept its pane'
+                    time.sleep(.05)
+                assert tmux_out('has-session','-t','=bootstrap').returncode==0,'another session was touched'
+                checks.append('an agent that quits with an error closes at once (not a launch failure)')
+                continue
             if case=='shell-exit':
                 time.sleep(1)
                 assert tmux_out('has-session','-t','='+session['id']).returncode!=0,'an ended shell stayed'
@@ -73,7 +84,7 @@ for case, body in LAUNCHERS.items():
                 time.sleep(.05)
             time.sleep(.2)
             screen=tmux_out('capture-pane','-p','-t',session['id']+':').stdout
-            status='127' if case=='gone' else '7'
+            status='126' if case=='exit' else '127'
             # (tmux may drop a dying pane's last output, the shell's own message: cx says it.)
             assert f'cx: the launch failed (exit status {status}' in screen,(case,screen[-400:])
             if case=='gone':

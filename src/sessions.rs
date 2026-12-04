@@ -3345,11 +3345,15 @@ fn create_with_permissions(
         // provider gone since Info's probe, a broken shell setup) keeps its pane, saying so with
         // its status (tmux may drop a dying pane's last output), for STARTUP_GRACE; then
         // tmux removes it. A program still running by then ends as usual. (`##` defers
-        // the format to the timer.)
+        // the format to the timer.) Only a launch failure is held (126: not executable,
+        // 127: not found): an agent quit early with another status ends its pane at
+        // once, so the viewer returns to cx.
         let window = format!("={name}:work");
         c.args([";", "set-option", "-w", "-t", &window, "remain-on-exit", "failed"])
             .args([";", "set-option", "-w", "-t", &window, "remain-on-exit-format"])
             .arg(STARTUP_FAILED)
+            .args([";", "set-hook", "-w", "-t", &window, "pane-died"])
+            .arg(LAUNCH_FAILURE_ONLY)
             .args([";", "run-shell", "-b", "-d", STARTUP_GRACE, "-C"])
             .arg(format!(
                 "if-shell -F -t {window} '##{{pane_dead}}' 'kill-session -t ={name}' 'set-option -w -t {window} remain-on-exit off'"
@@ -4152,6 +4156,24 @@ fn dropped(device: &Device, status: std::process::ExitStatus) -> bool {
     device.target.is_some() && (status.code() == Some(255) || status.signal().is_some())
 }
 /// How a spawned attach (`attach_command`) ended.
+/// The `pane-died` hook of an agent's first STARTUP_GRACE: a pane held by
+/// `remain-on-exit failed` stays only for a launch failure (126/127); any other status
+/// closes it (`kill-pane` targets the dead pane, never a split's other panes).
+const LAUNCH_FAILURE_ONLY: &str =
+    "if-shell -F '#{&&:#{!=:#{pane_dead_status},126},#{!=:#{pane_dead_status},127}}' 'kill-pane'";
+/// After an attach returned: whether the session still runs, on evidence from this
+/// host's tmux server (Some), or None when that is not known here (another device, no
+/// terminal identity, tmux unreadable): the next listing decides then.
+pub fn still_running(device: &Device, session: &Session) -> Option<bool> {
+    if device.target.is_some() {
+        return None;
+    }
+    let t = session.terminal.as_ref()?;
+    let rows = snapshot(!session.external).ok()?;
+    Some(rows.iter().any(|r| {
+        r.server_pid == t.server_pid && r.id == t.session_id && r.created == t.created && !r.ended()
+    }))
+}
 pub fn attach_ended(device: &Device, result: std::process::ExitStatus) -> Result<()> {
     if dropped(device, result) {
         return Err(Dropped.into());
@@ -6479,6 +6501,17 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             output.stdout,
             b"\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\AFTER"
         );
+    }
+    #[test]
+    fn an_ended_session_detaches_its_clients_and_only_launch_failures_are_held() {
+        // `exit` or a quit agent returns the viewer to cx, never onto another session.
+        assert!(managed_config()
+            .lines()
+            .any(|l| l.trim() == "set -g detach-on-destroy on"));
+        // The startup hold keeps a pane only for 126/127, and kills just that pane.
+        assert!(LAUNCH_FAILURE_ONLY.contains("#{!=:#{pane_dead_status},126}"));
+        assert!(LAUNCH_FAILURE_ONLY.contains("#{!=:#{pane_dead_status},127}"));
+        assert!(LAUNCH_FAILURE_ONLY.ends_with("'kill-pane'"));
     }
     #[test]
     fn managed_detach_is_ctrl_backslash_with_a_tappable_chip() {

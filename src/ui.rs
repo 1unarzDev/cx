@@ -54,7 +54,7 @@ mod screens;
 mod viewmodel;
 mod views;
 mod vitals;
-pub use runtime::{run, run_restored};
+pub use runtime::{run, run_after, run_restored, Returned};
 
 use anyhow::{Context, Result};
 use crossterm::{
@@ -763,6 +763,10 @@ struct App {
     copy_out: Option<String>,
     /// The last session detached from, for `-`.
     last_session: Option<(usize, String)>,
+    /// A session just returned from whose end its device could not confirm (another
+    /// device): (device, runtime key, label). Its device's next listing says whether
+    /// it ended.
+    returned: Option<(usize, String, String)>,
     /// Sessions that ended while cx watched (device id, session, when), newest first;
     /// in memory only. A device with nothing running offers to resume them.
     ended: Vec<(String, Session, u64)>,
@@ -959,6 +963,7 @@ impl App {
             invite_thread: None,
             copy_out: None,
             last_session: None,
+            returned: None,
             ended: Vec::new(),
             expand: None,
             attach_prep: None,

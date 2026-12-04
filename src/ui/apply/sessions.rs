@@ -198,6 +198,19 @@ impl App {
                                 .position(|(d, s)| *d == device && workspaces::runtime_key(s) == id)
                             {
                                 self.selected = index;
+                            } else if self
+                                .returned
+                                .as_ref()
+                                .is_some_and(|(d, k, _)| *d == reply.device && *k == id)
+                            {
+                                // Just returned from it: an `exit` or a quit agent ended it.
+                                // (A reply already in flight at the return may still list
+                                // it; the mark stays until a listing lacks it, or the next
+                                // attach.)
+                                let (_, _, label) = self.returned.take().unwrap();
+                                self.last_session = None;
+                                self.selected = self.session_rows().len();
+                                self.set_notice(format!("{label} ended"));
                             } else {
                                 self.selected = self.session_rows().len();
                                 self.set_notice(
@@ -272,10 +285,18 @@ impl App {
                         self.externals_changed(reply.device);
                         self.work[reply.device].sessions.retain(|row| row.id != *id);
                         self.work[reply.device].sessions.push(s.clone());
+                        let agent = s.provider != "shell";
                         self.open_session(reply.device, s, false);
                         // (After the attach check, whose own "Checking…" it replaces.)
-                        if let Some(note) = window {
-                            self.set_notice(format!("Moved into cx · {note}"));
+                        // A moved agent runs in its old terminal's shell: quitting it
+                        // leaves that shell (`exit` there ends the session).
+                        let shell = agent.then_some(" · quitting the agent returns to its shell");
+                        if window.is_some() || shell.is_some() {
+                            self.set_notice(format!(
+                                "Moved into cx{}{}",
+                                window.map(|n| format!(" · {n}")).unwrap_or_default(),
+                                shell.unwrap_or_default()
+                            ));
                         }
                     }
                     Err(_) => self.set_notice_as(

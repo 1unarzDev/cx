@@ -175,6 +175,9 @@ enum Cmd {
         dir: Option<String>,
         #[arg(short, long)]
         device: Option<String>,
+        /// When the session ends or you detach, return to the shell instead of cx.
+        #[arg(long)]
+        no_ui: bool,
     },
     /// Stop a session by id or name: CX-managed, adopted, or an agent terminal outside CX.
     Kill {
@@ -191,6 +194,9 @@ enum Cmd {
         terminal: Option<String>,
         #[arg(short, long)]
         device: Option<String>,
+        /// When the session ends or you detach, return to the shell instead of cx.
+        #[arg(long)]
+        no_ui: bool,
     },
     LaunchShell {
         shell: String,
@@ -222,6 +228,9 @@ enum Cmd {
         device: Option<String>,
         #[arg(long)]
         observe: bool,
+        /// When the session ends or you detach, return to the shell instead of cx.
+        #[arg(long)]
+        no_ui: bool,
     },
     Files {
         path: String,
@@ -1794,11 +1803,12 @@ fn run() -> Result<()> {
         Some(Cmd::Codex(a)) => cli::launch(model::CODEX.id, a),
         Some(Cmd::Agy(a)) => cli::launch(model::AGY.id, a),
         Some(Cmd::Opencode(a)) => cli::launch(model::OPENCODE.id, a),
-        Some(Cmd::Shell { dir, device }) => cli::launch(
+        Some(Cmd::Shell { dir, device, no_ui }) => cli::launch(
             "shell",
             cli::LaunchArgs {
                 dir,
                 device,
+                no_ui,
                 ..Default::default()
             },
         ),
@@ -1807,7 +1817,11 @@ fn run() -> Result<()> {
             device,
             yes,
         }) => cli::kill(&session, device, yes),
-        Some(Cmd::Adopt { terminal, device }) => cli::adopt(terminal, device),
+        Some(Cmd::Adopt {
+            terminal,
+            device,
+            no_ui,
+        }) => cli::adopt(terminal, device, no_ui),
         Some(Cmd::Secrets { command }) => secrets::run_cli(command),
         Some(Cmd::Edge { command }) => edge_cli(command),
         Some(Cmd::Device { command }) => {
@@ -1960,6 +1974,7 @@ fn run() -> Result<()> {
             id,
             device: d,
             observe,
+            no_ui,
         }) => {
             let d = device(d)?;
             let list: Vec<Session> =
@@ -1968,7 +1983,11 @@ fn run() -> Result<()> {
                 .iter()
                 .find(|s| s.id == id || s.name == id)
                 .context("session not found")?;
-            sessions::attach(&d, s, observe)
+            if observe {
+                sessions::attach(&d, s, observe)
+            } else {
+                cli::attach(&d, s, !no_ui)
+            }
         }
         Some(Cmd::Files { path, device: d }) => {
             println!(

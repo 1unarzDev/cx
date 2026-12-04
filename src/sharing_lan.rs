@@ -161,7 +161,7 @@ pub fn preview(id: &str, obs: Observation, now: u64) -> Result<Plan> {
         verification: vec!["Verify the proposed gateway is already assigned to the sharing host; never adopt an occupied router address".into(),
             "Inspect IPv6, all SSH listener ports, existing firewall and effective upstream policy".into(),
             "Acquire privilege and owned transaction lock; persist rollback and schedule host-local watchdog before apply".into(),
-            "Verify each robot's DNS and HTTPS plus tranquility NAT counters and preserved SSH/robot routes".into(),
+            "Verify each robot's DNS and HTTPS plus thistledown NAT counters and preserved SSH/robot routes".into(),
             "Verify reverse SSH denial in IPv4 and IPv6 before reporting enforcement".into()] })
 }
 
@@ -174,7 +174,7 @@ mod tests {
             subnet: "192.168.0.0/24".into(),
             gateway: "192.168.0.2".parse().unwrap(),
             recipients: vec![Recipient {
-                id: "blastoise".into(),
+                id: "bramble".into(),
                 address: "192.168.0.147".parse().unwrap(),
                 gateway: "192.168.0.1".parse().unwrap(),
                 dns: vec![],
@@ -188,8 +188,8 @@ mod tests {
     fn host_nat_does_not_claim_internet_without_robot_gateway_dns_and_verification() {
         let p = preview("robot_lan", observation(), 100).unwrap();
         assert!(p.preserves_addresses_and_profiles && !p.ready_for_apply);
-        assert_eq!(p.required_gateway_changes, ["blastoise"]);
-        assert_eq!(p.required_dns_configuration, ["blastoise"]);
+        assert_eq!(p.required_gateway_changes, ["bramble"]);
+        assert_eq!(p.required_dns_configuration, ["bramble"]);
         assert!(p.nft_rules.contains("ct state new reject"));
         assert!(p.nft_rules.contains("ct state established,related"));
         assert!(p
@@ -226,7 +226,7 @@ mod tests {
             preview("robot_lan", o.clone(), 100)
                 .unwrap()
                 .required_gateway_changes,
-            ["blastoise"]
+            ["bramble"]
         );
         o.recipients[0].egress_via_host_verified_at = Some(69);
         let p = preview("robot_lan", o, 100).unwrap();

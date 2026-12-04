@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:?out dir}
 mkdir -p "$out"
 cd "$root"
-for view in hub device:innovation; do
+for view in hub device:ironbridge; do
   for ms in 0 15 30 45 55 65 75 90; do
     t=$((ms * 1000 / 90))
     d=$(mktemp -d "$out/.f.XXXX")

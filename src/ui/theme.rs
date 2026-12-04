@@ -751,9 +751,9 @@ mod tests {
             "laptop",
             "lab-arm",
             "field-rover",
-            "odroid",
-            "jetson",
-            "creation",
+            "bramble-arm-node",
+            "skimmer-gpu-box",
+            "concerto",
         ]
         .iter()
         .map(|k| swatch_index(k))

@@ -26,7 +26,7 @@ fn queued_app() -> (App, mpsc::Receiver<Task>) {
     let mut remote = devices[0].clone();
     remote.id = "remote".into();
     remote.name = "laptop".into();
-    remote.account = "peace".into();
+    remote.account = "bob".into();
     remote.host = "laptop".into();
     remote.target = Some("laptop".into());
     devices.push(remote);
@@ -546,13 +546,13 @@ fn named_neighbors_are_visible_and_manual_add_preserves_selected_observer() {
     let (mut a, _rx) = queued_app();
     observer_network_fixture(&mut a);
     a.network.get_mut(&1).unwrap()["candidates"][0]["hostname"] =
-        serde_json::json!("blastoise-odroid.local");
+        serde_json::json!("bramble-arm-node.local");
     expand_network_observers(&mut a);
     // Neighbours are found in the palette, by name.
-    a.open_palette("blastoise");
+    a.open_palette("bramble");
     let text = capture_app(&a, 120);
     assert!(
-        text.contains("blastoise-odroid.local"),
+        text.contains("bramble-arm-node.local"),
         "hostname missing from the palette: {text}"
     );
     a.input = None;
@@ -560,7 +560,7 @@ fn named_neighbors_are_visible_and_manual_add_preserves_selected_observer() {
     a.device = 2;
     select_network_peer(&mut a, 1);
     a.execute(Action::Add);
-    for c in "roboboat@blastoise-odroid.local".chars() {
+    for c in "robot@bramble-arm-node.local".chars() {
         press(&mut a, c);
     }
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1618,7 +1618,7 @@ fn update_menu_and_notices_identify_the_running_binary() {
 fn long_failed_transfer_details_scroll_and_modal_keys_own_footer() {
     let (mut a, _rx) = file_app();
     let destination = format!("/output/{}/recording.copy-1", "long-path/".repeat(30));
-    a.jobs.insert(0, serde_json::json!({"jobs":[{"key":"fixture","status":"failed","error":"Disk full · free space then retry","route":"fixture route","source_host":"tester@workstation","destination_host":"peace@laptop","source_display":format!("/source/{}", "nested/".repeat(30)),"actual_destinations":[destination]}]}));
+    a.jobs.insert(0, serde_json::json!({"jobs":[{"key":"fixture","status":"failed","error":"Disk full · free space then retry","route":"fixture route","source_host":"tester@workstation","destination_host":"bob@laptop","source_display":format!("/source/{}", "nested/".repeat(30)),"actual_destinations":[destination]}]}));
     a.dialog = Some(Dialog::Jobs);
     for width in [48, 80] {
         let first = capture_app(&a, width);
@@ -2013,7 +2013,7 @@ fn new_from_files_starts_current_execution_location_and_attaches_on_reply() {
     };
     assert_eq!(spec.directory, "/project/remote");
     assert_eq!(spec.provider, "codex");
-    let session = serde_json::json!({"id":"new","name":"Codex","directory":"/project/remote","provider":"codex","account":"peace","host":"laptop","pid":1,"started":"x","boot_id":"boot","external":false,"socket":null});
+    let session = serde_json::json!({"id":"new","name":"Codex","directory":"/project/remote","provider":"codex","account":"bob","host":"laptop","pid":1,"started":"x","boot_id":"boot","external":false,"socket":null});
     a.apply(Reply {
         device_id: None,
         execution_target: None,
@@ -2138,7 +2138,7 @@ fn long_command_scrolls_and_supports_cursor_edits() {
     assert!(a.palette_run_mode());
 }
 fn container_fixture(tag: char, dev: bool) -> crate::containers::Container {
-    serde_json::from_value(serde_json::json!({"engine":"fixture","id":tag.to_string().repeat(64),"name":if dev{"roboboat_dev"}else{"server_service"},"image":"fixture:latest","state":"running","started_at":"fingerprint","devcontainer":dev,"evidence":if dev{"Dev Containers labels"}else{"Docker container"},"user":"robot","folder":"/workspace","workspace":null,"config":null,"network":"host","networks":["host"],"ports":{},"allowed":false})).unwrap()
+    serde_json::from_value(serde_json::json!({"engine":"fixture","id":tag.to_string().repeat(64),"name":if dev{"robot_dev"}else{"server_service"},"image":"fixture:latest","state":"running","started_at":"fingerprint","devcontainer":dev,"evidence":if dev{"Dev Containers labels"}else{"Docker container"},"user":"robot","folder":"/workspace","workspace":null,"config":null,"network":"host","networks":["host"],"ports":{},"allowed":false})).unwrap()
 }
 #[test]
 fn container_mutations_pin_scope_while_commands_stay_in_terminal() {
@@ -2405,7 +2405,7 @@ fn watch_key_attaches_highlighted_session_read_only_and_is_contextual() {
     a.device = 2;
     a.focus = Focus::Workspace;
     a.view = View::Work;
-    a.work[1].sessions=vec![serde_json::from_value(serde_json::json!({"id":"watch-proof","name":"fixture","directory":"/workspace","provider":"shell","account":"peace","host":"laptop","pid":123,"started":"proof","boot_id":"boot","external":false,"socket":null})).unwrap()];
+    a.work[1].sessions=vec![serde_json::from_value(serde_json::json!({"id":"watch-proof","name":"fixture","directory":"/workspace","provider":"shell","account":"bob","host":"laptop","pid":123,"started":"proof","boot_id":"boot","external":false,"socket":null})).unwrap()];
     press(&mut a, 'W');
     assert!(a.pending_attach.is_none());
     let task = rx.try_recv().unwrap();
@@ -2615,7 +2615,7 @@ fn agent_stop_confirms_exact_provider_and_refuses_old_helper() {
 #[test]
 fn matching_live_session_offers_reuse_and_explicit_new() {
     let (mut a, rx) = queued_app();
-    let session: Session=serde_json::from_value(serde_json::json!({"id":"same","name":"existing","directory":"/project","provider":"codex","account":"peace","host":"laptop","pid":1,"started":"x","boot_id":"boot","external":false,"socket":null})).unwrap();
+    let session: Session=serde_json::from_value(serde_json::json!({"id":"same","name":"existing","directory":"/project","provider":"codex","account":"bob","host":"laptop","pid":1,"started":"x","boot_id":"boot","external":false,"socket":null})).unwrap();
     a.work[1].sessions.push(session);
     a.start_at(1, "/project".into(), "codex".into());
     assert!(matches!(a.dialog, Some(Dialog::SessionPicker(..))));
@@ -2806,7 +2806,7 @@ fn jobs_cancel_owner_and_retry_same_idempotency_spec() {
         key: "test-transfer".into(),
     };
     a.submitted.insert(spec.key.clone(), spec);
-    a.jobs.insert(0,serde_json::json!({"jobs":[{"key":"test-transfer","status":"running","source_host":"peace@laptop","destination_host":"tester@workstation","route":"direct on laptop","bytes":2,"total":10}]}));
+    a.jobs.insert(0,serde_json::json!({"jobs":[{"key":"test-transfer","status":"running","source_host":"bob@laptop","destination_host":"tester@workstation","route":"direct on laptop","bytes":2,"total":10}]}));
     a.dialog = Some(Dialog::Jobs);
     a.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
     let task = rx.try_recv().unwrap();
@@ -4272,7 +4272,7 @@ fn boxed_confirmation_variant_captures() {
                         .draw(|frame| {
                             render(frame, &a);
                             let detail = if stop {
-                                "Remove laptop from cx?\npeace@laptop"
+                                "Remove laptop from cx?\nbob@laptop"
                             } else {
                                 "Deletion cannot be undone.\ntester@workstation\n• alpha.txt"
                             };
@@ -4319,7 +4319,7 @@ fn boxed_confirmation_variant_captures() {
                         "Deletion cannot be"
                     }));
                     assert!(text.contains(if stop {
-                        "peace@laptop"
+                        "bob@laptop"
                     } else {
                         "tester@workstation"
                     }));
@@ -4450,7 +4450,7 @@ fn scoped_sessions_have_evidence_based_devcontainer_labels_at_all_widths() {
     a.containers.insert(0, vec![c.clone()]);
     let mut session = disposable_shell();
     session.container = Some(c.scope());
-    session.name = "roboboat_dev · shell".into();
+    session.name = "robot_dev · shell".into();
     session.directory = c.folder.clone();
     a.work[0].sessions.push(session.clone());
     a.work[0].fetched = transport::now();
@@ -4837,7 +4837,7 @@ fn container_clipboard_survives_navigation_and_submits_both_scopes() {
             .as_ref()
             .unwrap()
             .source_label
-            .contains("roboboat_dev"));
+            .contains("robot_dev"));
         a.open_scoped_browser(1, "/files".into(), Some(destination.clone()));
         let _ = rx.try_iter().collect::<Vec<_>>();
         a.browser.as_mut().unwrap().loading = false;
@@ -7366,7 +7366,7 @@ fn hidden_toggle_onto_a_folder_prefetches_its_listing() {
     assert!(draw_text(&a).contains("No items"), "{}", draw_text(&a));
 }
 fn external_agent() -> Session {
-    serde_json::from_value(serde_json::json!({"id":"ext-0123456789abcdef","name":"claude · api","directory":"/home/peace/api","provider":"claude","host":"laptop","account":"peace","pid":4321,"started":"ext:12345","boot_id":"b","external":true,"socket":null,
+    serde_json::from_value(serde_json::json!({"id":"ext-0123456789abcdef","name":"claude · api","directory":"/home/bob/api","provider":"claude","host":"laptop","account":"bob","pid":4321,"started":"ext:12345","boot_id":"b","external":true,"socket":null,
         "origin":{"kind":"terminal","tty":"/dev/pts/3","leader":{"pid":4321,"start_ticks":"12345"},"holder":{"pid":4300,"start_ticks":"12300"}}})).unwrap()
 }
 fn reply(a: &App, device: usize, op: Operation, result: Result<Value>) -> Reply {

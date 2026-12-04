@@ -34,7 +34,7 @@ def main():
     viewer = outside = None
     try:
         env.env['CX_REDUCED_MOTION'] = '1'
-        local = dict(id='local', name='tranquility', target=None, account='fx', host='tranquility',
+        local = dict(id='local', name='thistledown', target=None, account='fx', host='thistledown',
                      status='unknown', observed_at=0)
         (env.state / 'devices.json').write_text(json.dumps([local]))
         sock = str(env.state / 'managed.sock')

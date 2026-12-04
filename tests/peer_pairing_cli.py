@@ -32,14 +32,14 @@ assert 'ForwardAgent=no' in args, 'pairing must not forward credentials'
 assert args[-1]=='exec ~/.local/bin/cx helper', 'fixed helper command required'
 target=args[-2]
 root=pathlib.Path(os.environ['CX_PAIR_FIXTURE'])
-if target=='conception@creation.example': endpoint='creation'; account='conception'
-elif target=='tester@innovation.example': endpoint='innovation'; account='tester'
-elif target=='tester@stale.example': endpoint='innovation'; account='tester'
+if target=='carol@concerto.example': endpoint='concerto'; account='carol'
+elif target=='tester@ironbridge.example': endpoint='ironbridge'; account='tester'
+elif target=='tester@stale.example': endpoint='ironbridge'; account='tester'
 else: raise AssertionError('unexpected fixture SSH target')
 mode=os.environ['CX_PAIR_MODE']
 with (root/'connections.jsonl').open('a') as log:
     log.write(json.dumps(dict(target=target,pid=os.getpid()))+'\n')
-if endpoint=='innovation' and mode=='reverse-trust':
+if endpoint=='ironbridge' and mode=='reverse-trust':
     sys.stderr.write('Host key verification failed.\n');sys.exit(255)
 if target=='tester@stale.example' and mode=='stale-target-failure':
     sys.stderr.write('No route to host\n');sys.exit(255)
@@ -62,13 +62,13 @@ try:
             log.write(json.dumps(dict(endpoint=endpoint,target=target,pid=os.getpid(),op=request['op']['op']))+'\n')
         # Distinct machines would have distinct kernel hostnames. Keep actual
         # account/machine identity while avoiding a same-host display-name collision.
-        if endpoint=='creation' and request['op']['op']=='peer_enroll':
+        if endpoint=='concerto' and request['op']['op']=='peer_enroll':
             request['op']['args']['peer']['name']='fixture-source'
             request['op']['args']['peer']['host']='fixture-source'
         write(child.stdin,request);response=read(child.stdout)
-        if endpoint=='creation' and mode=='old-helper' and request['op']['op']=='info':
+        if endpoint=='concerto' and mode=='old-helper' and request['op']['op']=='info':
             response['result']['capabilities']=[c for c in response['result']['capabilities'] if c!='peer-enroll-v1']
-        if endpoint=='innovation' and mode=='reverse-identity' and request['op']['op']=='info':
+        if endpoint=='ironbridge' and mode=='reverse-identity' and request['op']['op']=='info':
             response['result']['machine_id']='wrong-return-machine'
         if target=='tester@stale.example' and mode=='stale-target-identity' and request['op']['op']=='info':
             response['result']['machine_id']='wrong-preserved-machine'
@@ -85,17 +85,17 @@ with tempfile.TemporaryDirectory(prefix="cx-peer-pair-") as temporary:
     wrapper = tools / "ssh"
     wrapper.write_text(WRAPPER)
     wrapper.chmod(0o700)
-    for endpoint in ("innovation", "creation"):
+    for endpoint in ("ironbridge", "concerto"):
         (root / endpoint / "home/.ssh").mkdir(parents=True)
         (root / endpoint / "home/.ssh/config").write_text("# fixture configuration\n")
         (root / endpoint / "home/.ssh/known_hosts").write_text("# fixture trust\n")
         (root / endpoint / "state/cx").mkdir(parents=True)
         (root / endpoint / "state/cx").chmod(0o700)
 
-    def env(endpoint="innovation", mode="success"):
+    def env(endpoint="ironbridge", mode="success"):
         return dict(os.environ, HOME=str(root / endpoint / "home"),
                     XDG_STATE_HOME=str(root / endpoint / "state"),
-                    USER="tester" if endpoint == "innovation" else "conception",
+                    USER="tester" if endpoint == "ironbridge" else "carol",
                     PATH=str(tools) + os.pathsep + os.environ["PATH"],
                     CX_PAIR_FIXTURE=str(root), CX_PAIR_BINARY=binary, CX_PAIR_MODE=mode)
 
@@ -103,18 +103,18 @@ with tempfile.TemporaryDirectory(prefix="cx-peer-pair-") as temporary:
         return root / endpoint / "state/cx" / filename
 
     def reset(identity=None):
-        for endpoint in ("innovation", "creation"):
+        for endpoint in ("ironbridge", "concerto"):
             for filename in ("devices.json", "device-policies.json", "routes.json"):
                 state(endpoint, filename).unlink(missing_ok=True)
-        state("innovation", "devices.json").write_text(json.dumps([
-            device("tester", "innovation", None, "local"),
-            device("conception", "creation", "conception@creation.example", identity),
+        state("ironbridge", "devices.json").write_text(json.dumps([
+            device("tester", "ironbridge", None, "local"),
+            device("carol", "concerto", "carol@concerto.example", identity),
         ]))
         (root / "requests.jsonl").write_text("")
         (root / "connections.jsonl").write_text("")
 
-    def pair(mode="success", target="tester@innovation.example"):
-        return subprocess.run([binary, "device", "pair", "creation", "--return-target", target],
+    def pair(mode="success", target="tester@ironbridge.example"):
+        return subprocess.run([binary, "device", "pair", "concerto", "--return-target", target],
                               env=env(mode=mode), capture_output=True, text=True, timeout=15)
 
     def policy(endpoint, identity):
@@ -122,7 +122,7 @@ with tempfile.TemporaryDirectory(prefix="cx-peer-pair-") as temporary:
         return json.loads(path.read_text()).get("devices", {}).get(identity, {}).get("access", "directed") if path.exists() else "directed"
 
     def unchanged_security_files():
-        for endpoint in ("innovation", "creation"):
+        for endpoint in ("ironbridge", "concerto"):
             home = root / endpoint / "home"
             assert (home / ".ssh/config").read_text() == "# fixture configuration\n"
             assert (home / ".ssh/known_hosts").read_text() == "# fixture trust\n"
@@ -132,20 +132,20 @@ with tempfile.TemporaryDirectory(prefix="cx-peer-pair-") as temporary:
     reset()
     result = pair()
     assert result.returncode == 0, result.stderr
-    peers = json.loads(state("creation", "devices.json").read_text())
+    peers = json.loads(state("concerto", "devices.json").read_text())
     reciprocal = [p for p in peers if p["target"] is not None]
     assert len(reciprocal) == 1, peers
     assert reciprocal[0]["id"] == f"{machine}:tester", reciprocal
-    assert reciprocal[0]["target"] == "tester@innovation.example", reciprocal
+    assert reciprocal[0]["target"] == "tester@ironbridge.example", reciprocal
     assert reciprocal[0]["account"] == "tester", reciprocal
-    assert policy("innovation", f"{machine}:conception") == "core"
-    assert policy("creation", f"{machine}:tester") == "core"
+    assert policy("ironbridge", f"{machine}:carol") == "core"
+    assert policy("concerto", f"{machine}:tester") == "core"
     # Repeating a verified pairing does not duplicate the return endpoint.
     result = pair()
     assert result.returncode == 0, result.stderr
-    assert len([p for p in json.loads(state("creation", "devices.json").read_text()) if p["target"]]) == 1
+    assert len([p for p in json.loads(state("concerto", "devices.json").read_text()) if p["target"]]) == 1
     requests = [json.loads(line) for line in (root / "requests.jsonl").read_text().splitlines()]
-    assert any(r["endpoint"] == "innovation" and r["op"] == "info" for r in requests), requests
+    assert any(r["endpoint"] == "ironbridge" and r["op"] == "info" for r in requests), requests
     # The same newly opened SSH channel must verify identity and apply mutation.
     # Verifying one connection while mutating an old cached channel is unsafe.
     mutations = [r for r in requests if r["op"] == "peer_enroll"]
@@ -161,34 +161,34 @@ with tempfile.TemporaryDirectory(prefix="cx-peer-pair-") as temporary:
     for mode in ("stale-target-failure", "stale-target-identity"):
         reset()
         retained = device("tester", "fixture-source", "tester@stale.example")
-        state("creation", "devices.json").write_text(json.dumps([retained]))
-        state("creation", "device-policies.json").write_text(json.dumps({
+        state("concerto", "devices.json").write_text(json.dumps([retained]))
+        state("concerto", "device-policies.json").write_text(json.dumps({
             "devices": {retained["id"]: {"access": "core", "availability": "usually_up"}}
         }))
-        state("creation", "device-policies.json").chmod(0o600)
-        previous_devices = state("creation", "devices.json").read_bytes()
-        previous_policy = state("creation", "device-policies.json").read_bytes()
-        previous_source = state("innovation", "devices.json").read_bytes()
+        state("concerto", "device-policies.json").chmod(0o600)
+        previous_devices = state("concerto", "devices.json").read_bytes()
+        previous_policy = state("concerto", "device-policies.json").read_bytes()
+        previous_source = state("ironbridge", "devices.json").read_bytes()
         result = pair(mode)
         assert result.returncode != 0, (mode, result.stdout)
-        assert state("creation", "devices.json").read_bytes() == previous_devices, mode
-        assert state("creation", "device-policies.json").read_bytes() == previous_policy, mode
-        assert state("innovation", "devices.json").read_bytes() == previous_source, mode
-        assert policy("innovation", f"{machine}:conception") == "directed", mode
+        assert state("concerto", "devices.json").read_bytes() == previous_devices, mode
+        assert state("concerto", "device-policies.json").read_bytes() == previous_policy, mode
+        assert state("ironbridge", "devices.json").read_bytes() == previous_source, mode
+        assert policy("ironbridge", f"{machine}:carol") == "directed", mode
         connections = [json.loads(line) for line in (root / "connections.jsonl").read_text().splitlines()]
-        assert any(c["target"] == "tester@innovation.example" for c in connections), connections
+        assert any(c["target"] == "tester@ironbridge.example" for c in connections), connections
         assert any(c["target"] == "tester@stale.example" for c in connections), connections
         unchanged_security_files()
 
-    for mode, identity in (("old-helper", None), ("success", "wrong-machine:conception"),
+    for mode, identity in (("old-helper", None), ("success", "wrong-machine:carol"),
                            ("reverse-trust", None), ("reverse-identity", None)):
         reset(identity)
-        previous = state("innovation", "devices.json").read_bytes()
+        previous = state("ironbridge", "devices.json").read_bytes()
         result = pair(mode)
         assert result.returncode != 0, (mode, result.stdout)
-        assert state("innovation", "devices.json").read_bytes() == previous, mode
-        assert not state("creation", "devices.json").exists(), mode
-        assert policy("innovation", identity or f"{machine}:conception") == "directed", mode
+        assert state("ironbridge", "devices.json").read_bytes() == previous, mode
+        assert not state("concerto", "devices.json").exists(), mode
+        assert policy("ironbridge", identity or f"{machine}:carol") == "directed", mode
         requests = [json.loads(line) for line in (root / "requests.jsonl").read_text().splitlines()]
         if mode == "old-helper" or identity:
             assert not any(r["op"] == "peer_enroll" for r in requests), requests
@@ -198,7 +198,7 @@ with tempfile.TemporaryDirectory(prefix="cx-peer-pair-") as temporary:
     def receiver(peer):
         request = dict(version=1, id="receiver-test", op=dict(op="peer_enroll", args=dict(peer=peer)))
         payload = json.dumps(request).encode()
-        result = subprocess.run([binary, "helper"], env=env("creation"),
+        result = subprocess.run([binary, "helper"], env=env("concerto"),
                                 input=b"CX1 " + str(len(payload)).encode() + b"\n" + payload,
                                 capture_output=True, timeout=15)
         assert result.returncode == 0, result.stderr
@@ -207,35 +207,35 @@ with tempfile.TemporaryDirectory(prefix="cx-peer-pair-") as temporary:
         return json.loads(payload)
 
     reset()
-    response = receiver(device("conception", "self", "conception@creation.example"))
+    response = receiver(device("carol", "self", "carol@concerto.example"))
     assert response["error"], response
-    assert not state("creation", "devices.json").exists()
-    collision = [device("intruder", "existing", "tester@innovation.example", "other-machine:intruder")]
-    state("creation", "devices.json").write_text(json.dumps(collision))
-    previous = state("creation", "devices.json").read_bytes()
-    response = receiver(device("tester", "fixture-source", "tester@innovation.example"))
+    assert not state("concerto", "devices.json").exists()
+    collision = [device("intruder", "existing", "tester@ironbridge.example", "other-machine:intruder")]
+    state("concerto", "devices.json").write_text(json.dumps(collision))
+    previous = state("concerto", "devices.json").read_bytes()
+    response = receiver(device("tester", "fixture-source", "tester@ironbridge.example"))
     assert response["error"], response
-    assert state("creation", "devices.json").read_bytes() == previous
+    assert state("concerto", "devices.json").read_bytes() == previous
     unchanged_security_files()
 
     # Reciprocal pairing cannot silently promote an already directed receiver peer.
     reset()
-    directed = device("tester", "fixture-source", "tester@innovation.example")
-    state("creation", "devices.json").write_text(json.dumps([directed]))
-    previous = state("creation", "devices.json").read_bytes()
+    directed = device("tester", "fixture-source", "tester@ironbridge.example")
+    state("concerto", "devices.json").write_text(json.dumps([directed]))
+    previous = state("concerto", "devices.json").read_bytes()
     result = pair()
     assert result.returncode != 0, result.stdout
-    assert state("creation", "devices.json").read_bytes() == previous
-    assert policy("creation", directed["id"]) == "directed"
-    assert policy("innovation", f"{machine}:conception") == "directed"
+    assert state("concerto", "devices.json").read_bytes() == previous
+    assert policy("concerto", directed["id"]) == "directed"
+    assert policy("ironbridge", f"{machine}:carol") == "directed"
     unchanged_security_files()
 
     # A local alias or wrong account is not a portable return address.
-    for target in ("innovation", "other@innovation.example"):
+    for target in ("ironbridge", "other@ironbridge.example"):
         reset()
         result = pair(target=target)
         assert result.returncode != 0, result.stdout
-        assert not state("creation", "devices.json").exists()
+        assert not state("concerto", "devices.json").exists()
         assert not (root / "requests.jsonl").read_text(), "invalid endpoint reached SSH"
         unchanged_security_files()
 

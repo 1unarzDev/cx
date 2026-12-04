@@ -6,7 +6,7 @@ Implementation branch: `feature/robot-mesh-sharing`. This is a tested access pol
 
 A mesh viewer opens SSH to every hop using its own identity. OpenSSH ProxyJump supplies transport; no private keys or forwarded agents are installed on robots. The robot account accepts explicitly enrolled mesh public keys. Discovery describes a possible path, while authorization permits the original viewer to authenticate to its destination and every transit host. These are separate facts.
 
-`cx add roboboat@ADDRESS --via tranquility --minimal` installs a signed architecture-matched helper without installing optional packages. Existing full enrollment still checks the normal utilities. Files and read-only network observation work on a minimal host; terminal sessions need tmux and PDF conversion needs the usual converters. Enrollment does not make those tools available.
+`cx add robot@ADDRESS --via thistledown --minimal` installs a signed architecture-matched helper without installing optional packages. Existing full enrollment still checks the normal utilities. Files and read-only network observation work on a minimal host; terminal sessions need tmux and PDF conversion needs the usual converters. Enrollment does not make those tools available.
 
 The directed graph has mesh/downstream roles, approved reachability edges, independent viewer grants and authenticated timestamps. `cx access FROM TO --graph FILE` reviews the shortest approved route, bounded to four jumps. `--install-route` stores that path for an already enrolled destination. The input is an explicit administrator policy snapshot, not independently authenticated evidence from another host. Every transit host needs a grant for the original viewer. Duplicate targets are rejected: use separate aliases for equal private addresses behind different gateways. A downstream node cannot acquire a mesh SSH grant. Fresh successful checks in both directions establish a bidirectional label; an absent reverse grant means **not granted**, not firewall-enforced denial.
 
@@ -25,7 +25,7 @@ Pairs without a record keep their migrated posture: core devices are `key` both 
 
 ## Gateway selection without changing robot profiles
 
-The intended sharing gateway is tranquility's existing `192.168.0.2`. DD-WRT at `.1` owns its address; CX must never adopt `.1` as an alias. Fresh tranquility DHCP observation advertised routers `.1`, despite the intended `.2` setting. Root cause: DD-WRT's dnsmasq adds an interface-tagged `dhcp-option=br0,3,<lan_ipaddr>` that outranks an untagged option 3, so the router option must be tagged `br0` too. Verify with the lease a client actually receives.
+The intended sharing gateway is thistledown's existing `192.168.0.2`. DD-WRT at `.1` owns its address; CX must never adopt `.1` as an alias. Fresh thistledown DHCP observation advertised routers `.1`, despite the intended `.2` setting. Root cause: DD-WRT's dnsmasq adds an interface-tagged `dhcp-option=br0,3,<lan_ipaddr>` that outranks an untagged option 3, so the router option must be tagged `br0` too. Verify with the lease a client actually receives.
 
 Choose the smallest effective change:
 
@@ -43,16 +43,16 @@ The production transaction must use a root-owned narrowly scoped helper, an owne
 
 For an established robot LAN, dedicated source-scoped NAT is preferable to replacing the Ethernet profile with NetworkManager shared mode. Preserve unrelated firewall tables and normal robotics traffic. Existing firewall chains can still reject traffic after an accept in CX's chain; real packets must verify the complete path.
 
-Reverse SSH enforcement is a separate acceptance gate. The preview blocks IPv4 new TCP/22 traffic from listed robot addresses to the sharing host and listed mesh addresses while preserving established replies. This does not cover direct robot-to-mesh LAN paths that bypass tranquility, alternate SSH ports, IPv6, address changes, or arbitrary relays. Inventory every mesh LAN/overlay SSH listener and robot IPv4/IPv6 path; place owned enforcement on the actual paths before claiming robots cannot SSH back. Absence of reverse public keys is insufficient. Scoped ordinary-network protection is not isolation from an administrator who can alter the robot's firewall or identity.
+Reverse SSH enforcement is a separate acceptance gate. The preview blocks IPv4 new TCP/22 traffic from listed robot addresses to the sharing host and listed mesh addresses while preserving established replies. This does not cover direct robot-to-mesh LAN paths that bypass thistledown, alternate SSH ports, IPv6, address changes, or arbitrary relays. Inventory every mesh LAN/overlay SSH listener and robot IPv4/IPv6 path; place owned enforcement on the actual paths before claiming robots cannot SSH back. Absence of reverse public keys is insufficient. Scoped ordinary-network protection is not isolation from an administrator who can alter the robot's firewall or identity.
 
 After trial activation, verify each robot's DNS, public HTTPS, observed source-NAT counters, preserved management/robot-local connectivity, permitted mesh-to-robot SSH, and negative reverse checks on every inventoried path. Commit only after these succeed. Missing privilege/evidence must leave sharing unconfirmed rather than advertise internet access.
 
 ## Observed live state
 
-- Blastoise is Fedora CoreOS ARM64, with `.147` and `.152` on the same device. Its existing host key was verified through tranquility. CX-tagged inbound public keys for innovation, tranquility and verybeautifulserver were installed while preserving unrelated entries. No reverse keys were installed.
-- Innovation authenticated through tranquility to blastoise, installed the signed v0.1.31 ARM64 helper in minimal mode and enrolled `roboboat@192.168.0.147`. Its network helper responds. Its existing default still points at `.1`; robot addresses/profiles/routes were not changed. Earlier DNS/public-internet checks failed. No subsequent live internet success is claimed.
-- `.153` is squirtle-jetson, confirmed by its own trusted host key and hostname. It has not been enrolled as squirtle-odroid. Squirtle-odroid's address remains unresolved.
-- Tranquility already has `.2`, IPv4 forwarding and WARP; noninteractive sudo is unavailable. No router, WARP, firewall, profile or robot networking changes were made during this implementation.
+- Bramble is Fedora CoreOS ARM64, with `.147` and `.152` on the same device. Its existing host key was verified through thistledown. CX-tagged inbound public keys for ironbridge, thistledown and homelab were installed while preserving unrelated entries. No reverse keys were installed.
+- Ironbridge authenticated through thistledown to bramble, installed the signed v0.1.31 ARM64 helper in minimal mode and enrolled `robot@192.168.0.147`. Its network helper responds. Its existing default still points at `.1`; robot addresses/profiles/routes were not changed. Earlier DNS/public-internet checks failed. No subsequent live internet success is claimed.
+- `.153` is skimmer-gpu-box, confirmed by its own trusted host key and hostname. It has not been enrolled as skimmer-arm-box. Skimmer-arm-box's address remains unresolved.
+- Thistledown already has `.2`, IPv4 forwarding and WARP; noninteractive sudo is unavailable. No router, WARP, firewall, profile or robot networking changes were made during this implementation.
 
 ## Verification
 

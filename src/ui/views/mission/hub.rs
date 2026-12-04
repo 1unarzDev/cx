@@ -160,7 +160,7 @@ fn vitals(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice, ghost: bool) {
         ) + 2;
     }
     // Keys: the device's letter, then what it leads to, as two visible steps (the `c`
-    // that follows a letter is claude, never the creation device).
+    // that follows a letter is claude, never the concerto device).
     // Each chip's tap is its keys' (`i s` attaches slot s of this device, not the
     // hub's selection).
     let first = cx.s.sessions_on(&d.id).next();

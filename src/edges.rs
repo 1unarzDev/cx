@@ -928,7 +928,7 @@ mod tests {
             devices: vec![
                 local,
                 device("m1:robot", "lab-arm", "robot@100.96.0.2"),
-                device("m2:robot", "jetson", "robot@192.168.0.7"),
+                device("m2:robot", "gpu-box", "robot@192.168.0.7"),
                 device("m3:robot", "rover", "rover"),
             ],
             core: ["m1:robot".to_string()].into(),
@@ -1111,7 +1111,10 @@ mod tests {
     fn directed_promotion_and_no_change_consequences() {
         let s = snapshot();
         let p = plan_with(&s, change("m2:robot", LOCAL, Policy::Key)).unwrap();
-        assert_eq!(p.consequences, ["jetson will reach laptop with its cx key"]);
+        assert_eq!(
+            p.consequences,
+            ["gpu-box will reach laptop with its cx key"]
+        );
         assert_eq!(
             p.steps,
             vec![Step::InstallKey {
@@ -1152,7 +1155,7 @@ mod tests {
     #[test]
     fn only_recorded_decisions_gate_key_setup() {
         let s = snapshot();
-        // Directed today refuses jetson → laptop, but explicit pairing may promote it.
+        // Directed today refuses gpu-box → laptop, but explicit pairing may promote it.
         assert!(s.key_allowed("m2:robot", LOCAL));
         let one = s.with_edges(s.changed(&change(LOCAL, "m1:robot", Policy::OneWay)));
         assert!(one.key_allowed(LOCAL, "m1:robot"));
@@ -1165,7 +1168,7 @@ mod tests {
     fn key_on_directed_device_keeps_reverse_migrated_and_pairable() {
         let s = snapshot();
         let p = plan_with(&s, change(LOCAL, "m2:robot", Policy::Key)).unwrap();
-        assert_eq!(p.consequences, ["no access change for laptop and jetson"]);
+        assert_eq!(p.consequences, ["no access change for laptop and gpu-box"]);
         // No hidden reverse refusal: only the requested direction is recorded.
         assert_eq!(p.records.len(), 1);
         let next = s.with_edges(s.changed(&p.change));

@@ -267,7 +267,7 @@ At XS each session uses 2 rows (identity, then path tail) and the peek shrinks t
  ▌● laptop        ⌂ local         2      ·          now
  │● lab-arm       ◆ team ⇄ key    1      12ms ▁▂▁▃  3s
  │✕ field-rover   ◆ team → pwd    0      ·          5m
-  ◌ jetson-01     ↳ lab-arm → key 0      checking…
+  ◌ sensor-01     ↳ lab-arm → key 0      checking…
   ~ 192.168.x.x   ~ lan (via lab-arm)    ssh open   40s
   + Add device
 ```
@@ -289,7 +289,7 @@ See section 10 for rendering. **L (200x60)**:
 ┃         │ lan eth0                ┆         │ jump ↳                             ┆                            ┃│                                  │
 ┃         ┊                         ╰┄┄┄┄┄┄┄┄┄│┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄╯                            ┃│ Policy                           │
 ┃  ╭──────┴────────╮                         ╰─────────▶╭──────────────╮                                       ┃│  (•) key auto      1             │
-┃  │ ~ 10 LAN  +   │                            key →   │ ◌ jetson-01  │                                       ┃│  ( ) password req. 2             │
+┃  │ ~ 10 LAN  +   │                            key →   │ ◌ sensor-01  │                                       ┃│  ( ) password req. 2             │
 ┃  │ 1 ssh-open    │                                    │ ↳ via lab-arm│                                       ┃│  ( ) one-way →     3             │
 ┃  ╰───────────────╯                                    ╰──────────────╯                                       ┃│  ( ) none          4             │
 ┃                                                                                                              ┃│                                  │
@@ -309,7 +309,7 @@ See section 10 for rendering. **L (200x60)**:
 ┃▌● laptop  ⌂ you              ┃
 ┃ ├━▶ ● lab-arm ◆ ⇄ key 12ms   ┃
 ┃ │   ├━▶ ✕ field-rover ◆ → pwd┃
-┃ │   └─▶ ◌ jetson-01 ↳ key    ┃
+┃ │   └─▶ ◌ sensor-01 ↳ key    ┃
 ┃ └┄  ~ 10 LAN (eth0)    +     ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
  [ Open ] [ Policy ] [ Enrol ]

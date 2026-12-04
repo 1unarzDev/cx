@@ -11,7 +11,7 @@ state=pathlib.Path(os.environ.get('XDG_STATE_HOME',str(pathlib.Path.home()/'.loc
 devices=json.loads((state/'devices.json').read_text())
 evidence=pathlib.Path('local-evidence/provider-picker'); evidence.mkdir(parents=True,exist_ok=True)
 results=[]
-for name,expected in [('innovation',['Claude','Codex']),('tranquility',['Codex']),('verybeautifulserver',[])]:
+for name,expected in [('ironbridge',['Claude','Codex']),('thistledown',['Codex']),('homelab',[])]:
  index=next(i for i,d in enumerate(devices) if d['name']==name or d['host']==name)
  with tempfile.TemporaryDirectory(prefix='cx-provider-picker-') as root:
   test_state=pathlib.Path(root)/'cx';test_state.mkdir()

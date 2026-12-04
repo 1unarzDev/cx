@@ -1636,7 +1636,7 @@ pub(super) fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) 
 
 /// The launch row under a device's tiles: `start  c claude  x codex  n shell`, the same
 /// component, label column and colours as the empty panel's.
-/// `◆ 2 need you · innovation, creation  H devices`, ending at `right`: the other devices
+/// `◆ 2 need you · ironbridge, concerto  H devices`, ending at `right`: the other devices
 /// with a session waiting on you (the names go first when they do not fit; nothing when
 /// none waits or not even the count fits).
 fn elsewhere(cx: &Cx, buf: &mut Buffer, x0: u16, y: u16, right: u16, d: &LabDevice) {
@@ -2111,7 +2111,7 @@ pub(super) fn attached(cx: &Cx, buf: &mut Buffer, x: &LabSession) {
     cx.hit(Rect::new(a.x, y, 3, 1), "hub");
     let sep = cx.g(" › ", " / ");
     bx += cx.put(buf, bx, y, 3, sep, cx.ink(Tok::Faint, 1.0));
-    // `cx › innovation › i a refactor transport`: the session's address sits before
+    // `cx › ironbridge › i a refactor transport`: the session's address sits before
     // its title exactly as on its tile (one address everywhere); phones drop the name.
     if let Some(d) = cx.s.device(&x.device).filter(|_| a.width >= 60) {
         let x0 = bx;
@@ -3484,7 +3484,7 @@ fn edge_of<'a>(cx: &Cx<'a>, id: &str) -> Option<(&'a LabEdge, bool)> {
 }
 
 fn edge_editor(cx: &Cx, buf: &mut Buffer, r: Rect, id: &str) {
-    // The id names the opener first (`i e t` opens `innovation-tranquility`), so the
+    // The id names the opener first (`i e t` opens `ironbridge-thistledown`), so the
     // opener's outbound direction is the first lane and takes the lowercase keys.
     let Some((e, flipped)) = edge_of(cx, id) else {
         return;

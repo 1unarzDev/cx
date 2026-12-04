@@ -556,9 +556,9 @@ mod tests {
     #[test]
     fn overlay_addresses_group_devices_without_mesh_state() {
         let devices = vec![
-            dev("tranquility", None),
-            dev("innovation", Some("lunar@100.96.0.21")),
-            dev("creation", Some("lunar@creation.mesh.example.net")),
+            dev("thistledown", None),
+            dev("ironbridge", Some("dana@100.96.0.21")),
+            dev("concerto", Some("dana@concerto.mesh.example.net")),
             dev("pi", Some("pi@100.101.2.3")),
             dev("nas", Some("nas.lan")),
             dev("cgnat", Some("x@100.64.9.9")),
@@ -601,9 +601,9 @@ mod tests {
         // (vitals_replied without an App: the same steps.)
         let feed = |v: &mut Vitals, s: Option<Value>| {
             let mut a = viewmodel::tests::hub_app();
-            a.vitals.insert("inno".into(), std::mem::take(v));
+            a.vitals.insert("ironbridge".into(), std::mem::take(v));
             a.vitals_replied(1, s.ok_or_else(|| anyhow::anyhow!("lost")));
-            *v = a.vitals.remove("inno").unwrap();
+            *v = a.vitals.remove("ironbridge").unwrap();
         };
         feed(&mut v, Some(sample(100, 1000, 10.0)));
         assert!(v.metrics().is_none(), "one sample has no cpu yet");
@@ -685,8 +685,8 @@ mod tests {
     #[test]
     fn members_map_to_devices_by_address_then_name() {
         let devices = [
-            dev("tranquility", None),
-            dev("innovation", Some("me@100.96.0.7")),
+            dev("thistledown", None),
+            dev("ironbridge", Some("me@100.96.0.7")),
             dev("nas", Some("nas-alias")),
         ];
         let m = |name: &str, ip: Option<&str>, dns: Option<&str>| Member {
@@ -714,7 +714,7 @@ mod tests {
             id: "w".into(),
             name: "w".into(),
             backend: MeshBackend::CloudflareWarp,
-            members: vec![m("innovation", Some("100.96.0.7"), None)],
+            members: vec![m("ironbridge", Some("100.96.0.7"), None)],
         };
         assert_eq!(
             mesh_route(std::slice::from_ref(&mesh), &devices[1]),

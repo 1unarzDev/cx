@@ -3918,9 +3918,9 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
         said!(
             ags,
             "resume claude / codex",
-            "resume claude / codex / agy",
+            "resume claude / codex / antigravity",
             "resume claude / codex / opencode",
-            "resume claude/codex/agy/opencode"
+            "resume claude/codex/antigravity/opencode"
         )
     };
     let mut groups: Vec<Group> = match ctx {
@@ -3984,9 +3984,9 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                             said!(
                                 anywhere,
                                 "claude / codex / shell, attached, last mode",
-                                "claude / codex / agy / shell, attached",
+                                "claude / codex / antigravity / shell, attached",
                                 "claude / codex / opencode / shell, attached",
-                                "claude/codex/agy/opencode/shell, attached"
+                                "claude/codex/antigravity/opencode/shell, attached"
                             )
                         } else {
                             said!(
@@ -4111,9 +4111,9 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                             said!(
                                 anywhere,
                                 "new claude / codex / shell there",
-                                "new claude / codex / agy / shell there",
+                                "new claude / codex / antigravity / shell there",
                                 "new claude / codex / opencode / shell there",
-                                "new claude/codex/agy/opencode/shell there"
+                                "new claude/codex/antigravity/opencode/shell there"
                             )
                         } else {
                             said!(

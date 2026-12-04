@@ -120,8 +120,8 @@ impl App {
     pub(super) fn slot_pool(&self) -> Vec<char> {
         super::views::mission::slots(self.hotkeys().values().copied())
     }
-    /// A device's sessions in key order (`s d g ...`, then those without a key): the
-    /// order its tiles are drawn in.
+    /// A device's sessions, pinned first, then in key order (`s d g ...`, then those
+    /// without a key): the order its tiles are drawn in.
     pub(super) fn slot_sessions(&self, d: usize) -> Vec<&Session> {
         self.slot_keys(d).into_iter().map(|(s, _)| s).collect()
     }
@@ -137,7 +137,8 @@ impl App {
         });
         v
     }
-    /// A device's sessions with their keys (`SLOTS`), in key order: a session keeps its
+    /// A device's sessions with their keys (`SLOTS`), pinned ones first (by when they
+    /// were pinned), then in key order: a session keeps its
     /// key until it ends and a new one takes the first free key; past the pool, none.
     /// Outside-cx terminals never have tiles or keys (OUTSIDE CX lists them).
     pub(super) fn slot_keys(&self, d: usize) -> Vec<(&Session, Option<char>)> {
@@ -161,6 +162,9 @@ impl App {
             k.and_then(|k| pool.iter().position(|c| *c == k))
                 .unwrap_or(usize::MAX)
         });
+        // Pinned sessions first, in the order they were pinned (each keeps its key).
+        drop(memo);
+        out.sort_by_key(|(s, _)| self.pinned_at(d, s).map_or((1, 0), |at| (0, at)));
         out
     }
     /// Start the attach expand from the session's tile (when it is on screen), or the

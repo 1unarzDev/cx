@@ -3185,3 +3185,181 @@ fn inaccessible_outside_terminals_are_not_shown() {
     a.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
     assert_ne!(a.panel(), Panel::Outside);
 }
+
+fn pin_at(a: &mut App, d: usize, s: &Session, at: u64) {
+    a.pins.push(store::SessionPin {
+        device: a.devices[d].clone(),
+        session: s.clone(),
+        pinned_at: at,
+    });
+}
+
+/// Pinned sessions lead their device's tiles in the order they were pinned, each
+/// keeping its key; the tiles are drawn in that order and the selection walks it.
+#[test]
+fn pinned_tiles_come_first_keep_their_keys_and_navigation_follows_them() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 4);
+    let keys = |a: &App| -> Vec<(String, Option<char>)> {
+        a.slot_keys(0)
+            .into_iter()
+            .map(|(s, k)| (s.id.clone(), k))
+            .collect()
+    };
+    let before = keys(&a);
+    let (third, fourth) = (a.work[0].sessions[2].clone(), a.work[0].sessions[3].clone());
+    pin_at(&mut a, 0, &fourth, 5);
+    pin_at(&mut a, 0, &third, 9);
+    let after = keys(&a);
+    let order: Vec<&str> = after.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(order, ["nav-0-03", "nav-0-02", "nav-0-00", "nav-0-01"]);
+    for pair in &before {
+        assert!(after.contains(pair), "{pair:?} lost its key: {after:?}");
+    }
+    // Drawn in that order (row by row), and the view model agrees.
+    a.open_device(0);
+    let text = draw(&a, 120, 40);
+    let mut drawn: Vec<(u16, u16, String)> = a
+        .slot_sessions(0)
+        .iter()
+        .map(|s| {
+            let key = workspaces::runtime_key(s);
+            let r = act(&format!("tile:0:{key}"));
+            (r.y, r.x, s.id.clone())
+        })
+        .collect();
+    drawn.sort();
+    let drawn: Vec<&str> = drawn.iter().map(|(_, _, id)| id.as_str()).collect();
+    assert_eq!(drawn, order, "{text}");
+    let vm = viewmodel::ViewModel::from(&a);
+    let listed: Vec<String> = vm.state.sessions_on("0").map(|x| x.id.clone()).collect();
+    let slot: Vec<String> = a
+        .slot_sessions(0)
+        .iter()
+        .map(|s| workspaces::runtime_key(s))
+        .collect();
+    assert_eq!(listed, slot);
+    let marks: Vec<bool> = vm.state.sessions_on("0").map(|x| x.pinned).collect();
+    assert_eq!(marks, [true, true, false, false]);
+    // The device opens on the first pinned tile and Right walks the drawn order.
+    assert_eq!(a.selected_session().unwrap().1.id, "nav-0-03");
+    a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(a.selected_session().unwrap().1.id, "nav-0-02");
+    a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(a.selected_session().unwrap().1.id, "nav-0-00");
+}
+
+/// A pinned tile wears the pin mark before its title: `✦`, `pin` in ASCII; others none.
+#[test]
+fn pinned_tile_shows_the_pin_mark_with_an_ascii_fallback() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    let s = a.work[0].sessions[1].clone();
+    pin_at(&mut a, 0, &s, 1);
+    a.open_device(0);
+    let text = draw(&a, 120, 40);
+    assert!(text.contains("✦ nav 0 01"), "{text}");
+    assert_eq!(text.matches('✦').count(), 1, "{text}");
+    let ascii = caps::Caps {
+        unicode: false,
+        ..caps::Caps::default()
+    };
+    let text = caps::with_caps(ascii, || draw(&a, 120, 40));
+    assert!(text.contains("pin nav 0 01"), "{text}");
+    assert!(!text.contains("pin nav 0 00"), "{text}");
+}
+
+/// Ctrl+P opens on a Pinned section (in pin order, with the mark): a running pin is
+/// listed there once (not again under Sessions), an ended one says so; a match on a
+/// pin outranks the same match on another session; Enter on the ended pin starts its
+/// agent fresh in its folder on its device (never a resume).
+#[test]
+fn palette_lists_pins_first_and_enter_on_an_ended_one_starts_it_again_there() {
+    let (mut a, rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    let mut gone = disposable_shell();
+    gone.id = "robot-gone".into();
+    gone.name = "robot gone".into();
+    gone.provider = "claude".into();
+    gone.directory = "/srv/robot".into();
+    let live = a.work[0].sessions[1].clone();
+    pin_at(&mut a, 0, &live, 7);
+    pin_at(&mut a, 0, &gone, 3);
+    let mut other = disposable_shell();
+    other.id = "robot-other".into();
+    other.name = "robot other".into();
+    a.work[0].sessions.push(other);
+    a.view = View::Files;
+    a.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    let view = a.palette_view();
+    let pinned: Vec<(&str, &str)> = view
+        .iter()
+        .take(2)
+        .map(|i| (i.section, i.label.as_str()))
+        .collect();
+    assert_eq!(pinned, [("Pinned", "robot gone"), ("Pinned", "nav 0 01")]);
+    assert!(view[0].detail.contains("ended"), "{:?}", view[0]);
+    assert_eq!(
+        view.iter().filter(|i| i.label == "nav 0 01").count(),
+        1,
+        "a running pin is listed once"
+    );
+    let text = draw(&a, 100, 30);
+    let (p, s) = (text.find("PINNED"), text.find("SESSIONS"));
+    assert!(p.is_some() && s.is_some() && p < s, "{text}");
+    assert!(text.contains("✦ robot gone"), "{text}");
+    let ascii = caps::Caps {
+        unicode: false,
+        ..caps::Caps::default()
+    };
+    let text = caps::with_caps(ascii, || draw(&a, 100, 30));
+    assert!(text.contains("pin robot gone"), "{text}");
+    // A query: the pin first among equal matches.
+    for c in "robot".chars() {
+        press(&mut a, c);
+    }
+    assert_eq!(a.palette_view()[0].label, "robot gone");
+    // Enter on the ended pin: claude, fresh, in /srv/robot on its device.
+    let _ = rx.try_iter().count();
+    a.palette_selected = 0;
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(a.input.is_none());
+    let started: Vec<_> = rx
+        .try_iter()
+        .filter_map(|t| match t.op {
+            Operation::Create(c) | Operation::CreateYolo(c) => Some((t.device, c)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 1, "one launch");
+    let (d, c) = &started[0];
+    assert_eq!(*d, 0);
+    assert_eq!(
+        (c.provider.as_str(), c.directory.as_str()),
+        ("claude", "/srv/robot")
+    );
+    assert!(!c.resume && !c.resume_pick, "never a resume");
+}
+
+/// Enter on a pin whose device listing is old or failed starts nothing: the attach
+/// check decides, as a tile's Enter does.
+#[test]
+fn palette_pin_not_confirmed_ended_never_starts_anything() {
+    let (mut a, rx) = queued_app();
+    let mut gone = disposable_shell();
+    gone.id = "robot-gone".into();
+    gone.name = "robot gone".into();
+    gone.provider = "claude".into();
+    gone.directory = "/srv/robot".into();
+    pin_at(&mut a, 0, &gone, 3);
+    a.work[0].fetched = 0;
+    a.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    let view = a.palette_view();
+    assert_eq!(view[0].section, "Pinned");
+    assert!(view[0].detail.contains("not seen"), "{:?}", view[0]);
+    a.palette_selected = 0;
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!rx
+        .try_iter()
+        .any(|t| matches!(t.op, Operation::Create(_) | Operation::CreateYolo(_))));
+}

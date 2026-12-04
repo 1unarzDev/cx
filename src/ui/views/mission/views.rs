@@ -2412,10 +2412,14 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str, cursor: usize
         rows = given
             .iter()
             .map(|p| {
-                let mut spans = vec![
-                    ("  ".into(), Style::default()),
-                    (p.label.clone(), cx.ink(Tok::Fg, 0.95)),
-                ];
+                // A pinned row leads with the pin mark (its tile's), in the indent.
+                let lead = if p.group == "pinned" {
+                    let (g, st) = tiles::pin_mark(cx);
+                    (format!("{g} "), st)
+                } else {
+                    ("  ".into(), Style::default())
+                };
+                let mut spans = vec![lead, (p.label.clone(), cx.ink(Tok::Fg, 0.95))];
                 if !p.detail.is_empty() {
                     spans.push((format!("  {}", p.detail), cx.st(Tok::Muted)));
                 }

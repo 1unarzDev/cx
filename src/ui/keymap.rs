@@ -365,7 +365,7 @@ pub(super) const BINDINGS: &[Binding] = &[
         [ch('P')],
         "P",
         Cmd::Pin,
-        "Pin / unpin; keep an ended-work bookmark",
+        "Pin / unpin: keep it at the top and in Ctrl+P",
         hint("Pin / unpin"),
         Some(sessions_selected)
     ),

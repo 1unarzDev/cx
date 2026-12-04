@@ -123,6 +123,10 @@ struct Entry {
     size: u64,
     mode: u32,
     target: Option<String>,
+    /// The selected symlink this entry was copied through (its path and identity): a
+    /// move removes the link, never what it points to.
+    #[serde(default)]
+    link: Option<(String, String)>,
     status: String,
     bytes: u64,
 }
@@ -323,15 +327,14 @@ pub fn start(spec: &TransferSpec) -> Result<Value> {
             }
         }
     }
-    if spec.cut
-        && !same_endpoint(spec)
-        && !scoped(spec)
-        && matches!(
-            info(&spec.source, &spec.source_container, &spec.source_path)?["kind"].as_str(),
-            Some("directory" | "symlink")
-        )
-    {
-        bail!("Cut currently supports regular files only; copy this directory or symlink instead");
+    if spec.cut && !same_endpoint(spec) && !scoped(spec) {
+        let mut kind = info(&spec.source, &spec.source_container, &spec.source_path)?;
+        if kind["kind"] == "symlink" {
+            kind = followed(&spec.source, &spec.source_container, &spec.source_path)?;
+        }
+        if kind["kind"] != "file" {
+            bail!("Cut currently supports regular files (or links to one) only; copy this directory instead");
+        }
     }
     if !matches!(spec.conflict.as_str(), "skip" | "overwrite" | "rename") {
         bail!("invalid conflict policy");
@@ -670,12 +673,82 @@ fn info(
         },
     )
 }
+/// What the selected symlink `path` points to (like `cp -H`), with the link's own name.
+/// A link to nothing, or a helper too old to follow one, is an error: copying the link
+/// itself would leave one pointing at nothing on most destinations.
+fn followed(
+    device: &crate::model::Device,
+    scope: &Option<ContainerScope>,
+    path: &str,
+) -> Result<Value> {
+    let info = endpoint_request(
+        device,
+        scope,
+        Operation::FileInfo {
+            path: path.into(),
+            follow: true,
+        },
+    )?;
+    match info["kind"].as_str() {
+        Some("symlink") => bail!(
+            "{} needs cx 0.8 or newer to copy what a link points to (cx update --device {})",
+            device.name,
+            device.name
+        ),
+        Some("dangling") => bail!(
+            "{} points to {}, which is missing; nothing to copy",
+            display(info["name"].as_str().unwrap_or("the link")),
+            display(info["target"].as_str().unwrap_or("?"))
+        ),
+        _ => Ok(info),
+    }
+}
+/// `device:inode` of an identity token: what the loop guard compares.
+fn inode_of(identity: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(identity).ok()?;
+    Some(format!(
+        "{}:{}",
+        v["device"].as_u64()?,
+        v["inode"].as_u64()?
+    ))
+}
+/// A link inside a copied folder stays a link when it points inside the folder, at
+/// nothing, at a folder above it (which holds the copy) or at a folder already being
+/// copied (a loop); one pointing anywhere else is copied as what it points to.
+fn escaping_target(
+    spec: &TransferSpec,
+    link: &str,
+    top: &Path,
+    ancestors: &[String],
+) -> Result<Option<String>> {
+    let info = endpoint_request(
+        &spec.source,
+        &spec.source_container,
+        Operation::FileInfo {
+            path: link.into(),
+            follow: true,
+        },
+    )?;
+    if !matches!(info["kind"].as_str(), Some("file" | "directory")) {
+        return Ok(None);
+    }
+    let resolved = decode_path(text(&info, "path")?)?;
+    if resolved.starts_with(top)
+        || top.starts_with(&resolved)
+        || inode_of(text(&info, "identity")?).is_some_and(|i| ancestors.contains(&i))
+    {
+        return Ok(None);
+    }
+    Ok(Some(text(&info, "path")?.to_owned()))
+}
 fn collect(
     spec: &TransferSpec,
     source: &str,
     destination: &str,
     entries: &mut Vec<Entry>,
     depth: usize,
+    top: &Path,
+    ancestors: &mut Vec<String>,
 ) -> Result<()> {
     check_cancel(&root()?, &spec.key)?;
     if depth > 64 || entries.len() >= 100000 {
@@ -685,6 +758,11 @@ fn collect(
     let kind = text(&metadata, "kind")?.to_owned();
     if !matches!(kind.as_str(), "file" | "directory" | "symlink") {
         bail!("unsupported source type");
+    }
+    if kind == "symlink" && depth > 0 {
+        if let Some(target) = escaping_target(spec, source, top, ancestors)? {
+            return collect(spec, &target, destination, entries, depth, top, ancestors);
+        }
     }
     let identity = text(&metadata, "identity")?.to_owned();
     entries.push(Entry {
@@ -700,10 +778,12 @@ fn collect(
         size: metadata["size"].as_u64().unwrap_or(0),
         mode: metadata["mode"].as_u64().unwrap_or(0) as u32,
         target: metadata["target"].as_str().map(str::to_owned),
+        link: None,
         status: "pending".into(),
         bytes: 0,
     });
     if kind == "directory" {
+        ancestors.extend(inode_of(&identity));
         // Page the whole directory before descending: listing subdirectories in between
         // could evict the helper's snapshot of this one.
         let mut children = Vec::new();
@@ -753,8 +833,11 @@ fn collect(
                 &join(destination, name)?,
                 entries,
                 depth + 1,
+                top,
+                ancestors,
             )?;
         }
+        ancestors.pop();
         if text(
             &info(&spec.source, &spec.source_container, source)?,
             "identity",
@@ -821,8 +904,18 @@ fn worker_inner(spec: &TransferSpec) -> Result<()> {
     let mut job = if record.try_exists()? && !read_json::<Job>(&record)?.entries.is_empty() {
         read_json::<Job>(&record)?
     } else {
-        let source = info(&spec.source, &spec.source_container, &spec.source_path)?;
+        let mut source = info(&spec.source, &spec.source_container, &spec.source_path)?;
         validate_source_selection(spec, &source)?;
+        // A selected link copies what it points to; a move then removes the link.
+        let link = if source["kind"] == "symlink" {
+            source = followed(&spec.source, &spec.source_container, &spec.source_path)?;
+            Some((
+                text(&source, "link")?.to_owned(),
+                text(&source, "link_identity")?.to_owned(),
+            ))
+        } else {
+            None
+        };
         if spec.cut && !scoped(spec) && source["kind"] != "file" {
             bail!(
                 "Cut currently supports regular files only; copy this directory or symlink instead"
@@ -834,13 +927,6 @@ fn worker_inner(spec: &TransferSpec) -> Result<()> {
         destination = text(&destination_info, "path")?.to_owned();
         if destination_info["kind"] == "directory" {
             destination = join(text(&destination_info, "path")?, text(&source, "name")?)?;
-        }
-        if same_endpoint(spec) {
-            let src = decode_path(text(&source, "path")?)?;
-            let dst = decode_path(&destination)?;
-            if src == dst || (source["kind"] == "directory" && dst.starts_with(&src)) {
-                bail!("destination cannot be the source or inside its tree");
-            }
         }
         if source["kind"] == "directory"
             && info(&spec.destination, &spec.destination_container, &destination)?["kind"]
@@ -866,8 +952,30 @@ fn worker_inner(spec: &TransferSpec) -> Result<()> {
             }
             destination = chosen.context("no rename destination available")?;
         }
+        // (Checked after the rename: a paste into the source's own folder renames the
+        // copy, as any other name taken there does; a file's is renamed on receipt.)
+        if same_endpoint(spec) {
+            let src = decode_path(text(&source, "path")?)?;
+            let dst = decode_path(&destination)?;
+            if (src == dst && spec.conflict != "rename")
+                || (source["kind"] == "directory" && dst.starts_with(&src))
+            {
+                bail!("destination cannot be the source or inside its tree");
+            }
+        }
         let mut entries = Vec::new();
-        collect(spec, &source_path, &destination, &mut entries, 0)?;
+        collect(
+            spec,
+            &source_path,
+            &destination,
+            &mut entries,
+            0,
+            &decode_path(&source_path)?,
+            &mut Vec::new(),
+        )?;
+        if let Some(entry) = entries.first_mut() {
+            entry.link = link;
+        }
         let total = entries
             .iter()
             .filter(|e| e.kind == "file")
@@ -1373,14 +1481,16 @@ fn finish_cut(spec: &TransferSpec, root: &Path, record: &Path, job: &mut Job) ->
     if entry.status == "removed" {
         return Ok(());
     }
-    let source = info(&spec.source, &spec.source_container, &entry.source)?;
+    // A moved link goes; what it points to stays where it is.
+    let (path, identity) = entry.link.unwrap_or((entry.source, entry.identity));
+    let source = info(&spec.source, &spec.source_container, &path)?;
     if source["kind"] == "missing" && entry.status == "removing" {
         // Removal response may have been lost; the durable receipt still verifies.
         job.entries[0].status = "removed".into();
         write_json(record, job)?;
         return Ok(());
     }
-    if text(&source, "identity")? != entry.identity {
+    if text(&source, "identity")? != identity {
         bail!("Source changed before cut removal; source retained");
     }
     job.entries[0].status = "removing".into();
@@ -1390,8 +1500,8 @@ fn finish_cut(spec: &TransferSpec, root: &Path, record: &Path, job: &mut Job) ->
         &spec.source,
         &spec.source_container,
         Operation::Remove {
-            path: entry.source,
-            expected_identity: Some(entry.identity),
+            path,
+            expected_identity: Some(identity),
         },
     )?;
     job.entries[0].status = "removed".into();
@@ -1467,6 +1577,7 @@ fn atomic_cut(spec: &TransferSpec, root: &Path, record: &Path) -> Result<()> {
             size: source["size"].as_u64().unwrap_or(0),
             mode: 0,
             target: None,
+            link: None,
             status: status.into(),
             bytes: 0,
         };

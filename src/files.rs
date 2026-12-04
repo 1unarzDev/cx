@@ -184,17 +184,17 @@ pub fn handle(op: &Operation) -> Result<Value> {
             offset,
             limit,
         } => list_page(&decode_path(path)?, *offset, *limit),
-        Operation::Preview { path } => preview(&decode_path(path)?),
+        Operation::Preview { path } => preview(&through_link(&decode_path(path)?)?),
         Operation::PreviewImage {
             path,
             width,
             height,
         } => {
-            let path = decode_path(path)?;
+            let path = through_link(&decode_path(path)?)?;
             file_preview::render_boxed(&path, open_read(&path)?, (*width, *height))
         }
         Operation::PreviewPage { path, page } => {
-            let path = decode_path(path)?;
+            let path = through_link(&decode_path(path)?)?;
             file_preview::render_page(&path, open_read(&path)?, *page)
         }
         Operation::Rename {
@@ -250,7 +250,14 @@ pub fn handle(op: &Operation) -> Result<Value> {
             mode,
             expected_identity,
         } => set_permissions(&decode_path(path)?, *mode, expected_identity.as_deref()),
-        Operation::FileInfo { path, .. } => file_info(&decode_path(path)?),
+        Operation::FileInfo { path, follow } => {
+            let path = decode_path(path)?;
+            if *follow {
+                followed_info(&path)
+            } else {
+                file_info(&path)
+            }
+        }
         Operation::ReadChunk {
             path,
             offset,
@@ -1107,7 +1114,12 @@ impl Anchor {
         let name = Self::cstr(name)?;
         let target = Self::cstr(target.as_os_str())?;
         if unsafe { libc::symlinkat(target.as_ptr(), self.dir.as_raw_fd(), name.as_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
+            let error = std::io::Error::last_os_error();
+            // FAT, exFAT and some SMB mounts hold no links: say so, not "os error 1".
+            if matches!(error.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)) {
+                return Err(error).context("the destination's filesystem doesn't support links");
+            }
+            return Err(error.into());
         }
         Ok(())
     }
@@ -1573,6 +1585,39 @@ fn remove_anchored(
     Ok(())
 }
 
+/// What a symlink points to, for previews (a link to a regular file previews as that
+/// file; `open_read` still refuses anything else); any other path as it is.
+fn through_link(path: &Path) -> Result<PathBuf> {
+    if fs::symlink_metadata(path)?.is_symlink() {
+        let target = fs::canonicalize(path).context("the link's target is missing")?;
+        if target.is_dir() {
+            bail!("this link points to a folder");
+        }
+        return Ok(target);
+    }
+    Ok(path.to_path_buf())
+}
+/// `file_info` of what a symlink points to (like `cp -H`): its kind, size, identity and
+/// resolved `path`, with the link's own `name`, `link` and `link_identity`; a link to
+/// nothing is `kind: "dangling"`. Anything but a symlink is answered as it is.
+fn followed_info(path: &Path) -> Result<Value> {
+    let link = file_info(path)?;
+    if link["kind"] != "symlink" {
+        return Ok(link);
+    }
+    let Ok(resolved) = fs::canonicalize(absolute(path)?) else {
+        let mut link = link;
+        link["kind"] = json!("dangling");
+        return Ok(link);
+    };
+    let mut info = file_info(&resolved)?;
+    info["resolved"] = info["path"].clone();
+    info["via_symlink"] = json!(true);
+    info["name"] = link["name"].clone();
+    info["link"] = link["path"].clone();
+    info["link_identity"] = link["identity"].clone();
+    Ok(info)
+}
 const CHUNK_LIMIT: usize = 128 * 1024;
 fn file_info(path: &Path) -> Result<Value> {
     let path = absolute(path)?;
@@ -2390,6 +2435,49 @@ mod tests {
             assert!(preview(&link).is_err());
             assert!(copy_file(d.path(), &link, &d.path().join("dest"), "skip", "link").is_err());
         }
+    }
+    /// A link previews as the file it points to, and `follow` describes its target.
+    #[cfg(unix)]
+    #[test]
+    fn a_followed_link_answers_for_its_target() {
+        let d = tempdir().unwrap();
+        let s = d.path().join("source");
+        fs::write(&s, b"content").unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&s, &link).unwrap();
+        let preview = |p: &Path| {
+            handle(&Operation::Preview {
+                path: encode_path(p),
+            })
+        };
+        assert!(preview(&link).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("content"));
+        std::os::unix::fs::symlink(d.path(), d.path().join("folder")).unwrap();
+        let error = preview(&d.path().join("folder")).unwrap_err();
+        assert!(format!("{error:#}").contains("points to a folder"));
+        let info = |p: &Path| {
+            handle(&Operation::FileInfo {
+                path: encode_path(p),
+                follow: true,
+            })
+            .unwrap()
+        };
+        let followed = info(&link);
+        assert_eq!(followed["kind"], "file");
+        assert_eq!(followed["name"], "link");
+        assert_eq!(
+            followed["path"],
+            encode_path(&fs::canonicalize(&s).unwrap())
+        );
+        assert_eq!(
+            followed["link"],
+            encode_path(&fs::canonicalize(d.path()).unwrap().join("link"))
+        );
+        std::os::unix::fs::symlink("nowhere", d.path().join("lost")).unwrap();
+        assert_eq!(info(&d.path().join("lost"))["kind"], "dangling");
+        assert_eq!(info(&s)["kind"], "file");
     }
     #[test]
     fn resume_validates_partial_and_source() {

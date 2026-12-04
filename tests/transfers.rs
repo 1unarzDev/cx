@@ -26,8 +26,15 @@ fn self_exe() -> anyhow::Result<std::path::PathBuf> {
 static MUTATE_SOURCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MUTATE_DESTINATION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-fn dispatch(op: model::Operation) -> anyhow::Result<serde_json::Value> {
+/// Answer as a helper from before `follow` (it ignores the field).
+static OLD_HELPER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn dispatch(mut op: model::Operation) -> anyhow::Result<serde_json::Value> {
     use std::sync::atomic::Ordering;
+    if let model::Operation::FileInfo { follow, .. } = &mut op {
+        if OLD_HELPER.load(Ordering::SeqCst) {
+            *follow = false;
+        }
+    }
     if let model::Operation::Remove { path, .. } = &op {
         if path.ends_with("cut-mutating-source") && MUTATE_SOURCE.swap(false, Ordering::SeqCst) {
             std::fs::write(files::decode_path(path)?, b"changed before remove")?;
@@ -487,6 +494,9 @@ fn integrated_tree_and_resume() {
     assert!(transfers::worker(&cut).is_err());
     assert!(!t.path().join("unsupported-move-target").exists());
 
+    #[cfg(unix)]
+    symlinks(t.path(), &spec, &cut);
+
     // Dead queued records become durably resumable, never perpetually working.
     let mut orphan = receipt;
     orphan["key"] = "orphaned-queue".into();
@@ -510,6 +520,114 @@ fn integrated_tree_and_resume() {
             ["status"],
         "incomplete"
     );
+}
+
+/// A selected link copies what it points to (`cp -H`); links inside a copied folder stay
+/// links unless they point outside it.
+#[cfg(unix)]
+fn symlinks(t: &std::path::Path, spec: &model::TransferSpec, cut: &model::TransferSpec) {
+    use std::os::unix::fs::symlink;
+    let t = &t.join("links");
+    std::fs::create_dir(t).unwrap();
+    let dest = t.join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    let copy = |key: &str, source: &std::path::Path| {
+        let mut s = spec.clone();
+        s.key = key.into();
+        s.conflict = "rename".into();
+        s.source_path = source.to_str().unwrap().into();
+        s.destination_path = dest.to_str().unwrap().into();
+        transfers::worker(&s)
+    };
+    let regular = |p: std::path::PathBuf| std::fs::symlink_metadata(p).unwrap().is_file();
+    let is_link = |p: std::path::PathBuf| std::fs::symlink_metadata(p).unwrap().is_symlink();
+
+    // selected_file_symlink_copies_target_content
+    std::fs::write(t.join("real.txt"), b"real bytes").unwrap();
+    symlink("real.txt", t.join("file-link")).unwrap();
+    copy("follow-file", &t.join("file-link")).unwrap();
+    assert!(regular(dest.join("file-link")));
+    assert_eq!(
+        std::fs::read(dest.join("file-link")).unwrap(),
+        b"real bytes"
+    );
+
+    // selected_dir_symlink_copies_target_tree, with nested_link_inside_tree_is_preserved,
+    // nested_link_escaping_tree_copies_content and symlink_loop_to_ancestor_is_bounded
+    let real = t.join("real-dir");
+    std::fs::create_dir_all(real.join("sub")).unwrap();
+    std::fs::write(real.join("sub/a"), b"a").unwrap();
+    std::fs::write(t.join("outside-file"), b"outside").unwrap();
+    let ext = t.join("ext");
+    std::fs::create_dir(&ext).unwrap();
+    std::fs::write(ext.join("e"), b"e").unwrap();
+    symlink(&ext, ext.join("back")).unwrap();
+    symlink("sub/a", real.join("inner")).unwrap();
+    symlink(t.join("outside-file"), real.join("out")).unwrap();
+    symlink("..", real.join("up")).unwrap();
+    symlink(".", real.join("here")).unwrap();
+    symlink(&ext, real.join("ext-link")).unwrap();
+    symlink("missing", real.join("dangling")).unwrap();
+    symlink("real-dir", t.join("dir-link")).unwrap();
+    copy("follow-dir", &t.join("dir-link")).unwrap();
+    let copied = dest.join("dir-link");
+    assert!(std::fs::symlink_metadata(&copied).unwrap().is_dir());
+    assert_eq!(std::fs::read(copied.join("sub/a")).unwrap(), b"a");
+    assert_eq!(
+        std::fs::read_link(copied.join("inner")).unwrap(),
+        std::path::Path::new("sub/a")
+    );
+    assert!(regular(copied.join("out")));
+    assert_eq!(std::fs::read(copied.join("out")).unwrap(), b"outside");
+    assert!(is_link(copied.join("up")));
+    assert!(is_link(copied.join("here")));
+    assert!(is_link(copied.join("dangling")));
+    assert!(std::fs::symlink_metadata(copied.join("ext-link"))
+        .unwrap()
+        .is_dir());
+    assert_eq!(std::fs::read(copied.join("ext-link/e")).unwrap(), b"e");
+    assert!(is_link(copied.join("ext-link/back")));
+
+    // selected_dangling_symlink_fails_clearly
+    symlink("nowhere", t.join("lost")).unwrap();
+    let error = copy("follow-dangling", &t.join("lost")).unwrap_err();
+    assert!(format!("{error:#}").contains("missing"), "{error:#}");
+    assert!(std::fs::symlink_metadata(dest.join("lost")).is_err());
+
+    // old_helper_without_follow_refuses: never a silent copy of the link instead
+    OLD_HELPER.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = copy("follow-old-helper", &t.join("file-link")).unwrap_err();
+    OLD_HELPER.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(format!("{error:#}").contains("needs cx 0.8"), "{error:#}");
+
+    // paste_into_own_folder_renames
+    std::fs::write(t.join("own.txt"), b"own").unwrap();
+    let mut own = spec.clone();
+    own.key = "own-folder".into();
+    own.conflict = "rename".into();
+    own.source_path = t.join("own.txt").to_str().unwrap().into();
+    own.destination_path = t.to_str().unwrap().into();
+    transfers::worker(&own).unwrap();
+    assert_eq!(std::fs::read(t.join("own.txt")).unwrap(), b"own");
+    assert_eq!(std::fs::read(t.join("own.txt.copy-1")).unwrap(), b"own");
+    own.key = "own-folder-overwrite".into();
+    own.conflict = "overwrite".into();
+    assert!(transfers::worker(&own).is_err());
+
+    // cross_device_cut_of_link_copies_then_unlinks: the link goes, its target stays
+    std::fs::write(t.join("moved-target"), b"kept").unwrap();
+    symlink("moved-target", t.join("moving-link")).unwrap();
+    let mut moving = cut.clone();
+    moving.key = "cut-link".into();
+    moving.conflict = "rename".into();
+    moving.source_path = t.join("moving-link").to_str().unwrap().into();
+    moving.destination_path = t.join("cut-link-dest").to_str().unwrap().into();
+    assert_ne!(moving.destination.account, moving.source.account);
+    transfers::worker(&moving).unwrap();
+    assert!(std::fs::symlink_metadata(t.join("moving-link")).is_err());
+    assert_eq!(std::fs::read(t.join("moved-target")).unwrap(), b"kept");
+    assert!(regular(t.join("cut-link-dest")));
+    assert_eq!(std::fs::read(t.join("cut-link-dest")).unwrap(), b"kept");
 }
 
 #[path = "../src/auth.rs"]

@@ -160,6 +160,9 @@ fn render_frame(
     if drawn.tile_cols > 0 {
         app.tile_cols.set(drawn.tile_cols);
     }
+    if let Some(sc) = drawn.scroll {
+        app.tile_scroll.set(sc);
+    }
     // The attach expand / detach shrink, over the screen just drawn.
     if let Some((id, tile, e)) = app.expand_frame(now) {
         // Files frames skip the view model; an expand over one builds it.

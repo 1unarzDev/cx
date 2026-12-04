@@ -100,7 +100,7 @@ fn dev(
 }
 
 /// The letters the real hub gives `names` added after `s`'s devices, which keep theirs
-/// (`' '`: none left, past the 20 assignable letters).
+/// (`' '`: none left, past the 14 assignable letters).
 fn letters(s: &LabState, names: &[&str]) -> Vec<char> {
     let previous = s.devices.iter().map(|d| (d.id.clone(), d.hotkey)).collect();
     let list: Vec<(&str, &str)> = s
@@ -544,7 +544,7 @@ pub fn typical() -> LabState {
         ),
         dev(
             "creation",
-            'r',
+            'd',
             "ubuntu 24.04",
             Online,
             "0.6ms · 2s ago",
@@ -577,7 +577,7 @@ pub fn typical() -> LabState {
         ),
         dev(
             "nas",
-            'd',
+            'm',
             "truenas scale",
             Online,
             "1.2ms · 5s ago",

@@ -640,6 +640,8 @@ struct App {
     dialog_scroll_max: std::cell::Cell<u16>,
     /// Session tiles per row as last drawn (`Drawn::tile_cols`): a row for up and down.
     tile_cols: std::cell::Cell<usize>,
+    /// SESSIONS' line scroll as last drawn (`Drawn::scroll`), plus wheel lines pending.
+    tile_scroll: std::cell::Cell<views::TileScroll>,
     launch_provider: Option<String>,
     submitted: HashMap<String, crate::model::TransferSpec>,
     submitted_clipboards: HashMap<String, String>,
@@ -879,6 +881,7 @@ impl App {
             dialog_scroll: 0,
             dialog_scroll_max: std::cell::Cell::new(4096),
             tile_cols: std::cell::Cell::new(1),
+            tile_scroll: std::cell::Cell::new(views::TileScroll::default()),
             launch_provider: None,
             submitted: HashMap::new(),
             submitted_clipboards: HashMap::new(),

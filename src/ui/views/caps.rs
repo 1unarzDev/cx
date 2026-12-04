@@ -46,6 +46,44 @@ pub struct LabCaps {
     pub motion: Motion,
     /// `⌫` asked to stop the selected session: its tile (or peek) shows the question.
     pub stop: bool,
+    /// Where a device's SESSIONS stood scrolled on the last frame (the view returns the
+    /// next in `Drawn::scroll`).
+    pub scroll: TileScroll,
+}
+
+/// SESSIONS scrolled by lines, as a chat scrolls: the view brings the selected tile into
+/// sight only after a key or a new selection (so the wheel scrolls freely, and another
+/// panel taking the focus leaves the tiles where they were), and glides toward the
+/// place it wants a few lines a frame. Ids are hashed (the caps stay `Copy`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TileScroll {
+    /// The device whose tiles these lines are (hashed id; 0: none yet).
+    pub device: u64,
+    /// The line drawn at the top, and the line it glides toward.
+    pub shown: u16,
+    pub target: u16,
+    /// The tile kept in sight last (hashed session id; 0 after a key), and the tile
+    /// stride then: a new selection, a key or a new layout brings it into sight again.
+    pub seen: u64,
+    pub stride: u16,
+    /// Wheel lines not yet applied (down positive).
+    pub wheel: i16,
+    /// Glide (false: jump, with reduced motion).
+    pub glide: bool,
+}
+
+impl TileScroll {
+    /// A stable hash of an id (never 0).
+    pub fn id(s: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish().max(1)
+    }
+    /// Still gliding toward its place.
+    pub fn moving(&self) -> bool {
+        self.shown != self.target
+    }
 }
 
 /// A map transition the view draws part-way: the highlight gliding from the previous
@@ -102,6 +140,7 @@ impl Default for LabCaps {
             pills: false,
             motion: Motion::default(),
             stop: false,
+            scroll: TileScroll::default(),
         }
     }
 }

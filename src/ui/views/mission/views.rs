@@ -2,8 +2,8 @@
 //! link policy and help. Each is a plain function over the shared `Cx`.
 use super::{fit, fmt, inset, nebula, orbit, tiles, Cx, Size};
 use crate::ui::views::{
-    caps::Pane, Access, DeviceStatus, EdgeKind, FileKind, LabDevice, LabEdge, LabSession, LabView,
-    PreviewKind, Tok,
+    caps::Pane, Access, DeviceStatus, EdgeKind, FileKind, LabDevice, LabEdge, LabSession,
+    LabTarget, LabView, PreviewKind, TileScroll, Tok,
 };
 use ratatui::{
     buffer::Buffer,
@@ -693,7 +693,24 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         // The links keep a row each plus their zone rule; the rest goes to the tiles.
         let reserve = outside_h + if links_n > 0 { links_n + 1 } else { 0 };
         cx.tile_cols.set(1);
-        let (used, n, first) = device_sessions_rows(cx, buf, main, &list, sel, reserve, d);
+        // Rows in view follow the selection, else (another panel focused) stay on
+        // the tile they last showed.
+        let sc = cx.c.scroll;
+        let dev = TileScroll::id(&d.id);
+        let anchor = if sel < list.len() {
+            sel
+        } else {
+            list.iter()
+                .position(|x| sc.device == dev && TileScroll::id(&x.id) == sc.seen)
+                .unwrap_or(0)
+        };
+        cx.scroll.set(Some(TileScroll {
+            device: dev,
+            seen: list.get(anchor).map_or(0, |x| TileScroll::id(&x.id)),
+            glide: sc.glide,
+            ..TileScroll::default()
+        }));
+        let (used, n, first) = device_sessions_rows(cx, buf, main, &list, sel, anchor, reserve, d);
         shown = n;
         above = first;
         used
@@ -726,34 +743,46 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
             .saturating_sub(1)
             .clamp(5, 16);
         let fit = ((room + 1) / (th + 1)).max(1);
-        let sel_row = if sel < list.len() {
-            sel as u16 / cols
-        } else {
-            0
-        };
-        let first = (sel_row + 1)
-            .saturating_sub(fit)
-            .min(rows_n.saturating_sub(fit));
-        above = usize::from(first * cols);
+        // The tiles scroll by lines through a window of the rows that fit (always a
+        // row left for the launch keys: a full screen still starts one).
+        let stride = th + 1;
+        let view_h = (rows_n.min(fit) * stride)
+            .saturating_sub(1)
+            .min(main.height.saturating_sub(2 + outside_h));
+        let content = (rows_n * stride).saturating_sub(1);
+        let sel_top = (sel < list.len()).then(|| (sel as u16 / cols) * stride);
+        let sel_id = list.get(sel).map(|x| x.id.as_str());
+        let sc = scrolled(cx, &d.id, sel_id, sel_top, th, stride, view_h, content);
+        let view = Rect::new(main.x, main.y, main.width, view_h);
         let mut bottom = main.y;
-        for (i, x) in list.iter().enumerate().skip(above) {
-            let (ci, ri) = (i as u16 % cols, i as u16 / cols - first);
-            let x0 = main.x + ci * (sw + gap);
-            let tr = Rect::new(x0, main.y + ri * (th + 1), sw, th);
-            // The rows that fit (the map keeps the rest), and always a row left for the
-            // launch keys: a full screen still starts one.
-            if ri >= fit || tr.bottom() + 2 + outside_h > main.bottom() {
+        let mut drawn_any = false;
+        for (i, x) in list.iter().enumerate() {
+            let (ci, row) = (i as u16 % cols, i as u16 / cols);
+            let top = i32::from(row * stride) - i32::from(sc.shown);
+            if top + i32::from(th) <= 0 {
+                above += 1;
+                continue;
+            }
+            if top >= i32::from(view_h) {
                 break;
             }
-            bottom = tr.bottom() + 1;
+            drawn_any = true;
             shown += 1;
-            tiles::thumb(cx, buf, tr, x, (i == sel).then_some(true));
-            if i == sel && armed(cx) {
-                stop_confirm(cx, buf, tr, x);
-            }
+            let x0 = main.x + ci * (sw + gap);
+            clipped(cx, buf, view, x0, sw, top, th, |buf, tr| {
+                tiles::thumb(cx, buf, tr, x, (i == sel).then_some(true));
+                if i == sel && armed(cx) {
+                    stop_confirm(cx, buf, tr, x);
+                }
+            });
             if ci + 1 < cols && i + 1 < tiles_n as usize {
-                cx.vsep(buf, tr.right(), tr.y, th);
+                let y0 = top.max(0) as u16;
+                let y1 = (top + i32::from(th)).min(i32::from(view_h)) as u16;
+                cx.vsep(buf, x0 + sw, view.y + y0, y1.saturating_sub(y0));
             }
+        }
+        if drawn_any {
+            bottom = view.bottom() + 1;
         }
         if bottom < main.bottom() {
             new_row(cx, buf, main.x, bottom, main.right(), d);
@@ -1398,6 +1427,7 @@ fn device_sessions_rows(
     r: Rect,
     list: &[&LabSession],
     sel: usize,
+    anchor: usize,
     reserve: u16,
     d: &LabDevice,
 ) -> (u16, usize, usize) {
@@ -1408,11 +1438,7 @@ fn device_sessions_rows(
     let spare = r.height.saturating_sub(list.len() as u16 * 3 + 1 + reserve);
     // Past the screen the entries scroll so the selected one stays in view.
     let cap = usize::from((r.height.saturating_sub(reserve + 1) / 3).max(1));
-    let first = if sel < list.len() {
-        (sel + 1).saturating_sub(cap)
-    } else {
-        0
-    };
+    let first = (anchor.min(list.len().saturating_sub(1)) + 1).saturating_sub(cap);
     for (i, x) in list.iter().enumerate().skip(first) {
         // (A row stays for the launch keys.)
         if y + 3 > r.bottom() {
@@ -1443,6 +1469,107 @@ fn device_sessions_rows(
         y += 1 + u16::from(r.bottom().saturating_sub(y + 1) > reserve);
     }
     (y - r.y, shown, first)
+}
+
+/// SESSIONS' scroll for this frame (see `TileScroll`), kept for the next: the wheel's
+/// lines first, then (the selection moved, or the layout) the selected tile brought
+/// just into sight, then a glide of a third of the way (at least a line) toward it.
+#[allow(clippy::too_many_arguments)]
+fn scrolled(
+    cx: &Cx,
+    device: &str,
+    sel_id: Option<&str>,
+    sel_top: Option<u16>,
+    th: u16,
+    stride: u16,
+    view_h: u16,
+    content: u16,
+) -> TileScroll {
+    let mut sc = cx.c.scroll;
+    let dev = TileScroll::id(device);
+    let fresh = sc.device != dev;
+    if fresh {
+        sc = TileScroll {
+            device: dev,
+            glide: sc.glide,
+            ..TileScroll::default()
+        };
+    }
+    let max = content.saturating_sub(view_h);
+    let mut target = (i32::from(sc.target) + i32::from(sc.wheel)).clamp(0, i32::from(max)) as u16;
+    sc.wheel = 0;
+    if let (Some(id), Some(top)) = (sel_id, sel_top) {
+        let id = TileScroll::id(id);
+        if id != sc.seen || stride != sc.stride {
+            if top < target {
+                target = top;
+            } else if top + th > target + view_h {
+                target = (top + th).saturating_sub(view_h);
+            }
+            sc.seen = id;
+        }
+    }
+    sc.stride = stride;
+    sc.target = target.min(max);
+    let from = sc.shown.min(max);
+    sc.shown = if fresh || !sc.glide {
+        sc.target
+    } else {
+        let diff = i32::from(sc.target) - i32::from(from);
+        let step = (diff.abs() + 2) / 3;
+        (i32::from(from) + diff.signum() * step) as u16
+    };
+    cx.scroll.set(Some(sc));
+    sc
+}
+
+/// Draw an `h`-row item whose top sits `top` rows into `view`, where part of it may lie
+/// above or below the window: whole where it fits, else drawn off screen and copied in
+/// row by row, its tap and arrow targets cut to the rows that show.
+#[allow(clippy::too_many_arguments)]
+fn clipped(
+    cx: &Cx,
+    buf: &mut Buffer,
+    view: Rect,
+    x0: u16,
+    w: u16,
+    top: i32,
+    h: u16,
+    draw: impl FnOnce(&mut Buffer, Rect),
+) {
+    let vh = i32::from(view.height);
+    if top >= 0 && top + i32::from(h) <= vh {
+        draw(buf, Rect::new(x0, view.y + top as u16, w, h));
+        return;
+    }
+    let area = Rect::new(x0, cx.area.y, w, h.min(cx.area.height));
+    let mut off = Buffer::empty(area);
+    let marks = (cx.hits.borrow().len(), cx.nav.borrow().len());
+    draw(&mut off, area);
+    let (lo, hi) = (top.max(0), (top + i32::from(area.height)).min(vh));
+    for vy in lo..hi {
+        let (to, from) = (view.y + vy as u16, area.y + (vy - top) as u16);
+        for x in area.left()..area.right().min(buf.area.right()) {
+            buf[(x, to)] = off[(x, from)].clone();
+        }
+    }
+    // Targets: moved from the off-screen rows to where they show, cut to them.
+    let (keep0, keep1) = (i32::from(view.y) + lo, i32::from(view.y) + hi);
+    let place = |t: LabTarget| -> Option<LabTarget> {
+        let y0 = i32::from(t.area.y) - i32::from(area.y) + top + i32::from(view.y);
+        let y1 = y0 + i32::from(t.area.height);
+        let (a, b) = (y0.max(keep0), y1.min(keep1));
+        (b > a).then(|| LabTarget {
+            area: Rect::new(t.area.x, a as u16, t.area.width, (b - a) as u16),
+            action: t.action,
+        })
+    };
+    for (list, mark) in [(&cx.hits, marks.0), (&cx.nav, marks.1)] {
+        let mut v = list.borrow_mut();
+        let at = mark.min(v.len());
+        let tail = v.split_off(at);
+        v.extend(tail.into_iter().filter_map(place));
+    }
 }
 
 /// The footer while `⌫` asks: a second `⌫` stops, anything else keeps the session.
@@ -3823,7 +3950,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                     (
                         k("ctrl+j ctrl+k"),
                         if wide {
-                            "next / previous panel: sessions, outside cx, links (also tab; esc: sessions)"
+                            "next / previous panel: sessions, outside cx, links (also ctrl+↓ ctrl+↑, tab; esc: sessions)"
                         } else {
                             "next / previous panel"
                         },
@@ -3838,6 +3965,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                     ),
                     (k("Home End"), "first / last tile"),
                     (k(key("␣")), "peek"),
+                    (k("r"), "rename"),
                     (k(key("⌫")), "stop (press twice)"),
                     (k("W P S"), "watch / pin / subagents"),
                 ],
@@ -3913,7 +4041,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                     (
                         k("h j k l"),
                         if wide {
-                            "within a panel, by place; scrolls the tiles (or the arrows)"
+                            "within a panel: the tiles as a grid, scrolling (or the arrows)"
                         } else {
                             "within a panel"
                         },

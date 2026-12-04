@@ -82,6 +82,10 @@ impl From<&App> for ViewModel {
                 ..motion
             }
         };
+        caps.scroll = views::TileScroll {
+            glide: !app.motion.reduced(),
+            ..app.tile_scroll.get()
+        };
         ViewModel {
             view,
             palette: (app.input == Some(Input::Palette)).then(|| app.text.clone()),

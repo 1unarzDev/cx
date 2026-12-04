@@ -472,7 +472,7 @@ mod tests {
             keys.sort();
             keys.dedup();
             assert_eq!(keys.len(), lettered, "hotkeys unique in {}", st.fixture);
-            assert_eq!(lettered, st.devices.len().min(15), "{}", st.fixture);
+            assert_eq!(lettered, st.devices.len().min(14), "{}", st.fixture);
             assert!(st.preview().is_some());
         }
     }

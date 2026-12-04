@@ -41,6 +41,11 @@ impl App {
         }
         // A key never waits for the expand or shrink: it ends it.
         self.expand = None;
+        // Any key brings the selected tile back into sight on the next frame (after the
+        // wheel scrolled it away, or a move and its way back between two frames).
+        let mut sc = self.tile_scroll.get();
+        sc.seen = 0;
+        self.tile_scroll.set(sc);
         if key.code != KeyCode::Enter {
             self.pending_adoption = None;
         }
@@ -477,6 +482,28 @@ impl App {
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
             )
         {
+            return true;
+        }
+        // A device's tiles scroll under the wheel, three lines a notch, as a chat's
+        // history does (the selection stays; the next key brings it back into sight).
+        if matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) && self.view == View::Work
+            && self.device > 0
+            && !self.peek
+            && !self.help
+            && self.dialog.is_none()
+            && self.input.is_none()
+        {
+            let mut sc = self.tile_scroll.get();
+            let step = if mouse.kind == MouseEventKind::ScrollDown {
+                3
+            } else {
+                -3
+            };
+            sc.wheel = sc.wheel.saturating_add(step);
+            self.tile_scroll.set(sc);
             return true;
         }
         if matches!(

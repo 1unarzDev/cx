@@ -1,7 +1,8 @@
 //! Device letters (docs/design/concept-mission.md section 6).
 //!
 //! One namespace per device screen, by priority: its action keys (`c x a o n` start
-//! agents and shells, `f` files, `e` links, `h j k l` move) are never device letters;
+//! agents and shells, `f` files, `e` links, `r` renames, `h j k l` move) are never
+//! device letters;
 //! each device then takes the first free letter of its name, letter by letter (else
 //! the first free letter of the alphabet; `g` last, so `gg` stays the picker's first
 //! row); sessions get the letters left (`mission::slots`). The same letters open a
@@ -12,13 +13,13 @@ use std::collections::BTreeMap;
 
 /// A device screen's action keys: never device letters.
 pub(super) fn never(c: char) -> bool {
-    matches!(c, 'e' | 'n' | 'f' | 'h' | 'j' | 'k' | 'l') || crate::model::is_agent_key(c)
+    matches!(c, 'e' | 'n' | 'f' | 'r' | 'h' | 'j' | 'k' | 'l') || crate::model::is_agent_key(c)
 }
 /// Given out last: `gg` is the picker's first row while no device holds it.
 const LATE: char = 'g';
 
 /// Assign letters to `devices` (id, name), keeping every letter in `previous` whose device
-/// is still listed. Devices past the 15 assignable letters get none.
+/// is still listed. Devices past the 14 assignable letters get none.
 pub(super) fn assign(
     devices: &[(&str, &str)],
     previous: &BTreeMap<String, char>,
@@ -65,7 +66,8 @@ mod tests {
 
     #[test]
     fn each_device_takes_the_first_free_letter_of_its_name() {
-        // The user's fleet: `c` is claude, `r` is free now that retry is `R`.
+        // The user's fleet: `c` is claude and `r` renames, so creation takes the
+        // alphabet's first free letter.
         let m = run(&[
             "innovation",
             "tranquility",
@@ -77,7 +79,7 @@ mod tests {
             (m["innovation"], m["tranquility"], m["blastoise-odroid"]),
             ('i', 't', 'b')
         );
-        assert_eq!((m["creation"], m["blastoise-jetson"]), ('r', 's'));
+        assert_eq!((m["creation"], m["blastoise-jetson"]), ('d', 's'));
         // `l` moves, `a` is Antigravity's: laptop-guest is `p`.
         assert_eq!(run(&["laptop-guest"])["laptop-guest"], 'p');
         // A name of action keys only: the first free letter of the alphabet.
@@ -115,7 +117,7 @@ mod tests {
         // letters before they became files and motion on every device screen).
         let old = BTreeMap::from([("forge".to_string(), 'f'), ("hal".to_string(), 'h')]);
         let now = assign(&[("forge", "forge"), ("hal", "hal")], &old);
-        assert_eq!((now["forge"], now["hal"]), ('r', 'b'));
+        assert_eq!((now["forge"], now["hal"]), ('b', 'd'));
     }
 
     #[test]
@@ -124,13 +126,13 @@ mod tests {
             .map(|i| format!("{}x", (b'a' + i) as char))
             .collect();
         let list: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), n.as_str())).collect();
-        let m = assign(&list[..14], &BTreeMap::new());
-        assert!(m.values().all(|c| !"ecxaonfhjklg".contains(*c)), "{m:?}");
-        assert_eq!(assign(&list[..15], &BTreeMap::new())["ox"], 'g', "g last");
+        let m = assign(&list[..13], &BTreeMap::new());
+        assert!(m.values().all(|c| !"ecxaonfrhjklg".contains(*c)), "{m:?}");
+        assert_eq!(assign(&list[..14], &BTreeMap::new())["nx"], 'g', "g last");
         for n in 1..=25 {
             let m = assign(&list[..n], &BTreeMap::new());
             assert!(m.values().all(|c| !never(*c)), "{n}: {m:?}");
-            assert_eq!(m.len(), n.min(15), "15 assignable letters");
+            assert_eq!(m.len(), n.min(14), "14 assignable letters");
             let mut seen: Vec<char> = m.values().copied().collect();
             seen.sort();
             seen.dedup();

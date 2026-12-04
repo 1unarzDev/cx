@@ -18,6 +18,18 @@ fn draw(a: &App, width: u16, height: u16) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+/// Draw until SESSIONS' scroll has glided to rest (a frame a pass, as the loop does).
+fn settled(a: &App, width: u16, height: u16) -> String {
+    let mut text = draw(a, width, height);
+    for _ in 0..40 {
+        if !a.tile_scroll.get().moving() {
+            break;
+        }
+        text = draw(a, width, height);
+    }
+    assert!(!a.tile_scroll.get().moving(), "the scroll never settled");
+    text
+}
 fn click(a: &mut App, x: u16, y: u16, area: Rect) {
     for kind in [
         MouseEventKind::Down(event::MouseButton::Left),
@@ -2904,7 +2916,7 @@ fn sessions_panel_scrolls_to_selection() {
     let (mut a, _rx) = queued_app();
     sessions(&mut a, 0, 30);
     a.go_home();
-    let text = draw(&a, 120, 40);
+    let text = settled(&a, 120, 40);
     let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
     assert!(
         rule.contains("SESSIONS 30") && rule.contains("more"),
@@ -2912,7 +2924,7 @@ fn sessions_panel_scrolls_to_selection() {
     );
     a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     let last = a.selected_session().map(|(_, s)| s.name).unwrap();
-    let text = draw(&a, 120, 40);
+    let text = settled(&a, 120, 40);
     assert!(
         text.contains(&last),
         "the selection scrolled out of view\n{text}"
@@ -2920,7 +2932,7 @@ fn sessions_panel_scrolls_to_selection() {
     let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
     assert!(rule.contains('↑'), "{text}");
     for (w, h) in [(80, 24), (200, 60), (40, 30)] {
-        let text = draw(&a, w, h);
+        let text = settled(&a, w, h);
         assert!(text.contains(&last), "{w}x{h}: selection not drawn\n{text}");
     }
 }
@@ -3131,13 +3143,13 @@ fn j_k_scroll_every_tile_row_and_never_leave_the_panel() {
         let name = a.selected_session().map(|(_, s)| s.name).unwrap();
         order.iter().position(|n| *n == name).unwrap()
     };
-    let mut text = draw(&a, 120, 40);
+    let mut text = settled(&a, 120, 40);
     let cols = a.tile_cols.get();
     assert!(cols > 1, "a grid at 120x40");
     let mut seen = vec![at(&a)];
     for _ in 0..40 {
         press(&mut a, 'j');
-        text = draw(&a, 120, 40);
+        text = settled(&a, 120, 40);
         assert_eq!(a.panel(), Panel::Sessions, "j left the tiles\n{text}");
         let name = a.selected_session().map(|(_, s)| s.name).unwrap();
         assert!(text.contains(&name), "the selection is out of view\n{text}");
@@ -3184,4 +3196,110 @@ fn inaccessible_outside_terminals_are_not_shown() {
     assert!(a.outside_rows(0).is_empty() && a.outside_count(0) == 0);
     a.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
     assert_ne!(a.panel(), Panel::Outside);
+}
+
+/// SESSIONS moves as a grid in its drawn order: `h l` along a row (never wrapping onto
+/// the next or previous row), `j k` along a column, and down onto a shorter last row
+/// lands on its last tile; the edges stay put. Arrows are the same.
+#[test]
+fn tiles_move_as_a_grid_and_never_wrap() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 5);
+    a.go_home();
+    settled(&a, 120, 40);
+    assert_eq!(a.tile_cols.get(), 2, "two columns at 120x40");
+    let order: Vec<String> = a.slot_sessions(0).iter().map(|s| s.name.clone()).collect();
+    let at = |a: &App| {
+        let name = a.selected_session().map(|(_, s)| s.name).unwrap();
+        order.iter().position(|n| *n == name).unwrap()
+    };
+    let mut path = vec![at(&a)];
+    for c in ['l', 'l', 'j', 'h', 'h', 'k', 'j', 'j', 'l', 'j', 'k', 'l'] {
+        press(&mut a, c);
+        path.push(at(&a));
+    }
+    // 0 1 / 2 3 / 4: right to 1 (and stays), down to 3, left to 2 (stays, never 1),
+    // up to 0, down to 2 and 4, right stays (no 5), down stays, up to 2, right to 3.
+    assert_eq!(path, [0, 1, 1, 3, 2, 2, 0, 2, 4, 4, 4, 2, 3]);
+    // From 3, down onto the short last row: its last tile.
+    press(&mut a, 'j');
+    assert_eq!(at(&a), 4);
+    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(at(&a), 3, "arrows move the same grid");
+}
+
+/// Another panel taking the focus leaves the tiles scrolled where they were: the tiles
+/// in view do not change (they used to jump back to the top).
+#[test]
+fn another_panel_keeps_the_tiles_in_view() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 30);
+    let mut outside = external_agent();
+    outside.host = a.devices[0].name.clone();
+    a.work[0].sessions.push(outside);
+    a.go_home();
+    a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    let last = a.selected_session().map(|(_, s)| s.name).unwrap();
+    let before = settled(&a, 120, 40);
+    assert!(before.contains(&last), "{before}");
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+    assert_eq!(a.panel(), Panel::Outside, "Ctrl+Down: the next panel");
+    let after = settled(&a, 120, 40);
+    assert!(after.contains(&last), "the tiles scrolled away\n{after}");
+    assert!(!after.contains("nav 0 00"), "back at the top\n{after}");
+    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+    assert_eq!(a.panel(), Panel::Sessions, "Ctrl+Up: back");
+    assert_eq!(a.selected_session().map(|(_, s)| s.name), Some(last));
+}
+
+/// The wheel scrolls the tiles by lines, as a chat scrolls its history, and leaves the
+/// selection where it is; the next move brings the selection back into sight.
+#[test]
+fn the_wheel_scrolls_the_tiles_and_keeps_the_selection() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 30);
+    a.go_home();
+    let first = a.selected_session().map(|(_, s)| s.name).unwrap();
+    assert!(settled(&a, 120, 40).contains(&first));
+    let area = Rect::new(0, 0, 120, 40);
+    for _ in 0..4 {
+        a.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 40,
+                row: 20,
+                modifiers: KeyModifiers::NONE,
+            },
+            area,
+        );
+    }
+    let text = settled(&a, 120, 40);
+    assert_eq!(a.tile_scroll.get().shown, 12, "three lines a notch");
+    assert_eq!(
+        a.selected_session().map(|(_, s)| s.name),
+        Some(first.clone())
+    );
+    let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
+    assert!(rule.contains('↑'), "{text}");
+    press(&mut a, 'j');
+    press(&mut a, 'k');
+    assert!(settled(&a, 120, 40).contains(&first), "back in sight");
+    assert_eq!(a.tile_scroll.get().shown, 0);
+}
+
+/// `r` is the rename key on a device screen: never a device's or a session's letter,
+/// and it renames the selected tile (as in peek).
+#[test]
+fn r_renames_the_selected_tile_and_is_no_letter() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    a.go_home();
+    assert!(crate::ui::hotkeys::never('r'));
+    assert!(!a.slot_keys(0).iter().any(|(_, k)| *k == Some('r')));
+    a.providers
+        .insert(0, (vec!["session-rename-v1".into()], transport::now()));
+    press(&mut a, 'r');
+    assert!(a.input == Some(Input::Rename));
+    assert_eq!(a.text, "nav 0 00");
 }

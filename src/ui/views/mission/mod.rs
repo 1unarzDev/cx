@@ -38,6 +38,9 @@ pub struct Drawn {
     /// Session tiles per row on a device's screen (0: none drawn), so up and down
     /// step a whole row, also onto rows scrolled out of view.
     pub tile_cols: usize,
+    /// SESSIONS' scroll after this frame (None: no device's tiles drawn); the app
+    /// hands it back as `LabCaps::scroll` on the next.
+    pub scroll: Option<super::TileScroll>,
 }
 
 /// The production entry point: one draw that also returns the frame's targets.
@@ -56,6 +59,7 @@ pub fn render(
         nav: cx.nav.into_inner(),
         moves: cx.moves.into_inner(),
         tile_cols: cx.tile_cols.get(),
+        scroll: cx.scroll.get(),
     }
 }
 
@@ -303,6 +307,8 @@ pub(super) struct Cx<'a> {
     pub on_device: std::cell::Cell<bool>,
     /// See `Drawn::tile_cols`.
     pub tile_cols: std::cell::Cell<usize>,
+    /// See `Drawn::scroll`.
+    pub scroll: std::cell::Cell<Option<super::TileScroll>>,
 }
 
 impl<'a> Cx<'a> {
@@ -317,6 +323,7 @@ impl<'a> Cx<'a> {
             moves: RefCell::new(Vec::new()),
             on_device: std::cell::Cell::new(false),
             tile_cols: std::cell::Cell::new(0),
+            scroll: std::cell::Cell::new(None),
         }
     }
 

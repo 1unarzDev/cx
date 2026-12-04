@@ -23,6 +23,7 @@ mod actions {
     fn token(path: &std::path::Path) -> String {
         files::handle(&Operation::FileInfo {
             path: files::encode_path(path),
+            follow: false,
         })
         .unwrap()["identity"]
             .as_str()

@@ -424,6 +424,50 @@ mod review_tests {
         );
     }
 
+    /// Many sessions stay readable (2026-12): a tile never drops below seven lines of
+    /// its screen, tiles scroll by whole rows instead of shrinking, the selected one is
+    /// always whole and on screen, and the LINKS map stays (smaller) under them.
+    #[test]
+    fn many_sessions_keep_readable_tiles_and_scroll_to_the_selection() {
+        for (fx, dev) in [("busy", "tranquility"), ("crowded", "innovation")] {
+            let s = LabState::fixture(fx).unwrap();
+            let n = s.sessions_on(dev).filter(|x| !x.outside_row).count();
+            assert!(n >= 11, "{fx}: {n} sessions");
+            for (w, h) in [(100, 30), (120, 40), (160, 50), (200, 60)] {
+                for sel in 0..n {
+                    let caps = LabCaps {
+                        focus: Some(Pane::Sessions),
+                        selected: sel,
+                        ..LabCaps::default()
+                    };
+                    let v = LabView::DeviceFocus(dev.into());
+                    let (buf, targets) = render_frame(&v, &s, &caps, w, h);
+                    let t = text(&buf);
+                    let tiles: Vec<Rect> = targets
+                        .iter()
+                        .filter(|t| t.action.starts_with(&format!("tile:{dev}:")))
+                        .map(|t| t.area)
+                        .collect();
+                    let id = &s.sessions_on(dev).nth(sel).unwrap().id;
+                    let picked = targets
+                        .iter()
+                        .find(|t| t.action == format!("tile:{dev}:{id}"))
+                        .unwrap_or_else(|| panic!("{fx} {w}x{h} sel {sel}: not drawn\n{t}"));
+                    // Header and caption around at least seven screen lines; every
+                    // tile drawn whole (one height) and inside the screen.
+                    assert!(picked.area.height >= 9, "{fx} {w}x{h} sel {sel}\n{t}");
+                    assert!(
+                        tiles
+                            .iter()
+                            .all(|r| r.height == picked.area.height && r.bottom() < h),
+                        "{fx} {w}x{h} sel {sel}\n{t}"
+                    );
+                    assert!(t.contains("LINKS"), "{fx} {w}x{h} sel {sel}\n{t}");
+                }
+            }
+        }
+    }
+
     /// First run: the viewer alone in the middle of its quiet dotted orbits (round-67,
     /// asked back 2026-11-12), and no dot within two cells of its name on its row.
     #[test]

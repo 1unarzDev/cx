@@ -4,7 +4,7 @@ CX treats containers as execution scopes beneath their enrolled device. They are
 
 ## Attach and browse
 
-Devcontainers are recognized by modern/legacy Dev Containers labels, or a verified devcontainer configuration at a bind-mounted workspace. A name such as `roboboat_dev` alone does not grant access. Running entries offer Shell, Files and Stop. The session chooser offers Claude/Codex only after a successful check inside that exact container/user/folder. Host-installed agents never enable container choices. Existing sessions remain attachable. No agents, credentials or packages are automatically installed.
+Devcontainers are recognized by modern/legacy Dev Containers labels, or a verified devcontainer configuration at a bind-mounted workspace. A name such as `robot_dev` alone does not grant access. Running entries offer Shell, Files and Stop. The session chooser offers Claude/Codex only after a successful check inside that exact container/user/folder. Host-installed agents never enable container choices. Existing sessions remain attachable. No agents, credentials or packages are automatically installed.
 
 Choose an agent to see existing matching runtimes by name, **New** for a fresh conversation, and **Choose past conversation** for the provider's native history picker. Existing runtime attachment does not start another agent. Both new and history launches offer **Default** or **YOLO** permissions. History invokes `codex resume` or `claude --resume`; CX never selects `--last` or `--continue` for container history. Authentication and saved conversations belong to the selected container user; executable presence does not prove sign-in or available history.
 
@@ -55,7 +55,7 @@ cx copy ./data /workspace --destination-device laptop --destination-container FU
 
 ## Platform and network scope
 
-Graphical applications such as RViz2 need a separate display transport; native terminal attachment does not provide one. For the choices between a local ROS viewer and streaming the robot's graphical application, see [RViz2 on tranquility](../research/rviz-remote-display.md). No display forwarding or ROS network changes are activated automatically.
+Graphical applications such as RViz2 need a separate display transport; native terminal attachment does not provide one. For the choices between a local ROS viewer and streaming the robot's graphical application, see [RViz2 on a remote display](../research/rviz-remote-display.md). No display forwarding or ROS network changes are activated automatically.
 
 The execution device needs a usable local Docker socket and permission to access it. Docker contexts pointing at remote TCP/SSH daemons are rejected: enroll that host as a CX SSH device instead. Containers need native Linux x86_64 or ARM64 matching the host helper, `/bin/sh`, basic POSIX tools, and writable executable `/tmp`. Read-only/noexec images and different architectures fail with an explanation. Alpine and older glibc images use the static release helper. Docker is the supported engine; Podman and Windows containers are not supported.
 

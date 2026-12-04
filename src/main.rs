@@ -1134,23 +1134,20 @@ mod robot_target_tests {
     #[test]
     fn observer_names_stay_names_but_ambiguous_devices_are_rejected() {
         let mut rows = serde_json::json!({"candidates":[
-            {"hostname":"blastoise-odroid.local","address":"192.168.0.152","lladdr":"same"},
-            {"hostname":"blastoise-odroid.local","address":"192.168.0.147","lladdr":"same"}
+            {"hostname":"bramble-arm-node.local","address":"192.168.0.152","lladdr":"same"},
+            {"hostname":"bramble-arm-node.local","address":"192.168.0.147","lladdr":"same"}
         ]});
-        for given in [
-            "roboboat@blastoise-odroid.local",
-            "roboboat@blastoise-odroid",
-        ] {
+        for given in ["robot@bramble-arm-node.local", "robot@bramble-arm-node"] {
             assert_eq!(
                 check_candidate(given, &rows).unwrap(),
-                "roboboat@blastoise-odroid.local"
+                "robot@bramble-arm-node.local"
             );
         }
         rows["candidates"][1]["lladdr"] = serde_json::json!("different");
-        assert!(check_candidate("roboboat@blastoise-odroid.local", &rows).is_err());
+        assert!(check_candidate("robot@bramble-arm-node.local", &rows).is_err());
         assert_eq!(
-            check_candidate("roboboat@unknown", &rows).unwrap(),
-            "roboboat@unknown"
+            check_candidate("robot@unknown", &rows).unwrap(),
+            "robot@unknown"
         );
     }
 }

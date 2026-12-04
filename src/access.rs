@@ -180,9 +180,9 @@ mod tests {
         Graph {
             revision: 1,
             nodes: [
-                ("innovation", Role::Mesh),
-                ("tranquility", Role::Mesh),
-                ("blastoise", Role::Downstream),
+                ("ironbridge", Role::Mesh),
+                ("thistledown", Role::Mesh),
+                ("bramble", Role::Downstream),
                 ("sensor", Role::Downstream),
             ]
             .into_iter()
@@ -193,9 +193,9 @@ mod tests {
             })
             .collect(),
             edges: [
-                ("innovation", "tranquility"),
-                ("tranquility", "blastoise"),
-                ("blastoise", "sensor"),
+                ("ironbridge", "thistledown"),
+                ("thistledown", "bramble"),
+                ("bramble", "sensor"),
             ]
             .into_iter()
             .map(|(from, to)| Edge {
@@ -206,9 +206,9 @@ mod tests {
             })
             .collect(),
             grants: [
-                ("innovation", "sensor"),
-                ("innovation", "tranquility"),
-                ("innovation", "blastoise"),
+                ("ironbridge", "sensor"),
+                ("ironbridge", "thistledown"),
+                ("ironbridge", "bramble"),
             ]
             .into_iter()
             .map(|(from, to)| Edge {
@@ -234,48 +234,48 @@ mod tests {
     #[test]
     fn recursive_access_does_not_imply_reverse_or_viewer_authentication() {
         let g = graph();
-        let r = g.connection("innovation", "sensor", 100).unwrap();
-        assert_eq!(r.jumps, ["robot@tranquility", "robot@blastoise"]);
+        let r = g.connection("ironbridge", "sensor", 100).unwrap();
+        assert_eq!(r.jumps, ["robot@thistledown", "robot@bramble"]);
         assert_eq!(r.forward, Direction::NotChecked);
         assert_eq!(r.reverse, Direction::NotGranted);
         assert!(!r.bidirectional);
-        assert!(g.connection("sensor", "innovation", 100).is_err());
+        assert!(g.connection("sensor", "ironbridge", 100).is_err());
     }
     #[test]
     fn evidence_expiry_reverse_policy_and_cycles() {
         let mut g = graph();
         g.edges.push(Edge {
-            from: "tranquility".into(),
-            to: "innovation".into(),
+            from: "thistledown".into(),
+            to: "ironbridge".into(),
             allowed: true,
             authenticated_at: Some(100),
         });
         g.grants[1].authenticated_at = Some(100);
         g.grants.push(Edge {
-            from: "tranquility".into(),
-            to: "innovation".into(),
+            from: "thistledown".into(),
+            to: "ironbridge".into(),
             allowed: true,
             authenticated_at: Some(100),
         });
         assert!(
-            g.connection("innovation", "tranquility", 100)
+            g.connection("ironbridge", "thistledown", 100)
                 .unwrap()
                 .bidirectional
         );
         assert!(
-            !g.connection("innovation", "tranquility", 191)
+            !g.connection("ironbridge", "thistledown", 191)
                 .unwrap()
                 .bidirectional
         );
         assert_eq!(
-            g.connection("innovation", "tranquility", 99)
+            g.connection("ironbridge", "thistledown", 99)
                 .unwrap()
                 .forward,
             Direction::Stale
         );
         g.edges.push(Edge {
-            from: "blastoise".into(),
-            to: "innovation".into(),
+            from: "bramble".into(),
+            to: "ironbridge".into(),
             allowed: true,
             authenticated_at: None,
         });
@@ -285,14 +285,14 @@ mod tests {
     fn denied_edge_cannot_route_and_commands_cannot_be_nodes() {
         let mut g = graph();
         g.edges[1].allowed = false;
-        assert!(g.connection("innovation", "sensor", 100).is_err());
+        assert!(g.connection("ironbridge", "sensor", 100).is_err());
         g.nodes[0].target = "robot@host;echo bad".into();
         assert!(g.validate().is_err());
     }
     #[test]
     fn every_jump_needs_original_viewer_authorization() {
         let mut g = graph();
-        g.grants.retain(|g| g.to != "blastoise");
-        assert!(g.connection("innovation", "sensor", 100).is_err());
+        g.grants.retain(|g| g.to != "bramble");
+        assert!(g.connection("ironbridge", "sensor", 100).is_err());
     }
 }

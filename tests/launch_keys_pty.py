@@ -64,7 +64,7 @@ def main():
         here = env.root / 'src/robot-arm'
         here.mkdir(parents=True)
         here, home = here.resolve(), env.root.resolve()
-        local = dict(id='local', name='tranquility', target=None, account='fx', host='tranquility',
+        local = dict(id='local', name='thistledown', target=None, account='fx', host='thistledown',
                      status='unknown', observed_at=0)
         (env.state / 'devices.json').write_text(json.dumps([local]))
         sock = str(env.state / 'managed.sock')

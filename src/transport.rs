@@ -2114,7 +2114,7 @@ mod tests {
         for s in ["-oProxyCommand=evil", "x;id", "x\ny", "$(id)", "a b"] {
             assert!(!valid_target(s))
         }
-        assert!(valid_target("peace@host.example"));
+        assert!(valid_target("bob@host.example"));
     }
     #[test]
     fn update_coalescing_limits_and_cooldowns() {
@@ -2210,8 +2210,7 @@ mod tests {
     }
     #[test]
     fn mediated_update_requires_same_identity_architecture_and_newer_version() {
-        let before =
-            serde_json::json!({"version":"0.1.32","machine_id":"robot","account":"roboboat"});
+        let before = serde_json::json!({"version":"0.1.32","machine_id":"robot","account":"robot"});
         let mut after = before.clone();
         after["version"] = "0.1.34".into();
         assert!(mediated_identity(&before, &before));

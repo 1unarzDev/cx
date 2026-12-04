@@ -979,10 +979,10 @@ mod candidate_tests {
     fn resolver_output_is_only_a_valid_name_for_the_requested_address() {
         let ip = "192.168.0.147".parse().unwrap();
         assert_eq!(
-            parse_name("192.168.0.147\tblastoise-odroid.local\n", ip).as_deref(),
-            Some("blastoise-odroid.local")
+            parse_name("192.168.0.147\tbramble-arm-node.local\n", ip).as_deref(),
+            Some("bramble-arm-node.local")
         );
-        assert!(parse_name("192.168.0.153 squirtle-jetson.local", ip).is_none());
+        assert!(parse_name("192.168.0.153 skimmer-gpu-box.local", ip).is_none());
         assert!(parse_name("192.168.0.147 bad;command", ip).is_none());
         assert!(parse_name("192.168.0.147 -option", ip).is_none());
         assert!(!valid_hostname(&"x".repeat(254)));

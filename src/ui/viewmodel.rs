@@ -1024,8 +1024,8 @@ pub(super) mod tests {
         let (tx, _) = mpsc::sync_channel(64);
         let mut a = App::new(
             vec![
-                device("local", "tranquility", false),
-                device("inno", "innovation", true),
+                device("local", "thistledown", false),
+                device("ironbridge", "ironbridge", true),
                 device("nas", "nas", true),
             ],
             tx,
@@ -1064,7 +1064,7 @@ pub(super) mod tests {
         let a = hub_app();
         assert_eq!(a.view, View::Network);
         let t = text(&a, 120, 40);
-        for name in ["tranquility", "innovation", "nas"] {
+        for name in ["thistledown", "ironbridge", "nas"] {
             assert!(t.contains(name), "{name} missing:\n{t}");
         }
         // (No `NETWORK lan` header strip over the map.)

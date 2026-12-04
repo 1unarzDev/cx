@@ -66,20 +66,20 @@ mod tests {
 
     #[test]
     fn each_device_takes_the_first_free_letter_of_its_name() {
-        // The user's fleet: `c` is claude and `r` renames, so creation takes the
+        // A typical fleet: `c` is claude and `r` renames, so concerto takes the
         // alphabet's first free letter.
         let m = run(&[
-            "innovation",
-            "tranquility",
-            "blastoise-odroid",
-            "creation",
-            "blastoise-jetson",
+            "ironbridge",
+            "thistledown",
+            "bramble-arm-node",
+            "concerto",
+            "bramble-gpu-node",
         ]);
         assert_eq!(
-            (m["innovation"], m["tranquility"], m["blastoise-odroid"]),
+            (m["ironbridge"], m["thistledown"], m["bramble-arm-node"]),
             ('i', 't', 'b')
         );
-        assert_eq!((m["creation"], m["blastoise-jetson"]), ('d', 's'));
+        assert_eq!((m["concerto"], m["bramble-gpu-node"]), ('d', 'm'));
         // `l` moves, `a` is Antigravity's: laptop-guest is `p`.
         assert_eq!(run(&["laptop-guest"])["laptop-guest"], 'p');
         // A name of action keys only: the first free letter of the alphabet.
@@ -98,16 +98,16 @@ mod tests {
 
     #[test]
     fn letters_stay_stable_when_devices_come_and_go() {
-        let first = run(&["innovation", "isaac"]);
-        assert_eq!((first["innovation"], first["isaac"]), ('i', 's'));
+        let first = run(&["ironbridge", "isaac"]);
+        assert_eq!((first["ironbridge"], first["isaac"]), ('i', 's'));
         // A new device listed first never takes an existing letter.
         let list = [
             ("ivy", "ivy"),
-            ("innovation", "innovation"),
+            ("ironbridge", "ironbridge"),
             ("isaac", "isaac"),
         ];
         let next = assign(&list, &first);
-        assert_eq!((next["innovation"], next["isaac"]), ('i', 's'));
+        assert_eq!((next["ironbridge"], next["isaac"]), ('i', 's'));
         assert_eq!(next["ivy"], 'v');
         // A removed device frees its letter; the rest keep theirs.
         let gone = assign(&[("isaac", "isaac")], &next);

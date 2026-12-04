@@ -28,14 +28,14 @@ with tempfile.TemporaryDirectory(prefix='cx-robot-enroll-', dir=base) as tmp:
     def enroll(payload):
         return subprocess.run(['python3', str(repo / 'scripts/enroll-public-keys.py')],
             input=json.dumps(payload), env=env, text=True, capture_output=True, timeout=5)
-    payload = dict(version=1, keys={'innovation': key})
+    payload = dict(version=1, keys={'ironbridge': key})
     first = enroll(payload)
     assert first.returncode == 0, first.stderr
     installed = target.read_bytes()
     assert installed.startswith(preserved.encode())
     assert b'no-agent-forwarding,no-X11-forwarding' in installed
     assert enroll(payload).returncode == 0 and target.read_bytes() == installed
-    for invalid in ({'bad;id': key}, {'innovation': key + ' injected'}, {'innovation': 'ssh-ed25519 broken'}):
+    for invalid in ({'bad;id': key}, {'ironbridge': key + ' injected'}, {'ironbridge': 'ssh-ed25519 broken'}):
         assert enroll(dict(version=1, keys=invalid)).returncode != 0
         assert target.read_bytes() == installed
     target.unlink()

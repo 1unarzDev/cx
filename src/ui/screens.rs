@@ -2164,7 +2164,7 @@ mod slot_tests {
     #[test]
     fn a_session_keeps_its_key_until_it_ends_and_new_ones_take_the_first_free() {
         let ids = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // The user's fleet holds `i t b r s`: sessions get the letters left.
+        // A typical fleet holds `i t b r s`: sessions get the letters left.
         let pool = crate::ui::views::mission::slots("itbrs".chars());
         assert_eq!(pool.iter().collect::<String>(), "dgqwyupzvm123456789");
         let a = assign_slots(&[], &ids(&["1", "2", "3"]), &pool);

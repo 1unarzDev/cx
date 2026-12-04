@@ -29,7 +29,7 @@ impl LabView {
         let device = state
             .devices
             .iter()
-            .find(|d| d.id == "innovation")
+            .find(|d| d.id == "ironbridge")
             .or(state.devices.get(1))
             .map(|d| d.id.clone())
             .unwrap_or_default();
@@ -49,7 +49,7 @@ impl LabView {
             LabView::SessionPeek(session),
             LabView::Files,
             LabView::FilePreview,
-            LabView::Palette("inno".into()),
+            LabView::Palette("iron".into()),
             LabView::Secrets,
             LabView::Onboarding,
             LabView::JoinCode,
@@ -134,7 +134,7 @@ mod tests {
         );
         assert_eq!(
             LabView::parse("edge", &s),
-            Some(LabView::EdgeEditor("tranquility-innovation".into()))
+            Some(LabView::EdgeEditor("thistledown-ironbridge".into()))
         );
         assert!(LabView::parse("nope", &s).is_none());
     }
@@ -169,7 +169,7 @@ mod map_tests {
     fn a_one_row_network_still_draws_its_map() {
         let mut s = state::small();
         s.edges
-            .retain(|e| e.from == "tranquility" && e.to == "innovation");
+            .retain(|e| e.from == "thistledown" && e.to == "ironbridge");
         let (buf, _) = render_frame(&LabView::Hub, &s, &LabCaps::default(), 120, 40);
         let row = (2..20)
             .map(|y| {
@@ -177,9 +177,9 @@ mod map_tests {
                     .map(|x| buf[(x, y)].symbol().to_string())
                     .collect::<String>()
             })
-            .find(|r| r.contains("tranquility"));
+            .find(|r| r.contains("thistledown"));
         let row = row.expect("map row");
-        assert!(row.contains("innovation") && row.contains("nas"), "{row}");
+        assert!(row.contains("ironbridge") && row.contains("nas"), "{row}");
     }
 }
 #[cfg(test)]
@@ -208,7 +208,7 @@ mod review_tests {
     #[test]
     fn the_ticker_never_prints_another_sessions_slot() {
         let mut s = state::typical();
-        let on: Vec<LabSession> = s.sessions_on("innovation").cloned().collect();
+        let on: Vec<LabSession> = s.sessions_on("ironbridge").cloned().collect();
         for i in on.len()..5 {
             let mut x = on[0].clone();
             x.id = format!("extra{i}");
@@ -221,7 +221,7 @@ mod review_tests {
         let fifth = s
             .sessions
             .iter_mut()
-            .rfind(|x| x.device == "innovation")
+            .rfind(|x| x.device == "ironbridge")
             .unwrap();
         fifth.title = "FIFTH".into();
         fifth.state = SessionState::AwaitingInput;
@@ -235,7 +235,7 @@ mod review_tests {
         // Past the pool.
         s.sessions
             .iter_mut()
-            .rfind(|x| x.device == "innovation")
+            .rfind(|x| x.device == "ironbridge")
             .unwrap()
             .key = None;
         let (t, targets) = draw(LabView::Hub, &s, 200, 60);
@@ -249,7 +249,7 @@ mod review_tests {
         assert!(tail.contains("find") && !tail.contains("attach"), "{row}");
         assert!(targets
             .iter()
-            .any(|t| t.action.starts_with("session:innovation:extra")));
+            .any(|t| t.action.starts_with("session:ironbridge:extra")));
     }
 
     /// Transparent terminals: cx's own chrome paints no cell background in any tier
@@ -394,15 +394,15 @@ mod review_tests {
     fn the_link_editor_never_draws_another_link() {
         let s = state::typical();
         let (t, _) = draw(
-            LabView::EdgeEditor("creation-innovation".into()),
+            LabView::EdgeEditor("concerto-ironbridge".into()),
             &s,
             200,
             60,
         );
         let crumb = t.lines().next().unwrap();
         assert!(crumb.contains(" d  ⇄  i "), "{crumb}");
-        let (t, _) = draw(LabView::EdgeEditor("innovation-nas".into()), &s, 200, 60);
-        assert!(!t.contains("tranquility"), "{t}");
+        let (t, _) = draw(LabView::EdgeEditor("ironbridge-nas".into()), &s, 200, 60);
+        assert!(!t.contains("thistledown"), "{t}");
     }
 
     /// A device's session tile is a large screen (v0.2.2: fewer, bigger previews): it
@@ -410,7 +410,7 @@ mod review_tests {
     #[test]
     fn a_device_session_tile_is_a_large_screen() {
         let s = state::typical();
-        let (t, _) = draw(LabView::DeviceFocus("innovation".into()), &s, 200, 60);
+        let (t, _) = draw(LabView::DeviceFocus("ironbridge".into()), &s, 200, 60);
         let rows: Vec<&str> = t.lines().collect();
         let title = rows
             .iter()
@@ -429,7 +429,7 @@ mod review_tests {
     /// always whole and on screen, and the LINKS map stays (smaller) under them.
     #[test]
     fn many_sessions_keep_readable_tiles_and_scroll_to_the_selection() {
-        for (fx, dev) in [("busy", "tranquility"), ("crowded", "innovation")] {
+        for (fx, dev) in [("busy", "thistledown"), ("crowded", "ironbridge")] {
             let s = LabState::fixture(fx).unwrap();
             let n = s.sessions_on(dev).filter(|x| !x.outside_row).count();
             assert!(n >= 11, "{fx}: {n} sessions");
@@ -480,10 +480,10 @@ mod review_tests {
                 .filter(|c| ('\u{2801}'..='\u{28ff}').contains(c))
                 .count();
             assert!(dots > 8, "{w}x{h}: no orbit\n{t}");
-            let row = t.lines().find(|l| l.contains("◉ tranquility")).unwrap();
+            let row = t.lines().find(|l| l.contains("◉ thistledown")).unwrap();
             let chars: Vec<char> = row.chars().collect();
             let at = row.chars().position(|c| c == '◉').unwrap();
-            let end = at + "◉ tranquility".chars().count();
+            let end = at + "◉ thistledown".chars().count();
             let near = &chars[at.saturating_sub(2)..(end + 2).min(chars.len())];
             assert!(
                 !near.iter().any(|c| ('\u{2800}'..='\u{28ff}').contains(c)),
@@ -1464,10 +1464,10 @@ mod nebula_tests {
             "{t}"
         );
         let order = d.order.clone();
-        let inno = order.iter().position(|x| x == "innovation").unwrap();
-        let (buf, _) = drawn(&s, inno, 120, 40);
+        let ironbridge_at = order.iter().position(|x| x == "ironbridge").unwrap();
+        let (buf, _) = drawn(&s, ironbridge_at, 120, 40);
         let t = dump::text(&buf);
-        assert!(t.contains("innovation"), "{t}");
+        assert!(t.contains("ironbridge"), "{t}");
         // Every letter stays a key: a folded cluster lists its members' letters.
         let (buf, _) = drawn(&s, 0, 190, 50);
         let t = dump::text(&buf);

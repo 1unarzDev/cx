@@ -48,7 +48,7 @@ class MeshUtil(unittest.TestCase):
             subprocess.run(["sh", "-n", str(W / f)], check=True)
         for f in ("join.sh", "leave.sh", "join.ps1", "leave.ps1", "claude.sh", "claude.ps1", "worker.js", "../claude.py"):
             t = (W / f).read_text()
-            self.assertNotIn("lunarz", t.lower(), f)
+            self.assertNotRegex(t, r"/home/[A-Za-z]", f)
             self.assertNotRegex(t, r"\b100\.96\.\d+\.\d+\b", f)
 
     def test_device_script_never_sees_the_api_token(self):

@@ -253,7 +253,7 @@ try:
             viewer.read(.05)
         viewer.read(.1)
 
-    # 1. The device has only a sudo relay (~/.local/bin/cx-reptyr), as innovation had: no
+    # 1. The device has only a sudo relay (~/.local/bin/cx-reptyr), as ironbridge had: no
     # password prompt reaches its helper over SSH, so the tile offers the one-time
     # cap_sys_ptrace install instead of a move that could only fail there (v0.3.3 offered
     # `⏎ adopt` and failed with "needs a no-prompt relay").

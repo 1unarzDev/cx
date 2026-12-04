@@ -2,8 +2,8 @@
 # Render lab: capture the design and turn it into PNGs + contact sheets (CONCEPT only
 # names the output directory).
 #   tests/lab.sh CONCEPT [VIEWS]
-# VIEWS: comma list (hub,device:innovation,session:refactor,files,file-preview,palette:inno,
-#        secrets,onboarding,join,edge:tranquility-innovation,help) or "all" (default).
+# VIEWS: comma list (hub,device:ironbridge,session:refactor,files,file-preview,palette:iron,
+#        secrets,onboarding,join,edge:thistledown-ironbridge,help) or "all" (default).
 # Optional env: CX_LAB_SIZES, CX_LAB_VARIANTS, CX_LAB_FIXTURES (small,typical,large),
 #   CX_LAB_FOCUS, CX_LAB_SELECTED, CX_LAB_MOTION=<from device>:<thousandths>,
 #   CX_LAB_EXPAND=<session>:<thousandths> (the attach expand from its tile), CX_LAB_HOVER=x,y, CX_LAB_FRAME, CX_LAB_FONT, CX_LAB_FONT_PX,

@@ -61,7 +61,7 @@ cx codex --yolo ~/proj    # Codex in ~/proj in YOLO (remembered as Codex's mode 
 cx claude -r              # resume the latest Claude conversation here (-p: choose one)
 cx agy                    # Antigravity here (alias: cx antigravity); -r resumes its last
 cx opencode --yolo        # opencode here with --auto, its own server (stopping it stops both)
-cx shell -d tranquility   # a shell on another device, in its home
+cx shell -d thistledown   # a shell on another device, in its home
 cx kill <id|name>         # stop a session (asks first; -y skips)
 cx adopt [pid|tty]        # move an agent terminal started outside cx into cx and attach
 ```

@@ -6015,11 +6015,13 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             .spawn()
             .unwrap();
         let pane = shell.id();
+        // Until the child has exec'd the stand-in node it is still the shell (a slow
+        // runner caught it there, its command line the shell's): wait for node itself.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while fs::read_to_string(format!("/proc/{pane}/task/{pane}/children"))
+        while !fs::read_to_string(format!("/proc/{pane}/task/{pane}/children"))
             .unwrap_or_default()
-            .trim()
-            .is_empty()
+            .split_whitespace()
+            .any(|child| fs::read_link(format!("/proc/{child}/exe")).is_ok_and(|exe| exe == node))
         {
             assert!(std::time::Instant::now() < deadline, "no child");
             thread::sleep(Duration::from_millis(10));

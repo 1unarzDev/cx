@@ -2,8 +2,10 @@
 use super::*;
 
 pub const FIXTURES: [&str; 3] = ["small", "typical", "large"];
-/// The empty and sparse states (docs/design/empty-states.md) and a crowded device.
-pub const SPARSE: [&str; 6] = ["bare", "ended", "quiet", "solo", "nomesh", "crowded"];
+/// The empty and sparse states (docs/design/empty-states.md), a crowded and a busy device.
+pub const SPARSE: [&str; 7] = [
+    "bare", "ended", "quiet", "solo", "nomesh", "crowded", "busy",
+];
 
 // ---------------------------------------------------------------- fixture builders
 
@@ -1512,5 +1514,90 @@ pub fn crowded() -> LabState {
             .unwrap_or(usize::MAX)
     };
     s.sessions.sort_by_key(order);
+    s
+}
+
+/// A busy viewer: eleven sessions of every kind on this device (what the tiles' height
+/// and scrolling are judged by), and terminals outside cx.
+pub fn busy() -> LabState {
+    let mut s = typical();
+    s.fixture = "busy";
+    let me = s.viewer.clone();
+    let jobs: [(&str, Provider, SessionState, Vec<String>); 9] = [
+        (
+            "frame reader",
+            Provider::Claude,
+            SessionState::Working,
+            claude_screen("frame reader", true),
+        ),
+        (
+            "ros bringup",
+            Provider::Shell,
+            SessionState::Running,
+            ros_screen(),
+        ),
+        (
+            "release notes",
+            Provider::Codex,
+            SessionState::AwaitingInput,
+            codex_screen(),
+        ),
+        (
+            "cargo watch",
+            Provider::Shell,
+            SessionState::Running,
+            build_screen(),
+        ),
+        (
+            "mesh review",
+            Provider::Claude,
+            SessionState::Idle,
+            claude_screen("mesh review", false),
+        ),
+        (
+            "htop",
+            Provider::Shell,
+            SessionState::Idle,
+            shell_screen(&me, "htop"),
+        ),
+        (
+            "pty fixtures",
+            Provider::Claude,
+            SessionState::AwaitingInput,
+            claude_screen("pty fixtures", false),
+        ),
+        (
+            "bench",
+            Provider::Shell,
+            SessionState::Running,
+            build_screen(),
+        ),
+        (
+            "yazi pass",
+            Provider::Codex,
+            SessionState::Working,
+            codex_screen(),
+        ),
+    ];
+    for (i, (title, p, st, screen)) in jobs.into_iter().enumerate() {
+        let i = i as u32;
+        s.sessions.push(session(
+            &format!("busy{i}"),
+            title,
+            &me,
+            p,
+            st,
+            "~/cx",
+            p.id(),
+            20 + 90 * i,
+            3600 + 600 * i,
+            500 + i,
+            screen,
+        ));
+    }
+    if let Some(d) = s.devices.iter_mut().find(|d| d.id == me) {
+        d.outside = 3;
+    }
+    assign_keys(&mut s);
     s
 }

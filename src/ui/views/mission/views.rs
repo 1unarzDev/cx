@@ -602,6 +602,11 @@ pub(super) fn more_chip(cx: &Cx, buf: &mut Buffer, right: u16, y: u16, hidden: u
 
 // --------------------------------------------------------------------------- device
 
+/// A session tile's least height: its header, seven lines of its screen, its caption.
+const TILE_MIN: u16 = 9;
+/// The LINKS map's least rows when sessions need the room: its rule and a small map.
+const LINKS_MIN: u16 = 8;
+
 fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     let s = cx.s;
     let sz = cx.size();
@@ -688,17 +693,31 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         used
     } else {
         let tiles_n = list.len() as u16;
-        let cols = if sz == Size::S { 2 } else { 3 }.min(tiles_n);
+        // Two wide columns keep an agent's lines readable; three only from 160 columns
+        // (each still over 50 wide).
+        let cols = if sz == Size::L { 3 } else { 2 }.min(tiles_n);
         let gap = 2u16;
         let sw = (main.width + gap) / cols - gap;
         let rows_n = tiles_n.div_ceil(cols);
-        let room = main
-            .height
-            .saturating_sub(if fan_want > 0 { fan_want + 4 } else { 0 })
-            .saturating_sub(2 + outside_h);
-        // The tiles take the rows the LINKS star leaves, up to a calm height (rows past
-        // it go to the map below); past the screen they scroll by whole rows.
-        let th = ((room + 1) / rows_n.max(1)).saturating_sub(1).clamp(5, 16);
+        // The rows under the rule, less the start row and OUTSIDE CX, less the LINKS map.
+        let free = main.height.saturating_sub(2 + outside_h);
+        let room_less = |links: u16| free.saturating_sub(if fan_want > 0 { links } else { 0 });
+        // A tile never shrinks below TILE_MIN rows (seven lines of its screen: an
+        // agent's last step, its result and its prompt). Tiles that do not fit beside
+        // the full map take its rows down to LINKS_MIN (its rule and a small map), then
+        // scroll by whole rows; a screen too short for even that gives tiles every row.
+        let fits = |room: u16| (room + 1) / (TILE_MIN + 1);
+        let mut room = room_less(fan_want + 4);
+        if fits(room) < rows_n {
+            room = room_less(LINKS_MIN.min(fan_want + 4));
+        }
+        if fits(room) == 0 {
+            room = free;
+        }
+        // Up to a calm height (rows past it go to the map below).
+        let th = ((room + 1) / fits(room).clamp(1, rows_n))
+            .saturating_sub(1)
+            .clamp(5, 16);
         let fit = ((room + 1) / (th + 1)).max(1);
         let sel_row = if sel < list.len() {
             sel as u16 / cols
@@ -714,8 +733,9 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
             let (ci, ri) = (i as u16 % cols, i as u16 / cols - first);
             let x0 = main.x + ci * (sw + gap);
             let tr = Rect::new(x0, main.y + ri * (th + 1), sw, th);
-            // (Always a row left for the launch keys: a full screen still starts one.)
-            if tr.bottom() + 2 + outside_h > main.bottom() {
+            // The rows that fit (the map keeps the rest), and always a row left for the
+            // launch keys: a full screen still starts one.
+            if ri >= fit || tr.bottom() + 2 + outside_h > main.bottom() {
                 break;
             }
             bottom = tr.bottom() + 1;
@@ -1643,7 +1663,8 @@ fn outside_panel(
 }
 
 fn new_row(cx: &Cx, buf: &mut Buffer, x: u16, y: u16, right: u16, d: &LabDevice) {
-    let lw = if right.saturating_sub(x) >= 56 { 10 } else { 0 };
+    // `start` reads as the keys' label: one space (and the keycap's own) before them.
+    let lw = if right.saturating_sub(x) >= 52 { 6 } else { 0 };
     if lw > 0 {
         cx.put(buf, x + 1, y, lw, "start", cx.ink(Tok::Muted, 0.8));
     }

@@ -267,6 +267,7 @@ mod tests {
             rename_name: None,
             modified: None,
             mode: None,
+            target_kind: None,
         }
     }
 

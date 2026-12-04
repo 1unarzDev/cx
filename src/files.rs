@@ -184,7 +184,18 @@ pub fn handle(op: &Operation) -> Result<Value> {
             offset,
             limit,
         } => list_page(&decode_path(path)?, *offset, *limit),
-        Operation::Preview { path } => preview(&through_link(&decode_path(path)?)?),
+        Operation::Preview { path } => {
+            let path = decode_path(path)?;
+            let target = through_link(&path)?;
+            let mut value = preview(&target)?;
+            if target != path {
+                // Followed: the rest of the file streams from the target, checked by its identity.
+                let metadata = fs::symlink_metadata(&target)?;
+                value["identity"] = json!(serde_json::to_string(&identity(&metadata)?)?);
+                value["size"] = json!(metadata.len());
+            }
+            Ok(value)
+        }
         Operation::PreviewImage {
             path,
             width,
@@ -495,8 +506,19 @@ fn list_page(path: &Path, offset: u64, limit: u32) -> Result<Value> {
             + json_string_len(&identity)
             + rename_name.map_or(4, json_string_len);
         let mode = metadata.mode() & 0o7777;
-        let entry = json!({"name":item.display,"path":opaque,"kind":kind,"size":metadata.len(),
+        let mut entry = json!({"name":item.display,"path":opaque,"kind":kind,"size":metadata.len(),
             "hidden":hidden,"rename_name":rename_name,"identity":identity,"mode":mode});
+        let mut size = size;
+        if kind == "symlink" {
+            // What the link points to, so Files previews it (one more stat, links only).
+            entry["target_kind"] = json!(match fs::metadata(&child) {
+                Ok(m) if m.is_dir() => "directory",
+                Ok(m) if m.is_file() => "file",
+                Ok(_) => "other",
+                Err(_) => "dangling",
+            });
+            size += 32;
+        }
         if !entries.is_empty() && bytes + size > LIST_BYTES {
             break;
         }
@@ -2226,9 +2248,11 @@ mod tests {
         let started = std::time::Instant::now();
         let (mut new, requests) = all_pages(d.path(), || list(d.path()).unwrap(), 1000);
         let new_time = started.elapsed();
-        // Listings now carry permission bits (the old pages did not).
+        // Listings now carry permission bits, and a link's target kind (the old pages did not).
         for e in &mut new {
-            assert!(e.as_object_mut().unwrap().remove("mode").is_some());
+            let e = e.as_object_mut().unwrap();
+            assert!(e.remove("mode").is_some());
+            assert_eq!(e.remove("target_kind").is_some(), e["kind"] == "symlink");
         }
         eprintln!(
             "20002-entry listing: old {old_time:?} (21 requests), new {new_time:?} ({requests} requests)"
@@ -2435,6 +2459,56 @@ mod tests {
             assert!(preview(&link).is_err());
             assert!(copy_file(d.path(), &link, &d.path().join("dest"), "skip", "link").is_err());
         }
+    }
+    /// A listing says what each link points to, and a link's preview streams its target.
+    #[cfg(unix)]
+    #[test]
+    fn links_list_their_target_and_their_preview_streams_it() {
+        let d = tempdir().unwrap();
+        let file = d.path().join("notes.txt");
+        fs::write(&file, "line\n".repeat(40_000)).unwrap();
+        fs::create_dir(d.path().join("dir")).unwrap();
+        std::os::unix::fs::symlink(&file, d.path().join("to-file")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("dir"), d.path().join("to-dir")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("nowhere"), d.path().join("to-none")).unwrap();
+        let listed = list(d.path()).unwrap();
+        let target = |name: &str| {
+            let e = listed["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"] == name)
+                .unwrap();
+            (e["kind"].clone(), e["target_kind"].clone())
+        };
+        assert_eq!(target("to-file"), (json!("symlink"), json!("file")));
+        assert_eq!(target("to-dir"), (json!("symlink"), json!("directory")));
+        assert_eq!(target("to-none"), (json!("symlink"), json!("dangling")));
+        assert_eq!(target("notes.txt"), (json!("file"), Value::Null));
+        // Through the link: the preview names the target, with the identity to stream it.
+        let link = encode_path(&d.path().join("to-file"));
+        let shown = handle(&Operation::Preview { path: link }).unwrap();
+        assert_eq!(shown["truncated"], true);
+        let read = shown["path"].as_str().unwrap().to_owned();
+        assert_eq!(
+            decode_path(&read).unwrap(),
+            fs::canonicalize(&file).unwrap()
+        );
+        assert_eq!(shown["size"], 200_000);
+        let chunk = handle(&Operation::ReadChunk {
+            path: read,
+            offset: 1000,
+            limit: 64,
+            identity: shown["identity"].as_str().unwrap().to_owned(),
+        })
+        .unwrap();
+        assert_eq!(chunk["bytes"], 64, "{chunk}");
+        // A folder through its link lists that folder.
+        let into = list(&d.path().join("to-dir")).unwrap();
+        assert_eq!(
+            decode_path(into["path"].as_str().unwrap()).unwrap(),
+            fs::canonicalize(d.path().join("dir")).unwrap()
+        );
     }
     /// A link previews as the file it points to, and `follow` describes its target.
     #[cfg(unix)]

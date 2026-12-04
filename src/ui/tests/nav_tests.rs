@@ -2069,6 +2069,7 @@ fn a_highlighted_folder_previews_its_entries() {
         rename_name: None,
         modified: None,
         mode: None,
+        target_kind: None,
     };
     let mut child = Browser::new(0, "/files/docs".into());
     child.entries = vec![

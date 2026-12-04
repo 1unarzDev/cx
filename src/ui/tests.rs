@@ -52,6 +52,7 @@ fn file_app() -> (App, mpsc::Receiver<Task>) {
             rename_name: Some((*name).into()),
             modified: None,
             mode: None,
+            target_kind: None,
         })
         .collect();
     a.browser = Some(b);
@@ -1498,6 +1499,7 @@ fn restart_restores_browser_host_search_focus_and_copy_without_preview_content()
         rename_name: None,
         modified: None,
         mode: None,
+        target_kind: None,
     });
     a.clipboard = Some(Clipboard {
         container: None,
@@ -1726,6 +1728,7 @@ fn restored_file_identity_survives_page_one_clamping() {
             rename_name: None,
             modified: None,
             mode: None,
+            target_kind: None,
         })
         .collect();
     browser.selected = 1100;
@@ -2667,6 +2670,7 @@ fn destination_transfer_fixture() -> (App, mpsc::Receiver<Task>) {
         rename_name: None,
         modified: None,
         mode: None,
+        target_kind: None,
     });
     a.browser = Some(source);
     a.execute(Action::Copy);
@@ -2683,6 +2687,7 @@ fn destination_transfer_fixture() -> (App, mpsc::Receiver<Task>) {
         rename_name: None,
         modified: None,
         mode: None,
+        target_kind: None,
     });
     a.browser = Some(destination);
     a.destination_active = true;
@@ -2745,6 +2750,7 @@ fn transfer_locations_stay_independent_and_submit_real_spec() {
         rename_name: None,
         modified: None,
         mode: None,
+        target_kind: None,
     });
     a.browser = Some(source);
     a.execute(Action::Copy);
@@ -2845,6 +2851,7 @@ fn horizontal_folder_keys_enter_and_leave_without_previewing_files() {
             rename_name: None,
             modified: None,
             mode: None,
+            target_kind: None,
         }]
         .into();
         a.key(KeyEvent::new(forward, KeyModifiers::NONE));
@@ -2937,6 +2944,7 @@ fn file_find_highlights_without_filtering_and_wraps_between_files() {
             rename_name: None,
             modified: None,
             mode: None,
+            target_kind: None,
         })
         .collect();
     b.marked.insert("/fixture/1".into());
@@ -3006,6 +3014,7 @@ fn fuzzy_search_is_live_and_selection_survives_arrow_keys() {
             rename_name: None,
             modified: None,
             mode: None,
+            target_kind: None,
         },
         Entry {
             name: "recording-second.bin".into(),
@@ -3017,6 +3026,7 @@ fn fuzzy_search_is_live_and_selection_survives_arrow_keys() {
             rename_name: None,
             modified: None,
             mode: None,
+            target_kind: None,
         },
         Entry {
             name: "other".into(),
@@ -3028,6 +3038,7 @@ fn fuzzy_search_is_live_and_selection_survives_arrow_keys() {
             rename_name: None,
             modified: None,
             mode: None,
+            target_kind: None,
         },
     ]
     .into();
@@ -3094,6 +3105,7 @@ fn enter_file_previews_never_launches() {
         rename_name: None,
         modified: None,
         mode: None,
+        target_kind: None,
     }]
     .into();
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -6737,6 +6749,7 @@ fn loading_peek_capture_dump() {
         rename_name: Some(name.into()),
         modified: Some(transport::now() as i64 - 120),
         mode: None,
+        target_kind: None,
     };
     for (cols, rows) in [(40u16, 20u16), (80, 24), (120, 40), (200, 60)] {
         let (mut a, _rx) = queued_app();
@@ -6851,6 +6864,7 @@ fn folder_app(count: usize) -> (App, mpsc::Receiver<Task>) {
             rename_name: Some(format!("dir{i}")),
             modified: None,
             mode: None,
+            target_kind: None,
         })
         .collect();
     entries.extend(b.entries.iter().cloned());
@@ -7297,6 +7311,7 @@ fn hidden_toggle_keeps_the_cursor_row_as_yazi_does() {
             rename_name: None,
             modified: None,
             mode: None,
+            target_kind: None,
         },
     );
     b.selected = 0; // alpha.txt, the first visible row
@@ -7321,6 +7336,7 @@ fn hidden_toggle_onto_a_folder_prefetches_its_listing() {
             rename_name: None,
             modified: None,
             mode: None,
+            target_kind: None,
         },
     );
     draw_text(&a);
@@ -8097,4 +8113,72 @@ fn an_agent_key_for_a_missing_agent_starts_nothing_while_info_is_fresh() {
     assert!(rx
         .try_iter()
         .any(|t| matches!(&t.op, Operation::Create(c) if c.provider == "opencode")));
+}
+
+/// A link previews as what it points to: a link to a file peeks and opens that file
+/// (streaming the rest from the target), a link to a folder peeks and enters that folder.
+#[test]
+fn links_preview_and_open_as_their_target() {
+    use std::time::{Duration, Instant};
+    let (mut a, rx) = file_app();
+    let link = |a: &mut App, target: &str| {
+        let e = &mut a.browser.as_mut().unwrap().entries[0];
+        e.kind = "symlink".into();
+        e.target_kind = Some(target.into());
+    };
+    let settle = |a: &mut App| {
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal.draw(|frame| render(frame, a)).unwrap();
+        let now = Instant::now();
+        a.files_tick(now);
+        a.files_tick(now + Duration::from_millis(200));
+    };
+    link(&mut a, "file");
+    settle(&mut a);
+    let sent: Vec<Operation> = rx.try_iter().map(|t| t.op).collect();
+    assert!(
+        sent.iter()
+            .any(|op| matches!(op, Operation::Preview { path } if path == "/files/alpha.txt")),
+        "a link to a file was not previewed: {sent:?}"
+    );
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        a.browser.as_ref().unwrap().preview_path.as_deref(),
+        Some("/files/alpha.txt")
+    );
+    let generation = a.generation;
+    a.apply(Reply {
+        device_id: None,
+        execution_target: None,
+        device: 0,
+        generation,
+        op: Operation::Preview {
+            path: "/files/alpha.txt".into(),
+        },
+        preview: None,
+        result: Ok(
+            serde_json::json!({"kind":"text","text":"line\n","truncated":true,
+            "path":"/real/notes.txt","identity":"identity-real","size":200_000}),
+        ),
+    });
+    let chunk = rx.try_iter().find_map(|t| match t.op {
+        Operation::ReadChunk { path, identity, .. } => Some((path, identity)),
+        _ => None,
+    });
+    assert_eq!(
+        chunk,
+        Some(("/real/notes.txt".into(), "identity-real".into())),
+        "the rest of a linked file streams from its target"
+    );
+    // A link to a folder: its peek lists it, and Enter goes in.
+    let (mut a, rx) = file_app();
+    link(&mut a, "directory");
+    settle(&mut a);
+    assert!(
+        rx.try_iter()
+            .any(|t| matches!(t.op, Operation::List { ref path } if path == "/files/alpha.txt")),
+        "a link to a folder was not peeked"
+    );
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(a.browser.as_ref().unwrap().path, "/files/alpha.txt");
 }

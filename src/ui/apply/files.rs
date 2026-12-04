@@ -34,6 +34,10 @@ pub(in crate::ui) fn parse_entries(value: &Value) -> Vec<Entry> {
                             .map(str::to_owned),
                         modified: entry_modified(e),
                         mode: e.get("mode").and_then(Value::as_u64).map(|m| m as u32),
+                        target_kind: e
+                            .get("target_kind")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                     })
                 })
                 .collect()

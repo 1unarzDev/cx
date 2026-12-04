@@ -114,8 +114,8 @@ impl App {
         let device = b.device;
         let peek = b.peek_shown.get() && !dual;
         // (A rested folder's column shows now, even from a listing already in hand.)
-        let mut dirty = peek && entry.kind == "directory";
-        if entry.kind == "directory" {
+        let mut dirty = peek && entry.shows_as() == "directory";
+        if entry.shows_as() == "directory" {
             let key = (
                 device,
                 entry.path.clone(),
@@ -153,7 +153,7 @@ impl App {
                     }
                 }
             }
-        } else if peek && entry.kind == "file" {
+        } else if peek && entry.shows_as() == "file" {
             let wanted = b
                 .peek
                 .as_ref()
@@ -281,6 +281,7 @@ impl App {
                 rename_name: Some(name.into()),
                 modified: None,
                 mode: None,
+                target_kind: None,
             };
             let name_of = |path: &str| {
                 b.entries

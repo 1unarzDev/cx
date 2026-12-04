@@ -2,6 +2,22 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.2
+
+Tiles that scroll like a chat, a grid you can walk, folders you can type, and pins that mean something.
+
+### Features
+- **Type a path where an agent starts.** In `claude in` (and every agent's), a query that looks like a path (`~/`, `/srv/`, `./`, `src/`) lists that folder's folders on the device, fuzzy-matched on what follows the last `/`, remote devices too. Tab (or Right at the end of the query) completes the selected folder as a shell does; Enter starts there. Without a path, Tab still browses the folder in Files.
+- **Pinned sessions come first.** `P` keeps a session at the top of its device's tiles, marked `✦` (`pin` without Unicode), without changing its key, and Ctrl+P opens on a Pinned section. A pinned session that has ended stays there: Enter starts the same agent afresh in its folder on its device (never a resume).
+
+### Changes
+- **The tiles scroll by lines and glide**, as a chat's history does: tiles at the edges show in part, and the view slides a few lines a frame to its place (at once with reduced motion). The wheel scrolls three lines a notch and leaves the selection where it is; the next key brings it back into sight.
+- **Another panel keeps the tiles where they were.** Ctrl+j to LINKS or OUTSIDE CX no longer scrolls SESSIONS back to the top.
+- **`h j k l` and the arrows move through the tiles as a grid**: along a row and down a column, never wrapping round a row's end; down onto a shorter last row lands on its last tile.
+- **Ctrl+Down and Ctrl+Up change panel** too (with Ctrl+j/k and Tab).
+- **`r` renames on a device's screen** (the selected tile, as in peek; F2 still does). It is never a device's or a session's letter now; a device that had `r` takes the next free letter.
+- **agy reads "antigravity"** where an agent starts, on the start row and in help.
+
 ## v0.8.1
 
 Panels you leave on purpose, tiles you can read, and only the outside terminals cx can take.

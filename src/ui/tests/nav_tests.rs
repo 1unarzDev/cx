@@ -3,6 +3,7 @@
 use super::*;
 use crate::ui::hitmap::Hit;
 use crate::ui::keymap::Cmd;
+use crate::ui::screens::Panel;
 use ratatui::buffer::Buffer;
 
 fn draw(a: &App, width: u16, height: u16) -> String {
@@ -165,7 +166,8 @@ fn device_slots_attach_and_moving_clamps_without_wrapping() {
     assert_eq!(attached.as_deref(), Some("nav-0-01"));
     a.pending_attach = None;
     a.attach_check = None;
-    // Up at the top stays; down past the last session lands on the new tile.
+    // Up at the top stays; down past the last session stays on it (no hidden stop
+    // under the tiles: the cursor is always on something drawn).
     a.open_device(0);
     a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     assert_eq!(
@@ -176,10 +178,16 @@ fn device_slots_attach_and_moving_clamps_without_wrapping() {
     for _ in 0..5 {
         a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
-    assert!(
-        a.selected_session().is_none(),
-        "the new-session tile ends the row"
+    assert_eq!(
+        a.selected_session().map(|(_, s)| s.id),
+        Some("nav-0-02".into()),
+        "Down past the last tile left the tiles"
     );
+    a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert!(a.selected_session().is_some(), "Right past the last tile");
+    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert!(a.selected_session().is_some(), "Up lost the tiles");
 }
 
 /// Every session on a device holds its own key (19 of them, home row first; `a` and `o`
@@ -2482,13 +2490,11 @@ fn backspace_stops_an_outside_agent_through_stop_external() {
     a.providers
         .insert(1, (vec!["stop-agent-session-v1".into()], transport::now()));
     a.open_device(1);
-    // Outside-cx terminals fold into one row: ⏎ on it shows their tiles.
+    // Outside-cx terminals are OUTSIDE CX rows, never tiles: Down opens it on its row.
     assert!(a.slot_sessions(1).is_empty());
     a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     assert!(a.outside_focused());
-    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(a.slot_sessions(1).len(), 1);
-    a.screen_move(-2);
+    assert!(a.slot_sessions(1).is_empty());
     assert!(a
         .selected_session()
         .is_some_and(|(_, s)| s.id.starts_with("ext-")));
@@ -2499,7 +2505,12 @@ fn backspace_stops_an_outside_agent_through_stop_external() {
         .insert(1, (vec!["stop-external-v1".into()], transport::now()));
     bksp(&mut a);
     let screen = draw(&a, 160, 48);
-    assert!(screen.contains("stop proj claude · /proj?"), "{screen}");
+    assert!(
+        screen
+            .lines()
+            .any(|l| l.contains("/proj") && l.contains("stop it?")),
+        "{screen}"
+    );
     bksp(&mut a);
     assert!(rx.try_iter().any(|t| matches!(t.op,
         Operation::StopExternal { id, origin, boot_id }
@@ -2552,10 +2563,11 @@ fn cx_starts_on_this_device_and_a_picker_handoff_lands_there_too() {
     assert_eq!((a.view, a.device), (View::Work, a.local_index() + 1));
 }
 
-/// Outside-cx terminals take no tile and no key until their row is opened (`⏎`); the
-/// managed sessions keep their keys either way, and leaving the device folds them again.
+/// Outside-cx terminals never take a tile or a key: they are OUTSIDE CX's rows, under
+/// the tiles, folded to its rule until `U` (or Down, or Tab) opens it on its first row;
+/// Esc folds it and gives the tiles the focus back, on the tile it left.
 #[test]
-fn outside_terminals_fold_into_one_row_that_enter_opens() {
+fn outside_terminals_list_in_their_own_panel_never_tiles() {
     let (mut a, _rx) = queued_app();
     sessions(&mut a, 0, 2);
     let mut outside = external_agent();
@@ -2571,35 +2583,96 @@ fn outside_terminals_fold_into_one_row_that_enter_opens() {
     let managed = keys(&a);
     assert_eq!(managed.len(), 2, "{managed:?}");
     let text = draw(&a, 120, 40);
+    let rule = text
+        .lines()
+        .find(|l| l.contains("OUTSIDE CX"))
+        .unwrap_or("");
     assert!(
-        text.contains("+1 outside cx") && text.contains("show"),
+        rule.contains("1 · no preview") && rule.contains("show"),
         "{text}"
     );
-    assert!(!text.contains("api claude"), "{text}");
-    // Down from the tiles reaches the row; ⏎ shows its terminals.
-    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert!(!text.contains("/home/peace/api"), "{text}");
+    // `U` opens it on its row (the keys of the tiles unchanged); the row is barred.
+    press(&mut a, 'd');
+    a.pending_attach = None;
+    a.attach_check = None;
+    let tile = a.selected_session().map(|(_, s)| s.id);
+    press(&mut a, 'U');
     assert!(a.outside_focused());
+    assert_eq!(keys(&a), managed, "an outside terminal took a key");
     let text = draw(&a, 120, 40);
+    let row = text.lines().find(|l| l.contains("~/api")).unwrap_or("");
+    assert!(row.contains("▌") && row.contains("claude"), "{text}");
     assert!(
-        text.lines().any(|l| l.contains("▌ +1 outside cx")),
+        text.lines()
+            .any(|l| l.contains("OUTSIDE CX") && l.contains("hide")),
         "{text}"
     );
-    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let shown = keys(&a);
-    assert_eq!(shown.len(), 3);
-    assert_eq!(&shown[..2], &managed[..], "managed keys kept");
-    let text = draw(&a, 120, 40);
-    assert!(
-        text.contains("api claude") && text.contains("hide"),
-        "{text}"
-    );
-    // ⏎ again folds them; so does leaving the device.
-    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(keys(&a).len(), 2);
-    a.toggle_outside(0);
+    if std::env::var_os("CX_PRINT").is_some() {
+        for (w, h) in [(120, 40), (80, 24), (40, 30)] {
+            println!("{w}x{h}\n{}\n", draw(&a, w, h));
+        }
+    }
+    // Its rows sit under the start row, never among the tiles.
+    let at = |needle: &str| text.lines().position(|l| l.contains(needle)).unwrap();
+    assert!(at("~/api") > at("start"), "{text}");
+    // Esc folds it, the focus back on the tile it left; `U` twice opens and folds.
+    a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!a.outside_focused());
+    assert_eq!(a.selected_session().map(|(_, s)| s.id), tile);
+    assert!(!draw(&a, 120, 40).contains("~/api"));
+    press(&mut a, 'U');
+    press(&mut a, 'U');
+    assert!(!a.outside_focused());
+    assert_eq!(a.selected_session().map(|(_, s)| s.id), tile);
+    // Leaving the device folds it.
+    press(&mut a, 'U');
     a.open_picker();
     a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert_eq!(keys(&a).len(), 2);
+    assert!(!draw(&a, 120, 40).contains("~/api"));
+}
+
+/// Tab and Shift+Tab walk the device screen's panels, round; Up out of the first
+/// OUTSIDE CX row is the tiles again; Space on a row explains instead of peeking; a
+/// new outside terminal arriving never takes the focus.
+#[test]
+fn tab_cycles_panels_and_the_focus_is_never_lost() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 3);
+    let mut outside = external_agent();
+    outside.host = a.devices[0].name.clone();
+    a.work[0].sessions.push(outside);
+    a.go_home();
+    let _ = draw(&a, 120, 40);
+    let tile = a.selected_session().map(|(_, s)| s.id);
+    assert_eq!(a.panel(), Panel::Sessions);
+    a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(a.panel(), Panel::Outside);
+    a.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(!a.peek, "a plain terminal has no screen to peek");
+    a.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+    assert_eq!(a.panel(), Panel::Sessions);
+    assert_eq!(a.selected_session().map(|(_, s)| s.id), tile);
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(a.panel(), Panel::Outside, "Down from the tiles");
+    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(a.panel(), Panel::Sessions, "Up out of OUTSIDE CX");
+    // Nothing selected (no tile yet), a new outside terminal does not take the focus.
+    a.selected = a.session_rows().len();
+    let mut first = external_agent();
+    first.host = a.devices[0].name.clone();
+    let mut other = first.clone();
+    other.id = "ext-fedcba9876543210".into();
+    other.started = "ext:99999".into();
+    a.apply(reply(
+        &a,
+        0,
+        Operation::ExternalSessions,
+        Ok(serde_json::json!([first, other])),
+    ));
+    assert!(a.selected_session().is_none(), "a new row took the focus");
 }
 
 /// A session waiting on you on another device is said on this device's SESSIONS rule,
@@ -2774,4 +2847,74 @@ fn agent_keys_ask_where_and_list_the_devices_folders() {
     let _ = rx.try_iter().count();
     press(&mut a, 'n');
     assert!(a.launch_where.is_none());
+}
+
+/// When the selected tile's session ends, its neighbour on screen takes the focus (the
+/// next tile, else the one before), never a list index nothing draws.
+#[test]
+fn ended_session_selects_visual_neighbour() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 3);
+    a.go_home();
+    let id = |a: &App| a.selected_session().map(|(_, s)| s.id);
+    let key = |a: &App, i: usize| workspaces::runtime_key(a.slot_sessions(0)[i]);
+    let k = key(&a, 1);
+    a.reconcile_session_selection(Some((0, k)));
+    a.session_gone(0, &key(&a, 1));
+    assert_eq!(id(&a).as_deref(), Some("nav-0-02"), "the next tile");
+    let last = key(&a, 1);
+    a.session_gone(0, &last);
+    assert_eq!(id(&a).as_deref(), Some("nav-0-00"), "the one before");
+}
+
+/// Thirty sessions: the tiles scroll by whole rows so the selection stays in view, and
+/// the SESSIONS rule says how many lie above and below.
+#[test]
+fn sessions_panel_scrolls_to_selection() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 30);
+    a.go_home();
+    let text = draw(&a, 120, 40);
+    let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
+    assert!(
+        rule.contains("SESSIONS 30") && rule.contains("more"),
+        "{text}"
+    );
+    a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    let last = a.selected_session().map(|(_, s)| s.name).unwrap();
+    let text = draw(&a, 120, 40);
+    assert!(
+        text.contains(&last),
+        "the selection scrolled out of view\n{text}"
+    );
+    let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
+    assert!(rule.contains('↑'), "{text}");
+    for (w, h) in [(80, 24), (200, 60), (40, 30)] {
+        let text = draw(&a, w, h);
+        assert!(text.contains(&last), "{w}x{h}: selection not drawn\n{text}");
+    }
+}
+
+/// The footer names the focused panel's keys only: no `attach` or `stop` of a tile
+/// while an OUTSIDE CX row or LINKS has the keys.
+#[test]
+fn footer_matches_panel() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    let mut outside = external_agent();
+    outside.host = a.devices[0].name.clone();
+    a.work[0].sessions.push(outside);
+    a.go_home();
+    let foot = |a: &App| draw(a, 160, 40).lines().last().unwrap_or("").to_string();
+    assert!(
+        foot(&a).contains("attach") && foot(&a).contains("outside"),
+        "{}",
+        foot(&a)
+    );
+    press(&mut a, 'U');
+    let f = foot(&a);
+    assert!(
+        f.contains("move in") && !f.contains("attach") && f.contains("sessions"),
+        "{f}"
+    );
 }

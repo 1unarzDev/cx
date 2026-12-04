@@ -718,10 +718,12 @@ struct App {
     /// opened from (Esc goes back there); the device order the last frame drew.
     hub_device: Option<String>,
     hub_return: Option<usize>,
-    /// The device whose outside-cx terminals are shown as tiles (collapsed to one row
-    /// otherwise), and whether that row has the selection.
+    /// The device whose OUTSIDE CX panel is open (its rows listed; one folded rule
+    /// otherwise). A row has the focus when the selection is one of its terminals.
     outside_open: Option<usize>,
-    outside_focus: bool,
+    /// The tile the SESSIONS panel had when the focus left it (Tab, Down, `U`): where
+    /// Esc, Shift+Tab or Up come back to.
+    last_tile: Option<(usize, String)>,
     /// The palette asks where an agent starts: (device, agent, resume).
     launch_where: Option<(usize, &'static str, bool)>,
     /// Each device's zoxide folders (`RecentFolders`) and when they were asked for.
@@ -934,7 +936,7 @@ impl App {
             hub_device: None,
             hub_return: None,
             outside_open: None,
-            outside_focus: false,
+            last_tile: None,
             launch_where: None,
             recent_folders: BTreeMap::new(),
             device_link: None,
@@ -1356,13 +1358,27 @@ impl App {
     }
     fn reconcile_session_selection(&mut self, identity: Option<(usize, String)>) {
         if let Some((device, id)) = identity {
-            self.selected = self
+            let at = self
                 .session_rows()
                 .iter()
-                .position(|(d, s)| *d == device && workspaces::runtime_key(s) == id)
-                .unwrap_or_else(|| self.session_rows().len());
+                .position(|(d, s)| *d == device && workspaces::runtime_key(s) == id);
+            match at {
+                Some(i) => self.selected = i,
+                // Gone from a device's screen: its tiles keep the focus (the last one
+                // left, else the first), never a selection nothing draws.
+                // (Unfiltered only: a search can hide every tile.)
+                None if self.view == View::Work
+                    && self.device == device + 1
+                    && self.device_link.is_none()
+                    && self.search.is_empty() =>
+                {
+                    self.focus_sessions(device)
+                }
+                None => self.selected = self.session_rows().len(),
+            }
         } else {
-            self.selected = self.selected.min(self.session_rows().len());
+            // Nothing was selected: a row that arrived since never takes the focus.
+            self.selected = self.session_rows().len();
         }
         if let Some(Dialog::AgentTasks(device_id, session)) = &self.dialog {
             let updated = self

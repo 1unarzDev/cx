@@ -68,6 +68,13 @@ pub(super) struct InviteRun {
     /// Seconds left when last drawn (the countdown redraws once a second).
     pub drawn_secs: std::cell::Cell<u64>,
 }
+/// A device screen's panels, top to bottom; one has the focus (`App::panel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Panel {
+    Sessions,
+    Outside,
+    Links,
+}
 pub(super) enum InviteEvent {
     Ready(crate::mesh::Invite),
     Joined(serde_json::Value),
@@ -132,11 +139,10 @@ impl App {
     }
     /// A device's sessions with their keys (`SLOTS`), in key order: a session keeps its
     /// key until it ends and a new one takes the first free key; past the pool, none.
-    /// Outside-cx terminals have neither tiles nor keys until their row is opened.
+    /// Outside-cx terminals never have tiles or keys (OUTSIDE CX lists them).
     pub(super) fn slot_keys(&self, d: usize) -> Vec<(&Session, Option<char>)> {
-        let open = self.outside_open == Some(d);
         let mut list = self.created_sessions(d);
-        list.retain(|s| open || !super::is_discovered_external(s));
+        list.retain(|s| !super::is_discovered_external(s));
         let live: Vec<String> = list.iter().map(|s| workspaces::runtime_key(s)).collect();
         let mut memo = self.slot_memo.borrow_mut();
         let pool = self.slot_pool();
@@ -331,34 +337,166 @@ impl App {
                 .count()
         })
     }
-    /// The outside-cx row of the open device has the selection.
-    pub(super) fn outside_focused(&self) -> bool {
-        self.outside_focus
-            && self.view == View::Work
-            && self.device > 0
-            && self.device_link.is_none()
-            && self.outside_count(self.device - 1) > 0
-            && self.selected_session().is_none()
-    }
-    /// `⏎` on the outside-cx row: show its terminals as tiles, or fold them again.
-    pub(super) fn toggle_outside(&mut self, d: usize) {
-        self.outside_open = if self.outside_open == Some(d) {
-            None
-        } else {
-            Some(d)
+    /// The open device's outside-cx terminals, newest first: the OUTSIDE CX panel's
+    /// rows (never tiles, never keys).
+    pub(super) fn outside_rows(&self, d: usize) -> Vec<&Session> {
+        let mut v: Vec<&Session> = self.work.get(d).map_or_else(Vec::new, |w| {
+            w.sessions
+                .iter()
+                .filter(|s| super::is_discovered_external(s))
+                .collect()
+        });
+        let ticks = |s: &Session| {
+            s.started
+                .strip_prefix("ext:")
+                .and_then(|t| t.parse::<u64>().ok())
+                .unwrap_or(0)
         };
-        self.outside_focus = true;
-        self.selected = self.session_rows().len();
+        v.sort_by(|a, b| ticks(b).cmp(&ticks(a)).then_with(|| a.id.cmp(&b.id)));
+        v
     }
-    /// Select the outside-cx row (nothing else selected), when the device has one.
-    fn focus_outside(&mut self, d: usize) -> bool {
-        if self.outside_count(d) == 0 {
-            return false;
+    /// The device screen's focused panel: its LINKS, an OUTSIDE CX row, else SESSIONS.
+    pub(super) fn panel(&self) -> Panel {
+        if self.device_link.is_some() {
+            Panel::Links
+        } else if self
+            .selected_session()
+            .is_some_and(|(_, s)| super::is_discovered_external(&s))
+        {
+            Panel::Outside
+        } else {
+            Panel::Sessions
         }
+    }
+    /// An OUTSIDE CX row of the open device has the focus.
+    pub(super) fn outside_focused(&self) -> bool {
+        self.view == View::Work && self.device > 0 && self.panel() == Panel::Outside
+    }
+    /// Remember the tile SESSIONS had, as the focus leaves it.
+    fn leave_sessions(&mut self) {
+        if self.panel() == Panel::Sessions {
+            if let Some((d, s)) = self.selected_session() {
+                self.last_tile = Some((d, workspaces::runtime_key(&s)));
+            }
+        }
+    }
+    /// Focus SESSIONS on its last tile (else its first; nothing when none runs).
+    pub(super) fn focus_sessions(&mut self, d: usize) {
         self.device_link = None;
-        self.outside_focus = true;
-        self.selected = self.session_rows().len();
+        let tiles: Vec<String> = self
+            .slot_sessions(d)
+            .iter()
+            .map(|s| workspaces::runtime_key(s))
+            .collect();
+        let key = self
+            .last_tile
+            .as_ref()
+            .filter(|(i, k)| *i == d && tiles.contains(k))
+            .map(|(_, k)| k.clone())
+            .or_else(|| tiles.first().cloned());
+        match key {
+            Some(k) => self.reconcile_session_selection(Some((d, k))),
+            None => self.selected = self.session_rows().len(),
+        }
+    }
+    /// Open OUTSIDE CX and focus its first (or last) row; false when none is listed.
+    pub(super) fn focus_outside(&mut self, d: usize, last: bool) -> bool {
+        let rows: Vec<String> = self
+            .outside_rows(d)
+            .iter()
+            .map(|s| workspaces::runtime_key(s))
+            .collect();
+        let pick = if last { rows.last() } else { rows.first() };
+        let Some(k) = pick.cloned() else {
+            return false;
+        };
+        self.leave_sessions();
+        self.device_link = None;
+        self.outside_open = Some(d);
+        self.reconcile_session_selection(Some((d, k)));
         true
+    }
+    /// Focus LINKS on the neighbour the frame drew first; false when it drew none.
+    fn focus_links(&mut self, d: usize) -> bool {
+        let own = format!("device:{}", dev_id(d));
+        let first = self.nav.borrow().iter().find_map(|(_, a)| {
+            a.strip_prefix("device:")
+                .filter(|_| *a != own)
+                .map(str::to_string)
+        });
+        let Some(n) = first else {
+            return false;
+        };
+        self.leave_sessions();
+        self.device_link = Some(n);
+        true
+    }
+    /// `U`: open OUTSIDE CX with the focus on its first row, or fold it back into its
+    /// rule, the focus back on the tiles.
+    pub(super) fn toggle_outside(&mut self, d: usize) {
+        if self.outside_open == Some(d) && self.panel() != Panel::Sessions {
+            self.outside_open = None;
+            self.focus_sessions(d);
+        } else if self.outside_open == Some(d) {
+            self.focus_outside(d, false);
+        } else if !self.focus_outside(d, false) {
+            self.set_notice(format!(
+                "Nothing runs outside cx on {}",
+                self.devices[d].name
+            ));
+        }
+    }
+    /// Tab (`step` 1) or Shift+Tab (-1): the next panel the screen has, SESSIONS,
+    /// OUTSIDE CX, LINKS, round.
+    fn cycle_panel(&mut self, d: usize, step: isize) {
+        let mut order = vec![Panel::Sessions];
+        if !self.outside_rows(d).is_empty() {
+            order.push(Panel::Outside);
+        }
+        let own = format!("device:{}", dev_id(d));
+        if self
+            .nav
+            .borrow()
+            .iter()
+            .any(|(_, a)| a.starts_with("device:") && *a != own)
+        {
+            order.push(Panel::Links);
+        }
+        let at = order.iter().position(|p| *p == self.panel()).unwrap_or(0) as isize;
+        let next = (at + step).rem_euclid(order.len() as isize) as usize;
+        self.focus_panel(d, order[next], step < 0);
+    }
+    /// Move the focus to panel `p` (entering a list from its end when `from_below`).
+    fn focus_panel(&mut self, d: usize, p: Panel, from_below: bool) {
+        match p {
+            Panel::Sessions => self.focus_sessions(d),
+            Panel::Outside => {
+                self.focus_outside(d, from_below);
+            }
+            Panel::Links => {
+                self.focus_links(d);
+            }
+        }
+    }
+    /// Up or down within OUTSIDE CX; past its first row the tiles, past its last LINKS.
+    fn outside_move(&mut self, d: usize, dy: i32) {
+        let rows: Vec<String> = self
+            .outside_rows(d)
+            .iter()
+            .map(|s| workspaces::runtime_key(s))
+            .collect();
+        let at = self
+            .selected_session()
+            .and_then(|(_, s)| rows.iter().position(|k| *k == workspaces::runtime_key(&s)))
+            .unwrap_or(0);
+        if dy < 0 && at == 0 {
+            self.focus_sessions(d);
+        } else if dy > 0 && at + 1 >= rows.len() {
+            self.focus_links(d);
+        } else if dy != 0 {
+            let next = if dy < 0 { at - 1 } else { at + 1 };
+            self.reconcile_session_selection(Some((d, rows[next].clone())));
+        }
     }
     /// A device's sessions (its letter from the picker, a node tap).
     pub(super) fn open_device(&mut self, d: usize) {
@@ -367,7 +505,7 @@ impl App {
         }
         self.close_screens();
         self.outside_open = None;
-        self.outside_focus = false;
+        self.last_tile = None;
         self.view = View::Work;
         self.device = d + 1;
         self.search.clear();
@@ -423,44 +561,37 @@ impl App {
         }
     }
     fn arrow_once(&mut self, dx: i32, dy: i32) {
+        // OUTSIDE CX is a list: up and down along its rows, out of either end.
+        if self.view == View::Work && self.device > 0 && self.panel() == Panel::Outside {
+            return self.outside_move(self.device - 1, dy);
+        }
         match self.spatial(dx, dy) {
             Some(true) => return,
             // Not drawn (no frame yet, or scrolled off): along the order. (With no
-            // session at all, only the zones remain.)
+            // session at all, only the panels remain.)
             None if self.device_link.is_none() && self.selected_session().is_some() => {
                 return self.screen_move((dx + dy) as isize)
             }
             _ => {}
         }
         if self.view == View::Work {
-            // A device: the tiles, the outside-cx row, its LINKS, top to bottom; up and
-            // down cross between them, and the edges stay put (left and right step
-            // along the tiles' order).
+            // A device's panels, top to bottom: SESSIONS, OUTSIDE CX, LINKS. Nothing
+            // drawn that way: down goes on to the next panel, up from LINKS back to the
+            // one above; left and right step along the tiles' order (never past them).
             let d = self.device.saturating_sub(1);
-            let on_row = self.outside_focused();
-            if dy > 0 && self.device_link.is_none() && !on_row && self.focus_outside(d) {
-                return;
-            }
-            if dy < 0 && on_row {
-                self.outside_focus = false;
-                if let Some(key) = self
-                    .slot_sessions(d)
-                    .last()
-                    .map(|s| workspaces::runtime_key(s))
-                {
-                    self.select_session(d, key);
+            match (self.panel(), dy.signum()) {
+                (Panel::Sessions, 1) => {
+                    if !self.focus_outside(d, false) {
+                        self.focus_links(d);
+                    }
                 }
-                return;
-            }
-            if (dy > 0) == self.device_link.is_none() && dy != 0 {
-                self.outside_focus = false;
-                self.toggle_zone();
-                // Up out of LINKS: the outside-cx row first, when there is one.
-                if dy < 0 {
-                    self.focus_outside(d);
+                (Panel::Links, -1) => {
+                    if self.outside_open != Some(d) || !self.focus_outside(d, true) {
+                        self.focus_sessions(d);
+                    }
                 }
-            } else if dx != 0 && self.device_link.is_none() {
-                self.screen_move(dx as isize);
+                (Panel::Sessions, 0) if dx != 0 => self.screen_move(dx as isize),
+                _ => {}
             }
             return;
         }
@@ -574,36 +705,29 @@ impl App {
                 self.hub_device = Some(order[shift(at, delta, order.len())].clone());
             }
             View::Work if self.device > 0 => {
-                // Slots, then the new-session tile.
+                // Its tiles, in key order (the panels are Tab's and the arrows').
                 let d = self.device - 1;
                 let slots: Vec<String> = self
                     .slot_sessions(d)
                     .iter()
                     .map(|s| workspaces::runtime_key(s))
                     .collect();
-                let n = slots.len();
-                // Slots, the new-session tile, then the outside-cx row (when listed).
-                let stops = n + 1 + usize::from(self.outside_count(d) > 0);
-                let current = if self.outside_focused() {
-                    n + 1
-                } else {
-                    self.selected_session()
-                        .and_then(|(_, s)| {
-                            let k = workspaces::runtime_key(&s);
-                            slots.iter().position(|x| *x == k)
-                        })
-                        .unwrap_or(n)
-                };
-                let next = shift(current, delta, stops);
-                self.outside_focus = false;
-                match slots.get(next).cloned() {
-                    Some(key) => self.reconcile_session_selection(Some((d, key))),
-                    None if next > n => {
-                        self.focus_outside(d);
-                    }
-                    // The new-session tile.
-                    None => self.selected = self.session_rows().len(),
+                match self.panel() {
+                    // (The wheel over OUTSIDE CX walks its rows.)
+                    Panel::Outside => return self.outside_move(d, delta.signum() as i32),
+                    Panel::Links => return,
+                    Panel::Sessions if slots.is_empty() => return,
+                    Panel::Sessions => {}
                 }
+                let current = self
+                    .selected_session()
+                    .and_then(|(_, s)| {
+                        let k = workspaces::runtime_key(&s);
+                        slots.iter().position(|x| *x == k)
+                    })
+                    .unwrap_or(0);
+                let next = shift(current, delta, slots.len());
+                self.reconcile_session_selection(Some((d, slots[next].clone())));
             }
             View::Secrets => {
                 let n = viewmodel::ViewModel::from(&*self).state.secrets.len();
@@ -1249,16 +1373,25 @@ impl App {
                 self.edge_pending = true;
                 true
             }
-            // A session's key attaches it; a digit no session holds stays a count (`5j`).
-            KeyCode::Char(c) if self.slot_pool().contains(&c) => match self.session_for_key(d, c) {
-                Some(s) => {
-                    self.attach_session(d, s);
-                    true
+            // A session's key attaches it; a key no session holds does nothing (a digit
+            // is never a count here, so `5` means the same whatever runs).
+            KeyCode::Char(c) if self.slot_pool().contains(&c) => {
+                match self.session_for_key(d, c) {
+                    Some(s) => self.attach_session(d, s),
+                    // Nothing runs: the launch panel's resume and recent folders.
+                    None if self.work[d].sessions.is_empty() => {
+                        self.launch_item(d, c);
+                    }
+                    None => {}
                 }
-                // Nothing runs: the launch panel's resume and recent folders.
-                None if self.work[d].sessions.is_empty() && self.launch_item(d, c) => true,
-                None => !c.is_ascii_digit(),
-            },
+                true
+            }
+            // OUTSIDE CX: open it on its first row, or fold it (the focus back on the
+            // tiles).
+            KeyCode::Char('U') => {
+                self.toggle_outside(d);
+                true
+            }
             KeyCode::Char('n') => {
                 self.new_session(d, "shell");
                 true
@@ -1286,9 +1419,14 @@ impl App {
                 }
                 true
             }
-            // Tab between the zones (tiles, LINKS); arrows and `h j k l` on screen.
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.toggle_zone();
+            // Tab and Shift+Tab between the panels (SESSIONS, OUTSIDE CX, LINKS);
+            // arrows and `h j k l` on screen.
+            KeyCode::Tab => {
+                self.cycle_panel(d, 1);
+                true
+            }
+            KeyCode::BackTab => {
+                self.cycle_panel(d, -1);
                 true
             }
             KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l')) => {
@@ -1305,6 +1443,10 @@ impl App {
                 self.primary_here();
                 true
             }
+            KeyCode::Char(' ') if self.panel() == Panel::Outside => {
+                self.set_notice("Outside terminals can't be previewed · ⏎ moves it into cx".into());
+                true
+            }
             KeyCode::Char(' ') if self.device_link.is_none() => {
                 self.peek = self.selected_session().is_some();
                 true
@@ -1313,11 +1455,15 @@ impl App {
                 self.arm_stop();
                 true
             }
-            // Esc leaves: another device's screen for this one's, LINKS for the tiles.
-            // (This device's own screen is the top: Esc stays.)
+            // Esc leaves: LINKS or OUTSIDE CX for the tiles (folding OUTSIDE CX), else
+            // another device's screen for this one's. (This device's own screen is the
+            // top: Esc stays.)
             KeyCode::Esc => {
-                if self.device_link.is_some() {
-                    self.device_link = None;
+                if self.panel() == Panel::Outside {
+                    self.outside_open = None;
+                    self.focus_sessions(d);
+                } else if self.device_link.is_some() {
+                    self.focus_sessions(d);
                 } else if d != self.local_index() {
                     self.go_home();
                 }
@@ -1495,9 +1641,8 @@ impl App {
                     // A device on the map: its screen (its link's editor is `e` and
                     // its letter).
                     self.open_device(n);
-                } else if self.outside_focused() {
-                    self.toggle_outside(self.device - 1);
                 } else if self.selected_session().is_some() {
+                    // (An OUTSIDE CX row: moved into cx, then attached.)
                     self.attach_selected();
                 } else if !self.launch_blocked(self.device - 1) {
                     // Nothing selected: the full chooser (agent, then its mode).
@@ -1537,19 +1682,15 @@ impl App {
             self.back();
         }
     }
+    /// The `LINKS` rule's tap: LINKS, or back to the tiles.
     fn toggle_zone(&mut self) {
         if self.view == View::Work && self.device > 0 {
-            // A device: its tiles and its LINKS (the neighbour the frame drew first,
-            // when it drew any).
-            let own = format!("device:{}", dev_id(self.device - 1));
-            self.device_link = match self.device_link {
-                Some(_) => None,
-                None => self.nav.borrow().iter().find_map(|(_, a)| {
-                    a.strip_prefix("device:")
-                        .filter(|_| *a != own)
-                        .map(str::to_string)
-                }),
-            };
+            let d = self.device - 1;
+            if self.panel() == Panel::Links {
+                self.focus_sessions(d);
+            } else {
+                self.focus_links(d);
+            }
         }
     }
     /// Select what a view target shows (a right-click or long press, before its menu).
@@ -1563,6 +1704,12 @@ impl App {
             }
             (Some("session" | "tile"), Some(d), Some(key)) => {
                 if let Some(d) = dev_index(d) {
+                    self.select_session(d, key.to_string());
+                }
+            }
+            (Some("outside-row"), Some(d), Some(key)) => {
+                if let Some(d) = dev_index(d) {
+                    self.leave_sessions();
                     self.select_session(d, key.to_string());
                 }
             }
@@ -1598,6 +1745,20 @@ impl App {
                 if let Some(d) = dev_index(d) {
                     self.send_pick = false;
                     self.send_to(d);
+                }
+            }
+            // An OUTSIDE CX row: a tap selects it; a tap on the selected one moves it in.
+            ("outside-row", Some(d), Some(key)) => {
+                if let Some(d) = dev_index(d) {
+                    let focused = self
+                        .selected_session()
+                        .is_some_and(|(sd, s)| sd == d && workspaces::runtime_key(&s) == key);
+                    if focused {
+                        self.attach_selected();
+                    } else {
+                        self.leave_sessions();
+                        self.select_session(d, key.to_string());
+                    }
                 }
             }
             ("session", Some(d), Some(key)) => {

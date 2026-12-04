@@ -147,7 +147,19 @@ impl App {
             return;
         };
         let selected = self.selected_session().map(|(i, s)| (i, runtime_key(&s)));
-        let index = self.selected;
+        // Its neighbour on screen (the next tile, else the one before): where the
+        // selection goes when it was on the one that ended.
+        let tiles: Vec<String> = self
+            .slot_sessions(d)
+            .iter()
+            .map(|s| runtime_key(s))
+            .collect();
+        let neighbour = tiles.iter().position(|k| k == key).and_then(|i| {
+            tiles
+                .get(i + 1)
+                .or_else(|| i.checked_sub(1).and_then(|j| tiles.get(j)))
+                .cloned()
+        });
         let gone = self.work[d].sessions.remove(at);
         self.set_notice(format!("{} ended · removed", session_preview::label(&gone)));
         if !is_discovered_external(&gone) {
@@ -158,7 +170,10 @@ impl App {
             Some((i, k)) if (i, k.as_str()) != (d, key) => {
                 self.reconcile_session_selection(Some((i, k)))
             }
-            _ => self.selected = index.min(self.session_rows().len().saturating_sub(1)),
+            _ => match neighbour {
+                Some(k) => self.reconcile_session_selection(Some((d, k))),
+                None => self.selected = self.session_rows().len(),
+            },
         }
     }
     /// The 3 s list poll of the picker and device views (other devices every 9 s from a

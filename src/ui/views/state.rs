@@ -214,6 +214,9 @@ pub struct LabSession {
     pub note: Option<String>,
     /// Its key within its device (`mission::SLOTS`): kept until it ends; None past the pool.
     pub key: Option<char>,
+    /// A row of its device's OUTSIDE CX panel (listed only while it is open), never a
+    /// tile; after the tiles in `sessions`.
+    pub outside_row: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -111,24 +111,33 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
             if armed(cx) && n > 0 {
                 items = STOP_KEYS.to_vec();
             }
-            // The outside-cx row selected: `⏎` shows (or folds) its terminals.
+            // OUTSIDE CX on show: `U` opens it (the tiles' keys stay as they are).
+            if d.is_some_and(|d| d.outside > 0) && cx.c.focus.is_none() && n > 0 {
+                let at = items
+                    .iter()
+                    .position(|(k, _, _)| *k == "H")
+                    .unwrap_or(items.len());
+                items.insert(at, ("U", "outside", ""));
+            }
+            let arrows = cx.g("←↑↓→", "hjkl");
+            // An OUTSIDE CX row: move it in, stop it, along the rows, the way back.
             if cx.c.focus == Some(Pane::Custom("outside")) {
-                let verb = if d.is_some_and(|d| d.outside_open) {
-                    "hide"
-                } else {
-                    "show"
-                };
-                items.retain(|(_, v, _)| !matches!(*v, "attach" | "peek" | "stop"));
-                items.insert(0, (cx.ret(), verb, "attach"));
+                items = vec![
+                    (cx.ret(), "move in", "attach"),
+                    (cx.g("↑↓", "jk"), "move", ""),
+                    ("⌫", "stop", "stop"),
+                    ("tab", "next", ""),
+                    ("U", "hide", ""),
+                    ("esc", "sessions", "back"),
+                ];
             }
             // Its LINKS focused: the link under the selection, how to move, the way back.
-            let arrows = cx.g("←↑↓→", "hjkl");
             if cx.c.focus == Some(Pane::Graph) {
                 items = vec![
                     (cx.ret(), "open", "attach"),
                     (arrows, "move", ""),
-                    ("tab", "sessions", ""),
-                    ("esc", "back", "back"),
+                    ("tab", "next", ""),
+                    ("esc", "sessions", "back"),
                     ("H", "devices", "hub"),
                 ];
             }
@@ -610,7 +619,11 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         r.width.saturating_sub(2),
         r.bottom().saturating_sub(head.bottom() + 2),
     );
-    let list: Vec<&LabSession> = s.sessions_on(&d.id).collect();
+    // Its tiles, then (OUTSIDE CX open) its outside terminals' rows: `selected` counts
+    // both, in that order.
+    let all: Vec<&LabSession> = s.sessions_on(&d.id).collect();
+    let list: Vec<&LabSession> = all.iter().copied().filter(|x| !x.outside_row).collect();
+    let rows: Vec<&LabSession> = all.iter().copied().filter(|x| x.outside_row).collect();
     let links_n = s.edges_of(&d.id).count() as u16;
     // The device's own neighbourhood (same schematic, one hop) under its sessions.
     // The fan is a star (links on both sides), so it needs half the rows of its links.
@@ -640,22 +653,26 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         .nth(cx.c.selected)
         .filter(|_| links_focus)
         .map(|e| if e.from == d.id { &e.to } else { &e.from });
-    let outside_focus = cx.c.focus == Some(Pane::Custom("outside"));
-    let sel = if links_focus || outside_focus {
+    // The panel with the focus: LINKS, an OUTSIDE CX row, else SESSIONS (its tile).
+    let on_rows = !links_focus && (list.len()..all.len()).contains(&cx.c.selected);
+    let sel = if links_focus || on_rows {
         usize::MAX
     } else {
-        cx.c.selected % (list.len() + 1)
+        cx.c.selected
     };
-    // The ghost is one row under the tiles (`new c claude x codex n shell`), so the
-    // sessions take the full width and no half-empty card floats beside them; with none,
-    // the launch panel (no card) takes their place.
-    // (Nothing running: the panel sits one row under the header like the tiles, and
-    // the links below take every row it leaves, so no void opens under the header.)
+    let row_sel = on_rows.then(|| cx.c.selected - list.len());
+    let sessions_focus = !links_focus && !on_rows;
+    // OUTSIDE CX under the launch keys: its rule (with `U show` while folded) and, open,
+    // a row per terminal (up to 6, the selection kept in view).
+    let row_cap: u16 = if sz == Size::Xs { 4 } else { 6 };
+    let rows_vis = (rows.len() as u16).min(row_cap);
+    let outside_h: u16 = if d.outside > 0 { 2 + rows_vis } else { 0 };
+    // The start row is one row under the tiles (`new c claude x codex n shell`), so the
+    // sessions take the full width; with none, the launch panel (no card) takes their
+    // place, one row under the header, and the links take every row it leaves.
     let mut shown = 0;
-    // (The outside-cx row and its air, under the launch panel or a phone's rows; beside
-    // the launch keys under tiles.)
-    let own_row = list.is_empty() || sz == Size::Xs;
-    let outside_h: u16 = if d.outside > 0 && own_row { 2 } else { 0 };
+    // Tile rows scrolled past above (the selection's row stays in view).
+    let mut above = 0usize;
     let used = if list.is_empty() {
         // Nothing runs: the launch panel, then the links right under it.
         let reserve = outside_h + if fan_want > 0 { fan_want + 4 } else { 0 };
@@ -665,26 +682,36 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     } else if sz == Size::Xs {
         // The links keep a row each plus their zone rule; the rest goes to the tiles.
         let reserve = outside_h + if links_n > 0 { links_n + 1 } else { 0 };
-        let (used, n) = device_sessions_rows(cx, buf, main, &list, reserve, d);
+        let (used, n, first) = device_sessions_rows(cx, buf, main, &list, sel, reserve, d);
         shown = n;
+        above = first;
         used
     } else {
         let tiles_n = list.len() as u16;
         let cols = if sz == Size::S { 2 } else { 3 }.min(tiles_n);
         let gap = 2u16;
         let sw = (main.width + gap) / cols - gap;
-        let rows = tiles_n.div_ceil(cols);
+        let rows_n = tiles_n.div_ceil(cols);
         let room = main
             .height
             .saturating_sub(if fan_want > 0 { fan_want + 4 } else { 0 })
             .saturating_sub(2 + outside_h);
-        // The tiles take the rows the LINKS star leaves, up to a tall screen (the same
-        // size whether or not the screen has arrived).
-        // (Up to a calm height: rows past it go to the map below.)
-        let th = ((room + 1) / rows.max(1)).saturating_sub(1).clamp(5, 16);
+        // The tiles take the rows the LINKS star leaves, up to a calm height (rows past
+        // it go to the map below); past the screen they scroll by whole rows.
+        let th = ((room + 1) / rows_n.max(1)).saturating_sub(1).clamp(5, 16);
+        let fit = ((room + 1) / (th + 1)).max(1);
+        let sel_row = if sel < list.len() {
+            sel as u16 / cols
+        } else {
+            0
+        };
+        let first = (sel_row + 1)
+            .saturating_sub(fit)
+            .min(rows_n.saturating_sub(fit));
+        above = usize::from(first * cols);
         let mut bottom = main.y;
-        for (i, x) in list.iter().enumerate() {
-            let (ci, ri) = (i as u16 % cols, i as u16 / cols);
+        for (i, x) in list.iter().enumerate().skip(above) {
+            let (ci, ri) = (i as u16 % cols, i as u16 / cols - first);
             let x0 = main.x + ci * (sw + gap);
             let tr = Rect::new(x0, main.y + ri * (th + 1), sw, th);
             // (Always a row left for the launch keys: a full screen still starts one.)
@@ -702,45 +729,39 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
             }
         }
         if bottom < main.bottom() {
-            // The outside-cx chip at the start row's end, the keys before it.
-            let chip = if d.outside > 0 {
-                let w = outside_chip_w(cx, d);
-                let x = main.right().saturating_sub(w);
-                outside_chip(cx, buf, x, bottom, main.right(), d, outside_focus);
-                w
-            } else {
-                0
-            };
-            new_row(
-                cx,
-                buf,
-                main.x,
-                bottom,
-                main.right().saturating_sub(chip + 2),
-                d,
-            );
+            new_row(cx, buf, main.x, bottom, main.right(), d);
             bottom += 2;
         }
         bottom - main.y
     };
-    // Sessions past the screen or the key pool: `/ +9 more`.
-    let keyless = list.iter().take(shown).filter(|x| x.key.is_none()).count();
-    let hw = more_chip(
-        cx,
-        buf,
-        right,
-        main.y.saturating_sub(1),
-        list.len() - shown + keyless,
-    );
+    // Sessions without a key: `/ +9 more` (the rest scroll into view).
+    let keyless = list.iter().filter(|x| x.key.is_none()).count();
+    let hw = more_chip(cx, buf, right, main.y.saturating_sub(1), keyless);
+    let below = list.len().saturating_sub(above + shown);
+    let label = if list.is_empty() {
+        "SESSIONS".to_string()
+    } else {
+        format!("SESSIONS {}", list.len())
+    };
     let lx = zone(
         cx,
         buf,
         main.x,
         main.y.saturating_sub(1),
         right.saturating_sub(hw),
-        "SESSIONS",
-        !links_focus,
+        &label,
+        sessions_focus,
     );
+    // Scrolled: how many tiles lie above and below the ones in view, on the rule.
+    let mut lx = lx;
+    if above + below > 0 {
+        let t = match (above, below) {
+            (0, b) => format!(" {} {b} more ", cx.g("↓", "v")),
+            (a, 0) => format!(" {} {a} more ", cx.g("↑", "^")),
+            (a, b) => format!(" {} {a}  {} {b} ", cx.g("↑", "^"), cx.g("↓", "v")),
+        };
+        lx += 1 + cx.put(buf, lx + 1, main.y - 1, 20, &t, cx.ink(Tok::Muted, 0.9));
+    }
     // Said on the rule, not as a row of its own.
     let quiet = list.is_empty() && (d.status != DeviceStatus::Down || d.id == s.viewer);
     if quiet {
@@ -758,11 +779,8 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         d,
     );
     let mut fy = main.y + used;
-    // Terminals outside cx: one row (`+3 outside cx ⏎ show`), their tiles only on ⏎.
-    if d.outside > 0 && own_row && fy < r.bottom() {
-        // (On its own row it starts on the text's column.)
-        outside_chip(cx, buf, main.x, fy, right, d, outside_focus);
-        fy += 2;
+    if d.outside > 0 && fy < r.bottom() {
+        fy += outside_panel(cx, buf, main.x, fy, right, r.bottom(), d, &rows, row_sel);
     }
     let edges: Vec<&LabEdge> = s.edges_of(&d.id).collect();
     if cx.touch() && links_n > 0 && fy + 2 <= r.bottom() {
@@ -777,11 +795,9 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         );
         link_list(cx, buf, rows, d, &edges);
     } else if links_n > 0 && fy + 7 <= r.bottom() {
-        // The map is the screen's picture, not a form section: its `LINKS` label and
-        // rule show only while it has the keys (Tab); the row stays its tap target.
-        if links_focus {
-            zone(cx, buf, main.x, fy, right, "LINKS", true);
-        }
+        // The map is the screen's picture under its `LINKS` rule (dim until Tab gives
+        // it the keys: a panel you can reach is named); the rule is its tap target.
+        zone(cx, buf, main.x, fy, right, "LINKS", links_focus);
         cx.hit(Rect::new(main.x, fy, 12, 1), "links");
         // The map seen from this device, in the rows left under its rule: its device
         // letters work here too, so a node is a tap target (that device's screen); each
@@ -1348,22 +1364,29 @@ fn launch_keys(
 }
 
 /// Phone device view: two rows per session, then the provider buttons; returns the rows
-/// used and how many sessions it showed.
+/// used, how many sessions it showed and how many it scrolled past.
 fn device_sessions_rows(
     cx: &Cx,
     buf: &mut Buffer,
     r: Rect,
     list: &[&LabSession],
+    sel: usize,
     reserve: u16,
     d: &LabDevice,
-) -> (u16, usize) {
+) -> (u16, usize, usize) {
     let mut shown = 0;
     let mut y = r.y;
-    let sel = cx.c.selected % (list.len() + 1);
     // Rows the two-row entries, the ghost row and the links leave go to the selected
     // session as a thumbnail (up to its screen tail), so a prompt is recognisable.
     let spare = r.height.saturating_sub(list.len() as u16 * 3 + 1 + reserve);
-    for (i, x) in list.iter().enumerate() {
+    // Past the screen the entries scroll so the selected one stays in view.
+    let cap = usize::from((r.height.saturating_sub(reserve + 1) / 3).max(1));
+    let first = if sel < list.len() {
+        (sel + 1).saturating_sub(cap)
+    } else {
+        0
+    };
+    for (i, x) in list.iter().enumerate().skip(first) {
         // (A row stays for the launch keys.)
         if y + 3 > r.bottom() {
             break;
@@ -1392,7 +1415,7 @@ fn device_sessions_rows(
         // A blank row keeps the links' zone off the buttons, unless it would cost a link.
         y += 1 + u16::from(r.bottom().saturating_sub(y + 1) > reserve);
     }
-    (y - r.y, shown)
+    (y - r.y, shown, first)
 }
 
 /// The footer while `⌫` asks: a second `⌫` stops, anything else keeps the session.
@@ -1513,47 +1536,110 @@ fn elsewhere(cx: &Cx, buf: &mut Buffer, x0: u16, y: u16, right: u16, d: &LabDevi
     cx.hit(Rect::new(x, y, tw, 1), act.clone());
 }
 
-/// The outside-cx chip's words: how many terminals run outside cx on `d`, and what `⏎`
-/// does to their tiles.
-fn outside_words(d: &LabDevice) -> (String, &'static str) {
-    if d.outside_open {
-        (format!("{} outside cx", d.outside), "hide")
-    } else {
-        (format!("+{} outside cx", d.outside), "show")
-    }
-}
-fn outside_chip_w(cx: &Cx, d: &LabDevice) -> u16 {
-    let (count, verb) = outside_words(d);
-    4 + super::width(&count, cx.uni()) + cx.chips_w(&[(cx.ret(), verb, "")])
-}
-/// The outside-cx chip from `x`: the count and `⏎` to show their tiles (to adopt one)
-/// or fold them again, with the focus bar while it is selected (arrows, Tab).
-fn outside_chip(
+/// OUTSIDE CX from `y`: its rule (`OUTSIDE CX 3 · no preview`, `U show` at its end
+/// while folded) and, open, one row per terminal: its agent, folder and age, the
+/// selected one barred (and asking there while `⌫` arms). Terminals cx did not start:
+/// no tiles, no keys, no peek; `⏎` moves one into cx. Returns the rows used.
+#[allow(clippy::too_many_arguments)]
+fn outside_panel(
     cx: &Cx,
     buf: &mut Buffer,
     x: u16,
     y: u16,
     right: u16,
+    bottom: u16,
     d: &LabDevice,
-    focused: bool,
-) {
-    let (count, verb) = outside_words(d);
-    let ink = if focused {
-        cx.ink(Tok::Fg, 0.95)
-    } else {
-        cx.ink(Tok::Muted, 0.9)
-    };
+    rows: &[&LabSession],
+    sel: Option<usize>,
+) -> u16 {
     let act = format!("outside:{}", d.id);
-    let items = [(cx.ret(), verb, act.as_str())];
-    let tw = super::width(&count, cx.uni());
-    let w = outside_chip_w(cx, d).min(right.saturating_sub(x));
-    cx.fill(buf, Rect::new(x, y, w, 1), Style::default());
-    if focused {
-        cx.bar(buf, x, y, 1, cx.st(Tok::Accent));
+    let lx = zone(cx, buf, x, y, right, "OUTSIDE CX", sel.is_some());
+    let open = d.outside_open && !rows.is_empty();
+    let chips: Vec<(&str, &str, &str)> = if open {
+        vec![(cx.ret(), "move in", ""), ("U", "hide", act.as_str())]
+    } else {
+        vec![("U", "show", act.as_str())]
+    };
+    let cw = cx.chips_w(&chips);
+    let cx0 = right.saturating_sub(cw + 1);
+    cx.fill(
+        buf,
+        Rect::new(cx0.saturating_sub(1), y, cw + 2, 1),
+        Style::default(),
+    );
+    cx.chips(buf, cx0, y, right, &chips);
+    // The count, then (open) whether `⏎` can move one in or exactly why not, the same
+    // for every row of the device; a plain terminal's screen is never shown.
+    let how = rows
+        .first()
+        .and_then(|r| r.note.as_deref())
+        .and_then(|n| n.lines().next())
+        .map(|n| n.trim_start_matches("outside cx · "))
+        .filter(|_| open);
+    let note = match how {
+        Some(how) => format!(" {} · {how} · no preview ", d.outside),
+        None => format!(" {} · no preview ", d.outside),
+    };
+    let room = cx0.saturating_sub(lx + 3);
+    let note = super::fit(&note, usize::from(room), cx.uni());
+    cx.put(buf, lx + 1, y, room, &note, cx.ink(Tok::Muted, 0.85));
+    cx.hit(Rect::new(x, y, lx.saturating_sub(x) + 1, 1), act.clone());
+    if !open {
+        return 2;
     }
-    cx.put(buf, x + 2, y, tw, &count, ink);
-    cx.chips(buf, x + 4 + tw, y, right, &items);
-    cx.hit(Rect::new(x, y, w, 1), act);
+    let cap = (bottom.saturating_sub(y + 1) as usize).min(6);
+    let at = sel.unwrap_or(0);
+    let first = (at + 1)
+        .saturating_sub(cap.max(1))
+        .min(rows.len().saturating_sub(cap));
+    let mut yy = y + 1;
+    let pw = rows
+        .iter()
+        .map(|r| r.provider.id().len())
+        .max()
+        .unwrap_or(5) as u16;
+    for (i, r) in rows.iter().enumerate().skip(first).take(cap) {
+        let picked = sel == Some(i);
+        let ink = if picked {
+            cx.ink(Tok::Fg, 0.95)
+        } else {
+            cx.ink(Tok::Muted, 0.95)
+        };
+        cx.fill(
+            buf,
+            Rect::new(x, yy, right.saturating_sub(x), 1),
+            Style::default(),
+        );
+        if picked {
+            cx.bar(buf, x, yy, 1, cx.st(Tok::Accent));
+        }
+        let (p, tok) = cx.prov(r);
+        cx.put(buf, x + 2, yy, pw, p, cx.st(tok));
+        // The age at the right edge; the stop question there while `⌫` arms.
+        let tail = if picked && armed(cx) {
+            format!("stop it?  {} again, any key keeps it", cx.g("⌫", "bksp"))
+        } else {
+            fmt::age(r.last_activity_secs)
+        };
+        let tw = super::width(&tail, cx.uni());
+        let tx = right.saturating_sub(tw + 1);
+        let tst = if picked && armed(cx) {
+            cx.st(Tok::Warn)
+        } else {
+            cx.ink(Tok::Muted, 0.8)
+        };
+        cx.put(buf, tx, yy, tw, &tail, tst);
+        let fx = x + 4 + pw;
+        let room = tx.saturating_sub(fx + 2);
+        let cwd = super::fit_left(&r.cwd, usize::from(room), cx.uni());
+        cx.put(buf, fx, yy, room, &cwd, ink);
+        cx.hit(
+            Rect::new(x, yy, right.saturating_sub(x), 1),
+            format!("outside-row:{}:{}", d.id, r.id),
+        );
+        yy += 1;
+    }
+    yy - y + 1
 }
 
 fn new_row(cx: &Cx, buf: &mut Buffer, x: u16, y: u16, right: u16, d: &LabDevice) {
@@ -3701,11 +3787,28 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                     (
                         k(key("⏎")),
                         if wide {
-                            "attach; on +N outside cx: show them to adopt"
+                            "attach; on an OUTSIDE CX row: move it into cx"
                         } else {
-                            "attach / show outside cx"
+                            "attach / move in"
                         },
                     ),
+                    (
+                        k("tab"),
+                        if wide {
+                            "next panel: sessions, outside cx, links (esc: sessions)"
+                        } else {
+                            "next panel"
+                        },
+                    ),
+                    (
+                        k("U"),
+                        if wide {
+                            "show terminals outside cx (again: hide)"
+                        } else {
+                            "outside cx"
+                        },
+                    ),
+                    (k("Home End"), "first / last tile"),
                     (k(key("␣")), "peek"),
                     (k(key("⌫")), "stop (press twice)"),
                     (k("W P S"), "watch / pin / subagents"),

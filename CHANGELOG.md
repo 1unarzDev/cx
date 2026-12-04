@@ -2,6 +2,33 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.0
+
+A device screen in clear panels, sessions you can rename, links that copy what they point to, and every way out of a session back on cx's screen.
+
+### Features
+- **A device's screen is three panels: SESSIONS, OUTSIDE CX and LINKS.** Tab and Shift+Tab go from one to the next (Down off the bottom of one and Up off the top do too), the panel with the keys has the accent rule, and Esc brings you back to the tiles, on the tile you left. The footer shows only the focused panel's keys.
+- **Terminals outside cx have their own panel and key.** `U` opens OUTSIDE CX on its first row (again: folds it). Each terminal is one row (agent, folder, age), never a tile and never a session key, so cx's own tiles keep their keys and their places; the rule says whether `⏎` can move one into cx, or exactly why not. `⏎` moves one in, `⌫⌫` stops it, Space says why there is no preview.
+- **Many sessions scroll.** Past the screen, the tiles scroll by whole rows to keep the selection in view (phones too), and the SESSIONS rule says how many are above and below (`SESSIONS 30  ↑ 6  ↓ 9`). `/ +N more` now counts only sessions without a key.
+- **Rename sessions.** Space (peek), then `r`: the field starts with the session's name; Enter saves, an empty name gives it back to its agent, and peek stays open so `Tab r` names the next one. F2 renames the selected tile. A name you give wins over the agent's own title (a moved-in session's too) until you clear it. Devices need this cx (`session-rename-v1`); `r` in peek comes before a device lettered `r`, which `H` then its letter still opens.
+- **`R` reloads the device**: its sessions, its terminals outside cx and what it can start, at once, even while a listing is on its way.
+- **The map glides again when you change device.** A device letter, the picker's Enter and Esc back slide the map from the old device's to the new one's (160 ms; off with reduced motion, on phones and slow links); only the map moves, and keys act at once.
+- **Leaving a session always ends on cx's screen.** After `cx claude`, `cx codex`, `cx shell`, `cx attach` or `cx adopt` (and in the window cx reopens after moving a terminal), `exit`, quitting the agent or Ctrl+\ opens cx on that device's screen: `‹name› ended`, or that session's tile selected. `--no-ui` keeps the old way (back to the shell).
+
+### Fixes
+- **Copying a symlink copies what it points to.** A link you select copies its file or folder under the link's name (like `cp -H`), instead of a new link that pointed at nothing on the other device. Links inside a copied folder stay links when they point inside it (or nowhere, or above it, which also stops loops) and are copied as content when they point elsewhere. A link to nothing says so. A link to a file can be moved to another device (the file is copied, then only the link removed). Previews follow a link to a file. A destination that cannot hold links (FAT, exFAT, some SMB) says so instead of `os error 1`, and a paste into the source's own folder makes `name.copy-1`. The device a link is copied from needs this cx (`transfer-follow-v1`); an older one refuses instead of copying the link.
+- **The cursor is never somewhere you cannot see.** There was a stop past the last tile with nothing drawn (End, `G`, Right, Down could land there and Up did nothing); it is gone. A tile that ends hands the selection to its neighbour on screen, a session or outside terminal appearing never takes it, and a listing that drops the selected tile selects another.
+- **Digits are always session keys** on a device's screen (`5` means the same whatever runs), never a count.
+- **Map links are straight unless something is in the way.** Links that were nearly level or upright, and a lone device's link, were bent by a bundle's curve that came and went as the selection, folding or screen size changed; a link is now straight, and curves (away from the centre, the same every frame) only around a label in its way.
+- **A moved terminal's new window opens on its old monitor.** Its monitor is named to Hyprland (special workspaces included), and a floating box is kept inside the monitor's real area (rotated and scaled ones too); a monitor unplugged since leaves just the workspace.
+- **A session that ended no longer says it "remains on the execution host"**, and a remote one says `‹name› ended` once its listing no longer has it.
+- **An agent that quits with an error closes its terminal.** Only a launch failure (exit 126 or 127) keeps the pane for 30 s, and only that pane.
+- **tmux can no longer move you to another session when yours ends**: cx's server and its own control clients always detach (`detach-on-destroy on`), whatever `~/.tmux.conf` says.
+
+### Known
+- Quitting an agent in a terminal moved into cx returns to that terminal's own shell (its session is the whole old terminal); `exit` there ends it.
+- Devices on an older cx cannot rename sessions or follow a link they are copied from; cx says which update they need.
+
 ## v0.7.2
 
 cx's sessions are no longer the first thing an out-of-memory killer takes.

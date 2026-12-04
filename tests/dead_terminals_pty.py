@@ -7,8 +7,8 @@ usage: tests/isolate.sh python tests/dead_terminals_pty.py BINARY
 A private HOME inside private namespaces (pty_lib.isolate) with two managed shells and
 one outside-tmux interactive bash on a PTY of its own; the viewer runs on a 160x45 PTY
 and opens the device's screen (`t`).
-  1. The outside bash is a tile (`outside cx`). Its leader is killed: the tile goes
-     within two device polls (outside terminals are re-scanned every 6 s;
+  1. The outside bash is counted on OUTSIDE CX's rule (`OUTSIDE CX  1`). Its leader is
+     killed: the panel goes within two device polls (outside terminals are re-scanned every 6 s;
      it took the 30 s fleet refresh before).
   2. The focused managed shell is killed behind the viewer's back and Enter pressed at
      once (before any listing could drop it): no tmux client, still the device's
@@ -79,11 +79,11 @@ def main():
         settle(lambda: 'cx ›' in text(), 'viewer never drew', 15)
         viewer.write(b't')
         settle(lambda: device_screen() and all(n in text() for n in NAMES), "the device's screen", 15)
-        # 1. The outside bash: a tile, then gone within one device poll of its end.
-        settle(lambda: 'outside cx' in text(), 'the outside bash is not a tile', 15)
+        # 1. The outside bash: on OUTSIDE CX, then gone within one device poll of its end.
+        settle(lambda: 'OUTSIDE CX  1' in text(), 'the outside bash is not listed', 15)
         os.kill(outside.proc.pid, signal.SIGKILL)
         killed = time.monotonic()
-        settle(lambda: 'outside cx' not in text(), 'the closed outside terminal stayed offered', 7.5)
+        settle(lambda: 'OUTSIDE CX' not in text(), 'the closed outside terminal stayed offered', 7.5)
         outside_gone = time.monotonic() - killed
         # 2. The focused managed shell ends behind the viewer's back; Enter at once.
         settle(lambda: focused(), 'no focused shell tile')
@@ -102,7 +102,7 @@ def main():
         assert device_screen(), f'the failed attach left the device screen:\n{text()}'
         assert other in text(), f'the other shell went too:\n{text()}'
         assert clients() == 0
-        print(f'PASS dead_terminals_pty: outside tile gone {outside_gone:.1f}s after its end; '
+        print(f'PASS dead_terminals_pty: outside terminal gone {outside_gone:.1f}s after its end; '
               f'{gone} ended → Enter stayed on the device screen, tile gone'
               f'{" (ended · removed)" if notice else " (the listing dropped it first)"}')
     finally:

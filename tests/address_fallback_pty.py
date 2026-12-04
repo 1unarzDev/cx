@@ -15,8 +15,8 @@ Checks:
 - fallback: the device's target name does not resolve (`*.invalid`); its recorded LAN
   address (127.0.0.1) is tried, presents the key pinned under the original name
   (HostKeyAlias), and is remembered: the device's screen lists its session, the device
-  strip says `via 127.0.0.1`, and the outside agent terminal is a tile marked
-  `outside cx`, not counted as a managed session;
+  strip says `via 127.0.0.1`, and the outside agent terminal is counted in the
+  OUTSIDE CX panel (v0.8.0), listed there on `U`, not counted as a managed session;
 - strict keys: the same, with a different key pinned under the name: the fallback is
   refused, never remembered, and the device says its name does not resolve;
 - reasons: an unresolvable name and a refused port each show their reason on the
@@ -176,10 +176,13 @@ try:
     assert any(f'HostKeyAlias=[{NAME}]:{port}' in a and 'StrictHostKeyChecking=yes' in a
                and 'HostName=127.0.0.1' in a for a in probes), 'no strict alias probe'
     settle(v, lambda: 'via 127.0.0.1' in v.text(), 'the device never said via 127.0.0.1', 10)
-    settle(v, lambda: 'outside cx' in v.text(), 'the outside agent terminal is not a tile', 20)
+    settle(v, lambda: 'OUTSIDE CX  1' in v.text(), 'the outside agent terminal is not counted', 20)
     assert '1 session listed' in v.text(), v.text()
+    v.write(b'U')
+    settle(v, lambda: 'claude' in v.text().split('OUTSIDE CX', 1)[1].split('LINKS', 1)[0],
+           'U did not list the outside agent terminal', 5)
     results['fallback'] = dict(listed_s=listed_after, via='127.0.0.1', alias=book[target]['alias'],
-                               outside_tile=True, managed_count=1)
+                               outside_row=True, managed_count=1)
 
     # 2. A different key under the original name: refused, never remembered.
     home, v = viewer('wrongkey', target, 'other', {'lan': '127.0.0.1'})

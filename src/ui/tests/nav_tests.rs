@@ -2069,6 +2069,7 @@ fn a_highlighted_folder_previews_its_entries() {
         rename_name: None,
         modified: None,
         mode: None,
+        target_kind: None,
     };
     let mut child = Browser::new(0, "/files/docs".into());
     child.entries = vec![
@@ -2490,9 +2491,9 @@ fn backspace_stops_an_outside_agent_through_stop_external() {
     a.providers
         .insert(1, (vec!["stop-agent-session-v1".into()], transport::now()));
     a.open_device(1);
-    // Outside-cx terminals are OUTSIDE CX rows, never tiles: Down opens it on its row.
+    // Outside-cx terminals are OUTSIDE CX rows, never tiles: Ctrl+j opens it on its row.
     assert!(a.slot_sessions(1).is_empty());
-    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
     assert!(a.outside_focused());
     assert!(a.slot_sessions(1).is_empty());
     assert!(a
@@ -2632,9 +2633,9 @@ fn outside_terminals_list_in_their_own_panel_never_tiles() {
     assert!(!draw(&a, 120, 40).contains("~/api"));
 }
 
-/// Tab and Shift+Tab walk the device screen's panels, round; Up out of the first
-/// OUTSIDE CX row is the tiles again; Space on a row explains instead of peeking; a
-/// new outside terminal arriving never takes the focus.
+/// Only Ctrl+j/k (and Tab, Shift+Tab) change panel, round; arrows and `j k` stay in
+/// theirs, at its ends too; a Ctrl chord is never its plain key; Space on a row
+/// explains instead of peeking; a new outside terminal never takes the focus.
 #[test]
 fn tab_cycles_panels_and_the_focus_is_never_lost() {
     let (mut a, _rx) = queued_app();
@@ -2653,12 +2654,41 @@ fn tab_cycles_panels_and_the_focus_is_never_lost() {
     a.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
     assert_eq!(a.panel(), Panel::Sessions);
     assert_eq!(a.selected_session().map(|(_, s)| s.id), tile);
-    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    assert_eq!(a.panel(), Panel::Outside, "Down from the tiles");
-    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-    assert_eq!(a.panel(), Panel::Sessions, "Up out of OUTSIDE CX");
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    for _ in 0..4 {
+        a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        press(&mut a, 'j');
+        assert_eq!(a.panel(), Panel::Sessions, "Down and j stay on the tiles");
+    }
+    for _ in 0..4 {
+        press(&mut a, 'k');
+        assert_eq!(
+            a.panel(),
+            Panel::Sessions,
+            "k at the top stays on the tiles"
+        );
+    }
+    // (Chords are the keymap's: Ctrl+s is not the session on `s`.)
+    a.key(ctrl('s'));
+    assert!(a.pending_attach.is_none() && a.view == View::Work);
+    a.key(ctrl('j'));
+    assert_eq!(a.panel(), Panel::Outside, "Ctrl+j: the next panel");
+    for key in [
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Char('k'),
+        KeyCode::Char('j'),
+    ] {
+        a.key(KeyEvent::new(key, KeyModifiers::NONE));
+        assert_eq!(a.panel(), Panel::Outside, "{key:?} stays in OUTSIDE CX");
+    }
+    a.key(ctrl('k'));
+    assert_eq!(a.panel(), Panel::Sessions, "Ctrl+k: the panel before");
+    assert_eq!(
+        a.selected_session().map(|(_, s)| s.id),
+        tile,
+        "on the tile left"
+    );
     // Nothing selected (no tile yet), a new outside terminal does not take the focus.
     a.selected = a.session_rows().len();
     let mut first = external_agent();
@@ -2994,4 +3024,164 @@ fn r_upper_reloads_sessions_and_outside() {
         "{ops:?}"
     );
     assert!(a.notice.contains("Reloading"), "{}", a.notice);
+}
+
+/// Files shows what `a` (a file, or `name/` a folder), rename and delete leave in the
+/// folder at once, before the device answers, in every pane showing that folder; the
+/// answer re-lists it (the new entry stays selected), and creating a file finishes
+/// (its queued second step goes out once the first is answered).
+#[test]
+fn file_actions_show_at_once_and_relist() {
+    let (mut a, rx) = file_app();
+    a.view = View::Files;
+    let _ = rx.try_iter().count();
+    let names = |a: &App| -> Vec<String> {
+        a.browser
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.name.clone())
+            .collect()
+    };
+    let selected = |a: &App| {
+        let b = a.browser.as_ref().unwrap();
+        browser_entries(b).get(b.selected).map(|e| e.name.clone())
+    };
+    // A folder: listed (folders first) and selected before any reply.
+    a.yz.creating = true;
+    a.input = Some(Input::Mkdir);
+    a.text = "drafts/".into();
+    assert!(a.yazi_input_enter());
+    assert_eq!(
+        names(&a).first().map(String::as_str),
+        Some("drafts"),
+        "{:?}",
+        names(&a)
+    );
+    assert_eq!(selected(&a).as_deref(), Some("drafts"));
+    let sent: Vec<Task> = rx.try_iter().collect();
+    let mkdir = sent
+        .iter()
+        .find(|t| matches!(t.op, Operation::Mkdir { .. }))
+        .unwrap();
+    // The answer re-lists the folder even after a move elsewhere in it.
+    a.generation += 1;
+    a.apply(reply(&a, 0, mkdir.op.clone(), Ok(serde_json::json!({}))));
+    assert!(
+        rx.try_iter()
+            .any(|t| matches!(t.op, Operation::List { .. })),
+        "no re-list"
+    );
+    // A file: listed at once; its second step goes out once the first is answered.
+    a.yz.creating = true;
+    a.input = Some(Input::Mkdir);
+    a.text = "notes.txt".into();
+    assert!(a.yazi_input_enter());
+    assert!(
+        names(&a).contains(&"notes.txt".to_string()),
+        "{:?}",
+        names(&a)
+    );
+    assert_eq!(selected(&a).as_deref(), Some("notes.txt"));
+    let prepare = rx
+        .try_iter()
+        .find(|t| matches!(t.op, Operation::ReceivePrepare { .. }))
+        .expect("prepare sent");
+    a.apply(reply(&a, 0, prepare.op.clone(), Ok(serde_json::json!({}))));
+    let finalize = rx
+        .try_iter()
+        .find(|t| matches!(t.op, Operation::ReceiveFinalize { .. }))
+        .expect("the create never finished: finalize not sent");
+    a.apply(reply(&a, 0, finalize.op.clone(), Ok(serde_json::json!({}))));
+    assert!(
+        rx.try_iter()
+            .any(|t| matches!(t.op, Operation::List { .. })),
+        "no re-list"
+    );
+    assert!(!a.file_busy && a.file_queue.is_empty());
+    // Rename and delete: in place, at once.
+    a.view = View::Files;
+    let b = a.browser.as_mut().unwrap();
+    b.selected = browser_entries(b).position_of("/files/beta.txt").unwrap();
+    a.execute(Action::Rename);
+    a.text = "bravo.txt".into();
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        names(&a).contains(&"bravo.txt".to_string())
+            && !names(&a).contains(&"beta.txt".to_string()),
+        "{:?}",
+        names(&a)
+    );
+    assert_eq!(selected(&a).as_deref(), Some("bravo.txt"));
+}
+
+/// `j` and `k` scroll the tiles a whole row at a time, onto rows scrolled out of view,
+/// and stop at the first and last: they never leave SESSIONS (Ctrl+j/k do).
+#[test]
+fn j_k_scroll_every_tile_row_and_never_leave_the_panel() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 30);
+    let mut outside = external_agent();
+    outside.host = a.devices[0].name.clone();
+    a.work[0].sessions.push(outside);
+    a.go_home();
+    let order: Vec<String> = a.slot_sessions(0).iter().map(|s| s.name.clone()).collect();
+    let at = |a: &App| {
+        let name = a.selected_session().map(|(_, s)| s.name).unwrap();
+        order.iter().position(|n| *n == name).unwrap()
+    };
+    let mut text = draw(&a, 120, 40);
+    let cols = a.tile_cols.get();
+    assert!(cols > 1, "a grid at 120x40");
+    let mut seen = vec![at(&a)];
+    for _ in 0..40 {
+        press(&mut a, 'j');
+        text = draw(&a, 120, 40);
+        assert_eq!(a.panel(), Panel::Sessions, "j left the tiles\n{text}");
+        let name = a.selected_session().map(|(_, s)| s.name).unwrap();
+        assert!(text.contains(&name), "the selection is out of view\n{text}");
+        seen.push(at(&a));
+    }
+    // Each j went a row down, in its column (or onto the last tile of a short last
+    // row), then stayed.
+    let last_row = (order.len() - 1) / cols;
+    assert_eq!(
+        *seen.last().unwrap() / cols,
+        last_row,
+        "reached the last row: {seen:?}"
+    );
+    assert!(
+        seen.windows(2).all(|w| w[1] == w[0]
+            || w[1] == w[0] + cols
+            || (w[1] == order.len() - 1 && w[1] > w[0])),
+        "{seen:?}"
+    );
+    for _ in 0..40 {
+        press(&mut a, 'k');
+        assert_eq!(a.panel(), Panel::Sessions);
+    }
+    assert!(at(&a) < cols, "k climbed back to the top row");
+    let _ = text;
+}
+
+/// An outside terminal cx cannot move in (its owner is not accessible) is not shown:
+/// no OUTSIDE CX rule, no `U`, no count; Ctrl+j skips to LINKS or stays.
+#[test]
+fn inaccessible_outside_terminals_are_not_shown() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    let mut outside = external_agent();
+    outside.host = a.devices[0].name.clone();
+    outside.origin.as_mut().unwrap().holder = None;
+    a.work[0].sessions.push(outside);
+    a.go_home();
+    let text = draw(&a, 160, 40);
+    assert!(
+        !text.contains("OUTSIDE CX") && !text.contains("outside"),
+        "{text}"
+    );
+    assert!(a.outside_rows(0).is_empty() && a.outside_count(0) == 0);
+    a.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+    assert_ne!(a.panel(), Panel::Outside);
 }

@@ -14,7 +14,8 @@ wrapper turns the remote `cx helper` and `cx native-attach` commands into the de
 viewer has its own HOME, and no askpass reaches the device, as for any remote device.
 CX_ADOPT_REPTYR names the fixture relay (default: build it with scripts/build-portable-reptyr.sh).
 
-Checks: the device view shows the terminal as `outside cx · ⏎ adopt`; Enter moves it into the
+Checks: the device view's OUTSIDE CX rule says `⏎ adopt` (v0.8.0: a panel, `U` opens it on
+the terminal's row); Enter moves it into the
 device's managed tmux (same agent PID, start time, session and tool child; the relay holds it;
 the emptied emulator closes) and the viewer attaches to it on its own (the agent's output is on
 screen) with no password prompt, in under 5 s; after a detach the device's tile is the managed
@@ -263,7 +264,9 @@ try:
     viewer = pty_lib.Pty([str(device / '.local/bin/cx')], env, home, 160, 45)
     settle(lambda: 'zephyr' in viewer.text(), 'the hub never showed the device', 20)
     viewer.write(b'z')
-    settle(lambda: 'outside cx · ⏎ installs cx-reptyr' in viewer.text(),
+    settle(lambda: 'OUTSIDE CX' in viewer.text(), 'no OUTSIDE CX on the device', 25)
+    viewer.write(b'U')  # (open, the rule says how ⏎ moves it in)
+    settle(lambda: '⏎ installs cx-reptyr' in viewer.text(),
            'a sudo-only device does not offer the one-time install', 25)
     viewer.close()
     os.remove(device / '.local/bin/cx-reptyr')
@@ -276,7 +279,10 @@ try:
     settle(lambda: 'zephyr' in viewer.text(), 'the hub never showed the device', 20)
     viewer.write(b'z')
     try:
-        settle(lambda: 'outside cx · ⏎ adopt' in viewer.text(), 'the agent terminal is not an adopt tile', 25)
+        settle(lambda: 'OUTSIDE CX' in viewer.text(), 'no OUTSIDE CX on the device', 25)
+        viewer.write(b'U')
+        settle(lambda: '⏎ adopt' in viewer.text() and 'move in' in viewer.text(),
+               'the agent terminal is not offered to adopt', 25)
     except AssertionError:
         print((root / 'sshd.log').read_text()[-1500:], file=sys.stderr)
         raise
@@ -299,7 +305,8 @@ try:
     # live in the tile. (The viewer shares this sandbox, so its own device also lists the
     # agent, now held by a relay it does not know, as an outside terminal: ignored.)
     viewer.write(b'\x1c')
-    settle(lambda: any(' z  s  work claude' in l and 'outside cx' not in l
+    # (A device's own screen drops the device letter from its tiles: `s  work claude`.)
+    settle(lambda: any(' s  work claude' in l and 'outside cx' not in l
                        for l in viewer.text().splitlines()) and 'tick' in viewer.text(),
            'the moved agent is not a managed tile after detaching', 20)
     calls = [json.loads(l) for l in log.read_text().splitlines()]

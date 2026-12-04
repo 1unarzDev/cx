@@ -56,6 +56,13 @@ for case, body in LAUNCHERS.items():
                 assert ids==['bootstrap'],'the ended terminal was left behind'
                 checks.append('a terminal that ends before the reply is reported with its status')
                 continue
+            if case in ('quit','shell-exit') and result.returncode!=0:
+                # (A slow host: it quit before creation replied; creation says so.)
+                assert result.stderr.strip()=='cx: terminal exited during startup',result.stderr[-500:]
+                ids=tmux_out('list-sessions','-F','#{session_name}').stdout.split()
+                assert ids==['bootstrap'],'the ended terminal was left behind'
+                checks.append(f'{case}: ended before the reply, reported as such')
+                continue
             assert result.returncode==0,(case,result.stderr[-500:])
             assert elapsed<1.5,(case,elapsed)
             session=json.loads(result.stdout)
@@ -82,9 +89,15 @@ for case, body in LAUNCHERS.items():
             while tmux_out('display-message','-p','-t',session['id']+':','#{pane_dead}').stdout.strip()!='1':
                 assert time.monotonic()<deadline,(case,'pane did not end')
                 time.sleep(.05)
-            time.sleep(.2)
-            screen=tmux_out('capture-pane','-p','-t',session['id']+':').stdout
             status='126' if case=='exit' else '127'
+            # (tmux 3.4 can miss the pane's SIGCHLD; cx's next no-op job, within 2 s, reaps
+            # it and the status and message appear: wait for them, never a fixed sleep.)
+            deadline=time.monotonic()+4
+            while True:
+                screen=tmux_out('capture-pane','-p','-t',session['id']+':').stdout
+                if f'cx: the launch failed (exit status {status}' in screen or time.monotonic()>deadline:
+                    break
+                time.sleep(.05)
             # (tmux may drop a dying pane's last output, the shell's own message: cx says it.)
             assert f'cx: the launch failed (exit status {status}' in screen,(case,screen[-400:])
             if case=='gone':

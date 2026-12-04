@@ -34,6 +34,10 @@ pub(in crate::ui) fn parse_entries(value: &Value) -> Vec<Entry> {
                             .map(str::to_owned),
                         modified: entry_modified(e),
                         mode: e.get("mode").and_then(Value::as_u64).map(|m| m as u32),
+                        target_kind: e
+                            .get("target_kind")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                     })
                 })
                 .collect()
@@ -306,8 +310,17 @@ impl App {
                     }
                 }
             }
-            Operation::Mkdir { .. } if reply.generation == self.generation => {
-                self.refresh_browser()
+            // A folder or an empty file made: its folder again, from the device (it
+            // is listed already, ahead); a listing still on its way may predate it.
+            Operation::Mkdir { .. } | Operation::ReceiveFinalize { .. } => {
+                self.browser_cache.retain(|(d, _, _), _| *d != reply.device);
+                if self
+                    .browser
+                    .as_ref()
+                    .is_some_and(|b| b.device == reply.device)
+                {
+                    self.refresh_browser();
+                }
             }
             Operation::Rename { path, .. }
             | Operation::Remove { path, .. }

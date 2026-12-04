@@ -27,7 +27,8 @@ with tempfile.TemporaryDirectory(prefix='cx-copymode-') as tmp:
         def controlling_tty():
             os.setsid()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-        cmd = [binary, 'attach', name] + (['--observe'] if observe else [])
+        # (`--no-ui`: back to the caller after the detach, not cx's screen.)
+        cmd = [binary, 'attach', name] + (['--observe'] if observe else ['--no-ui'])
         p = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env,
                              preexec_fn=controlling_tty)
         end = time.monotonic() + 3

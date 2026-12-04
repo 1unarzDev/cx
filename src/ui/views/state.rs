@@ -417,6 +417,7 @@ impl LabState {
             "nomesh" => Some(nomesh()),
             "crowded" => Some(crowded()),
             "outside" => Some(outside()),
+            "busy" => Some(busy()),
             _ => {
                 let n: usize = name.strip_prefix("nebula-")?.parse().ok()?;
                 (n <= 25).then(|| nebula(n))

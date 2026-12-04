@@ -915,7 +915,7 @@ impl App {
                 self.parent_directory();
             }
             Enter => {
-                if let Some(e) = self.hovered().filter(|e| e.kind == "directory") {
+                if let Some(e) = self.hovered().filter(|e| e.shows_as() == "directory") {
                     self.yazi_cd_entry(e.path);
                 }
             }
@@ -978,7 +978,7 @@ impl App {
                     return;
                 }
                 let Some(e) = self.hovered() else { return };
-                if e.kind == "directory" && self.chosen_entries().len() <= 1 {
+                if e.shows_as() == "directory" && self.chosen_entries().len() <= 1 {
                     self.yazi_cd_entry(e.path);
                 } else {
                     self.yazi_open(false);
@@ -1498,7 +1498,7 @@ impl App {
         let local = self.devices[device].target.is_none() && b.container.is_none();
         // Without the user's yazi.toml, Enter opens cx's own preview (any device).
         if !local || (!interactive && !openers::configured()) {
-            if e.kind != "directory" {
+            if e.shows_as() != "directory" {
                 self.open_preview(device, e.path);
             }
             return;
@@ -1636,7 +1636,10 @@ impl App {
                 let path = join_component(&b.path, name);
                 let d = b.device;
                 if dir {
-                    self.send(d, Operation::Mkdir { path });
+                    let op = Operation::Mkdir { path };
+                    if self.send(d, op.clone()) {
+                        self.show_ahead(d, &op);
+                    }
                 } else {
                     let key = unique_key();
                     self.queue_file_actions(vec![

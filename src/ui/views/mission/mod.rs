@@ -35,6 +35,9 @@ pub struct Drawn {
     /// Where each arrow (left, right, up, down) moves from a map node (`device:<id>`),
     /// worked out by the map from what it drew (see `nebula`); empty off the map.
     pub moves: Vec<(String, [Option<String>; 4])>,
+    /// Session tiles per row on a device's screen (0: none drawn), so up and down
+    /// step a whole row, also onto rows scrolled out of view.
+    pub tile_cols: usize,
 }
 
 /// The production entry point: one draw that also returns the frame's targets.
@@ -52,6 +55,7 @@ pub fn render(
         order: cx.order.into_inner(),
         nav: cx.nav.into_inner(),
         moves: cx.moves.into_inner(),
+        tile_cols: cx.tile_cols.get(),
     }
 }
 
@@ -297,6 +301,8 @@ pub(super) struct Cx<'a> {
     /// Drawing one device's own screen: its tiles drop the device letter (only the
     /// slot key is pressed there).
     pub on_device: std::cell::Cell<bool>,
+    /// See `Drawn::tile_cols`.
+    pub tile_cols: std::cell::Cell<usize>,
 }
 
 impl<'a> Cx<'a> {
@@ -310,6 +316,7 @@ impl<'a> Cx<'a> {
             nav: RefCell::new(Vec::new()),
             moves: RefCell::new(Vec::new()),
             on_device: std::cell::Cell::new(false),
+            tile_cols: std::cell::Cell::new(0),
         }
     }
 

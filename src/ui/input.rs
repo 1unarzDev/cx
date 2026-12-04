@@ -251,8 +251,15 @@ impl App {
                         && !self.text.contains('\0')
                     {
                         if let Some(b) = &self.browser {
-                            let path = join_component(&b.path, &self.text);
-                            self.send(b.device, Operation::Mkdir { path });
+                            let (d, op) = (
+                                b.device,
+                                Operation::Mkdir {
+                                    path: join_component(&b.path, &self.text),
+                                },
+                            );
+                            if self.send(d, op.clone()) {
+                                self.show_ahead(d, &op);
+                            }
                         }
                         self.input = None;
                     } else {

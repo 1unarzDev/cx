@@ -1168,6 +1168,8 @@ const STREAM_READ_AHEAD: u64 = 1024 * 1024;
 #[derive(Clone)]
 pub(super) struct PreviewStream {
     path: String,
+    /// Where the chunks are read: `path`, or a symlink's target (the preview reply's path).
+    read: String,
     identity: String,
     /// Next raw byte offset; everything before it is in the preview text.
     next: u64,
@@ -1384,18 +1386,32 @@ impl App {
         let Some(entry) = b
             .entries
             .iter()
-            .find(|e| e.path == path && e.kind == "file")
+            .find(|e| e.path == path && e.shows_as() == "file")
         else {
             return;
         };
-        let Some(identity) = entry.identity.clone() else {
-            return;
+        // A link streams its target, by the identity the followed preview reported.
+        let (read, identity, size) = if entry.kind == "symlink" {
+            match (value["path"].as_str(), value["identity"].as_str()) {
+                (Some(read), Some(identity)) => (
+                    read.to_owned(),
+                    identity.to_owned(),
+                    value["size"].as_u64().unwrap_or(0),
+                ),
+                _ => return,
+            }
+        } else {
+            match entry.identity.clone() {
+                Some(identity) => (path.clone(), identity, entry.size),
+                None => return,
+            }
         };
         b.stream = Some(PreviewStream {
             path,
+            read,
             identity,
             next: 0,
-            size: entry.size,
+            size,
             limit: if kind == "markdown" {
                 STREAM_MARKDOWN_LIMIT
             } else {
@@ -1433,7 +1449,7 @@ impl App {
             return;
         }
         let op = Operation::ReadChunk {
-            path: stream.path.clone(),
+            path: stream.read.clone(),
             offset: stream.next,
             limit: STREAM_CHUNK,
             identity: stream.identity.clone(),
@@ -1459,7 +1475,7 @@ impl App {
         let Some(stream) = b
             .stream
             .as_mut()
-            .filter(|s| s.path == path && s.next == offset && s.inflight)
+            .filter(|s| s.read == path && s.next == offset && s.inflight)
         else {
             return;
         };

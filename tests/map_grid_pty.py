@@ -12,8 +12,9 @@ answer (`.invalid` targets: north, east, south, west), on a 190x50 PTY.
     arrow (once and twice) lands within ±80° of its direction (±45° first) and the opposite arrows
     walk back to home. The vitals strip names the selected node.
   * A device's grid (its letter): six tiles in a 3x2 grid. Right/Left/Down/Up and
-    `l h j k` move the `▌` focus one tile the way they point; Up from the top row stays
-    put; Down from the bottom row focuses LINKS, and Tab returns to the tiles.
+    `l h j k` move the `▌` focus one tile the way they point; Up from the top row and
+    Down from the bottom row stay put, in the tiles (v0.8.1: arrows never change panel);
+    Ctrl+j (0x0a, raw) focuses LINKS, Ctrl+k (0x0b) and Tab return to the tiles.
   * LINKS: Enter opens the selected device's screen and Esc comes back; Left/Right
     select another device (Esc, Tab, an arrow, Enter is no double Esc).
   * A tap on a tile focuses it (and attaches nothing).
@@ -187,9 +188,17 @@ def main():
         viewer.write(UP)
         quiet()
         assert focused() == before and '▌SESSIONS' in text(), f'Up from the top row moved: {focused()}'
-        # Down from the bottom row: LINKS. Tab: the tiles again, on the same tile.
+        # Down from the bottom row stays in the tiles; Ctrl+j: LINKS; Ctrl+k: back, on
+        # the same tile; Tab goes round the same way.
         press(DOWN, lambda: focused() != before, 'Down did not reach the bottom row')
-        press(DOWN, lambda: '▌LINKS' in text(), 'Down from the bottom row did not focus LINKS')
+        bottom = focused()
+        viewer.write(DOWN)
+        quiet()
+        assert focused() == bottom and '▌SESSIONS' in text(), f'Down from the bottom row moved:\n{text()}'
+        press(b'\x0a', lambda: '▌LINKS' in text(), 'Ctrl+j did not focus LINKS')
+        press(b'\x0b', lambda: '▌SESSIONS' in text(), 'Ctrl+k did not return to the tiles')
+        assert focused() == bottom, f'Ctrl+k did not come back to {bottom}: {focused()}'
+        press(b'\t', lambda: '▌LINKS' in text(), 'Tab did not focus LINKS')
         press(b'\t', lambda: '▌SESSIONS' in text(), 'Tab did not return to the tiles')
         press(b'\t', lambda: '▌LINKS' in text(), 'Tab did not focus LINKS')
 

@@ -157,6 +157,9 @@ fn render_frame(
     }
     *app.nav.borrow_mut() = drawn.nav.into_iter().map(|t| (t.area, t.action)).collect();
     *app.moves.borrow_mut() = drawn.moves;
+    if drawn.tile_cols > 0 {
+        app.tile_cols.set(drawn.tile_cols);
+    }
     // The attach expand / detach shrink, over the screen just drawn.
     if let Some((id, tile, e)) = app.expand_frame(now) {
         // Files frames skip the view model; an expand over one builds it.

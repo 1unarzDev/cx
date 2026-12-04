@@ -105,23 +105,41 @@ impl App {
     }
     /// How an attach ended, back on cx's screen. Only a detach (or the session's end
     /// while attached) lands on the hub; a failed attach never moves the viewer.
-    pub(super) fn attach_finished(
+    ///
+    /// Whether the session still runs (`running`, from its device's tmux): an `exit` or
+    /// a quit agent ends it, and it says so and goes. Not known (None: another device),
+    /// the next listing of its device decides.
+    pub(super) fn attach_returned(
         &mut self,
         d: usize,
         s: &Session,
         result: Result<()>,
         left: Option<String>,
+        running: Option<bool>,
     ) {
+        self.returned = None;
         match result {
+            Ok(()) if running == Some(false) && left.is_none() => {
+                self.returned_from(d, s);
+                self.last_session = None;
+                self.session_gone(d, &runtime_key(s));
+                if !self.notice.contains("ended") {
+                    // (Not listed yet, as when cx opens after `cx claude`.)
+                    self.set_notice(format!("{} ended", session_preview::label(s)));
+                }
+                self.notice_started = self
+                    .notice_started
+                    .and_then(|t| t.checked_sub(notifications::TRANSITION));
+            }
             Ok(()) => {
                 self.returned_from(d, s);
                 self.start_expand(d, s, false);
-                self.set_notice(left.unwrap_or_else(|| {
-                    format!(
-                        "Returned from {} · session remains on execution host",
-                        identity(&self.devices[d])
-                    )
-                }));
+                if running.is_none() && left.is_none() {
+                    self.returned = Some((d, runtime_key(s), session_preview::label(s)));
+                }
+                self.set_notice(
+                    left.unwrap_or_else(|| format!("Returned from {}", identity(&self.devices[d]))),
+                );
                 // Back at once: the notice appears without its fade-in.
                 self.notice_started = self
                     .notice_started

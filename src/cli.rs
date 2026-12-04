@@ -25,6 +25,9 @@ pub struct LaunchArgs {
     /// Choose which conversation to resume.
     #[arg(short, long, conflicts_with = "resume")]
     pub pick: bool,
+    /// When the session ends or you detach, return to the shell instead of cx.
+    #[arg(long)]
+    pub no_ui: bool,
 }
 
 /// `cx claude …`: lend/revoke/list stay the gateway lending commands (docs/claude.md);
@@ -94,7 +97,7 @@ pub fn launch(provider: &str, a: LaunchArgs) -> Result<()> {
         Operation::Create(spec)
     };
     let session: Session = serde_json::from_value(transport::request(&d, op)?)?;
-    attach(&d, &session)
+    attach(&d, &session, !a.no_ui)
 }
 
 /// The folder to send: local paths resolve here (relative to this folder, `~` to
@@ -124,7 +127,28 @@ fn home() -> Result<std::path::PathBuf> {
     Ok(std::env::var_os("HOME").context("HOME unavailable")?.into())
 }
 
-fn attach(d: &Device, s: &Session) -> Result<()> {
+/// Attach, and once the session ends or you detach, open cx on its device (`ui`, on
+/// a terminal), as if the attach had started there: the tile selected, or saying it
+/// ended. `--no-ui` (or no terminal) returns to the shell, as before.
+pub fn attach(d: &Device, s: &Session, ui: bool) -> Result<()> {
+    let result = attach_retrying(d, s);
+    if ui && result.is_ok() && opens_ui() {
+        return crate::ui::run_after(crate::ui::Returned {
+            device: d.id.clone(),
+            session: s.clone(),
+            result,
+        });
+    }
+    result
+}
+/// cx's screen needs a terminal both ways, and never inside tmux (`$TMUX`: an attach
+/// from there is refused anyway).
+fn opens_ui() -> bool {
+    std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::env::var_os("TMUX").is_none()
+}
+fn attach_retrying(d: &Device, s: &Session) -> Result<()> {
     let mut delay = 1;
     loop {
         match sessions::attach(d, s, false) {
@@ -207,7 +231,7 @@ pub fn kill(session: &str, device: Option<String>, yes: bool) -> Result<()> {
 /// `cx adopt [PID|TTY]`: move an agent terminal started outside CX into CX and attach.
 /// Without an argument, choose from the list. A sudo password, if the move needs one,
 /// is asked here with echo off.
-pub fn adopt(terminal: Option<String>, device: Option<String>) -> Result<()> {
+pub fn adopt(terminal: Option<String>, device: Option<String>, no_ui: bool) -> Result<()> {
     let d = crate::device(device)?;
     let all: Vec<Session> =
         serde_json::from_value(transport::request(&d, Operation::ExternalSessions)?)?;
@@ -277,5 +301,8 @@ pub fn adopt(terminal: Option<String>, device: Option<String>) -> Result<()> {
         Some(note) => eprintln!("moved {} into CX · {note}", label(&moved)),
         None => eprintln!("moved {} into CX", label(&moved)),
     }
-    attach(&d, &moved)
+    if moved.provider != "shell" {
+        eprintln!("quitting the agent returns to its shell; `exit` there ends the session");
+    }
+    attach(&d, &moved, !no_ui)
 }

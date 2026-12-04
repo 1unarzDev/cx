@@ -7895,6 +7895,44 @@ fn files_bang_then_c_x_n_starts_in_the_folder_in_the_last_mode() {
     // Files' folder is where a remote device's keys start next (`file_locations`).
 }
 
+/// A moved agent runs in its old terminal's shell: the notice says quitting it
+/// returns there (`exit` then ends the session).
+#[test]
+fn a_moved_agent_says_quitting_returns_to_its_shell() {
+    let (mut a, _rx) = queued_app();
+    let mut s = disposable_shell();
+    s.id = "cx-moved".into();
+    s.provider = "claude".into();
+    let value = serde_json::to_value(&s).unwrap();
+    a.apply(Reply {
+        device_id: None,
+        execution_target: None,
+        preview: None,
+        device: 0,
+        op: Operation::AdoptSession {
+            id: "ext-1".into(),
+            origin: crate::model::ExternalOrigin {
+                kind: "terminal".into(),
+                tty: "/dev/pts/1".into(),
+                leader: crate::model::ProcessIdentity {
+                    pid: 42,
+                    start_ticks: "1".into(),
+                    native_id: None,
+                },
+                holder: None,
+            },
+            boot_id: "test-boot".into(),
+        },
+        generation: 0,
+        result: Ok(value),
+    });
+    assert!(
+        a.notice.contains("quitting the agent returns to its shell"),
+        "{}",
+        a.notice
+    );
+}
+
 #[test]
 fn a_move_reports_what_became_of_its_source_window() {
     for (window, note) in [

@@ -222,6 +222,16 @@ pub enum Operation {
         origin: ExternalOrigin,
         boot_id: String,
     },
+    /// Set (`Some`) or clear (`None`: the agent's own title shows again) a session's
+    /// user title, after the same runtime check a stop makes. Helper capability
+    /// `session-rename-v1`; older helpers reject the variant.
+    RenameSession {
+        id: String,
+        pid: u32,
+        started: String,
+        boot_id: String,
+        name: Option<String>,
+    },
     Create(CreateSession),
     CreateYolo(CreateSession),
     StopAgentSession {
@@ -303,6 +313,11 @@ pub enum Operation {
     },
     FileInfo {
         path: String,
+        /// Follow a symlink at `path` (like `cp -H`): the reply describes what it points
+        /// to, with `resolved` and `via_symlink`, or `kind: "dangling"`. Omitted when
+        /// false; callers check `transfer-follow-v1` first, as older helpers ignore it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        follow: bool,
     },
     ReadChunk {
         path: String,
@@ -588,6 +603,9 @@ pub const fn is_agent_key(c: char) -> bool {
 
 fn default_true() -> bool {
     true
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 fn is_true(value: &bool) -> bool {
     *value

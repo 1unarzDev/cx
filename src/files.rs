@@ -250,7 +250,7 @@ pub fn handle(op: &Operation) -> Result<Value> {
             mode,
             expected_identity,
         } => set_permissions(&decode_path(path)?, *mode, expected_identity.as_deref()),
-        Operation::FileInfo { path } => file_info(&decode_path(path)?),
+        Operation::FileInfo { path, .. } => file_info(&decode_path(path)?),
         Operation::ReadChunk {
             path,
             offset,

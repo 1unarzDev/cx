@@ -661,7 +661,14 @@ fn info(
     scope: &Option<ContainerScope>,
     path: &str,
 ) -> Result<Value> {
-    endpoint_request(device, scope, Operation::FileInfo { path: path.into() })
+    endpoint_request(
+        device,
+        scope,
+        Operation::FileInfo {
+            path: path.into(),
+            follow: false,
+        },
+    )
 }
 fn collect(
     spec: &TransferSpec,

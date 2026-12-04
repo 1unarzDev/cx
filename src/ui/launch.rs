@@ -14,6 +14,54 @@ pub(super) struct PendingLaunch {
 /// (view, device) it was asked from.
 pub(super) type Waiting = (PendingLaunch, Instant, (View, usize));
 
+/// A folder listing the "start in" palette asked for while a path is typed.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum WhereListing {
+    /// Asked for; no reply yet.
+    Asked,
+    /// The folder as the device names it (`launch_dir`'s spelling), its label, and its
+    /// child folders as (name, path, label, hidden).
+    Listed {
+        path: String,
+        label: String,
+        folders: Vec<(String, String, String, bool)>,
+    },
+    /// The folder could not be listed (missing, not a folder, unreadable).
+    Failed,
+}
+/// Child folders of one listing a typed path considers (its first page is bounded too).
+const WHERE_FOLDERS: usize = 4000;
+/// Folder rows a typed path shows at most.
+const WHERE_ROWS: usize = 200;
+/// Listings kept while the palette stays open.
+const WHERE_LISTINGS: usize = 32;
+
+/// A query that names a path (`~`, `/…`, `./…`, `../…`, or any `/`): the folder to list
+/// (everything up to the last `/`, relative ones under `base`, `launch_dir`'s spelling)
+/// and the fragment after it that filters its child folders.
+pub(in crate::ui) fn where_path_query(query: &str, base: &str) -> Option<(String, String)> {
+    let query = query.trim_start();
+    if query == "~" {
+        return Some(("~".into(), String::new()));
+    }
+    // (`~user` is not expanded.)
+    if (query.starts_with('~') && !query.starts_with("~/")) || !query.contains('/') {
+        return None;
+    }
+    let (head, fragment) = query.rsplit_once('/')?;
+    let dir = if head.is_empty() {
+        "/".to_owned()
+    } else if head.starts_with('/') || head.starts_with('~') {
+        head.to_owned()
+    } else if base == "~" || base.starts_with("~/") {
+        format!("{base}/{head}")
+    } else {
+        let base = crate::files::decode_path(base).ok()?;
+        crate::files::encode_path(&base.join(head))
+    };
+    Some((dir, fragment.to_owned()))
+}
+
 impl App {
     /// Record sessions that ended on device `d` (newest first, at most 32 in all).
     pub(super) fn note_ended(&mut self, d: usize, gone: Vec<Session>) {
@@ -368,6 +416,8 @@ impl App {
         }
         self.open_palette("");
         self.launch_where = Some((d, agent, resume));
+        // (Typed paths list afresh each time the palette asks.)
+        self.where_listings.clear();
         self.request_recent_folders(d);
     }
     /// Ask a device for its zoxide folders, at most once a minute, when its helper can.
@@ -448,6 +498,224 @@ impl App {
         self.text.clear();
         self.open_host_browser(d, dir);
         self.focus = Focus::Workspace;
+    }
+    /// Enter on an ended pin in Ctrl+P: back to its place. Its agent (a shell for
+    /// anything else) starts fresh in its folder on its device by the quick launch, never
+    /// resumed by recency. Still running: it attaches. Not confirmed ended (an old or
+    /// failed listing): the attach check decides, as a tile's Enter does. In a
+    /// container: the saved-work dialog (a container is never retargeted by name). An
+    /// unknown folder starts nothing.
+    pub(super) fn relaunch_pin(&mut self, d: usize, key: &str) {
+        let Some(s) = self
+            .pins
+            .iter()
+            .find(|p| {
+                workspaces::device_matches(&p.device, &self.devices[d])
+                    && workspaces::runtime_key(&p.session) == key
+            })
+            .map(|p| p.session.clone())
+        else {
+            return;
+        };
+        if !self.pin_ended(d, &s) {
+            self.open_device(d);
+            self.reconcile_session_selection(Some((d, key.to_string())));
+            return self.open_session(d, s, false);
+        }
+        if s.directory.is_empty() {
+            self.open_device(d);
+            return self.set_notice("Its folder was never known · nothing started".into());
+        }
+        if s.container.is_some() {
+            self.open_device(d);
+            self.dialog = Some(Dialog::PinnedEnded(d, s));
+            self.dialog_selected = 0;
+            return;
+        }
+        let provider = if crate::model::agent(&s.provider).is_some() {
+            s.provider.as_str()
+        } else {
+            "shell"
+        };
+        self.open_device(d);
+        self.quick_launch(d, s.directory.clone(), provider, false);
+    }
+    /// The folder a typed path names and the fragment after it (`where_path_query`),
+    /// while the palette asks where on device `d`.
+    pub(super) fn where_path(&self) -> Option<(usize, String, String)> {
+        let (d, _, _) = self.launch_where?;
+        let (dir, fragment) = where_path_query(&self.text, &self.launch_dir(d))?;
+        Some((d, dir, fragment))
+    }
+    /// After the query changed: ask the device for the folder a typed path names, once
+    /// per folder while the palette is open (a warm read: never blocks, never notifies).
+    pub(super) fn where_request_listing(&mut self) {
+        let Some((d, dir, _)) = self.where_path() else {
+            return;
+        };
+        let key = (d, dir);
+        if self.where_listings.contains_key(&key) {
+            return;
+        }
+        if self.where_listings.len() >= WHERE_LISTINGS {
+            self.where_listings.retain(|_, l| *l == WhereListing::Asked);
+        }
+        let path = key.1.clone();
+        if self.send_warm(d, Operation::List { path }, false) {
+            self.where_listings.insert(key, WhereListing::Asked);
+        }
+    }
+    /// A listing reply (`Operation::List` of `asked`): the typed path's folders, when it
+    /// is still the folder the query names; a reply for another folder is dropped (and
+    /// asked again if the query comes back to it).
+    pub(super) fn where_listed(&mut self, d: usize, asked: &str, result: &Result<Value>) {
+        let key = (d, asked.to_owned());
+        if self.where_listings.get(&key) != Some(&WhereListing::Asked) {
+            return;
+        }
+        let current = self
+            .where_path()
+            .is_some_and(|(at, dir, _)| at == d && dir == asked);
+        let listing = match result {
+            _ if !current => None,
+            Ok(value) => value["entries"].as_array().map(|entries| {
+                let device = &self.devices[d];
+                let local = device.target.is_none();
+                let label = |path: &str| {
+                    let plain = crate::files::decode_path(path)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    safe_label(&super::viewmodel::tilde(&plain, &device.account, local))
+                };
+                let path = value["path"].as_str().unwrap_or(asked).to_owned();
+                let folders = entries
+                    .iter()
+                    .take(WHERE_FOLDERS)
+                    .filter(|e| {
+                        e["kind"] == "directory"
+                            || (e["kind"] == "symlink" && e["target_kind"] == "directory")
+                    })
+                    .filter_map(|e| {
+                        let name = e["name"].as_str()?;
+                        let path = e["path"].as_str()?;
+                        Some((
+                            safe_label(name),
+                            path.to_owned(),
+                            label(path),
+                            name.starts_with('.'),
+                        ))
+                    })
+                    .collect();
+                WhereListing::Listed {
+                    label: label(&path),
+                    path,
+                    folders,
+                }
+            }),
+            Err(_) => Some(WhereListing::Failed),
+        };
+        match listing {
+            Some(l) => self.where_listings.insert(key, l),
+            None => self.where_listings.remove(&key),
+        };
+    }
+    /// The palette rows while a typed path names a folder: its child folders matching
+    /// the fragment (dot-folders only for a `.` fragment), the folder itself (first when
+    /// nothing follows the last `/`), then the usual folders that match the whole query.
+    /// None when the query is no path.
+    pub(super) fn where_path_rows(&self) -> Option<Vec<super::actions::PaletteItem>> {
+        let (d, dir, fragment) = self.where_path()?;
+        let item = |dir: &str, label: String, detail: &str| super::actions::PaletteItem {
+            section: "Start in",
+            id: format!("where:{}:{dir}", self.devices[d].id),
+            label,
+            detail: detail.into(),
+            key: "Enter".into(),
+            target: super::actions::PaletteTarget::Launch(d, dir.to_owned()),
+        };
+        let mut rows = Vec::new();
+        if let Some(WhereListing::Listed {
+            path,
+            label,
+            folders,
+        }) = self.where_listings.get(&(d, dir))
+        {
+            let dots = fragment.starts_with('.');
+            let mut matched: Vec<_> = folders
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| dots || !f.3)
+                .filter_map(|(i, f)| Some((fuzzy_score(&fragment, &f.0)?, i, f)))
+                .collect();
+            matched.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            rows.extend(
+                matched
+                    .into_iter()
+                    .take(WHERE_ROWS)
+                    .map(|(_, _, f)| item(&f.1, f.2.clone(), "")),
+            );
+            let here = item(path, label.clone(), "this folder");
+            if fragment.is_empty() {
+                rows.insert(0, here);
+            } else {
+                rows.push(here);
+            }
+        }
+        let query = self.text.trim();
+        let mut others: Vec<_> = self
+            .where_folders(d)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (_, label, _))| !rows.iter().any(|r| r.label == *label))
+            .filter_map(|(i, (dir, label, why))| {
+                Some((fuzzy_score(query, &label)?, i, item(&dir, label, why)))
+            })
+            .collect();
+        others.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        rows.extend(others.into_iter().map(|(_, _, i)| i));
+        Some(rows)
+    }
+    /// Tab while a path is typed, or Right at the query's end: the query becomes the
+    /// selected folder and a `/`, so its child folders list next (a shell's completion).
+    pub(super) fn where_complete(&mut self) {
+        let Some(item) = self.palette_view().into_iter().nth(self.palette_selected) else {
+            return;
+        };
+        let super::actions::PaletteTarget::Launch(d, dir) = item.target else {
+            return;
+        };
+        // A child of the typed folder keeps the query's spelling; any other folder is
+        // spelled as its row shows it.
+        let typed = self.where_path().and_then(|(at, asked, _)| {
+            let Some(WhereListing::Listed { path, folders, .. }) =
+                self.where_listings.get(&(at, asked))
+            else {
+                return None;
+            };
+            let head = &self.text[..self.text.rfind('/')? + 1];
+            if *path == dir {
+                return Some(head.to_owned());
+            }
+            folders
+                .iter()
+                .find(|f| f.1 == dir)
+                .map(|f| format!("{head}{}/", f.0))
+        });
+        let text = typed.unwrap_or_else(|| {
+            if dir == "~" {
+                return "~/".into();
+            }
+            let device = &self.devices[d];
+            let plain = crate::files::decode_path(&dir)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let t = super::viewmodel::tilde(&plain, &device.account, device.target.is_none());
+            format!("{}/", t.trim_end_matches('/'))
+        });
+        self.text = text;
+        self.rename_cursor = self.text.len();
+        self.palette_selected = 0;
+        self.where_request_listing();
     }
     /// The one quick launch (the hub's and a device's `c x n C X`, Files' `!` keys, the
     /// launch panel's resume): `provider` in `directory` on `d`, resumed or new, in the

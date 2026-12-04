@@ -78,6 +78,13 @@ const fn ctrl(c: char) -> K {
         alt: false,
     }
 }
+const fn ctrl_code(code: KeyCode) -> K {
+    K {
+        code,
+        ctrl: true,
+        alt: false,
+    }
+}
 const fn code(code: KeyCode) -> K {
     K {
         code,
@@ -229,12 +236,18 @@ pub(super) const BINDINGS: &[Binding] = &[
     // A device's sessions.
     bind!(
         Device,
-        [ctrl('j')],
-        "Ctrl+j / Ctrl+k · Tab",
+        [ctrl('j'), ctrl_code(Down)],
+        "Ctrl+j / Ctrl+k · Ctrl+↓ / Ctrl+↑ · Tab",
         Cmd::NextPanel,
         "Next / previous panel: SESSIONS, OUTSIDE CX, LINKS (arrows and h j k l stay inside one)"
     ),
-    alias!(Device, [ctrl('k')], "Ctrl+k", Cmd::PrevPanel, "Previous panel"),
+    alias!(
+        Device,
+        [ctrl('k'), ctrl_code(Up)],
+        "Ctrl+k · Ctrl+↑",
+        Cmd::PrevPanel,
+        "Previous panel"
+    ),
     bind!(
         Device,
         [code(Enter)],
@@ -337,6 +350,15 @@ pub(super) const BINDINGS: &[Binding] = &[
     ),
     bind!(
         Device,
+        [ch('r'), code(F(2))],
+        "r · F2",
+        Cmd::View("rename"),
+        "Rename the selected session (empty restores its own title)",
+        hint("Rename"),
+        Some(sessions_selected)
+    ),
+    bind!(
+        Device,
         [ch('R')],
         "R",
         Cmd::View("retry"),
@@ -365,7 +387,7 @@ pub(super) const BINDINGS: &[Binding] = &[
         [ch('P')],
         "P",
         Cmd::Pin,
-        "Pin / unpin; keep an ended-work bookmark",
+        "Pin / unpin: keep it at the top and in Ctrl+P",
         hint("Pin / unpin"),
         Some(sessions_selected)
     ),

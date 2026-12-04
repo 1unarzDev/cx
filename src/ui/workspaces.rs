@@ -48,7 +48,14 @@ impl App {
         device_matches(&pin.device, &self.devices[d]) && runtime_key(&pin.session) == runtime_key(s)
     }
     pub(super) fn pinned(&self, d: usize, s: &Session) -> bool {
-        self.pins.iter().any(|p| self.pin_matches(p, d, s))
+        self.pinned_at(d, s).is_some()
+    }
+    /// When the session was pinned (None: not pinned): pinned tiles come first, in it.
+    pub(super) fn pinned_at(&self, d: usize, s: &Session) -> Option<u64> {
+        self.pins
+            .iter()
+            .find(|p| self.pin_matches(p, d, s))
+            .map(|p| p.pinned_at)
     }
     pub(super) fn observed(&self, d: usize, s: &Session) -> bool {
         {
@@ -93,9 +100,9 @@ impl App {
                     .unwrap_or(0);
                 self.set_notice(
                     if remove {
-                        "Session unpinned"
+                        "Unpinned · back in its usual place"
                     } else {
-                        "Pinned · kept after this terminal ends"
+                        "Pinned · first on this device and in Ctrl+P, kept after it ends"
                     }
                     .into(),
                 );
@@ -264,12 +271,16 @@ impl App {
         }
         self.check_session(d, s, watch);
     }
-    pub(super) fn check_session(&mut self, d: usize, s: Session, watch: bool) {
-        if !self.observed(d, &s)
+    /// The device's listing from the last minute succeeded without this runtime: it
+    /// ended (evidence, never a guess from an old or failed listing).
+    pub(super) fn pin_ended(&self, d: usize, s: &Session) -> bool {
+        !self.observed(d, s)
             && self.work[d].fetched > 0
             && self.work[d].error.is_none()
             && transport::now().saturating_sub(self.work[d].fetched) <= 60
-        {
+    }
+    pub(super) fn check_session(&mut self, d: usize, s: Session, watch: bool) {
+        if self.pin_ended(d, &s) {
             self.dialog = Some(Dialog::PinnedEnded(d, s));
             self.dialog_selected = 0;
             return;

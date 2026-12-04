@@ -54,18 +54,17 @@ for view in ['Files','Work']:
     ordered=[f'wheel-{i:02}' for i in range(12)]
    ordered=list(dict.fromkeys(ordered));assert len(ordered)==12,repr(ordered)+'\n'+'\n'.join(screen.display)
    if view=='Work':send(b'\x1b[H')  # Home: the first slot (a restored selection may be any)
-   first,row=current();assert first==ordered[0],(first,ordered,'\n'.join(screen.display))
-   send(f'\x1b[<65;40;{row+1}M'.encode())
-   assert current()[0]==ordered[1],{'view':view,'expected':ordered[1],'actual':current(),'mouse_reporting':b'\x1b[?1000h' in raw}
-   assert b'\x1b[?1000h' in raw,'list must request genuine wheel reports'
-   for index in range(2,7):
-    send(f'\x1b[<65;40;{current()[1]+1}M'.encode());assert current()[0]==ordered[index],(view,index,current())
-   send(f'\x1b[<64;40;{current()[1]+1}M'.encode());assert current()[0]==ordered[5]
-   # The keys step too: Down/Up in a list; in a device's grid Right/Left (Down is the
-   # tile below there).
-   send(b'\x1b[B' if view=='Files' else b'\x1b[C');assert current()[0]==ordered[6],(view,current())
-   send(b'\x1b[A' if view=='Files' else b'\x1b[D');assert current()[0]==ordered[5],(view,current())
    if view=='Files':
+    first,row=current();assert first==ordered[0],(first,ordered,'\n'.join(screen.display))
+    send(f'\x1b[<65;40;{row+1}M'.encode())
+    assert current()[0]==ordered[1],{'view':view,'expected':ordered[1],'actual':current(),'mouse_reporting':b'\x1b[?1000h' in raw}
+    assert b'\x1b[?1000h' in raw,'list must request genuine wheel reports'
+    for index in range(2,7):
+     send(f'\x1b[<65;40;{current()[1]+1}M'.encode());assert current()[0]==ordered[index],(view,index,current())
+    send(f'\x1b[<64;40;{current()[1]+1}M'.encode());assert current()[0]==ordered[5]
+    # The keys step too.
+    send(b'\x1b[B');assert current()[0]==ordered[6],(view,current())
+    send(b'\x1b[A');assert current()[0]==ordered[5],(view,current())
     # Search stays inline and highlights file00..file09. The wheel must cross
     # the last match into adjacent nonmatches, rather than wrapping to file00.
     send(b'/file0')
@@ -81,17 +80,29 @@ for view in ['Files','Work']:
     send(b'\x1b');read(.1)
     for index in range(7,4,-1):
      send(f'\x1b[<64;40;{current()[1]+1}M'.encode());assert current()[0]==ordered[index]
+    # Header/footer wheel events cannot retarget the current object.
+    send(b'\x1b[<65;40;1M');assert current()[0]==ordered[5]
    if view=='Work':
-    down=f'\x1b[<65;40;{current()[1]+1}M'.encode()
-    send(down+down);assert current()[0]==ordered[6]
-    up=f'\x1b[<64;40;{current()[1]+1}M'.encode()
-    send(up+up);assert current()[0]==ordered[5]
+    # A device's tiles scroll under the wheel by lines, as a chat's history does: a
+    # detent (its paired reports) is three lines, the selection never changes, and the
+    # next key brings the selection back into sight (and moves as a grid).
+    first,row=current();assert first==ordered[0],(first,ordered,'\n'.join(screen.display))
+    assert b'\x1b[?1000h' in raw,'cx must request genuine wheel reports'
+    def row_of(name):
+     return next((r for r,l in enumerate(screen.display) if re.search(r'\b'+name+r'\b',l)),None)
+    r0=row_of(ordered[2]);assert r0 is not None,'\n'.join(screen.display)
+    down=b'\x1b[<65;40;20M';up=b'\x1b[<64;40;20M'
+    send(down+down);read(.4)
+    assert row_of(ordered[2])==r0-3,('one detent is three lines',r0,row_of(ordered[2]),'\n'.join(screen.display))
     os.write(master,down);read(.043)
-    os.write(master,down);read(.25);assert current()[0]==ordered[7]
-    send(up);assert current()[0]==ordered[6]
-    send(up);assert current()[0]==ordered[5]
-   # Header/footer wheel events cannot retarget the current object.
-   send(b'\x1b[<65;40;1M');assert current()[0]==ordered[5]
+    os.write(master,down);read(.5);assert row_of(ordered[2])==r0-9,('two ticks are two detents',r0,row_of(ordered[2]))
+    send(up);read(.4);assert row_of(ordered[2])==r0-6
+    send(b'\x1b[C');read(.5)
+    assert current() is not None and current()[0]==ordered[1],(current(),'\n'.join(screen.display))
+    assert row_of(ordered[2])==r0,'the key brought the first row back into sight'
+    # Down twice in the grid's right column: ordered[3], then ordered[5].
+    send(b'\x1b[B');read(.4);send(b'\x1b[B');read(.5)
+    assert current()[0]==ordered[5],(current(),'\n'.join(screen.display))
    if view=='Work':
     socket=str(state/'managed.sock')
     # Enter attaches natively at once (no focus/expand chain); Ctrl+\ returns.

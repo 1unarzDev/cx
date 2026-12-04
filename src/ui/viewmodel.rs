@@ -60,6 +60,9 @@ impl From<&App> for ViewModel {
                 .filter(|_| app.input == Some(Input::Palette))
                 .map(|(d, agent, resume)| {
                     let verb = if resume { "resume " } else { "" };
+                    // (The agent as people call it: `antigravity`, not `agy`.)
+                    let agent = crate::model::agent(agent)
+                        .map_or_else(|| agent.to_owned(), |a| a.label.to_lowercase());
                     if d == app.local_index() {
                         format!("{verb}{agent} in")
                     } else {
@@ -81,6 +84,10 @@ impl From<&App> for ViewModel {
                 t: 0,
                 ..motion
             }
+        };
+        caps.scroll = views::TileScroll {
+            glide: !app.motion.reduced(),
+            ..app.tile_scroll.get()
         };
         ViewModel {
             view,
@@ -608,6 +615,7 @@ fn sessions(app: &App) -> Vec<LabSession> {
                 id: key,
                 key: slot,
                 outside_row,
+                pinned: app.pinned(d, s),
             });
         }
     }
@@ -693,6 +701,7 @@ fn ended(app: &App) -> Vec<LabSession> {
                 note: None,
                 key: None,
                 outside_row: false,
+                pinned: app.pinned(d, s),
             })
         })
         .collect()

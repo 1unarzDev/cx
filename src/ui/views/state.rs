@@ -217,6 +217,8 @@ pub struct LabSession {
     /// A row of its device's OUTSIDE CX panel (listed only while it is open), never a
     /// tile; after the tiles in `sessions`.
     pub outside_row: bool,
+    /// Pinned (`P`): first among its device's tiles, marked, and in Ctrl+P's Pinned.
+    pub pinned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,7 +474,7 @@ mod tests {
             keys.sort();
             keys.dedup();
             assert_eq!(keys.len(), lettered, "hotkeys unique in {}", st.fixture);
-            assert_eq!(lettered, st.devices.len().min(15), "{}", st.fixture);
+            assert_eq!(lettered, st.devices.len().min(14), "{}", st.fixture);
             assert!(st.preview().is_some());
         }
     }

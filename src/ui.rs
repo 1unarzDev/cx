@@ -640,6 +640,8 @@ struct App {
     dialog_scroll_max: std::cell::Cell<u16>,
     /// Session tiles per row as last drawn (`Drawn::tile_cols`): a row for up and down.
     tile_cols: std::cell::Cell<usize>,
+    /// SESSIONS' line scroll as last drawn (`Drawn::scroll`), plus wheel lines pending.
+    tile_scroll: std::cell::Cell<views::TileScroll>,
     launch_provider: Option<String>,
     submitted: HashMap<String, crate::model::TransferSpec>,
     submitted_clipboards: HashMap<String, String>,
@@ -745,6 +747,9 @@ struct App {
     launch_where: Option<(usize, &'static str, bool)>,
     /// Each device's zoxide folders (`RecentFolders`) and when they were asked for.
     recent_folders: BTreeMap<usize, (Vec<String>, u64)>,
+    /// Folders a path typed where an agent starts lists: (device, folder as asked) →
+    /// its listing, asked for once per folder while the palette is open (`where_paths`).
+    where_listings: BTreeMap<(usize, String), launch::WhereListing>,
     /// A device's LINKS zone has focus, on the neighbour (view-model id) it selects.
     device_link: Option<String>,
     hub_order: std::cell::RefCell<Vec<String>>,
@@ -879,6 +884,7 @@ impl App {
             dialog_scroll: 0,
             dialog_scroll_max: std::cell::Cell::new(4096),
             tile_cols: std::cell::Cell::new(1),
+            tile_scroll: std::cell::Cell::new(views::TileScroll::default()),
             launch_provider: None,
             submitted: HashMap::new(),
             submitted_clipboards: HashMap::new(),
@@ -962,6 +968,7 @@ impl App {
             last_tile: None,
             launch_where: None,
             recent_folders: BTreeMap::new(),
+            where_listings: BTreeMap::new(),
             device_link: None,
             hub_order: Default::default(),
             nav: Default::default(),

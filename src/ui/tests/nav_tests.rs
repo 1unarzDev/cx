@@ -18,6 +18,18 @@ fn draw(a: &App, width: u16, height: u16) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+/// Draw until SESSIONS' scroll has glided to rest (a frame a pass, as the loop does).
+fn settled(a: &App, width: u16, height: u16) -> String {
+    let mut text = draw(a, width, height);
+    for _ in 0..40 {
+        if !a.tile_scroll.get().moving() {
+            break;
+        }
+        text = draw(a, width, height);
+    }
+    assert!(!a.tile_scroll.get().moving(), "the scroll never settled");
+    text
+}
 fn click(a: &mut App, x: u16, y: u16, area: Rect) {
     for kind in [
         MouseEventKind::Down(event::MouseButton::Left),
@@ -2879,6 +2891,200 @@ fn agent_keys_ask_where_and_list_the_devices_folders() {
     assert!(a.launch_where.is_none());
 }
 
+fn type_text(a: &mut App, text: &str) {
+    for c in text.chars() {
+        press(a, c);
+    }
+}
+/// The folders the "start in" palette asked for (warm `List` reads), in order.
+fn where_asked(rx: &mpsc::Receiver<Task>) -> Vec<(usize, String)> {
+    rx.try_iter()
+        .filter(|t| t.generation == WARM_GENERATION)
+        .filter_map(|t| match t.op {
+            Operation::List { path } => Some((t.device, path)),
+            _ => None,
+        })
+        .collect()
+}
+fn where_reply(a: &mut App, d: usize, asked: &str, listed: &str, entries: Value) {
+    a.apply(Reply {
+        device_id: None,
+        execution_target: None,
+        device: d,
+        generation: WARM_GENERATION,
+        preview: None,
+        op: Operation::List { path: asked.into() },
+        result: Ok(serde_json::json!({"path": listed, "entries": entries})),
+    });
+}
+fn folder(parent: &str, name: &str, kind: &str) -> Value {
+    serde_json::json!({"name": name, "path": format!("{parent}/{name}"), "kind": kind,
+        "hidden": name.starts_with('.')})
+}
+
+/// A path typed where an agent starts asks its device for the folder up to the last
+/// `/` (once per folder, however much is typed after it) and lists that folder's
+/// folders fuzzy-ranked by the rest: files and dot-folders left out, links to folders
+/// kept, the folder itself last; `⏎` starts the agent in the best match.
+#[test]
+fn a_typed_path_lists_its_folders_fuzzy_and_asks_once() {
+    let (mut a, rx) = queued_app();
+    a.go_home();
+    press(&mut a, 'c');
+    let _ = rx.try_iter().count();
+    type_text(&mut a, "/srv/ro");
+    // (The root as the first `/` is typed, then the folder.)
+    assert_eq!(
+        where_asked(&rx),
+        [(0, "/".to_string()), (0, "/srv".to_string())],
+        "asked once each"
+    );
+    type_text(&mut a, "b");
+    assert!(where_asked(&rx).is_empty(), "not again for the same folder");
+    let mut link = folder("/srv", "robin-link", "symlink");
+    link["target_kind"] = "directory".into();
+    where_reply(
+        &mut a,
+        0,
+        "/srv",
+        "/srv",
+        serde_json::json!([
+            folder("/srv", "nebula", "directory"),
+            folder("/srv", "robot-arm", "directory"),
+            folder("/srv", "rob.txt", "file"),
+            folder("/srv", ".robots", "directory"),
+            link,
+        ]),
+    );
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.contains(&"/srv/robot-arm".into()) && rows.contains(&"/srv/robin-link".into()));
+    assert_eq!(rows[2], "/srv");
+    // A dot typed after the `/` shows the dot-folders.
+    a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_text(&mut a, "/srv/.r");
+    assert!(where_asked(&rx).is_empty(), "the listing is kept");
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(rows[0], "/srv/.robots");
+    // Nothing after the `/`: the folder itself first, then its folders.
+    a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(
+        rows,
+        ["/srv", "/srv/nebula", "/srv/robot-arm", "/srv/robin-link"]
+    );
+    let text = draw(&a, 120, 40);
+    assert!(text.contains("tab complete"), "{text}");
+    type_text(&mut a, "rob");
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let c = rx
+        .try_iter()
+        .find_map(|t| match t.op {
+            Operation::Create(c) | Operation::CreateYolo(c) => Some(c),
+            _ => None,
+        })
+        .expect("claude started");
+    assert_eq!(c.directory, "/srv/robot-arm");
+}
+
+/// A listing that arrives after the query moved to another folder is not shown (and the
+/// folder is asked again if the query comes back to it).
+#[test]
+fn a_listing_for_a_folder_the_query_left_is_ignored() {
+    let (mut a, rx) = queued_app();
+    a.go_home();
+    press(&mut a, 'c');
+    let _ = rx.try_iter().count();
+    type_text(&mut a, "/old/");
+    a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_text(&mut a, "/new/");
+    assert_eq!(
+        where_asked(&rx),
+        [
+            (0, "/".to_string()),
+            (0, "/old".to_string()),
+            (0, "/new".to_string())
+        ]
+    );
+    where_reply(
+        &mut a,
+        0,
+        "/old",
+        "/old",
+        serde_json::json!([folder("/old", "stale", "directory")]),
+    );
+    assert!(!a.palette_view().iter().any(|i| i.label.starts_with("/old")));
+    where_reply(
+        &mut a,
+        0,
+        "/new",
+        "/new",
+        serde_json::json!([folder("/new", "fresh", "directory")]),
+    );
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(rows[..2], ["/new", "/new/fresh"]);
+    a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_text(&mut a, "/old/");
+    assert_eq!(where_asked(&rx), [(0, "/old".to_string())], "asked again");
+}
+
+/// `~/` on a remote device asks it for its own home (its helper expands `~`); the rows
+/// are spelled from that home, and Tab completes the selected folder as a shell does,
+/// listing it next.
+#[test]
+fn a_typed_home_path_lists_the_devices_home_and_tab_completes() {
+    let (mut a, rx) = queued_app();
+    a.open_where(1, "claude", false);
+    let _ = rx.try_iter().count();
+    type_text(&mut a, "~/");
+    assert_eq!(where_asked(&rx), [(1, "~".to_string())]);
+    where_reply(
+        &mut a,
+        1,
+        "~",
+        "/home/peace",
+        serde_json::json!([
+            folder("/home/peace", "notes", "directory"),
+            folder("/home/peace", "proj", "directory"),
+        ]),
+    );
+    type_text(&mut a, "pr");
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(rows[..2], ["~/proj", "~"]);
+    a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(a.text, "~/proj/");
+    assert!(a.launch_where.is_some(), "still asking where");
+    assert_eq!(where_asked(&rx), [(1, "~/proj".to_string())]);
+    // Right at the end of the query does the same.
+    where_reply(
+        &mut a,
+        1,
+        "~/proj",
+        "/home/peace/proj",
+        serde_json::json!([folder("/home/peace/proj", "cx", "directory")]),
+    );
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(a.text, "~/proj/cx/");
+}
+
+/// The palette and the device screen's start keys name agy as people do: `antigravity`.
+#[test]
+fn where_prompt_names_agy_antigravity() {
+    let (mut a, _rx) = queued_app();
+    a.providers.get_mut(&0).unwrap().0.push("agy".into());
+    a.work[0].fetched = transport::now();
+    a.open_device(0);
+    let text = draw(&a, 160, 40);
+    assert!(text.contains("antigravity"), "{text}");
+    a.open_where(0, "agy", false);
+    assert_eq!(a.launch_where, Some((0, "agy", false)));
+    let text = draw(&a, 120, 40);
+    assert!(text.contains("antigravity in "), "{text}");
+    assert!(!text.contains("agy in"), "{text}");
+}
+
 /// When the selected tile's session ends, its neighbour on screen takes the focus (the
 /// next tile, else the one before), never a list index nothing draws.
 #[test]
@@ -2904,7 +3110,7 @@ fn sessions_panel_scrolls_to_selection() {
     let (mut a, _rx) = queued_app();
     sessions(&mut a, 0, 30);
     a.go_home();
-    let text = draw(&a, 120, 40);
+    let text = settled(&a, 120, 40);
     let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
     assert!(
         rule.contains("SESSIONS 30") && rule.contains("more"),
@@ -2912,7 +3118,7 @@ fn sessions_panel_scrolls_to_selection() {
     );
     a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     let last = a.selected_session().map(|(_, s)| s.name).unwrap();
-    let text = draw(&a, 120, 40);
+    let text = settled(&a, 120, 40);
     assert!(
         text.contains(&last),
         "the selection scrolled out of view\n{text}"
@@ -2920,7 +3126,7 @@ fn sessions_panel_scrolls_to_selection() {
     let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
     assert!(rule.contains('↑'), "{text}");
     for (w, h) in [(80, 24), (200, 60), (40, 30)] {
-        let text = draw(&a, w, h);
+        let text = settled(&a, w, h);
         assert!(text.contains(&last), "{w}x{h}: selection not drawn\n{text}");
     }
 }
@@ -3131,13 +3337,13 @@ fn j_k_scroll_every_tile_row_and_never_leave_the_panel() {
         let name = a.selected_session().map(|(_, s)| s.name).unwrap();
         order.iter().position(|n| *n == name).unwrap()
     };
-    let mut text = draw(&a, 120, 40);
+    let mut text = settled(&a, 120, 40);
     let cols = a.tile_cols.get();
     assert!(cols > 1, "a grid at 120x40");
     let mut seen = vec![at(&a)];
     for _ in 0..40 {
         press(&mut a, 'j');
-        text = draw(&a, 120, 40);
+        text = settled(&a, 120, 40);
         assert_eq!(a.panel(), Panel::Sessions, "j left the tiles\n{text}");
         let name = a.selected_session().map(|(_, s)| s.name).unwrap();
         assert!(text.contains(&name), "the selection is out of view\n{text}");
@@ -3184,4 +3390,291 @@ fn inaccessible_outside_terminals_are_not_shown() {
     assert!(a.outside_rows(0).is_empty() && a.outside_count(0) == 0);
     a.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
     assert_ne!(a.panel(), Panel::Outside);
+}
+
+/// SESSIONS moves as a grid in its drawn order: `h l` along a row (never wrapping onto
+/// the next or previous row), `j k` along a column, and down onto a shorter last row
+/// lands on its last tile; the edges stay put. Arrows are the same.
+#[test]
+fn tiles_move_as_a_grid_and_never_wrap() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 5);
+    a.go_home();
+    settled(&a, 120, 40);
+    assert_eq!(a.tile_cols.get(), 2, "two columns at 120x40");
+    let order: Vec<String> = a.slot_sessions(0).iter().map(|s| s.name.clone()).collect();
+    let at = |a: &App| {
+        let name = a.selected_session().map(|(_, s)| s.name).unwrap();
+        order.iter().position(|n| *n == name).unwrap()
+    };
+    let mut path = vec![at(&a)];
+    for c in ['l', 'l', 'j', 'h', 'h', 'k', 'j', 'j', 'l', 'j', 'k', 'l'] {
+        press(&mut a, c);
+        path.push(at(&a));
+    }
+    // 0 1 / 2 3 / 4: right to 1 (and stays), down to 3, left to 2 (stays, never 1),
+    // up to 0, down to 2 and 4, right stays (no 5), down stays, up to 2, right to 3.
+    assert_eq!(path, [0, 1, 1, 3, 2, 2, 0, 2, 4, 4, 4, 2, 3]);
+    // From 3, down onto the short last row: its last tile.
+    press(&mut a, 'j');
+    assert_eq!(at(&a), 4);
+    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(at(&a), 3, "arrows move the same grid");
+}
+
+/// Another panel taking the focus leaves the tiles scrolled where they were: the tiles
+/// in view do not change (they used to jump back to the top).
+#[test]
+fn another_panel_keeps_the_tiles_in_view() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 30);
+    let mut outside = external_agent();
+    outside.host = a.devices[0].name.clone();
+    a.work[0].sessions.push(outside);
+    a.go_home();
+    a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    let last = a.selected_session().map(|(_, s)| s.name).unwrap();
+    let before = settled(&a, 120, 40);
+    assert!(before.contains(&last), "{before}");
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+    assert_eq!(a.panel(), Panel::Outside, "Ctrl+Down: the next panel");
+    let after = settled(&a, 120, 40);
+    assert!(after.contains(&last), "the tiles scrolled away\n{after}");
+    assert!(!after.contains("nav 0 00"), "back at the top\n{after}");
+    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+    assert_eq!(a.panel(), Panel::Sessions, "Ctrl+Up: back");
+    assert_eq!(a.selected_session().map(|(_, s)| s.name), Some(last));
+}
+
+/// The wheel scrolls the tiles by lines, as a chat scrolls its history, and leaves the
+/// selection where it is; the next move brings the selection back into sight.
+#[test]
+fn the_wheel_scrolls_the_tiles_and_keeps_the_selection() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 30);
+    a.go_home();
+    let first = a.selected_session().map(|(_, s)| s.name).unwrap();
+    assert!(settled(&a, 120, 40).contains(&first));
+    let area = Rect::new(0, 0, 120, 40);
+    for _ in 0..4 {
+        a.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 40,
+                row: 20,
+                modifiers: KeyModifiers::NONE,
+            },
+            area,
+        );
+    }
+    let text = settled(&a, 120, 40);
+    assert_eq!(a.tile_scroll.get().shown, 12, "three lines a notch");
+    assert_eq!(
+        a.selected_session().map(|(_, s)| s.name),
+        Some(first.clone())
+    );
+    let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
+    assert!(rule.contains('↑'), "{text}");
+    press(&mut a, 'j');
+    press(&mut a, 'k');
+    assert!(settled(&a, 120, 40).contains(&first), "back in sight");
+    assert_eq!(a.tile_scroll.get().shown, 0);
+}
+
+/// `r` is the rename key on a device screen: never a device's or a session's letter,
+/// and it renames the selected tile (as in peek).
+#[test]
+fn r_renames_the_selected_tile_and_is_no_letter() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    a.go_home();
+    assert!(crate::ui::hotkeys::never('r'));
+    assert!(!a.slot_keys(0).iter().any(|(_, k)| *k == Some('r')));
+    a.providers
+        .insert(0, (vec!["session-rename-v1".into()], transport::now()));
+    press(&mut a, 'r');
+    assert!(a.input == Some(Input::Rename));
+    assert_eq!(a.text, "nav 0 00");
+}
+
+fn pin_at(a: &mut App, d: usize, s: &Session, at: u64) {
+    a.pins.push(store::SessionPin {
+        device: a.devices[d].clone(),
+        session: s.clone(),
+        pinned_at: at,
+    });
+}
+
+/// Pinned sessions lead their device's tiles in the order they were pinned, each
+/// keeping its key; the tiles are drawn in that order and the selection walks it.
+#[test]
+fn pinned_tiles_come_first_keep_their_keys_and_navigation_follows_them() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 4);
+    let keys = |a: &App| -> Vec<(String, Option<char>)> {
+        a.slot_keys(0)
+            .into_iter()
+            .map(|(s, k)| (s.id.clone(), k))
+            .collect()
+    };
+    let before = keys(&a);
+    let (third, fourth) = (a.work[0].sessions[2].clone(), a.work[0].sessions[3].clone());
+    pin_at(&mut a, 0, &fourth, 5);
+    pin_at(&mut a, 0, &third, 9);
+    let after = keys(&a);
+    let order: Vec<&str> = after.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(order, ["nav-0-03", "nav-0-02", "nav-0-00", "nav-0-01"]);
+    for pair in &before {
+        assert!(after.contains(pair), "{pair:?} lost its key: {after:?}");
+    }
+    // Drawn in that order (row by row), and the view model agrees.
+    a.open_device(0);
+    let text = draw(&a, 120, 40);
+    let mut drawn: Vec<(u16, u16, String)> = a
+        .slot_sessions(0)
+        .iter()
+        .map(|s| {
+            let key = workspaces::runtime_key(s);
+            let r = act(&format!("tile:0:{key}"));
+            (r.y, r.x, s.id.clone())
+        })
+        .collect();
+    drawn.sort();
+    let drawn: Vec<&str> = drawn.iter().map(|(_, _, id)| id.as_str()).collect();
+    assert_eq!(drawn, order, "{text}");
+    let vm = viewmodel::ViewModel::from(&a);
+    let listed: Vec<String> = vm.state.sessions_on("0").map(|x| x.id.clone()).collect();
+    let slot: Vec<String> = a
+        .slot_sessions(0)
+        .iter()
+        .map(|s| workspaces::runtime_key(s))
+        .collect();
+    assert_eq!(listed, slot);
+    let marks: Vec<bool> = vm.state.sessions_on("0").map(|x| x.pinned).collect();
+    assert_eq!(marks, [true, true, false, false]);
+    // The device opens on the first pinned tile and Right walks the drawn order.
+    assert_eq!(a.selected_session().unwrap().1.id, "nav-0-03");
+    a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(a.selected_session().unwrap().1.id, "nav-0-02");
+    // (A grid: the row's end stays; down is the next row's tile in that column.)
+    a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(a.selected_session().unwrap().1.id, "nav-0-02");
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(a.selected_session().unwrap().1.id, "nav-0-01");
+}
+
+/// A pinned tile wears the pin mark before its title: `✦`, `pin` in ASCII; others none.
+#[test]
+fn pinned_tile_shows_the_pin_mark_with_an_ascii_fallback() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    let s = a.work[0].sessions[1].clone();
+    pin_at(&mut a, 0, &s, 1);
+    a.open_device(0);
+    let text = draw(&a, 120, 40);
+    assert!(text.contains("✦ nav 0 01"), "{text}");
+    assert_eq!(text.matches('✦').count(), 1, "{text}");
+    let ascii = caps::Caps {
+        unicode: false,
+        ..caps::Caps::default()
+    };
+    let text = caps::with_caps(ascii, || draw(&a, 120, 40));
+    assert!(text.contains("pin nav 0 01"), "{text}");
+    assert!(!text.contains("pin nav 0 00"), "{text}");
+}
+
+/// Ctrl+P opens on a Pinned section (in pin order, with the mark): a running pin is
+/// listed there once (not again under Sessions), an ended one says so; a match on a
+/// pin outranks the same match on another session; Enter on the ended pin starts its
+/// agent fresh in its folder on its device (never a resume).
+#[test]
+fn palette_lists_pins_first_and_enter_on_an_ended_one_starts_it_again_there() {
+    let (mut a, rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    let mut gone = disposable_shell();
+    gone.id = "robot-gone".into();
+    gone.name = "robot gone".into();
+    gone.provider = "claude".into();
+    gone.directory = "/srv/robot".into();
+    let live = a.work[0].sessions[1].clone();
+    pin_at(&mut a, 0, &live, 7);
+    pin_at(&mut a, 0, &gone, 3);
+    let mut other = disposable_shell();
+    other.id = "robot-other".into();
+    other.name = "robot other".into();
+    a.work[0].sessions.push(other);
+    a.view = View::Files;
+    a.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    let view = a.palette_view();
+    let pinned: Vec<(&str, &str)> = view
+        .iter()
+        .take(2)
+        .map(|i| (i.section, i.label.as_str()))
+        .collect();
+    assert_eq!(pinned, [("Pinned", "robot gone"), ("Pinned", "nav 0 01")]);
+    assert!(view[0].detail.contains("ended"), "{:?}", view[0]);
+    assert_eq!(
+        view.iter().filter(|i| i.label == "nav 0 01").count(),
+        1,
+        "a running pin is listed once"
+    );
+    let text = draw(&a, 100, 30);
+    let (p, s) = (text.find("PINNED"), text.find("SESSIONS"));
+    assert!(p.is_some() && s.is_some() && p < s, "{text}");
+    assert!(text.contains("✦ robot gone"), "{text}");
+    let ascii = caps::Caps {
+        unicode: false,
+        ..caps::Caps::default()
+    };
+    let text = caps::with_caps(ascii, || draw(&a, 100, 30));
+    assert!(text.contains("pin robot gone"), "{text}");
+    // A query: the pin first among equal matches.
+    for c in "robot".chars() {
+        press(&mut a, c);
+    }
+    assert_eq!(a.palette_view()[0].label, "robot gone");
+    // Enter on the ended pin: claude, fresh, in /srv/robot on its device.
+    let _ = rx.try_iter().count();
+    a.palette_selected = 0;
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(a.input.is_none());
+    let started: Vec<_> = rx
+        .try_iter()
+        .filter_map(|t| match t.op {
+            Operation::Create(c) | Operation::CreateYolo(c) => Some((t.device, c)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 1, "one launch");
+    let (d, c) = &started[0];
+    assert_eq!(*d, 0);
+    assert_eq!(
+        (c.provider.as_str(), c.directory.as_str()),
+        ("claude", "/srv/robot")
+    );
+    assert!(!c.resume && !c.resume_pick, "never a resume");
+}
+
+/// Enter on a pin whose device listing is old or failed starts nothing: the attach
+/// check decides, as a tile's Enter does.
+#[test]
+fn palette_pin_not_confirmed_ended_never_starts_anything() {
+    let (mut a, rx) = queued_app();
+    let mut gone = disposable_shell();
+    gone.id = "robot-gone".into();
+    gone.name = "robot gone".into();
+    gone.provider = "claude".into();
+    gone.directory = "/srv/robot".into();
+    pin_at(&mut a, 0, &gone, 3);
+    a.work[0].fetched = 0;
+    a.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    let view = a.palette_view();
+    assert_eq!(view[0].section, "Pinned");
+    assert!(view[0].detail.contains("not seen"), "{:?}", view[0]);
+    a.palette_selected = 0;
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!rx
+        .try_iter()
+        .any(|t| matches!(t.op, Operation::Create(_) | Operation::CreateYolo(_))));
 }

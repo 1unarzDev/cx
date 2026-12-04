@@ -69,6 +69,14 @@ impl App {
                     .map(|(at, _)| at)
                     .unwrap_or(0);
             }
+            // Right at the end of where an agent starts: into the selected folder.
+            KeyCode::Right
+                if mode == Input::Palette
+                    && self.launch_where.is_some()
+                    && self.rename_cursor == self.text.len() =>
+            {
+                self.where_complete()
+            }
             KeyCode::Right if edits => {
                 if let Some(c) = self.text[self.rename_cursor..].chars().next() {
                     self.rename_cursor += c.len_utf8();
@@ -148,6 +156,11 @@ impl App {
             }
             KeyCode::PageUp if mode == Input::Palette => {
                 self.palette_selected = self.palette_selected.saturating_sub(8)
+            }
+            // Where an agent starts, Tab completes a typed path (as a shell does) and
+            // otherwise browses the selected folder in Files.
+            KeyCode::Tab if mode == Input::Palette && self.where_path().is_some() => {
+                self.where_complete()
             }
             KeyCode::Tab if mode == Input::Palette && self.launch_where.is_some() => {
                 self.where_browse()
@@ -283,6 +296,10 @@ impl App {
         }
         if mode == Input::Filter && self.input == Some(Input::Filter) && self.text != before_text {
             self.update_list_filter();
+        }
+        if mode == Input::Palette && self.input == Some(Input::Palette) && self.text != before_text
+        {
+            self.where_request_listing();
         }
     }
 }

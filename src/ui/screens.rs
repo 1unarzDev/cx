@@ -120,8 +120,8 @@ impl App {
     pub(super) fn slot_pool(&self) -> Vec<char> {
         super::views::mission::slots(self.hotkeys().values().copied())
     }
-    /// A device's sessions in key order (`s d g ...`, then those without a key): the
-    /// order its tiles are drawn in.
+    /// A device's sessions, pinned first, then in key order (`s d g ...`, then those
+    /// without a key): the order its tiles are drawn in.
     pub(super) fn slot_sessions(&self, d: usize) -> Vec<&Session> {
         self.slot_keys(d).into_iter().map(|(s, _)| s).collect()
     }
@@ -137,7 +137,8 @@ impl App {
         });
         v
     }
-    /// A device's sessions with their keys (`SLOTS`), in key order: a session keeps its
+    /// A device's sessions with their keys (`SLOTS`), pinned ones first (by when they
+    /// were pinned), then in key order: a session keeps its
     /// key until it ends and a new one takes the first free key; past the pool, none.
     /// Outside-cx terminals never have tiles or keys (OUTSIDE CX lists them).
     pub(super) fn slot_keys(&self, d: usize) -> Vec<(&Session, Option<char>)> {
@@ -161,6 +162,9 @@ impl App {
             k.and_then(|k| pool.iter().position(|c| *c == k))
                 .unwrap_or(usize::MAX)
         });
+        // Pinned sessions first, in the order they were pinned (each keeps its key).
+        drop(memo);
+        out.sort_by_key(|(s, _)| self.pinned_at(d, s).map_or((1, 0), |at| (0, at)));
         out
     }
     /// Start the attach expand from the session's tile (when it is on screen), or the
@@ -514,10 +518,10 @@ impl App {
             self.reconcile_session_selection(Some((d, rows[next].clone())));
         }
     }
-    /// `step` tiles along a device's order, never past the first or last. A `row` step
-    /// (a whole row of tiles) from the top row goes nowhere; down into a shorter last
-    /// row lands on its last tile.
-    fn tile_step(&mut self, step: isize, row: bool) {
+    /// SESSIONS is a grid, in its drawn order (`tile_cols` per row): left and right
+    /// along a row, up and down along a column, never wrapping round a row's end. Down
+    /// from a row onto a shorter last row lands on its last tile; the edges stay put.
+    fn tile_grid(&mut self, dx: i32, dy: i32) {
         let d = self.device.saturating_sub(1);
         let slots: Vec<String> = self
             .slot_sessions(d)
@@ -530,15 +534,24 @@ impl App {
         }) else {
             return;
         };
-        let (n, cols) = (slots.len() as isize, step.unsigned_abs().max(1) as isize);
-        let target = at as isize + step;
-        let next = if !row {
-            target.clamp(0, n - 1)
-        } else if target < 0 || (target >= n && at as isize / cols == (n - 1) / cols) {
-            return;
+        let (n, cols) = (slots.len(), self.tile_cols.get().max(1));
+        let next = if dx != 0 {
+            let col = at % cols;
+            match dx.signum() {
+                -1 if col > 0 => at - 1,
+                1 if col + 1 < cols && at + 1 < n => at + 1,
+                _ => return,
+            }
+        } else if dy < 0 {
+            match at.checked_sub(cols) {
+                Some(up) => up,
+                None => return,
+            }
+        } else if at / cols < (n - 1) / cols {
+            (at + cols).min(n - 1)
         } else {
-            target.min(n - 1)
-        } as usize;
+            return;
+        };
         if next != at {
             self.reconcile_session_selection(Some((d, slots[next].clone())));
         }
@@ -610,6 +623,10 @@ impl App {
         if self.view == View::Work && self.device > 0 && self.panel() == Panel::Outside {
             return self.outside_move(self.device - 1, dy);
         }
+        // SESSIONS moves as a grid by its order, never by what lies nearest.
+        if self.view == View::Work && self.device > 0 && self.panel() == Panel::Sessions {
+            return self.tile_grid(dx, dy);
+        }
         match self.spatial(dx, dy) {
             Some(true) => return,
             // Not drawn (no frame yet, or scrolled off): along the order. (With no
@@ -624,17 +641,7 @@ impl App {
         }
         if self.view == View::Work {
             // Nothing drawn that way: arrows stay in their panel (Ctrl+j/k and Tab
-            // change it). In SESSIONS a row scrolled out of view comes into it (up and
-            // down by a whole row of tiles, left and right along their order), and the
-            // first and last tiles are the ends.
-            match self.panel() {
-                Panel::Sessions if dy != 0 => self.tile_step(
-                    dy.signum() as isize * self.tile_cols.get().max(1) as isize,
-                    true,
-                ),
-                Panel::Sessions => self.tile_step(dx.signum() as isize, false),
-                _ => {}
-            }
+            // change it).
             return;
         }
         // (On the map, nothing that way stays put: no jump along the order.)
@@ -1499,9 +1506,8 @@ impl App {
                 self.primary_here();
                 true
             }
-            // F2 renames the selected tile (`r` is a session key here; in peek it
-            // renames).
-            KeyCode::F(2) if self.panel() == Panel::Sessions => {
+            // `r` (or F2) renames the selected tile, as in peek.
+            KeyCode::Char('r') | KeyCode::F(2) if self.panel() == Panel::Sessions => {
                 self.start_session_rename();
                 true
             }
@@ -1537,8 +1543,7 @@ impl App {
     fn peek_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Enter => self.attach_selected(),
-            // Rename the peeked session (Tab, `r`, … names them one after another);
-            // ahead of a device lettered `r` (`H r` still opens it).
+            // Rename the peeked session (Tab, `r`, … names them one after another).
             KeyCode::Char('r') | KeyCode::F(2) => self.start_session_rename(),
             KeyCode::Tab => self.peek_next(1),
             KeyCode::BackTab => self.peek_next(-1),
@@ -2013,6 +2018,7 @@ impl App {
                 }
             }
             ("links", None, _) => self.edge_pending = true,
+            ("rename", None, _) => self.start_session_rename(),
             ("retry", None, _) => {
                 if let Some(d) = current {
                     self.retry(d);

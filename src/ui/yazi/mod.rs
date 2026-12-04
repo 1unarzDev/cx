@@ -1636,7 +1636,10 @@ impl App {
                 let path = join_component(&b.path, name);
                 let d = b.device;
                 if dir {
-                    self.send(d, Operation::Mkdir { path });
+                    let op = Operation::Mkdir { path };
+                    if self.send(d, op.clone()) {
+                        self.show_ahead(d, &op);
+                    }
                 } else {
                     let key = unique_key();
                     self.queue_file_actions(vec![

@@ -262,9 +262,102 @@ impl App {
                 .collect()
         }
     }
+    /// Show what a file action leaves in its folder before the device answers, in every
+    /// pane listing that folder on device `d`: the new or renamed entry selected, a
+    /// removed one gone. The listing its answer brings replaces it (so a refusal only
+    /// puts the folder back as it is).
+    pub(super) fn show_ahead(&mut self, d: usize, op: &Operation) {
+        for (active, b) in [(true, &mut self.browser), (false, &mut self.other_browser)] {
+            let Some(b) = b.as_mut().filter(|b| b.device == d) else {
+                continue;
+            };
+            let made = |name: &str, dir: bool| Entry {
+                name: name.into(),
+                path: join_component(&b.path, name),
+                kind: if dir { "directory" } else { "file" }.into(),
+                size: 0,
+                identity: None,
+                hidden: name.starts_with('.'),
+                rename_name: Some(name.into()),
+                modified: None,
+                mode: None,
+            };
+            let name_of = |path: &str| {
+                b.entries
+                    .iter()
+                    .find(|e| e.path == path)
+                    .map(|e| e.name.clone())
+            };
+            let (gone, new) = match op {
+                Operation::Mkdir { path } => {
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    (None, Some(made(name, true)).filter(|e| e.path == *path))
+                }
+                Operation::ReceivePrepare {
+                    path,
+                    source_identity,
+                    ..
+                } if source_identity == "cx-create-empty" => {
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    (None, Some(made(name, false)).filter(|e| e.path == *path))
+                }
+                Operation::Rename { path, name, .. } => match name_of(path) {
+                    Some(_) => {
+                        let kind = b
+                            .entries
+                            .iter()
+                            .find(|e| e.path == *path)
+                            .map(|e| e.kind.clone());
+                        let mut e = made(name, false);
+                        e.kind = kind.unwrap_or(e.kind);
+                        (Some(path.clone()), Some(e))
+                    }
+                    None => (None, None),
+                },
+                Operation::Remove { path, .. } | Operation::Trash { path, .. } => {
+                    (name_of(path).map(|_| path.clone()), None)
+                }
+                _ => (None, None),
+            };
+            if gone.is_none() && new.is_none() {
+                continue;
+            }
+            if let Some(path) = &gone {
+                b.marked.remove(path);
+                b.entries.retain(|e| e.path != *path);
+            }
+            if let Some(e) = new.filter(|e| !b.entries.iter().any(|x| x.path == e.path)) {
+                // Where a listing sorts it: folders first, then by name.
+                let key = |x: &Entry| (x.kind != "directory", x.name.to_lowercase());
+                let at = b
+                    .entries
+                    .iter()
+                    .position(|x| key(x) > key(&e))
+                    .unwrap_or(b.entries.len());
+                let path = e.path.clone();
+                b.entries.insert(at, e);
+                if active {
+                    if let Some(row) = browser_entries(b).position_of(&path) {
+                        b.selected = row;
+                    }
+                    b.restore_selection = Some(path);
+                }
+            } else if active {
+                let rows = browser_entries(b).len();
+                b.selected = b.selected.min(rows.saturating_sub(1));
+            }
+            // A folder cx lists again from its cache must list the change too.
+            let folder = b.path.clone();
+            self.browser_cache
+                .retain(|(cd, p, _), _| !(*cd == d && *p == folder));
+        }
+    }
     pub(super) fn queue_file_actions(&mut self, actions: Vec<(usize, Operation)>) {
         if !self.file_busy && self.file_queue.is_empty() {
             self.file_errors.clear();
+        }
+        for (d, op) in &actions {
+            self.show_ahead(*d, op);
         }
         for (_, op) in &actions {
             if let Operation::TransferRetry { key } = op {

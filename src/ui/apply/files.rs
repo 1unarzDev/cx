@@ -306,8 +306,17 @@ impl App {
                     }
                 }
             }
-            Operation::Mkdir { .. } if reply.generation == self.generation => {
-                self.refresh_browser()
+            // A folder or an empty file made: its folder again, from the device (it
+            // is listed already, ahead); a listing still on its way may predate it.
+            Operation::Mkdir { .. } | Operation::ReceiveFinalize { .. } => {
+                self.browser_cache.retain(|(d, _, _), _| *d != reply.device);
+                if self
+                    .browser
+                    .as_ref()
+                    .is_some_and(|b| b.device == reply.device)
+                {
+                    self.refresh_browser();
+                }
             }
             Operation::Rename { path, .. }
             | Operation::Remove { path, .. }

@@ -2995,3 +2995,93 @@ fn r_upper_reloads_sessions_and_outside() {
     );
     assert!(a.notice.contains("Reloading"), "{}", a.notice);
 }
+
+/// Files shows what `a` (a file, or `name/` a folder), rename and delete leave in the
+/// folder at once, before the device answers, in every pane showing that folder; the
+/// answer re-lists it (the new entry stays selected), and creating a file finishes
+/// (its queued second step goes out once the first is answered).
+#[test]
+fn file_actions_show_at_once_and_relist() {
+    let (mut a, rx) = file_app();
+    a.view = View::Files;
+    let _ = rx.try_iter().count();
+    let names = |a: &App| -> Vec<String> {
+        a.browser
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.name.clone())
+            .collect()
+    };
+    let selected = |a: &App| {
+        let b = a.browser.as_ref().unwrap();
+        browser_entries(b).get(b.selected).map(|e| e.name.clone())
+    };
+    // A folder: listed (folders first) and selected before any reply.
+    a.yz.creating = true;
+    a.input = Some(Input::Mkdir);
+    a.text = "drafts/".into();
+    assert!(a.yazi_input_enter());
+    assert_eq!(
+        names(&a).first().map(String::as_str),
+        Some("drafts"),
+        "{:?}",
+        names(&a)
+    );
+    assert_eq!(selected(&a).as_deref(), Some("drafts"));
+    let sent: Vec<Task> = rx.try_iter().collect();
+    let mkdir = sent
+        .iter()
+        .find(|t| matches!(t.op, Operation::Mkdir { .. }))
+        .unwrap();
+    // The answer re-lists the folder even after a move elsewhere in it.
+    a.generation += 1;
+    a.apply(reply(&a, 0, mkdir.op.clone(), Ok(serde_json::json!({}))));
+    assert!(
+        rx.try_iter()
+            .any(|t| matches!(t.op, Operation::List { .. })),
+        "no re-list"
+    );
+    // A file: listed at once; its second step goes out once the first is answered.
+    a.yz.creating = true;
+    a.input = Some(Input::Mkdir);
+    a.text = "notes.txt".into();
+    assert!(a.yazi_input_enter());
+    assert!(
+        names(&a).contains(&"notes.txt".to_string()),
+        "{:?}",
+        names(&a)
+    );
+    assert_eq!(selected(&a).as_deref(), Some("notes.txt"));
+    let prepare = rx
+        .try_iter()
+        .find(|t| matches!(t.op, Operation::ReceivePrepare { .. }))
+        .expect("prepare sent");
+    a.apply(reply(&a, 0, prepare.op.clone(), Ok(serde_json::json!({}))));
+    let finalize = rx
+        .try_iter()
+        .find(|t| matches!(t.op, Operation::ReceiveFinalize { .. }))
+        .expect("the create never finished: finalize not sent");
+    a.apply(reply(&a, 0, finalize.op.clone(), Ok(serde_json::json!({}))));
+    assert!(
+        rx.try_iter()
+            .any(|t| matches!(t.op, Operation::List { .. })),
+        "no re-list"
+    );
+    assert!(!a.file_busy && a.file_queue.is_empty());
+    // Rename and delete: in place, at once.
+    a.view = View::Files;
+    let b = a.browser.as_mut().unwrap();
+    b.selected = browser_entries(b).position_of("/files/beta.txt").unwrap();
+    a.execute(Action::Rename);
+    a.text = "bravo.txt".into();
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        names(&a).contains(&"bravo.txt".to_string())
+            && !names(&a).contains(&"beta.txt".to_string()),
+        "{:?}",
+        names(&a)
+    );
+    assert_eq!(selected(&a).as_deref(), Some("bravo.txt"));
+}

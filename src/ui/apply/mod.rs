@@ -52,6 +52,8 @@ impl App {
             Operation::Remove { .. }
                 | Operation::Trash { .. }
                 | Operation::Rename { .. }
+                | Operation::ReceivePrepare { .. }
+                | Operation::ReceiveFinalize { .. }
                 | Operation::Transfer(_)
                 | Operation::ScopedTransfer(_)
                 | Operation::TransferRetry { .. }
@@ -481,6 +483,7 @@ impl App {
                 | Operation::Mkdir { .. }
                 | Operation::Rename { .. }
                 | Operation::Remove { .. }
+                | Operation::ReceiveFinalize { .. }
         ) {
             self.apply_file_reply(reply, value, listing_offset);
         }

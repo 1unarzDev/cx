@@ -267,8 +267,15 @@ os.execv({ssh!r},[{ssh!r},*args])
                 p.read(.05)
             p.write(b'\x1c')
             end = time.monotonic() + 10
-            while p.proc.poll() is None or clients():
+            # (v0.8.0+ opens cx on the device's screen after a detach; Ctrl+C leaves it.)
+            while p.proc.poll() is None and not (not clients() and 'cx ›' in p.screen.display[0]):
                 assert time.monotonic() < end, 'Ctrl+\\ did not detach'
+                p.read(.05)
+            if p.proc.poll() is None:
+                p.read(.3)
+                p.write(b'\x03')
+            while p.proc.poll() is None or clients():
+                assert time.monotonic() < end + 5, 'Ctrl+\\ did not detach'
                 p.read(.05)
             return p.proc.returncode
         finally:

@@ -234,6 +234,9 @@ pub(super) const WHEEL_BURST: Duration = Duration::from_millis(2);
 #[derive(Default)]
 pub(super) struct WheelReports {
     last: Option<(MouseEvent, Instant)>,
+    /// Over SSH separate detents arrive bunched in one packet, microseconds apart as a
+    /// burst of one would: every report counts there.
+    pub(super) remote: bool,
 }
 pub(super) fn wheel_report(input: &Event) -> Option<MouseEvent> {
     match input {
@@ -254,6 +257,9 @@ impl WheelReports {
             self.last = None;
             return true;
         };
+        if self.remote {
+            return true;
+        }
         if self.last.is_some_and(|(previous, at)| {
             previous == mouse && observed.saturating_duration_since(at) < WHEEL_BURST
         }) {
@@ -633,7 +639,7 @@ fn frame_interval(app: &App) -> Duration {
 /// How long the event loop may block before its next pass. Input, replies
 /// and helper events wake it at once; this covers only timers.
 pub(super) fn loop_wait(app: &App, now: Instant, frame_wait: Option<Duration>) -> Duration {
-    let mut wait = notifications::poll_interval(app.notice_started, app.notice_deadline, now);
+    let mut wait = notifications::poll_interval(app.notice_start(), app.notice_deadline, now);
     if matches!(app.view, View::Work | View::Network) {
         wait = wait.min(Duration::from_millis(250));
     }
@@ -1941,7 +1947,11 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
     let mut update_report_requested = false;
     let mut last_update_check = Instant::now();
     let mut last_interaction = Instant::now();
-    let mut wheel_reports = WheelReports::default();
+    let mut wheel_reports = WheelReports {
+        remote: std::env::var_os("SSH_CONNECTION").is_some()
+            || std::env::var_os("SSH_TTY").is_some(),
+        ..WheelReports::default()
+    };
     let mut last_refresh = Instant::now();
     let mut last_session_refresh = Instant::now();
     let mut last_containers = Instant::now();
@@ -2440,7 +2450,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
             screen.terminal.clear()?;
             dirty = true;
         }
-        if native_preview.cleanup(&mut io::stdout())? {
+        if native_preview.cleanup(&mut io::stdout())? || std::mem::take(&mut app.repaint) {
             screen.terminal.clear()?;
             dirty = true;
         }
@@ -2459,7 +2469,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
             dirty = true;
         }
         let notice_is_animating =
-            notifications::animating(app.notice_started, app.notice_deadline, Instant::now());
+            notifications::animating(app.notice_start(), app.notice_deadline, Instant::now());
         dirty |= notice_is_animating || notice_was_animating;
         notice_was_animating = notice_is_animating;
         // Capture wheel reports throughout cx so the emulator does not replace

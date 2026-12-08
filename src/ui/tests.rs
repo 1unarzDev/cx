@@ -3534,6 +3534,23 @@ fn list_mouse_navigation_uses_panel_and_modal_ownership() {
     assert_eq!(a.browser.as_ref().unwrap().selected, 1);
 }
 
+/// Over SSH every wheel report is a detent: two scrolls bunched in one packet both
+/// move.
+#[test]
+fn over_ssh_bunched_wheel_reports_all_count() {
+    let mut reports = WheelReports::default();
+    reports.remote = true;
+    let start = Instant::now();
+    let down = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 40,
+        row: 8,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(reports.accepts(&down, start));
+    assert!(reports.accepts(&down, start + Duration::from_micros(20)));
+}
+
 #[test]
 fn wheel_bursts_keep_direction_position_modifiers_and_keyboard_distinct() {
     let mut reports = WheelReports::default();

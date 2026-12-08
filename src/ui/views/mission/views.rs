@@ -4190,6 +4190,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
             (k("+"), "invite"),
             (k("K"), "secrets"),
             (k("ctrl+\\"), "detach"),
+            (k("ctrl+l"), "redraw"),
         ],
     ));
     // The map's marks, where a map is drawn: strokes, then the device states (and, in

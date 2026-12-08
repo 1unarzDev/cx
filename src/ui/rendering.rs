@@ -318,7 +318,7 @@ fn render_frame(
             &app.notice,
             app.notice_kind,
             body,
-            notifications::appearance(app.notice_started, app.notice_deadline, now),
+            notifications::appearance(app.notice_start(), app.notice_deadline, now),
         );
     }
     if let Some(input) = app.input.filter(|i| {

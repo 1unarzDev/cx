@@ -43,6 +43,16 @@ impl App {
         // them.
         self.expand = None;
         self.finish_leave();
+        // Ctrl+L: the whole screen again, as a shell does (a garbled frame over a
+        // lossy link); a focused terminal or secret entry keeps it.
+        if key.code == KeyCode::Char('l')
+            && key.modifiers == KeyModifiers::CONTROL
+            && !self.pane_focused()
+            && !self.secret_entry_open()
+        {
+            self.repaint = true;
+            return;
+        }
         // Any key brings the selected tile back into sight on the next frame (after the
         // wheel scrolled it away, or a move and its way back between two frames).
         let mut sc = self.tile_scroll.get();

@@ -807,6 +807,8 @@ struct App {
     expand: Option<motion::Expand>,
     /// A stopped session's tile fading out (see [`motion::Leave`]).
     leaving: Option<motion::Leave>,
+    /// Ctrl+L asked for every cell drawn again.
+    repaint: bool,
     /// Sessions stopped and awaiting their stop's reply, by device id and runtime key:
     /// left out of every listing until then, so a listing already on its way never
     /// puts one back. A failed stop lists it again.
@@ -1010,6 +1012,7 @@ impl App {
             ended: Vec::new(),
             expand: None,
             leaving: None,
+            repaint: false,
             stopping: Default::default(),
             attach_prep: None,
             last_esc: None,

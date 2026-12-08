@@ -99,11 +99,14 @@ pub(super) struct Clock {
     reduced: bool,
 }
 
-/// Whether this terminal gets reduced motion (see the module comment).
-pub(super) fn reduced(env: Option<&str>, phone: bool, rtt_ms: Option<u32>) -> bool {
+/// Whether this terminal gets reduced motion (see the module comment). Over SSH a
+/// round trip never measured (the startup query was skipped) counts as slow: nothing
+/// says the link is fast enough for frames.
+pub(super) fn reduced(env: Option<&str>, phone: bool, rtt_ms: Option<u32>, ssh: bool) -> bool {
     env.is_some_and(|v| !matches!(v.trim(), "" | "0"))
         || phone
         || rtt_ms.is_some_and(|ms| ms > SLOW_LINK_MS)
+        || (ssh && rtt_ms.is_none())
 }
 
 impl Default for Clock {
@@ -137,6 +140,7 @@ impl Clock {
             std::env::var("CX_REDUCED_MOTION").ok().as_deref(),
             c.phone,
             super::caps::terminal_rtt_ms(),
+            std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some(),
         ))
     }
 
@@ -252,11 +256,15 @@ mod tests {
         c.track(Some("0"), t0);
         c.track(Some("1"), t0);
         assert!(!c.animating(t0));
-        assert!(reduced(Some("1"), false, None));
-        assert!(!reduced(Some("0"), false, Some(20)));
-        assert!(reduced(None, true, None));
-        assert!(reduced(None, false, Some(120)));
-        assert!(!reduced(None, false, Some(30)));
+        assert!(reduced(Some("1"), false, None, false));
+        assert!(!reduced(Some("0"), false, Some(20), false));
+        assert!(reduced(None, true, None, false));
+        assert!(reduced(None, false, Some(120), false));
+        assert!(!reduced(None, false, Some(30), false));
+        // Over SSH: a measured fast link animates, an unmeasured one does not.
+        assert!(!reduced(None, false, Some(30), true));
+        assert!(reduced(None, false, None, true));
+        assert!(!reduced(None, false, None, false));
     }
 
     #[test]

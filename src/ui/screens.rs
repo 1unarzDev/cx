@@ -200,6 +200,11 @@ impl App {
         let nav = self.nav.borrow();
         nav.iter().find(|(_, a)| *a == id).map(|(r, _)| *r)
     }
+    /// When the notice on screen arrived, for its fade and slide; None with reduced
+    /// motion (it shows and leaves at once: on a slow link each frame of it costs).
+    pub(super) fn notice_start(&self) -> Option<Instant> {
+        self.notice_started.filter(|_| !self.motion.reduced())
+    }
     /// True while the expand or shrink plays.
     pub(super) fn expanding(&self, now: Instant) -> bool {
         self.expand

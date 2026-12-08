@@ -284,6 +284,14 @@ impl App {
         let value = match std::mem::replace(&mut reply.result, Ok(Value::Null)) {
             Ok(v) => v,
             Err(e) => {
+                if matches!(
+                    reply.op,
+                    Operation::StopSession { .. }
+                        | Operation::StopAgentSession { .. }
+                        | Operation::StopExternal { .. }
+                ) {
+                    self.stop_answered(reply.device, &reply.op, true);
+                }
                 if let Operation::Transfer(spec) | Operation::ScopedTransfer(spec) = &reply.op {
                     self.pending_transfers.remove(&spec.key);
                 }

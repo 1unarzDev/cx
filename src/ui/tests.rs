@@ -1052,7 +1052,7 @@ fn shell_stop_requires_confirmation_and_rejects_external_and_agent_rows() {
             "id":"cx-fixture","name":"shell · fixture","directory":"/fixture","provider":"shell",
             "account":"tester","host":"workstation","pid":123,"started":"start","boot_id":"boot","external":false
         })).unwrap();
-    a.work[0].sessions.push(session);
+    a.work[0].sessions.push(session.clone());
     a.open_device(0);
     let _ = rx.try_iter().count();
     // `⌫` asks inline; any other key keeps the session.
@@ -1068,6 +1068,10 @@ fn shell_stop_requires_confirmation_and_rejects_external_and_agent_rows() {
         rx.try_recv().unwrap().op,
         Operation::StopSession { pid: 123, .. }
     ));
+    // Its tile left at once (the stop answers later).
+    a.finish_leave();
+    assert!(a.work[0].sessions.is_empty());
+    restore_stopped(&mut a, 0, session);
     a.work[0].sessions[0].external = true;
     bksp(&mut a);
     assert!(a.stop_armed.is_none());
@@ -4176,6 +4180,7 @@ fn stop_shell_confirmation_protects_agents_and_captures_runtime_identity() {
         .try_iter()
         .any(|t| matches!(t.op, Operation::StopSession { .. })));
     // The identity captured when asked is the one stopped.
+    let kept = a.work[0].sessions[0].clone();
     bksp(&mut a);
     a.work[0].sessions[0].pid = 9999;
     bksp(&mut a);
@@ -4183,6 +4188,7 @@ fn stop_shell_confirmation_protects_agents_and_captures_runtime_identity() {
         matches!(rx.try_recv().unwrap().op,Operation::StopSession{id,pid:1234,started,boot_id,all_panes:true} if id=="cx-disposable" && started=="100" && boot_id=="test-boot")
     );
     assert!(a.pending_attach.is_none());
+    restore_stopped(&mut a, 0, kept);
     a.work[0].sessions[0].pid = 1234;
     a.work[0].sessions[0].provider = "codex".into();
     bksp(&mut a);
@@ -7369,6 +7375,15 @@ fn external_agent() -> Session {
     serde_json::from_value(serde_json::json!({"id":"ext-0123456789abcdef","name":"claude · api","directory":"/home/bob/api","provider":"claude","host":"laptop","account":"bob","pid":4321,"started":"ext:12345","boot_id":"b","external":true,"socket":null,
         "origin":{"kind":"terminal","tty":"/dev/pts/3","leader":{"pid":4321,"start_ticks":"12345"},"holder":{"pid":4300,"start_ticks":"12300"}}})).unwrap()
 }
+/// A stopped session back in its list (as when its stop failed), for a test to go on
+/// with it.
+fn restore_stopped(a: &mut App, d: usize, s: Session) {
+    a.finish_leave();
+    a.stopping.clear();
+    a.work[d].sessions.retain(|x| x.id != s.id);
+    a.work[d].sessions.insert(0, s);
+}
+
 fn reply(a: &App, device: usize, op: Operation, result: Result<Value>) -> Reply {
     Reply {
         device_id: None,

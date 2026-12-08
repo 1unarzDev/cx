@@ -143,6 +143,7 @@ impl App {
                 };
                 match serde_json::from_value::<Vec<Session>>(data) {
                     Ok(mut s) => {
+                        s.retain(|n| !self.is_stopping(reply.device, n));
                         // Managed sessions this listing no longer has have ended (not
                         // on the first listing: the cached list may be from long ago).
                         if self.work[reply.device].fetched > 0 {
@@ -267,6 +268,7 @@ impl App {
             }
             Operation::ExternalSessions => {
                 if let Ok(mut external) = serde_json::from_value::<Vec<Session>>(value) {
+                    external.retain(|n| !self.is_stopping(reply.device, n));
                     let selected = self
                         .selected_session()
                         .map(|(d, s)| (d, workspaces::runtime_key(&s)));
@@ -408,6 +410,7 @@ impl App {
             Operation::StopSession { .. }
             | Operation::StopAgentSession { .. }
             | Operation::StopExternal { .. } => {
+                self.stop_answered(reply.device, &reply.op, false);
                 // A split session went whole: say how many panes.
                 let panes = value["panes"]
                     .as_u64()

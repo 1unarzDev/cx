@@ -590,6 +590,15 @@ struct CommandPanel {
     /// Close on a 0 exit (Files `;`, yazi's non-blocking shell).
     quiet: bool,
 }
+/// A stop sent and not yet answered: its device, its session's runtime key and the
+/// request itself (its reply names it).
+#[derive(Debug)]
+struct Stopping {
+    device: String,
+    key: String,
+    op: String,
+}
+
 struct App {
     session_preview: session_preview::Snapshot,
     session_list: activity::State,
@@ -796,6 +805,12 @@ struct App {
     ended: Vec<(String, Session, u64)>,
     /// The attach expand or detach shrink in flight (`motion::Expand`).
     expand: Option<motion::Expand>,
+    /// A stopped session's tile fading out (see [`motion::Leave`]).
+    leaving: Option<motion::Leave>,
+    /// Sessions stopped and awaiting their stop's reply, by device id and runtime key:
+    /// left out of every listing until then, so a listing already on its way never
+    /// puts one back. A failed stop lists it again.
+    stopping: Vec<Stopping>,
     /// The pending attach's command, prepared while its tile grows (by runtime key).
     attach_prep: Option<AttachPrep>,
     last_esc: Option<Instant>,
@@ -994,6 +1009,8 @@ impl App {
             returned: None,
             ended: Vec::new(),
             expand: None,
+            leaving: None,
+            stopping: Default::default(),
             attach_prep: None,
             last_esc: None,
             onboarding_dismissed: false,

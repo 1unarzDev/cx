@@ -311,6 +311,7 @@ fn session(
         key: None,
         outside_row: false,
         pinned: false,
+        leaving: 0,
     }
 }
 

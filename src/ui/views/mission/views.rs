@@ -774,6 +774,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
                 if i == sel && armed(cx) {
                     stop_confirm(cx, buf, tr, x);
                 }
+                cx.fade(buf, tr, x.leaving);
             });
             if ci + 1 < cols && i + 1 < tiles_n as usize {
                 let y0 = top.max(0) as u16;
@@ -1460,6 +1461,7 @@ fn device_sessions_rows(
         if i == sel && armed(cx) {
             stop_confirm(cx, buf, row, x);
         }
+        cx.fade(buf, row, x.leaving);
         shown += 1;
         y += h + 1;
     }
@@ -1805,6 +1807,7 @@ fn outside_panel(
         let room = tx.saturating_sub(fx + 2);
         let cwd = super::fit_left(&r.cwd, usize::from(room), cx.uni());
         cx.put(buf, fx, yy, room, &cwd, ink);
+        cx.fade(buf, Rect::new(x, yy, right.saturating_sub(x), 1), r.leaving);
         cx.hit(
             Rect::new(x, yy, right.saturating_sub(x), 1),
             format!("outside-row:{}:{}", d.id, r.id),

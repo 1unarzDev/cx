@@ -63,6 +63,27 @@ impl Expand {
             .map_or(self.start + EXPAND, |t| self.start + t)
     }
 }
+/// How long a stopped session's tile takes to fade out of its list.
+pub(super) const LEAVE: Duration = Duration::from_millis(140);
+
+/// A stopped session's tile fading out where it was (its row leaves the list when
+/// this ends, before the stop's reply: a stop never waits on its far end to look done).
+#[derive(Clone, Debug)]
+pub(super) struct Leave {
+    pub d: usize,
+    /// The session's runtime key (its view-model id).
+    pub key: String,
+    pub start: Instant,
+}
+
+impl Leave {
+    /// Progress 0..1 while it plays, None once done.
+    pub(super) fn progress(&self, now: Instant) -> Option<f32> {
+        let t = now.saturating_duration_since(self.start).as_secs_f32() / LEAVE.as_secs_f32();
+        (t < 1.0).then_some(t.max(0.0))
+    }
+}
+
 /// Above this terminal round trip, frames are better spent elsewhere.
 const SLOW_LINK_MS: u32 = 80;
 

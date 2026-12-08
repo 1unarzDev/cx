@@ -2445,6 +2445,85 @@ fn device_and_peek_show_the_stop_question_and_a_second_backspace_stops() {
         .any(|t| matches!(t.op, Operation::StopSession { id, .. } if id == armed.id)));
 }
 
+/// A second `⌫` takes the tile out at once (after its short fade), before the stop
+/// answers: a listing already on its way never puts it back, and a stop that fails
+/// lists it again.
+#[test]
+fn a_stopped_tile_leaves_at_once_and_a_failed_stop_brings_it_back() {
+    let (mut a, rx) = queued_app();
+    sessions(&mut a, 0, 3);
+    a.open_device(0);
+    let _ = rx.try_iter().count();
+    let ids =
+        |a: &App| -> Vec<String> { a.work[0].sessions.iter().map(|s| s.id.clone()).collect() };
+    let all = a.work[0].sessions.clone();
+    bksp(&mut a);
+    let (_, armed) = a.stop_armed.clone().expect("armed");
+    bksp(&mut a);
+    let op = rx
+        .try_iter()
+        .map(|t| t.op)
+        .find(|o| matches!(o, Operation::StopSession { .. }))
+        .expect("stop sent");
+    // Fading where it was: still drawn, then gone with the fade (or the next key).
+    assert!(a.leaving.is_some());
+    a.finish_leave();
+    assert!(!ids(&a).contains(&armed.id), "{:?}", ids(&a));
+    assert!(a.selected_session().is_some_and(|(_, s)| s.id != armed.id));
+    // A listing taken before the stop landed still has it: it stays out.
+    a.apply(reply(
+        &a,
+        0,
+        Operation::Sessions,
+        Ok(serde_json::json!(all.clone())),
+    ));
+    assert!(!ids(&a).contains(&armed.id), "{:?}", ids(&a));
+    // The stop failed: the next listing has it again.
+    let _ = rx.try_iter().count();
+    a.apply(reply(
+        &a,
+        0,
+        op,
+        Err(anyhow::anyhow!("invalid managed session identity")),
+    ));
+    assert!(
+        rx.try_iter().any(|t| matches!(t.op, Operation::Sessions)),
+        "a failed stop asks for the list"
+    );
+    a.apply(reply(
+        &a,
+        0,
+        Operation::Sessions,
+        Ok(serde_json::json!(all)),
+    ));
+    assert!(ids(&a).contains(&armed.id), "{:?}", ids(&a));
+}
+
+/// A session whose pane ended reads as ended (no stale screen), refuses an attach with
+/// how to remove it, and `⌫ ⌫` sends its stop.
+#[test]
+fn a_session_whose_pane_ended_reads_ended_and_stops() {
+    let (mut a, rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    a.open_device(0);
+    let (_, picked) = a.selected_session().expect("a tile");
+    for x in &mut a.work[0].sessions {
+        if x.id == picked.id {
+            x.started = "100:unknown".into();
+        }
+    }
+    let _ = rx.try_iter().count();
+    let screen = draw(&a, 120, 40);
+    assert!(screen.contains("ended · ⌫ ⌫ removes it"), "{screen}");
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(a.pending_attach.is_none() && a.attach_check.is_none());
+    bksp(&mut a);
+    bksp(&mut a);
+    assert!(rx.try_iter().any(
+        |t| matches!(t.op, Operation::StopSession { started, .. } if started == "100:unknown")
+    ));
+}
+
 /// A remote capability check older than a minute no longer costs a third `⌫`: the
 /// question is asked at once while Info refreshes, and only an answer that says
 /// "unsupported" refuses at the confirm.
@@ -2453,7 +2532,7 @@ fn one_double_backspace_stops_a_remote_session_with_a_stale_check() {
     let (mut a, rx) = queued_app();
     let mut s = disposable_shell();
     s.provider = "claude".into();
-    a.work[1].sessions = vec![s];
+    a.work[1].sessions = vec![s.clone()];
     a.work[1].fetched = transport::now();
     a.providers.insert(
         1,
@@ -2472,6 +2551,7 @@ fn one_double_backspace_stops_a_remote_session_with_a_stale_check() {
         ),
         "{ops:?}"
     );
+    restore_stopped(&mut a, 1, s);
     // An old helper: the refreshed answer arrives between the two presses.
     a.providers
         .insert(1, (vec!["claude".into()], transport::now() - 120));

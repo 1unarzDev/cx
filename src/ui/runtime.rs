@@ -652,7 +652,7 @@ pub(super) fn loop_wait(app: &App, now: Instant, frame_wait: Option<Duration>) -
     if let Some(next) = app.motion.wait(now) {
         wait = wait.min(next);
     }
-    if app.expanding(now) {
+    if app.expanding(now) || app.leaving.is_some() {
         wait = wait.min(FRAME_INTERVAL);
     }
     for deadline in [app.press_deadline()].into_iter().flatten() {
@@ -2478,6 +2478,13 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
             dirty = true;
         } else if app.expand.is_some() && app.pending_attach.is_none() {
             app.expand = None;
+            dirty = true;
+        }
+        // A stopped tile fades each frame, then its row leaves.
+        if let Some(l) = &app.leaving {
+            if l.progress(now).is_none() {
+                app.finish_leave();
+            }
             dirty = true;
         }
         dirty |= app.tick_press(now);

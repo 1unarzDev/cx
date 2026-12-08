@@ -2026,12 +2026,23 @@ fn owned_record(
     started: &str,
     boot_id: &str,
 ) -> Result<(fs::File, std::path::PathBuf, Session)> {
+    if pid == 0 || started.contains("unknown") {
+        bail!("invalid managed session identity");
+    }
+    owned_record_by(id, pid, started, boot_id)
+}
+/// [`owned_record`], also for a session whose pane has ended (its process start reads
+/// `unknown`, its pid may read 0: only its tmux session generation identifies it).
+fn owned_record_by(
+    id: &str,
+    pid: u32,
+    started: &str,
+    boot_id: &str,
+) -> Result<(fs::File, std::path::PathBuf, Session)> {
     if id.len() != 67
         || !id.starts_with("cx-")
         || !id[3..].bytes().all(|b| b.is_ascii_hexdigit())
-        || pid == 0
         || started.is_empty()
-        || started.contains("unknown")
     {
         bail!("invalid managed session identity");
     }
@@ -2120,6 +2131,9 @@ fn stop_managed(
     provider: &str,
     all_panes: bool,
 ) -> Result<serde_json::Value> {
+    if started.ends_with(":unknown") {
+        return stop_ended(id, pid, started, boot_id, provider, all_panes);
+    }
     let (_lock, _root, record) = owned_record(id, pid, started, boot_id)?;
     if (record.provider != "shell" && crate::model::agent(&record.provider).is_none())
         || (provider == "shell" && record.provider != "shell")
@@ -2232,6 +2246,106 @@ fn stop_managed(
         thread::sleep(Duration::from_millis(25));
     }
     let reaped = crate::adoption::reap(&tree, libc::SIGTERM, Duration::from_secs(3));
+    Ok(serde_json::json!({"status": "stopped", "panes": panes.len(), "reaped": reaped}))
+}
+
+/// Stop managed session `id` whose shown pane has ended (what it ran is gone, so its
+/// process start reads `unknown` and the usual runtime check cannot apply). Identified
+/// by its record, its tmux session generation and its name; the kill re-checks in
+/// tmux's own queue that the pane shown is still dead in that same generation. Panes
+/// of it still running go with it as a confirmed whole-session stop does (a shell
+/// stop still refuses one running an agent), and are reaped the same way.
+fn stop_ended(
+    id: &str,
+    pid: u32,
+    started: &str,
+    boot_id: &str,
+    provider: &str,
+    all_panes: bool,
+) -> Result<serde_json::Value> {
+    let (_lock, _root, record) = owned_record_by(id, pid, started, boot_id)?;
+    if record.origin.is_some()
+        || (record.provider != "shell" && crate::model::agent(&record.provider).is_none())
+        || (provider == "shell" && record.provider != "shell")
+    {
+        bail!("session ownership or runtime identity changed; refresh sessions");
+    }
+    let created = started
+        .split_once(':')
+        .map(|(c, _)| c)
+        .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()))
+        .context("invalid process start identity")?;
+    let mut target = None;
+    for session_id in ids(true)? {
+        if field(true, &session_id, "#{session_name}")? == id {
+            target = Some(session_id);
+            break;
+        }
+    }
+    let Some(target) = target else {
+        return Ok(serde_json::json!({"status": "already_stopped"}));
+    };
+    let mut c = tmux(true)?;
+    c.args([
+        "list-panes",
+        "-s",
+        "-t",
+        &target,
+        "-F",
+        "#{pane_dead} #{session_created} #{pane_pid}",
+    ]);
+    let panes: Vec<(bool, String, u32)> = output(c)?
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(' ');
+            Some((
+                f.next()? == "1",
+                f.next()?.to_owned(),
+                f.next()?.parse().ok()?,
+            ))
+        })
+        .collect();
+    if panes.is_empty() || panes.iter().any(|(_, c, _)| c != created) {
+        bail!("session changed while confirming; refresh sessions");
+    }
+    let live: Vec<u32> = panes
+        .iter()
+        .filter(|(dead, _, _)| !dead)
+        .map(|(_, _, p)| *p)
+        .collect();
+    if !live.is_empty() && !all_panes {
+        bail!("session has multiple panes; stop it from its terminal instead");
+    }
+    if provider == "shell" {
+        for pane in &live {
+            reject_provider_descendants(*pane)?;
+        }
+    }
+    let tree = crate::adoption::descendants(&live);
+    let guard = format!(
+        "#{{&&:#{{pane_dead}},#{{&&:#{{==:#{{session_created}},{created}}},#{{==:#{{session_name}},{id}}}}}}}"
+    );
+    let mut stop = tmux(true)?;
+    stop.args([
+        "if-shell",
+        "-F",
+        "-t",
+        &target,
+        &guard,
+        &format!("kill-session -t {target}"),
+        "display-message -p identity_changed",
+    ]);
+    if output(stop)?.contains("identity_changed") {
+        bail!("session changed while confirming; refresh sessions");
+    }
+    if ids(true)?.iter().any(|session| session == &target) {
+        bail!("session stop was not confirmed; refresh sessions before retrying");
+    }
+    let reaped = if tree.is_empty() {
+        0
+    } else {
+        crate::adoption::reap(&tree, libc::SIGTERM, Duration::from_secs(3))
+    };
     Ok(serde_json::json!({"status": "stopped", "panes": panes.len(), "reaped": reaped}))
 }
 
@@ -6106,6 +6220,100 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             found("/usr/bin/node", &["node", "/a/tool/cli.js", "serve"]),
             None
         );
+    }
+    /// A session whose shown pane ended (its start reads `unknown`) used to be refused
+    /// as an "invalid managed session identity", so it could be neither attached nor
+    /// stopped. It stops by its record and tmux generation now, a still-running pane
+    /// with it only when the whole session was confirmed.
+    #[test]
+    fn a_session_whose_pane_ended_stops_by_its_generation() {
+        crate::store::isolate_test_state();
+        let sock = socket().unwrap();
+        struct Server(PathBuf);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                // Only this test's own server, by its explicit socket.
+                let _ = Command::new(tmux_executable())
+                    .arg("-S")
+                    .arg(&self.0)
+                    .arg("kill-server")
+                    .env_remove("TMUX")
+                    .env_remove("TMUX_PANE")
+                    .output();
+            }
+        }
+        let _server = Server(sock.clone());
+        let run = |args: &[&str]| -> String {
+            let mut c = tmux(true).unwrap();
+            c.env_remove("TMUX").env_remove("TMUX_PANE").args(args);
+            output(c).unwrap()
+        };
+        let id = format!("cx-{}", "ab".repeat(32));
+        run(&[
+            "new-session",
+            "-d",
+            "-s",
+            &id,
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "sleep 0.3",
+        ]);
+        run(&["set-option", "-w", "-t", &id, "remain-on-exit", "on"]);
+        // Its second window still runs.
+        run(&["new-window", "-d", "-t", &id, "sleep 30"]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while run(&[
+            "display-message",
+            "-p",
+            "-t",
+            &format!("{id}:0"),
+            "#{pane_dead}",
+        ]) != "1"
+        {
+            assert!(std::time::Instant::now() < deadline, "the pane never ended");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let created = run(&[
+            "display-message",
+            "-p",
+            "-t",
+            &format!("{id}:0"),
+            "#{session_created}",
+        ]);
+        let pid: u32 = run(&[
+            "display-message",
+            "-p",
+            "-t",
+            &format!("{id}:0"),
+            "#{pane_pid}",
+        ])
+        .parse()
+        .unwrap_or(0);
+        let started = format!("{created}:unknown");
+        let boot = identity().2;
+        let record: Session = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "ended", "directory": "/tmp", "provider": "claude",
+            "account": "tester", "host": "workstation", "pid": pid, "started": started,
+            "boot_id": boot, "external": false
+        }))
+        .unwrap();
+        fs::write(
+            state().unwrap().join(format!("{id}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        run(&["select-window", "-t", &format!("{id}:0")]);
+        // An older viewer that never confirmed the whole session: refused.
+        let e = stop_agent(&id, pid, &started, &boot, "claude", false).unwrap_err();
+        assert!(e.to_string().contains("multiple panes"), "{e}");
+        // Another tmux generation under the same name: refused.
+        let e = stop_agent(&id, pid, "1:unknown", &boot, "claude", true).unwrap_err();
+        assert!(e.to_string().contains("changed"), "{e}");
+        let done = stop_agent(&id, pid, &started, &boot, "claude", true).unwrap();
+        assert_eq!(done["status"], "stopped", "{done}");
+        assert!(!ids(true).unwrap_or_default().contains(&id));
     }
     #[test]
     fn a_shell_stop_guard_names_every_agent_executable() {

@@ -2131,6 +2131,9 @@ fn stop_managed(
     provider: &str,
     all_panes: bool,
 ) -> Result<serde_json::Value> {
+    if foreign_session_name(id) {
+        return stop_foreign(id, pid, started, boot_id, provider, all_panes);
+    }
     if started.ends_with(":unknown") {
         return stop_ended(id, pid, started, boot_id, provider, all_panes);
     }
@@ -2143,6 +2146,60 @@ fn stop_managed(
     if let Some(origin) = record.origin.as_ref() {
         return stop_adopted(id, pid, origin);
     }
+    stop_observed(
+        id,
+        pid,
+        started,
+        boot_id,
+        provider,
+        all_panes,
+        record.container.as_ref(),
+    )
+}
+/// A session on the managed server that cx did not start (`tmux -S … new -s NAME`
+/// from a script): no ownership record, so it is identified by what is observed
+/// alone, its name, boot, tmux generation, pane process and its start, all checked
+/// again in tmux's own queue as it is killed. Taken under the sessions lock like any
+/// stop.
+fn stop_foreign(
+    id: &str,
+    pid: u32,
+    started: &str,
+    boot_id: &str,
+    provider: &str,
+    all_panes: bool,
+) -> Result<serde_json::Value> {
+    if pid == 0 || started.is_empty() || started.contains("unknown") {
+        bail!("this session's process has ended; stop it from its terminal instead");
+    }
+    let current_boot = identity().2;
+    if boot_id.is_empty() || current_boot.is_empty() || boot_id != current_boot {
+        bail!("execution device restarted; refresh sessions before changing work");
+    }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(state()?.join("sessions.lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        bail!("session lock unavailable");
+    }
+    stop_observed(id, pid, started, boot_id, provider, all_panes, None)
+}
+/// The live part of a stop: find session `id` by its exact name, check its runtime
+/// identity twice, then kill it behind a tmux guard on that same identity and reap
+/// what survives the hang-up.
+fn stop_observed(
+    id: &str,
+    pid: u32,
+    started: &str,
+    boot_id: &str,
+    provider: &str,
+    all_panes: bool,
+    container: Option<&crate::model::ContainerScope>,
+) -> Result<serde_json::Value> {
     let mut target = None;
     for session_id in ids(true)? {
         if field(true, &session_id, "#{session_name}")? == id {
@@ -2192,7 +2249,7 @@ fn stop_managed(
             reject_provider_descendants(*pane)?;
         }
     }
-    if let Some(scope) = &record.container {
+    if let Some(scope) = container {
         crate::containers::stop_terminal(scope, id)?;
         if !ids(true)?.iter().any(|session| session == &target) {
             return Ok(serde_json::json!({"status":"stopped"}));
@@ -3937,7 +3994,7 @@ pub fn refresh_managed_status(id: &str) -> Result<()> {
 /// remote attach carries the viewer's CX_ASCII in its payload.
 fn refresh_managed_status_as(id: &str, ascii: bool) -> Result<()> {
     let id = id.strip_prefix('=').unwrap_or(id);
-    if !id.starts_with("cx-") || id.len() != 67 || !id[3..].bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !managed_target_name(id) {
         bail!("invalid managed session identity");
     }
     let session = inspect(true, id)?;
@@ -4006,11 +4063,7 @@ fn parse_attach_payload(payload: &str) -> Result<CheckedAttach> {
         );
     } else {
         anyhow::ensure!(
-            request.session.id.len() == 67
-                && request.session.id.starts_with("cx-")
-                && request.session.id[3..]
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit()),
+            managed_target_name(&request.session.id),
             "invalid managed terminal identity"
         );
     }
@@ -4320,7 +4373,7 @@ fn checked_attach_request(mut request: CheckedAttach) -> Result<()> {
 /// id is not a managed session; failures never block the attach.
 pub fn exit_copy_mode(id: &str) {
     let id = id.strip_prefix('=').unwrap_or(id);
-    if !managed_session_name(id) && !valid_pane_name(id) {
+    if !managed_target_name(id) && !valid_pane_name(id) {
         return;
     }
     // One tmux command: the mode test runs inside the server.
@@ -4457,11 +4510,7 @@ fn attach_tmux_command(device: &Device, session: &Session, observe: bool) -> Res
         if !session.id.starts_with('$') || !session.id[1..].bytes().all(|b| b.is_ascii_digit()) {
             bail!("invalid external session identity");
         }
-    } else if !(session.id.starts_with("cx-")
-        && session.id.len() == 67
-        && session.id[3..].bytes().all(|b| b.is_ascii_hexdigit()))
-        && !valid_pane_name(&session.id)
-    {
+    } else if !managed_target_name(&session.id) && !valid_pane_name(&session.id) {
         bail!("invalid managed session identity");
     }
     if !session.external && device.target.is_none() {
@@ -4532,6 +4581,22 @@ fn valid_pane_name(id: &str) -> bool {
 /// A persistent managed session name: `cx-` plus 64 lowercase-hex characters.
 fn managed_session_name(id: &str) -> bool {
     id.starts_with("cx-") && id.len() == 67 && id[3..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+/// A session another tool started on the managed server under its own plain name
+/// (letters, digits, `_` and `-`, up to 64; never cx's own `cx-`/`cxcmd-`/`cxctl`
+/// names, and nothing tmux reads as a window, pane or pattern): listed, previewed,
+/// attached and stopped by its observed identity, as cx's own are.
+pub(crate) fn foreign_session_name(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !id.starts_with('-')
+        && !id.starts_with("cx")
+}
+/// A name attach, preview and stop accept on the managed server.
+fn managed_target_name(id: &str) -> bool {
+    managed_session_name(id) || foreign_session_name(id)
 }
 fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
     (cols.clamp(20, 500), rows.clamp(4, 300))
@@ -6314,6 +6379,79 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         let done = stop_agent(&id, pid, &started, &boot, "claude", true).unwrap();
         assert_eq!(done["status"], "stopped", "{done}");
         assert!(!ids(true).unwrap_or_default().contains(&id));
+    }
+    #[test]
+    fn foreign_names_are_plain_and_never_cx_own() {
+        for ok in ["paper-fathom", "a", "build_2", &"x".repeat(64)] {
+            assert!(foreign_session_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            &"x".repeat(65),
+            "-t",
+            "a:b",
+            "a.b",
+            "a*",
+            "a b",
+            "cxctl",
+            "cxcmd-00",
+            "cx-1",
+            "$1",
+            "=a",
+        ] {
+            assert!(!foreign_session_name(bad), "{bad}");
+        }
+    }
+    /// A session a script started on the managed server under its own name (no cx
+    /// record) used to be refused everywhere as an "invalid managed session identity":
+    /// no preview, no attach, no stop. It stops by its observed identity now, and a
+    /// stale identity is still refused.
+    #[test]
+    fn a_session_started_outside_cx_on_its_server_stops_by_identity() {
+        crate::store::isolate_test_state();
+        let sock = socket().unwrap();
+        struct Server(PathBuf);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = Command::new(tmux_executable())
+                    .arg("-S")
+                    .arg(&self.0)
+                    .arg("kill-server")
+                    .env_remove("TMUX")
+                    .env_remove("TMUX_PANE")
+                    .output();
+            }
+        }
+        let _server = Server(sock);
+        let run = |args: &[&str]| -> String {
+            let mut c = tmux(true).unwrap();
+            c.env_remove("TMUX").env_remove("TMUX_PANE").args(args);
+            output(c).unwrap()
+        };
+        let id = "paper-test";
+        run(&[
+            "new-session",
+            "-d",
+            "-s",
+            id,
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "sleep 30",
+        ]);
+        let target = ids(true).unwrap().into_iter().next().expect("its session");
+        let s = inspect(true, &target).unwrap();
+        assert_eq!(s.id, id);
+        assert!(!s.external);
+        // An attach of it is no longer refused for its name.
+        let device = crate::store::local_device();
+        assert!(attach_tmux_command(&device, &s, true).is_ok());
+        let e = stop_shell(id, s.pid, "1:2", &s.boot_id, true).unwrap_err();
+        assert!(e.to_string().contains("changed"), "{e}");
+        let done = stop_shell(id, s.pid, &s.started, &s.boot_id, true).unwrap();
+        assert_eq!(done["status"], "stopped", "{done}");
+        assert!(ids(true).unwrap_or_default().is_empty());
     }
     #[test]
     fn a_shell_stop_guard_names_every_agent_executable() {

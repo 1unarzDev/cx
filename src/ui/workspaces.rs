@@ -176,13 +176,10 @@ impl App {
     /// Take a session's row out of its device's list, the selection kept where it was
     /// (or, when it was on that row, moved to its neighbour on screen).
     pub(super) fn drop_session(&mut self, d: usize, key: &str) -> Option<Session> {
-        let Some(at) = self.work[d]
+        let at = self.work[d]
             .sessions
             .iter()
-            .position(|s| runtime_key(s) == key)
-        else {
-            return None;
-        };
+            .position(|s| runtime_key(s) == key)?;
         let selected = self.selected_session().map(|(i, s)| (i, runtime_key(&s)));
         // Its neighbour on screen (the next tile, else the one before): where the
         // selection goes when it was on the one that ended.

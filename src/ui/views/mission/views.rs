@@ -1775,9 +1775,11 @@ fn outside_panel(
             cx.ink(Tok::Muted, 0.95)
         };
         // The picked row: a faint accent wash where colours blend, else a `›` mark.
-        let wash = (picked && cx.tc())
-            .then(|| cx.rgb_bg(super::mix(cx.bg0(), cx.rgb(Tok::Accent), 0.16)))
-            .unwrap_or_default();
+        let wash = if picked && cx.tc() {
+            cx.rgb_bg(super::mix(cx.bg0(), cx.rgb(Tok::Accent), 0.16))
+        } else {
+            Style::default()
+        };
         cx.fill(buf, Rect::new(x, yy, right.saturating_sub(x), 1), wash);
         if picked && !cx.tc() {
             cx.put(buf, x, yy, 1, cx.g("›", ">"), cx.st(Tok::Accent));

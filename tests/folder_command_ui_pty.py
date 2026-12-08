@@ -67,8 +67,10 @@ for shell in sys.argv[2:] or ['/bin/bash']:
             send(b':'); wait('RUN COMMAND')
             os.write(master,b"printf 'READY%s\\n' NOW; sleep 30\r")
             wait('READYNOW'); time.sleep(.3); send(b'\x03')
-            # Ctrl+C ends the command; the finish notice confirms CX survived.
-            wait('Command'); assert process.poll() is None, 'Ctrl+C killed viewer'
+            # Ctrl+C ends the command (its panel says done; the finish notice may
+            # redraw only the cells that differ from the last one, which a reduced-
+            # motion viewer does not slide in again), and CX survived.
+            wait('\xb7 done'); assert process.poll() is None, 'Ctrl+C killed viewer'
             send(b'\x1b'); time.sleep(.3); read(); assert process.poll() is None
             send(b'\x03'); process.wait(timeout=5)
             assert process.returncode==0

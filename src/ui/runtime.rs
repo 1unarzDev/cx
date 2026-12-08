@@ -1959,6 +1959,9 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
     let mut last_vitals = Instant::now() - super::vitals::EVERY;
     let mut last_transfer_frame = Instant::now();
     let mut notice_was_animating = false;
+    // The notice last drawn (when it came): a new one draws at once even when it does
+    // not animate in (reduced motion).
+    let mut notice_drawn: Option<Instant> = None;
     // A persistent askpass broker lets `sudo` while moving a terminal prompt
     // for a password without blocking the event loop or the loader animation.
     let askpass = crate::auth::Broker::start().ok();
@@ -2472,6 +2475,10 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
             notifications::animating(app.notice_start(), app.notice_deadline, Instant::now());
         dirty |= notice_is_animating || notice_was_animating;
         notice_was_animating = notice_is_animating;
+        if app.notice_started != notice_drawn {
+            notice_drawn = app.notice_started;
+            dirty = true;
+        }
         // Capture wheel reports throughout cx so the emulator does not replace
         // them with accelerated arrow-key bursts. suspend() releases this before
         // handing the terminal to SSH/tmux/native commands.

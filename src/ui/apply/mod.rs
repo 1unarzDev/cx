@@ -29,8 +29,9 @@ impl App {
         {
             return;
         }
+        // (Its own top message: the failure, or what to do about it, as re-pairing.)
         self.work[reply.device].error = Some(safe_text(&format!(
-            "{}: {kind}",
+            "{}: {e}",
             identity(&self.devices[reply.device])
         )));
     }

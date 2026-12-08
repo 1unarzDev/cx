@@ -748,7 +748,7 @@ impl std::fmt::Display for ConnectionFailure {
             Self::Unresolved => "Name does not resolve (DNS) · check its address, then Refresh",
             Self::Refused => "SSH connection refused · check that its SSH server runs, then Refresh",
             Self::Unreachable => "No route or connect timed out · check its connection, then Refresh",
-            Self::Authentication => "SSH authentication failed · unlock or authenticate, then Refresh",
+            Self::Authentication => "SSH authentication failed",
             Self::HostKey => "SSH host identity could not be verified · review the host key before reconnecting",
             Self::MissingHelper => "cx helper unavailable on device · run cx add to repair enrollment",
             Self::Closed => "Session metadata connection closed · Refresh to reconnect; terminal state is unconfirmed",
@@ -967,7 +967,7 @@ pub fn list_pages(
     }
 }
 fn request_once(d: &Device, op: Operation, hover: bool) -> Result<serde_json::Value> {
-    let result = request_attempt(d, op, hover);
+    let result = request_attempt(d, op, hover).map_err(|error| repair_hint(d, error));
     if let (Err(error), Some(target)) = (&result, &d.target) {
         if matches!(
             error.downcast_ref::<ConnectionFailure>(),
@@ -981,6 +981,25 @@ fn request_once(d: &Device, op: Operation, hover: bool) -> Result<serde_json::Va
         }
     }
     result
+}
+
+/// What to do about a refused login: unlock or authenticate (your own keys), or, for
+/// an enrolled peer refusing cx's own key (it never uses yours there), pair again.
+fn repair_hint(d: &Device, error: anyhow::Error) -> anyhow::Error {
+    let Some(target) = d.target.as_deref() else {
+        return error;
+    };
+    if error.downcast_ref::<ConnectionFailure>() != Some(&ConnectionFailure::Authentication) {
+        return error;
+    }
+    if matches!(crate::peer_ssh::options(target), Ok(Some(_))) {
+        error.context(format!(
+            "{} no longer accepts cx's key · re-pair it: cx add {target}",
+            d.name
+        ))
+    } else {
+        error.context("unlock or authenticate, then Refresh")
+    }
 }
 
 /// After `target` did not resolve or connect: in the background, try the addresses cx

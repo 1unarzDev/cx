@@ -669,7 +669,9 @@ fn external_note(app: &App, d: usize) -> String {
 /// A failure in a word, for the map's quiet row under a device.
 fn short_reason(e: &str) -> &'static str {
     let e = e.to_ascii_lowercase();
-    if e.contains("does not resolve") {
+    if e.contains("re-pair") {
+        "re-pair"
+    } else if e.contains("does not resolve") {
         "dns"
     } else if e.contains("refused") {
         "refused"

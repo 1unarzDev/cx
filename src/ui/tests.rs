@@ -7566,7 +7566,15 @@ fn unreachable_devices_say_why_on_every_tile() {
         a.work[1].error = None;
         a.apply(reply(&a, 1, Operation::Info, Err(anyhow::Error::new(kind))));
         assert_eq!(viewmodel::ViewModel::from(&a).state.devices[1].why, word);
-    }
+    } // A paired device refusing cx's own key: pairing again is the way.
+    a.work[1].error = None;
+    let refused = anyhow::Error::new(transport::ConnectionFailure::Authentication)
+        .context("box no longer accepts cx's key · re-pair it: cx add tester@box");
+    a.apply(reply(&a, 1, Operation::Info, Err(refused)));
+    assert_eq!(
+        viewmodel::ViewModel::from(&a).state.devices[1].why,
+        "re-pair"
+    );
 }
 #[test]
 fn starting_or_stopping_a_session_runs_next_on_its_lane() {

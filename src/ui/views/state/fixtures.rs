@@ -1472,6 +1472,49 @@ pub fn outside() -> LabState {
     s
 }
 
+/// `outside` opened: three of its terminals listed as rows under the tiles.
+pub fn outside_open() -> LabState {
+    let mut s = outside();
+    s.fixture = "outside-open";
+    let viewer = s.viewer.clone();
+    if let Some(d) = s.devices.iter_mut().find(|d| d.id == viewer) {
+        d.outside = 3;
+        d.outside_open = true;
+    }
+    let Some(base) = s.sessions.iter().find(|x| x.device == viewer).cloned() else {
+        return s;
+    };
+    for (i, (provider, cwd, age)) in [
+        (Provider::Shell, "~/work/robot", 120),
+        (
+            Provider::Claude,
+            "~/work/a-rather-long-project-directory-name/sub",
+            3_600,
+        ),
+        (Provider::Shell, "~", 86_400),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.sessions.push(LabSession {
+            id: format!("ext:{i}"),
+            title: String::new(),
+            provider,
+            state: SessionState::Unknown,
+            cwd: cwd.into(),
+            last_activity_secs: age,
+            screen: Vec::new(),
+            external: true,
+            outside_row: true,
+            key: None,
+            pinned: false,
+            note: Some("outside cx · ⏎ moves it in".into()),
+            ..base.clone()
+        });
+    }
+    s
+}
+
 pub fn crowded() -> LabState {
     let mut s = typical();
     s.fixture = "crowded";

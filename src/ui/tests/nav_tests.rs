@@ -2605,7 +2605,8 @@ fn outside_terminals_list_in_their_own_panel_never_tiles() {
         "{text}"
     );
     assert!(!text.contains("/home/bob/api"), "{text}");
-    // `U` opens it on its row (the keys of the tiles unchanged); the row is barred.
+    // `U` opens it on its row (the keys of the tiles unchanged); one-row entries carry
+    // no bar (the picked one is washed and bold), nor does their title.
     press(&mut a, 'd');
     a.pending_attach = None;
     a.attach_check = None;
@@ -2615,10 +2616,10 @@ fn outside_terminals_list_in_their_own_panel_never_tiles() {
     assert_eq!(keys(&a), managed, "an outside terminal took a key");
     let text = draw(&a, 120, 40);
     let row = text.lines().find(|l| l.contains("~/api")).unwrap_or("");
-    assert!(row.contains("▌") && row.contains("claude"), "{text}");
+    assert!(!row.contains("▌") && row.contains("claude"), "{text}");
     assert!(
         text.lines()
-            .any(|l| l.contains("OUTSIDE CX") && l.contains("hide")),
+            .any(|l| l.contains("OUTSIDE CX") && l.contains("hide") && !l.contains("▌")),
         "{text}"
     );
     if std::env::var_os("CX_PRINT").is_some() {

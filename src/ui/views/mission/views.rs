@@ -1709,7 +1709,18 @@ fn outside_panel(
     sel: Option<usize>,
 ) -> u16 {
     let act = format!("outside:{}", d.id);
-    let lx = zone(cx, buf, x, y, right, "OUTSIDE CX", sel.is_some());
+    // (One-row entries: no bar beside the title or the picked row, only their ink.)
+    let lw = cx.label_by(
+        buf,
+        x,
+        y,
+        right.saturating_sub(x),
+        "OUTSIDE CX",
+        sel.is_some(),
+        false,
+    );
+    cx.rule(buf, x + lw + 1, right, y);
+    let lx = x + lw;
     let open = d.outside_open && !rows.is_empty();
     let chips: Vec<(&str, &str, &str)> = if open {
         vec![(cx.ret(), "move in", ""), ("U", "hide", act.as_str())]
@@ -1757,20 +1768,25 @@ fn outside_panel(
     for (i, r) in rows.iter().enumerate().skip(first).take(cap) {
         let picked = sel == Some(i);
         let ink = if picked {
-            cx.ink(Tok::Fg, 0.95)
+            cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD)
         } else {
             cx.ink(Tok::Muted, 0.95)
         };
-        cx.fill(
-            buf,
-            Rect::new(x, yy, right.saturating_sub(x), 1),
-            Style::default(),
-        );
-        if picked {
-            cx.bar(buf, x, yy, 1, cx.st(Tok::Accent));
+        // The picked row: a faint accent wash where colours blend, else a `›` mark.
+        let wash = (picked && cx.tc())
+            .then(|| cx.rgb_bg(super::mix(cx.bg0(), cx.rgb(Tok::Accent), 0.16)))
+            .unwrap_or_default();
+        cx.fill(buf, Rect::new(x, yy, right.saturating_sub(x), 1), wash);
+        if picked && !cx.tc() {
+            cx.put(buf, x, yy, 1, cx.g("›", ">"), cx.st(Tok::Accent));
         }
         let (p, tok) = cx.prov(r);
-        cx.put(buf, x + 2, yy, pw, p, cx.st(tok));
+        let pst = if picked {
+            cx.st(tok).add_modifier(Modifier::BOLD)
+        } else {
+            cx.st(tok)
+        };
+        cx.put(buf, x + 2, yy, pw, p, pst);
         // The age at the right edge; the stop question there while `⌫` arms.
         let tail = if picked && armed(cx) {
             format!("stop it?  {} again, any key keeps it", cx.g("⌫", "bksp"))

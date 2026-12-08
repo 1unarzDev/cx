@@ -1051,10 +1051,12 @@ impl Canvas {
             (-k..=k).any(|dx| {
                 let (x, y) = (sx + dx, sy + dy);
                 ((dx * dx + dy * dy) as f32).sqrt() <= r
-                    && self.cell(x.div_euclid(2), y.div_euclid(4)).is_some_and(|i| {
-                        self.bits[i] & B[x.rem_euclid(2) as usize][y.rem_euclid(4) as usize]
-                            != 0
-                    })
+                    && self
+                        .cell(x.div_euclid(2), y.div_euclid(4))
+                        .is_some_and(|i| {
+                            self.bits[i] & B[x.rem_euclid(2) as usize][y.rem_euclid(4) as usize]
+                                != 0
+                        })
             })
         })
     }
@@ -2307,10 +2309,25 @@ mod tests {
     #[test]
     fn a_link_keeps_its_dots_after_a_label() {
         let mut cv = Canvas::new(Rect::new(0, 0, 40, 6), 0);
-        cv.block(R { x: 4, y: 0, w: 6, h: 6 });
-        cv.link(&curve((1.0, 2.0), (6.0, 2.0), (12.0, 2.0)), 1, Pat::Dots, Style::default(), 4);
+        cv.block(R {
+            x: 4,
+            y: 0,
+            w: 6,
+            h: 6,
+        });
+        cv.link(
+            &curve((1.0, 2.0), (6.0, 2.0), (12.0, 2.0)),
+            1,
+            Pat::Dots,
+            Style::default(),
+            4,
+        );
         // The first dot past the label sits at its edge, not up to a gap later.
-        let past: Vec<i32> = dots_of(&cv).iter().map(|d| d.0).filter(|&x| x >= 20).collect();
+        let past: Vec<i32> = dots_of(&cv)
+            .iter()
+            .map(|d| d.0)
+            .filter(|&x| x >= 20)
+            .collect();
         assert_eq!(past.first(), Some(&20), "{past:?}");
     }
 

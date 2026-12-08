@@ -834,9 +834,24 @@ impl<'a> Cx<'a> {
         text: &str,
         focused: bool,
     ) -> u16 {
+        self.label_by(buf, x, y, max, text, focused, true)
+    }
+    /// [`Cx::label`], its focus shown by the title's ink alone when `barred` is false
+    /// (a zone of one-row entries, where a bar beside its title reads as a stray mark).
+    #[allow(clippy::too_many_arguments)]
+    pub fn label_by(
+        &self,
+        buf: &mut Buffer,
+        x: u16,
+        y: u16,
+        max: u16,
+        text: &str,
+        focused: bool,
+        barred: bool,
+    ) -> u16 {
         let (bar, st) = if focused {
             (
-                self.g("▌", "  "),
+                if barred { self.g("▌", "  ") } else { " " },
                 self.st(Tok::Accent).add_modifier(Modifier::BOLD),
             )
         } else {

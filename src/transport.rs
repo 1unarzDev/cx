@@ -996,13 +996,119 @@ fn repair_hint(d: &Device, error: anyhow::Error) -> anyhow::Error {
         return error;
     }
     if matches!(crate::peer_ssh::options(target), Ok(Some(_))) {
+        restore_key_soon(d, target);
         error.context(format!(
-            "{} no longer accepts cx's key · re-pair it: cx add {target}",
+            "{} no longer accepts cx's key · putting it back through your own SSH login; \
+             if that needs a password: cx add {target}",
             d.name
         ))
     } else {
         error.context("unlock or authenticate, then Refresh")
     }
+}
+
+/// Appends cx's restricted key line (read from stdin) to the account's
+/// authorized_keys unless it is there; refuses (exit 3) when another line already
+/// names the key, and never rewrites a line. POSIX sh, no single quotes (it runs
+/// as `sh -c '…'` under any login shell); nothing of it comes from the device.
+const RESTORE_KEY_SCRIPT: &str = "set -e; umask 077; read -r line; d=\"$HOME/.ssh\"; \
+f=\"$d/authorized_keys\"; mkdir -p \"$d\"; chmod 700 \"$d\"; [ -e \"$f\" ] || : > \"$f\"; \
+[ -f \"$f\" ] && [ ! -L \"$f\" ] || exit 4; \
+key=$(printf \"%s\\n\" \"$line\" | cut -d \" \" -f 2,3); \
+if grep -qxF \"$line\" \"$f\"; then echo present; exit 0; fi; \
+if grep -qF \"$key\" \"$f\"; then echo conflict; exit 3; fi; \
+if [ -s \"$f\" ] && [ -n \"$(tail -c 1 \"$f\")\" ]; then echo >> \"$f\"; fi; \
+printf \"%s\\n\" \"$line\" >> \"$f\"; chmod 600 \"$f\"; echo added";
+
+/// A paired device that refused cx's key (its `~/.ssh` was recreated, say): once
+/// per 10 min, in the background, cx puts its own restricted key line back through
+/// the user's own SSH login to it. Never prompts (BatchMode: a login that needs a
+/// password or a locked key fails and `cx add` stays the way), only reaches a host
+/// presenting the host key pinned at pairing, only appends cx's exact managed line,
+/// and only where this device's edge policy allows SSH to it.
+fn restore_key_soon(d: &Device, target: &str) {
+    static TRIED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::LazyLock::new(Default::default);
+    {
+        let Ok(mut tried) = TRIED.lock() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        tried.retain(|_, at| now.duration_since(*at) < ROUTE_RECHECK);
+        if tried.contains_key(target) || tried.len() >= 64 {
+            return;
+        }
+        tried.insert(target.to_owned(), now);
+    }
+    let d = d.clone();
+    let target = target.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("cx-restore-key".into())
+        .spawn(move || {
+            let _ = restore_key(&d, &target);
+        });
+}
+
+/// See [`restore_key_soon`]. Ok(true) once cx's line is on the device.
+fn restore_key(d: &Device, target: &str) -> Result<bool> {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    crate::edges::guard(d)?;
+    let (_, known_hosts) = crate::peer_ssh::options(target)?.context("not a paired endpoint")?;
+    let key = crate::peer_ssh::client_key()?.context("no cx client key")?;
+    let line = crate::peer_ssh::managed_line(&key);
+    let (account, host) = target.split_once('@').context("invalid managed endpoint")?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    // The pinned name, then the device's own name (a `Host` entry of the user's
+    // ssh config may say how to log in there); the pin decides either way.
+    let mut names = vec![host.to_owned()];
+    if valid_target(&d.name) && d.name != host {
+        names.push(d.name.clone());
+    }
+    for name in names {
+        let mut c = Command::new("ssh");
+        c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"])
+            .args(["-o", "StrictHostKeyChecking=yes"])
+            .arg("-o")
+            .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
+            .args(["-o", "GlobalKnownHostsFile=/dev/null"])
+            .arg("-o")
+            .arg(format!("HostKeyAlias={host}"))
+            .arg("-o")
+            .arg(format!("User={account}"))
+            .args(["-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no"])
+            .args(["-o", "RequestTTY=no", "-o", "ControlPath=none"])
+            .arg("--")
+            .arg(&name)
+            .arg(format!("sh -c '{RESTORE_KEY_SCRIPT}'"))
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut child) = c.spawn() else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "{line}");
+        }
+        let stdout = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut out = String::new();
+            if let Some(s) = stdout {
+                let _ = s.take(256).read_to_string(&mut out);
+            }
+            out
+        });
+        let pid = child.id() as i32;
+        let done = wait_bounded(&mut child, std::time::Duration::from_secs(20)) == Some(true);
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let out = reader.join().unwrap_or_default();
+        if done && matches!(out.trim(), "added" | "present") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// How often a device that works is checked for a faster way to reach it.
@@ -1926,6 +2032,51 @@ mod tests {
 
     /// The route kept is the quickest that answered, not the first in the list (a
     /// mesh name answering slowly no longer wins over the LAN beside it).
+    #[test]
+    fn restore_key_script_appends_once_and_never_rewrites() {
+        let home = tempfile::tempdir().unwrap();
+        let line = "no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc \
+                    ssh-ed25519 AAAAC3Nza1 cx-managed-peer";
+        let run = |input: &str| {
+            let mut c = Command::new("sh")
+                .args(["-c", RESTORE_KEY_SCRIPT])
+                .env("HOME", home.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            writeln!(c.stdin.take().unwrap(), "{input}").unwrap();
+            let out = c.wait_with_output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            )
+        };
+        // It runs as `sh -c '…'` under whatever login shell the account has.
+        assert!(!RESTORE_KEY_SCRIPT.contains('\''));
+        let file = home.path().join(".ssh/authorized_keys");
+        // A missing ~/.ssh (the case that lost the key) is created privately.
+        assert_eq!(run(line), (Some(0), "added".into()));
+        assert_eq!(run(line), (Some(0), "present".into()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{line}\n"));
+        // Other keys stay; a last line without a newline is not glued onto.
+        std::fs::write(&file, "ssh-ed25519 OTHER me@laptop").unwrap();
+        assert_eq!(run(line), (Some(0), "added".into()));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("ssh-ed25519 OTHER me@laptop\n{line}\n")
+        );
+        // The key under other options is the user's choice: refuse, leave it.
+        let mine = "restrict ssh-ed25519 AAAAC3Nza1 cx-managed-peer\n";
+        std::fs::write(&file, mine).unwrap();
+        assert_eq!(run(line), (Some(3), "conflict".into()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&home.path().join(".ssh")), 0o700);
+    }
+
     #[test]
     fn the_fastest_answering_route_wins() {
         use std::time::Duration;

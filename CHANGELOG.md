@@ -2,6 +2,22 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.3
+
+Sessions that show up at once, stop at once, and devices reached the fastest way that works.
+
+### Fixes
+- **Stopping a session is immediate.** `⌫⌫` fades the tile out at once and keeps it out until the stop answers; a failed stop brings it back with the reason. A session whose terminal has ended reads `ended`, refuses attach, and stops cleanly.
+- **Sessions another tool started on cx's server** (under its own name, without a cx record) preview, attach and stop instead of failing with "invalid managed session identity".
+- **Sessions appear promptly.** Unreachable devices no longer hold up this device's listing (two workers are kept for it), a watch's first list is used, and pushed lists keep agents' states current between reports.
+- **A paired device that lost cx's key is repaired.** When it refuses cx's key, cx puts its restricted key line back through your own SSH login (never prompting, only to the host key pinned at pairing, appending only); if that cannot log in, the notice says `cx add TARGET`. The device's reason reads `re-pair`.
+- **Map links have even dots**: bundled links share one trunk of dots, keep their dots past a label, and down branches stay red.
+
+### Changes
+- **A device is reached the fastest way that answers**: its own address, ssh config, overlay, LAN and `.local` are probed together (host key pinned), rechecked every 10 minutes and at once after a failure.
+- **Over SSH**, an unmeasured link uses reduced motion (the toast too), bunched wheel reports all scroll, and Ctrl+L redraws the whole screen.
+- **OUTSIDE CX rows carry no bar**: the title shows the selection, with a light wash (or `›` without truecolor). A selected tile's text never shifts.
+
 ## v0.8.2
 
 Tiles that scroll like a chat, a grid you can walk, folders you can type, and pins that mean something.

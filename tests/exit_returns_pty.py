@@ -37,7 +37,7 @@ def main():
             'echo "FAKE-CLAUDE ready: q quits"\nwhile read -r line; do [ "$line" = q ] && exit 0; done\n')
         (fake / 'claude').chmod(0o755)
         env.env['PATH'] = f"{fake}:{env.env.get('PATH', '/usr/bin:/bin')}"
-        local = dict(id='local', name='tranquility', target=None, account='fx', host='tranquility',
+        local = dict(id='local', name='thistledown', target=None, account='fx', host='thistledown',
                      status='unknown', observed_at=0)
         (env.state / 'devices.json').write_text(json.dumps([local]))
         sock = str(env.state / 'managed.sock')

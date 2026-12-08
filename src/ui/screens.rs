@@ -200,6 +200,11 @@ impl App {
         let nav = self.nav.borrow();
         nav.iter().find(|(_, a)| *a == id).map(|(r, _)| *r)
     }
+    /// When the notice on screen arrived, for its fade and slide; None with reduced
+    /// motion (it shows and leaves at once: on a slow link each frame of it costs).
+    pub(super) fn notice_start(&self) -> Option<Instant> {
+        self.notice_started.filter(|_| !self.motion.reduced())
+    }
     /// True while the expand or shrink plays.
     pub(super) fn expanding(&self, now: Instant) -> bool {
         self.expand
@@ -2164,7 +2169,7 @@ mod slot_tests {
     #[test]
     fn a_session_keeps_its_key_until_it_ends_and_new_ones_take_the_first_free() {
         let ids = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // The user's fleet holds `i t b r s`: sessions get the letters left.
+        // A typical fleet holds `i t b r s`: sessions get the letters left.
         let pool = crate::ui::views::mission::slots("itbrs".chars());
         assert_eq!(pool.iter().collect::<String>(), "dgqwyupzvm123456789");
         let a = assign_slots(&[], &ids(&["1", "2", "3"]), &pool);

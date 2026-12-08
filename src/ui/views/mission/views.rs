@@ -774,6 +774,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
                 if i == sel && armed(cx) {
                     stop_confirm(cx, buf, tr, x);
                 }
+                cx.fade(buf, tr, x.leaving);
             });
             if ci + 1 < cols && i + 1 < tiles_n as usize {
                 let y0 = top.max(0) as u16;
@@ -1460,6 +1461,7 @@ fn device_sessions_rows(
         if i == sel && armed(cx) {
             stop_confirm(cx, buf, row, x);
         }
+        cx.fade(buf, row, x.leaving);
         shown += 1;
         y += h + 1;
     }
@@ -1636,7 +1638,7 @@ pub(super) fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) 
 
 /// The launch row under a device's tiles: `start  c claude  x codex  n shell`, the same
 /// component, label column and colours as the empty panel's.
-/// `◆ 2 need you · innovation, creation  H devices`, ending at `right`: the other devices
+/// `◆ 2 need you · ironbridge, concerto  H devices`, ending at `right`: the other devices
 /// with a session waiting on you (the names go first when they do not fit; nothing when
 /// none waits or not even the count fits).
 fn elsewhere(cx: &Cx, buf: &mut Buffer, x0: u16, y: u16, right: u16, d: &LabDevice) {
@@ -1709,7 +1711,18 @@ fn outside_panel(
     sel: Option<usize>,
 ) -> u16 {
     let act = format!("outside:{}", d.id);
-    let lx = zone(cx, buf, x, y, right, "OUTSIDE CX", sel.is_some());
+    // (One-row entries: no bar beside the title or the picked row, only their ink.)
+    let lw = cx.label_by(
+        buf,
+        x,
+        y,
+        right.saturating_sub(x),
+        "OUTSIDE CX",
+        sel.is_some(),
+        false,
+    );
+    cx.rule(buf, x + lw + 1, right, y);
+    let lx = x + lw;
     let open = d.outside_open && !rows.is_empty();
     let chips: Vec<(&str, &str, &str)> = if open {
         vec![(cx.ret(), "move in", ""), ("U", "hide", act.as_str())]
@@ -1757,20 +1770,27 @@ fn outside_panel(
     for (i, r) in rows.iter().enumerate().skip(first).take(cap) {
         let picked = sel == Some(i);
         let ink = if picked {
-            cx.ink(Tok::Fg, 0.95)
+            cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD)
         } else {
             cx.ink(Tok::Muted, 0.95)
         };
-        cx.fill(
-            buf,
-            Rect::new(x, yy, right.saturating_sub(x), 1),
-            Style::default(),
-        );
-        if picked {
-            cx.bar(buf, x, yy, 1, cx.st(Tok::Accent));
+        // The picked row: a faint accent wash where colours blend, else a `›` mark.
+        let wash = if picked && cx.tc() {
+            cx.rgb_bg(super::mix(cx.bg0(), cx.rgb(Tok::Accent), 0.16))
+        } else {
+            Style::default()
+        };
+        cx.fill(buf, Rect::new(x, yy, right.saturating_sub(x), 1), wash);
+        if picked && !cx.tc() {
+            cx.put(buf, x, yy, 1, cx.g("›", ">"), cx.st(Tok::Accent));
         }
         let (p, tok) = cx.prov(r);
-        cx.put(buf, x + 2, yy, pw, p, cx.st(tok));
+        let pst = if picked {
+            cx.st(tok).add_modifier(Modifier::BOLD)
+        } else {
+            cx.st(tok)
+        };
+        cx.put(buf, x + 2, yy, pw, p, pst);
         // The age at the right edge; the stop question there while `⌫` arms.
         let tail = if picked && armed(cx) {
             format!("stop it?  {} again, any key keeps it", cx.g("⌫", "bksp"))
@@ -1789,6 +1809,7 @@ fn outside_panel(
         let room = tx.saturating_sub(fx + 2);
         let cwd = super::fit_left(&r.cwd, usize::from(room), cx.uni());
         cx.put(buf, fx, yy, room, &cwd, ink);
+        cx.fade(buf, Rect::new(x, yy, right.saturating_sub(x), 1), r.leaving);
         cx.hit(
             Rect::new(x, yy, right.saturating_sub(x), 1),
             format!("outside-row:{}:{}", d.id, r.id),
@@ -2111,7 +2132,7 @@ pub(super) fn attached(cx: &Cx, buf: &mut Buffer, x: &LabSession) {
     cx.hit(Rect::new(a.x, y, 3, 1), "hub");
     let sep = cx.g(" › ", " / ");
     bx += cx.put(buf, bx, y, 3, sep, cx.ink(Tok::Faint, 1.0));
-    // `cx › innovation › i a refactor transport`: the session's address sits before
+    // `cx › ironbridge › i a refactor transport`: the session's address sits before
     // its title exactly as on its tile (one address everywhere); phones drop the name.
     if let Some(d) = cx.s.device(&x.device).filter(|_| a.width >= 60) {
         let x0 = bx;
@@ -3484,7 +3505,7 @@ fn edge_of<'a>(cx: &Cx<'a>, id: &str) -> Option<(&'a LabEdge, bool)> {
 }
 
 fn edge_editor(cx: &Cx, buf: &mut Buffer, r: Rect, id: &str) {
-    // The id names the opener first (`i e t` opens `innovation-tranquility`), so the
+    // The id names the opener first (`i e t` opens `ironbridge-thistledown`), so the
     // opener's outbound direction is the first lane and takes the lowercase keys.
     let Some((e, flipped)) = edge_of(cx, id) else {
         return;
@@ -4171,6 +4192,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
             (k("+"), "invite"),
             (k("K"), "secrets"),
             (k("ctrl+\\"), "detach"),
+            (k("ctrl+l"), "redraw"),
         ],
     ));
     // The map's marks, where a map is drawn: strokes, then the device states (and, in

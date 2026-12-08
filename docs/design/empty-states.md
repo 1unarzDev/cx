@@ -1,7 +1,7 @@
 # Empty and sparse states
 
 Audit of every screen where cx has little or nothing to show, drawn from the lab
-fixtures `bare` (no sessions anywhere, an empty folder, no secrets), `ended` (creation's
+fixtures `bare` (no sessions anywhere, an empty folder, no secrets), `ended` (concerto's
 work has ended), `quiet` (everything has ended), `solo` (only this device), `nomesh` (plain SSH links) and `typical`
 (an unreachable device, an empty search), at 40x20, 80x24, 120x40 and 190x50, dark and
 light:
@@ -9,7 +9,7 @@ light:
 ```sh
 CX_LAB_SIZES=40x20,80x24,120x40,190x50 CX_LAB_VARIANTS=dark-truecolor,light-truecolor \
   CX_LAB_FIXTURES=bare,ended,quiet,solo,nomesh,typical \
-  tests/lab.sh empty "hub,device:creation,device:squirtle-jetson,files,secrets,palette:zzqx"
+  tests/lab.sh empty "hub,device:concerto,device:skimmer-gpu-box,files,secrets,palette:zzqx"
 ```
 
 The rule for all of them: an empty area is a chance to offer the next step, using data
@@ -20,12 +20,12 @@ every row is a key and a tap.
 
 | State | What it draws | What is wrong |
 |---|---|---|
-| Device with no sessions (creation), 80x24 and up | A dashed `╭╌╌╮` box filling the sessions zone, `new on c creation` and three stacked `c claude / x codex / n shell` rows, centred in up to 20 blank rows | The box is the loudest thing on the screen and holds three words. Rows of blank space inside a frame read as "broken", not "calm". The title repeats the device the header already names. No hierarchy: the three options are the only content, set flush left in a wide frame. |
+| Device with no sessions (concerto), 80x24 and up | A dashed `╭╌╌╮` box filling the sessions zone, `new on c concerto` and three stacked `c claude / x codex / n shell` rows, centred in up to 20 blank rows | The box is the loudest thing on the screen and holds three words. Rows of blank space inside a frame read as "broken", not "calm". The title repeats the device the header already names. No hierarchy: the three options are the only content, set flush left in a wide frame. |
 | Device with no sessions, 40x20 | `new  c claude  x codex  n shell` on one row | Fine as a row; nothing says what the device can run or what happened here before. |
 | Hub, no device has sessions | The same dashed box under SESSIONS, with `t c claude` addresses | Half the hub is an empty frame. The vitals strip right above it already offers `t then f files`; the box repeats the device name. |
 | Single device (solo) | Map is one node in an orbit; the dashed box takes the bottom 12-40 rows | At 190x50 the box is 35 rows of nothing. Nothing points at how to add a second device (`+ invite`) except the footer. |
 | No meshes | The map draws plain links; the device header says `no mesh · direct ssh` | Reads well. No change. |
-| Unreachable device (squirtle-jetson) | Header says `✕ no route · last seen 3h` twice (evidence line and metrics line), then the dashed box with `c x n`, which cannot work | The launch options are offered on a device that cannot start anything; the reason is repeated instead of the fix (`r retry`) being next to it. |
+| Unreachable device (skimmer-gpu-box) | Header says `✕ no route · last seen 3h` twice (evidence line and metrics line), then the dashed box with `c x n`, which cannot work | The launch options are offered on a device that cannot start anything; the reason is repeated instead of the fix (`r retry`) being next to it. |
 | Never had a session vs all ended | Identical: both show the empty dashed box | cx forgets what just ended. The most useful thing on an idle device (resume what you were doing, in that folder) is missing. |
 | Empty Files folder | yazi's `No items` centred in the current column | Correct yazi behaviour, but a dead end: no hint that `a` creates or that `'` switches device. |
 | Keys with no secrets | `h new secret` and one line about Cloudflare, then 20 blank rows; the footer offers `a s d g set` for cards that do not exist | The footer's slot keys do nothing. Nothing says what a secret is for (sessions' env vars, mesh tokens). |
@@ -45,7 +45,7 @@ device's history keeps a muted `earlier` row above it. Top to bottom, each part 
 1. **Launch row**: `start  c claude   x codex   n shell`, each provider word in its
    colour, its key as a keycap. It is the same component (word, colours, label column)
    as the row under a device's tiles. On the hub the device is said once, in the grammar
-   of the vitals strip: `start on  t tranquility then  c claude  x codex  n shell  f files`
+   of the vitals strip: `start on  t thistledown then  c claude  x codex  n shell  f files`
    (the strip's own `t then f files` hint gives way to it); the keys after `then` are
    drawn quiet (muted, not the accent), so only the first-press keys look primary. Other
    devices are not listed: the map (or the phone's tree) right above already shows each
@@ -93,7 +93,7 @@ The other states:
   to it). What it last ran and its folders show as a quiet history: `earlier  shell
   record run-0412 · ~/bags · 3h ago`, `recent  ~/ros_ws`, muted, with no key column at
   all (not options with missing keys). The footer drops `f files` and `e link` there.
-  Fixture `ended`, squirtle-jetson.
+  Fixture `ended`, skimmer-gpu-box.
 - **Empty Files folder**: under yazi's `No items` (its own place, the column's first
   row), `a create   ' other device`, keys in which-key's colour, both keys yazi already
   binds; a narrow column (phones) stacks them, one centred row each.

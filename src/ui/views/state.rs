@@ -217,6 +217,8 @@ pub struct LabSession {
     /// A row of its device's OUTSIDE CX panel (listed only while it is open), never a
     /// tile; after the tiles in `sessions`.
     pub outside_row: bool,
+    /// A stopped session fading out of its list: thousandths of the fade (0: none).
+    pub leaving: u16,
     /// Pinned (`P`): first among its device's tiles, marked, and in Ctrl+P's Pinned.
     pub pinned: bool,
 }
@@ -419,6 +421,7 @@ impl LabState {
             "nomesh" => Some(nomesh()),
             "crowded" => Some(crowded()),
             "outside" => Some(outside()),
+            "outside-open" => Some(outside_open()),
             "busy" => Some(busy()),
             _ => {
                 let n: usize = name.strip_prefix("nebula-")?.parse().ok()?;

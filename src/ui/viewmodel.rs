@@ -517,8 +517,11 @@ fn session_state(app: &App, d: usize, s: &Session) -> SessionState {
         status if !status.starts_with('+') => return SessionState::Unknown,
         _ => {}
     }
+    if pane_ended(s) {
+        return SessionState::Exited;
+    }
     // Activity from an old listing says nothing about now.
-    if s.activity.is_some() && !session_activity_current(&app.work[d]) {
+    if s.activity.is_some() && !session_activity_current(app, d) {
         return SessionState::Unknown;
     }
     match s.activity.as_deref() {
@@ -527,6 +530,12 @@ fn session_state(app: &App, d: usize, s: &Session) -> SessionState {
         _ if session_busy(s) => SessionState::Running,
         _ => SessionState::Idle,
     }
+}
+
+/// A listed cx session whose shown pane has ended: what it ran is gone (its process
+/// start reads `unknown`), so it can only be stopped, never attached or previewed.
+pub(super) fn pane_ended(s: &Session) -> bool {
+    !s.external && s.started.ends_with(":unknown")
 }
 
 /// Every live session, in each device's listing order (its slots), with its last frame
@@ -550,7 +559,9 @@ fn sessions(app: &App) -> Vec<LabSession> {
             .chain(outside.into_iter().map(|s| (s, None, true)));
         for (s, slot, outside_row) in rows {
             let key = workspaces::runtime_key(s);
-            let (screen, cols) = if live.as_ref() == Some(&(d, key.clone()))
+            let (screen, cols) = if pane_ended(s) {
+                (Vec::new(), 0)
+            } else if live.as_ref() == Some(&(d, key.clone()))
                 && !app.session_preview_lines().is_empty()
             {
                 (
@@ -572,6 +583,8 @@ fn sessions(app: &App) -> Vec<LabSession> {
                 Some(status(app, d).1)
             } else if external {
                 Some(external_note(app, d))
+            } else if pane_ended(s) {
+                Some("ended · ⌫ ⌫ removes it".to_string())
             } else {
                 None
             };
@@ -616,6 +629,12 @@ fn sessions(app: &App) -> Vec<LabSession> {
                 key: slot,
                 outside_row,
                 pinned: app.pinned(d, s),
+                leaving: app
+                    .leaving
+                    .as_ref()
+                    .filter(|l| l.d == d && l.key == workspaces::runtime_key(s))
+                    .and_then(|l| l.progress(std::time::Instant::now()))
+                    .map_or(0, |t| (t * 1000.0).max(1.0) as u16),
             });
         }
     }
@@ -650,7 +669,9 @@ fn external_note(app: &App, d: usize) -> String {
 /// A failure in a word, for the map's quiet row under a device.
 fn short_reason(e: &str) -> &'static str {
     let e = e.to_ascii_lowercase();
-    if e.contains("does not resolve") {
+    if e.contains("re-pair") {
+        "re-pair"
+    } else if e.contains("does not resolve") {
         "dns"
     } else if e.contains("refused") {
         "refused"
@@ -702,6 +723,7 @@ fn ended(app: &App) -> Vec<LabSession> {
                 key: None,
                 outside_row: false,
                 pinned: app.pinned(d, s),
+                leaving: 0,
             })
         })
         .collect()
@@ -1024,8 +1046,8 @@ pub(super) mod tests {
         let (tx, _) = mpsc::sync_channel(64);
         let mut a = App::new(
             vec![
-                device("local", "tranquility", false),
-                device("inno", "innovation", true),
+                device("local", "thistledown", false),
+                device("ironbridge", "ironbridge", true),
                 device("nas", "nas", true),
             ],
             tx,
@@ -1064,7 +1086,7 @@ pub(super) mod tests {
         let a = hub_app();
         assert_eq!(a.view, View::Network);
         let t = text(&a, 120, 40);
-        for name in ["tranquility", "innovation", "nas"] {
+        for name in ["thistledown", "ironbridge", "nas"] {
             assert!(t.contains(name), "{name} missing:\n{t}");
         }
         // (No `NETWORK lan` header strip over the map.)

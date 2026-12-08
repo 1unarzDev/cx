@@ -532,7 +532,8 @@ pub(super) fn thumb_with(
     cx.fill(buf, r, Style::default());
     pick_bar(cx, buf, r, pick);
     let d = cx.s.device(&x.device);
-    let left = r.x + 1 + u16::from(pick.is_some());
+    // (The bar's column stays reserved, so picking a tile never shifts its text.)
+    let left = r.x + 2;
     let right = r.right().saturating_sub(1);
     // Header: the key that opens it here, its device, title, state.
     let mut hx = left;

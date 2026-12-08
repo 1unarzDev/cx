@@ -39,8 +39,20 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
-        // A key never waits for the expand or shrink: it ends it.
+        // A key never waits for the expand or shrink, or a stopped tile's fade: it ends
+        // them.
         self.expand = None;
+        self.finish_leave();
+        // Ctrl+L: the whole screen again, as a shell does (a garbled frame over a
+        // lossy link); a focused terminal or secret entry keeps it.
+        if key.code == KeyCode::Char('l')
+            && key.modifiers == KeyModifiers::CONTROL
+            && !self.pane_focused()
+            && !self.secret_entry_open()
+        {
+            self.repaint = true;
+            return;
+        }
         // Any key brings the selected tile back into sight on the next frame (after the
         // wheel scrolled it away, or a move and its way back between two frames).
         let mut sc = self.tile_scroll.get();
@@ -445,8 +457,75 @@ impl App {
             self.stop_refused(cap);
             return;
         }
-        self.send(d, op);
-        self.set_notice("Stopping confirmed session…".into());
+        if !self.send(d, op.clone()) {
+            self.set_notice("Refresh queue busy; the session was not stopped".into());
+            return;
+        }
+        // Its tile leaves now (fading where it was, unless motion is reduced) and stays
+        // out of every listing until the stop answers.
+        let key = workspaces::runtime_key(&session);
+        self.stopping.push(Stopping {
+            device: self.devices[d].id.clone(),
+            key: key.clone(),
+            op: serde_json::to_string(&op).unwrap_or_default(),
+        });
+        if self.motion.reduced() {
+            self.drop_session(d, &key);
+        } else {
+            self.finish_leave();
+            self.leaving = Some(motion::Leave {
+                d,
+                key,
+                start: Instant::now(),
+            });
+        }
+        self.set_notice(format!("Stopping {}…", session_preview::label(&session)));
+    }
+    /// End the fade in flight: its row leaves the list now.
+    pub(super) fn finish_leave(&mut self) {
+        if let Some(l) = self.leaving.take() {
+            if l.d < self.work.len() {
+                self.drop_session(l.d, &l.key);
+            }
+        }
+    }
+    /// Whether `s` on device `d` was stopped and its stop has not answered yet.
+    pub(super) fn is_stopping(&self, d: usize, s: &Session) -> bool {
+        if self.stopping.is_empty() {
+            return false;
+        }
+        let key = workspaces::runtime_key(s);
+        let id = &self.devices[d].id;
+        self.stopping
+            .iter()
+            .any(|x| &x.device == id && x.key == key)
+    }
+    /// A stop answered: its session lists again as its device says. One that failed
+    /// comes back (its fade, if still playing, ends without taking its row).
+    pub(super) fn stop_answered(&mut self, d: usize, op: &Operation, failed: bool) {
+        let json = serde_json::to_string(op).unwrap_or_default();
+        let id = self.devices[d].id.clone();
+        let Some(at) = self
+            .stopping
+            .iter()
+            .position(|x| x.device == id && x.op == json)
+        else {
+            return;
+        };
+        let gone = self.stopping.remove(at);
+        if failed {
+            if self
+                .leaving
+                .as_ref()
+                .is_some_and(|l| l.d == d && l.key == gone.key)
+            {
+                self.leaving = None;
+            }
+            self.work[d].loading = self.send(d, Operation::Sessions);
+            if matches!(op, Operation::StopExternal { .. }) {
+                self.externals_changed(d);
+            }
+        }
     }
     pub(super) fn switch_pane(&mut self) {
         std::mem::swap(&mut self.browser, &mut self.other_browser);

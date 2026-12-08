@@ -164,13 +164,22 @@ impl App {
     /// A terminal its device says no longer exists: its tile goes now (the next
     /// listing reconciles), the selection stays where it was, the screen stays put.
     pub(super) fn session_gone(&mut self, d: usize, key: &str) {
-        let Some(at) = self.work[d]
-            .sessions
-            .iter()
-            .position(|s| runtime_key(s) == key)
-        else {
+        let Some(gone) = self.drop_session(d, key) else {
             return;
         };
+        self.set_notice(format!("{} ended · removed", session_preview::label(&gone)));
+        if !is_discovered_external(&gone) {
+            // Its folder stays offered for a resume, as when a listing drops it.
+            self.note_ended(d, vec![gone]);
+        }
+    }
+    /// Take a session's row out of its device's list, the selection kept where it was
+    /// (or, when it was on that row, moved to its neighbour on screen).
+    pub(super) fn drop_session(&mut self, d: usize, key: &str) -> Option<Session> {
+        let at = self.work[d]
+            .sessions
+            .iter()
+            .position(|s| runtime_key(s) == key)?;
         let selected = self.selected_session().map(|(i, s)| (i, runtime_key(&s)));
         // Its neighbour on screen (the next tile, else the one before): where the
         // selection goes when it was on the one that ended.
@@ -186,11 +195,6 @@ impl App {
                 .cloned()
         });
         let gone = self.work[d].sessions.remove(at);
-        self.set_notice(format!("{} ended · removed", session_preview::label(&gone)));
-        if !is_discovered_external(&gone) {
-            // Its folder stays offered for a resume, as when a listing drops it.
-            self.note_ended(d, vec![gone]);
-        }
         match selected {
             Some((i, k)) if (i, k.as_str()) != (d, key) => {
                 self.reconcile_session_selection(Some((i, k)))
@@ -200,6 +204,7 @@ impl App {
                 None => self.selected = self.session_rows().len(),
             },
         }
+        Some(gone)
     }
     /// The 3 s list poll of the picker and device views (other devices every 9 s from a
     /// device's screen); the open device's outside
@@ -268,6 +273,14 @@ impl App {
                 self.adopt_external_session(d, s);
                 return;
             }
+        }
+        // What it ran is gone: nothing to attach to (`⌫ ⌫` removes it).
+        if crate::ui::viewmodel::pane_ended(&s) {
+            self.set_notice(format!(
+                "{} has ended · ⌫ ⌫ removes it",
+                session_preview::label(&s)
+            ));
+            return;
         }
         self.check_session(d, s, watch);
     }

@@ -863,7 +863,7 @@ mod route_tests {
     use super::*;
     #[test]
     fn jump_routes_are_bounded_validated_and_acyclic() {
-        assert!(validate_route("robot@192.168.0.2", &["tranquility".into()]).is_ok());
+        assert!(validate_route("robot@192.168.0.2", &["thistledown".into()]).is_ok());
         for hops in [
             vec!["robot".into()],
             vec!["gateway".into(), "gateway".into()],
@@ -1471,7 +1471,7 @@ mod control_tests {
     #[test]
     fn fallback_addresses_pin_the_original_host_key() {
         isolate_test_state();
-        let t = "me@innovation.mesh.example.invalid";
+        let t = "me@ironbridge.mesh.example.invalid";
         update_addresses(t, |a| {
             a.overlay = Some("100.96.0.12".into());
             a.lan = Some("bad host;rm".into());
@@ -1493,7 +1493,7 @@ mod control_tests {
         assert!(!plain.iter().any(|a| a.starts_with("HostName=")));
         update_addresses(t, |a| {
             a.via = Some("100.96.0.12".into());
-            a.alias = Some("innovation.mesh.example.invalid".into());
+            a.alias = Some("ironbridge.mesh.example.invalid".into());
         })
         .unwrap();
         // Remembered across a reload of the state file.
@@ -1510,7 +1510,7 @@ mod control_tests {
                 "-o",
                 "HostName=100.96.0.12",
                 "-o",
-                "HostKeyAlias=innovation.mesh.example.invalid",
+                "HostKeyAlias=ironbridge.mesh.example.invalid",
                 "-o",
                 "StrictHostKeyChecking=yes",
                 "-o",

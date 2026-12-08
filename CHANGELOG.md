@@ -2,6 +2,22 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.2
+
+Tiles that scroll like a chat, a grid you can walk, folders you can type, and pins that mean something.
+
+### Features
+- **Type a path where an agent starts.** In `claude in` (and every agent's), a query that looks like a path (`~/`, `/srv/`, `./`, `src/`) lists that folder's folders on the device, fuzzy-matched on what follows the last `/`, remote devices too. Tab (or Right at the end of the query) completes the selected folder as a shell does; Enter starts there. Without a path, Tab still browses the folder in Files.
+- **Pinned sessions come first.** `P` keeps a session at the top of its device's tiles, marked `✦` (`pin` without Unicode), without changing its key, and Ctrl+P opens on a Pinned section. A pinned session that has ended stays there: Enter starts the same agent afresh in its folder on its device (never a resume).
+
+### Changes
+- **The tiles scroll by lines and glide**, as a chat's history does: tiles at the edges show in part, and the view slides a few lines a frame to its place (at once with reduced motion). The wheel scrolls three lines a notch and leaves the selection where it is; the next key brings it back into sight.
+- **Another panel keeps the tiles where they were.** Ctrl+j to LINKS or OUTSIDE CX no longer scrolls SESSIONS back to the top.
+- **`h j k l` and the arrows move through the tiles as a grid**: along a row and down a column, never wrapping round a row's end; down onto a shorter last row lands on its last tile.
+- **Ctrl+Down and Ctrl+Up change panel** too (with Ctrl+j/k and Tab).
+- **`r` renames on a device's screen** (the selected tile, as in peek; F2 still does). It is never a device's or a session's letter now; a device that had `r` takes the next free letter.
+- **agy reads "antigravity"** where an agent starts, on the start row and in help.
+
 ## v0.8.1
 
 Panels you leave on purpose, tiles you can read, and only the outside terminals cx can take.
@@ -67,7 +83,7 @@ A moved terminal's new window looks and sits like the old one.
 Every device a letter away from any device, agents that ask where, and a device map that goes somewhere.
 
 ### Features
-- **Device letters work on every device's screen.** Another device's letter opens its screen straight from the one you are on (`t` for tranquility from innovation), as from the picker; the map under a device's sessions is a way there too (Tab, then Enter on a node, or a tap). Each device takes the first free letter of its name: a device screen's own keys come first (`c x a o n`, `f` files, `e` links, `h j k l`), then devices, then sessions get the letters left, home row first, then the digits. With innovation, tranquility, blastoise-odroid, creation and blastoise-jetson that is `i t b r s`; sessions get `d g q w y u p z v m`, `1`–`9`.
+- **Device letters work on every device's screen.** Another device's letter opens its screen straight from the one you are on (`t` for thistledown from ironbridge), as from the picker; the map under a device's sessions is a way there too (Tab, then Enter on a node, or a tap). Each device takes the first free letter of its name: a device screen's own keys come first (`c x a o n`, `f` files, `e` links, `h j k l`), then devices, then sessions get the letters left, home row first, then the digits. With a typical five-device fleet that is `i t b r s`; sessions get `d g q w y u p z v m`, `1`–`9`.
 - **The rarer device-screen verbs moved to Shift** to free those letters: `R` retry, `W` watch, `P` pin, `S` subagents and tasks, `B` access (`E` and `D` as before).
 - **Agents ask where first.** `c x a o` (and `C X A O` to resume) open a folder list for that device (`claude in ▏`): where its keys used to start on top (the folder cx was started in, on this device), then its running sessions' folders, cx's recent ones and the device's own zoxide folders. Type to filter, Enter starts the agent there, Tab browses the folder in Files instead; `c` Enter is the old one-step launch. `n` still starts a shell at once. A device's zoxide folders need this cx's helper there (`recent-folders-v1`); older helpers list cx's own folders.
 
@@ -78,7 +94,7 @@ cx opens on the device you are on, and terminals outside cx stop crowding it.
 ### Features
 - **cx opens on this device's screen.** Plain `cx` now opens the screen of the machine you ran it on (its sessions, launch keys and links) instead of the all-devices hub, whose tiles repeated every device's screen. `c x a o n` start there in the folder cx was started in, as before.
 - **The hub is now the device picker.** `H` (from any screen, Files included) shows the network map, the selected device's vitals, its first sessions as large live screens (only that device's, changing as you move between nodes) and the alert ticker: a device's letter (or `⏎` on its node) opens its screen and `esc` goes back to the device you came from. Esc on another device's screen goes to this device's, and so does Esc Esc from anywhere; on this device's own screen Esc does nothing (Ctrl+C still quits). After a detach you return to that session's device, its tile selected.
-- **Sessions that need you elsewhere still show.** When a session on another device is waiting on you, the end of the SESSIONS rule says so in amber (`◆ 1 needs you · innovation  H i go`, or `H devices` for several); other devices are checked every 9 s while you are on a device's screen.
+- **Sessions that need you elsewhere still show.** When a session on another device is waiting on you, the end of the SESSIONS rule says so in amber (`◆ 1 needs you · ironbridge  H i go`, or `H devices` for several); other devices are checked every 9 s while you are on a device's screen.
 - **The map is the device screen's picture.** Under a device's sessions its network map grows into the rows it has (two fifths of a large screen), without a `LINKS` heading until Tab gives it the keys; tiles stop at a calm height instead of stretching.
 - **Terminals outside cx fold into one chip.** Shells and agents that cx did not start no longer take tiles and session keys: a device's screen shows one `+N outside cx  ⏎ show` chip at the end of its `start` row (on its own row on phones or with nothing running). Select it (Down from the tiles) and press Enter to show them, then Enter on one moves it into cx as before; Enter on the row again, or leaving the device, folds them. Only the open device is scanned for them.
 

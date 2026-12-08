@@ -590,6 +590,15 @@ struct CommandPanel {
     /// Close on a 0 exit (Files `;`, yazi's non-blocking shell).
     quiet: bool,
 }
+/// A stop sent and not yet answered: its device, its session's runtime key and the
+/// request itself (its reply names it).
+#[derive(Debug)]
+struct Stopping {
+    device: String,
+    key: String,
+    op: String,
+}
+
 struct App {
     session_preview: session_preview::Snapshot,
     session_list: activity::State,
@@ -796,6 +805,14 @@ struct App {
     ended: Vec<(String, Session, u64)>,
     /// The attach expand or detach shrink in flight (`motion::Expand`).
     expand: Option<motion::Expand>,
+    /// A stopped session's tile fading out (see [`motion::Leave`]).
+    leaving: Option<motion::Leave>,
+    /// Ctrl+L asked for every cell drawn again.
+    repaint: bool,
+    /// Sessions stopped and awaiting their stop's reply, by device id and runtime key:
+    /// left out of every listing until then, so a listing already on its way never
+    /// puts one back. A failed stop lists it again.
+    stopping: Vec<Stopping>,
     /// The pending attach's command, prepared while its tile grows (by runtime key).
     attach_prep: Option<AttachPrep>,
     last_esc: Option<Instant>,
@@ -994,6 +1011,9 @@ impl App {
             returned: None,
             ended: Vec::new(),
             expand: None,
+            leaving: None,
+            repaint: false,
+            stopping: Default::default(),
             attach_prep: None,
             last_esc: None,
             onboarding_dismissed: false,
@@ -1657,10 +1677,16 @@ fn popup(area: Rect, width: u16, height: u16) -> Rect {
         h,
     )
 }
-fn session_activity_current(cache: &Cached) -> bool {
+/// Whether device `d`'s listing still says what its sessions do now: under 5 s old, or
+/// while its list is pushed, under 35 s (a watch sends at once on any change and at
+/// least every 30 s, so silence there means nothing changed: an idle agent stays idle
+/// rather than turning unknown 5 s after each listing).
+fn session_activity_current(app: &App, d: usize) -> bool {
+    let cache = &app.work[d];
+    let age = transport::now().saturating_sub(cache.fetched);
     cache.error.is_none()
         && cache.fetched > 0
-        && transport::now().saturating_sub(cache.fetched) <= 5
+        && (age <= 5 || (age <= 35 && app.sessions_pushed(d)))
 }
 fn session_busy(session: &Session) -> bool {
     matches!(

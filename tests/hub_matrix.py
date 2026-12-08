@@ -24,7 +24,7 @@ has no mesh, long names and eight sessions.
 
 Each capture (config x tier x size) is kept as text, cell JSON and PNG under
 ~/.cache/cx-hub-matrix/<run>/, with contact.png (dark) and contact-<tier>.png sheets.
-`fleet-5` is the user's own: every device direct, none in a cx-deployed mesh, two reached
+`fleet-5` is a typical fleet: every device direct, none in a cx-deployed mesh, two reached
 over WARP (an overlay address and a mesh DNS name), two never seen.
 
 Checks per capture: the viewer is alive (no panic); device labels never overlap; every
@@ -45,7 +45,7 @@ import pty_lib  # noqa: E402
 SIZES = [(40, 20), (60, 30), (80, 24), (95, 50), (120, 40), (190, 50)]
 TIERS = ['dark', 'light', '16', 'ascii']
 LAB_VARIANT = {'dark': 'dark-truecolor', 'light': 'light-truecolor', '16': 'dark-16', 'ascii': 'ascii'}
-NAMES = ['innovation', 'creation', 'nas', 'laptop-guest', 'blastoise-odroid', 'squirtle-jetson',
+NAMES = ['ironbridge', 'concerto', 'nas', 'laptop-guest', 'bramble-arm-node', 'skimmer-gpu-box',
          'render-farm-a', 'render-farm-b', 'pixel-9-termux', 'homeassistant', 'ci-runner-arm64',
          'ci-runner-x86', 'drone-ground', 'lab-bench-scope', 'charmander-rpi5', 'bulbasaur-orin',
          'studio-mac-mini', 'old-thinkpad', 'vps-fra1', 'ipad-blink', 'picker-robot-07',
@@ -95,22 +95,22 @@ def configs():
     four = [('local', s) for s in STATES]
     welcome = dict(nebula(1, []), name='welcome', lab=None)
     out = [welcome, nebula(1, [('local', 'idle')]), nebula(3, four), nebula(5, four),
-           nebula(7, four + [('innovation', 'working'), ('innovation', 'idle')]),
+           nebula(7, four + [('ironbridge', 'working'), ('ironbridge', 'idle')]),
            nebula(10, four), nebula(15, four[:2]), nebula(25, four)]
     long5 = dict(name='long-5', lab=None, meshes=0, temp=None, sessions=four + four,
                  devices=[dict(name=nm, state='down' if i == 3 else 'up', mesh=None, lan=i == 1,
                                relay=None, seen=7200, temp=None, cpu=0.3 + 0.1 * i)
                           for i, nm in enumerate(LONG)])
     out.append(long5)
-    # The user's own fleet: every device direct (no cx-deployed mesh), two of them reached
+    # A typical fleet: every device direct (no cx-deployed mesh), two of them reached
     # over Cloudflare WARP (an overlay address, a mesh DNS name), two never seen.
     direct = dict(mesh=None, lan=False, relay=None, temp=None)
     fleet5 = dict(name='fleet-5', lab=None, meshes=0, temp=47.0, sessions=four,
-                  devices=[dict(direct, name='innovation', state='up', target='fx@100.96.0.21', seen=3, cpu=.4),
-                           dict(direct, name='creation', state='up', target='fx@creation.mesh.example.net',
+                  devices=[dict(direct, name='ironbridge', state='up', target='fx@100.96.0.21', seen=3, cpu=.4),
+                           dict(direct, name='concerto', state='up', target='fx@concerto.mesh.example.net',
                                 seen=3, cpu=.2),
-                           dict(direct, name='blastoise-jetson', state='hang', seen=None, cpu=.1),
-                           dict(direct, name='blastoise-odroid', state='down', seen=None, cpu=.1)])
+                           dict(direct, name='bramble-gpu-node', state='hang', seen=None, cpu=.1),
+                           dict(direct, name='bramble-arm-node', state='down', seen=None, cpu=.1)])
     out.append(fleet5)
     return {c['name']: c for c in out}
 
@@ -223,7 +223,7 @@ class Fleet:
         cfg = self.cfg
         pty_lib.metrics_fixture(self.root / 'proc/local', busy=300, total=1000, temp=cfg['temp'],
                                 os_release='ID=arch\n')
-        devices = [dict(id='local', name='tranquility', target=None, account='fx', host='tranquility',
+        devices = [dict(id='local', name='thistledown', target=None, account='fx', host='thistledown',
                         status='unknown', observed_at=0)]
         table, routes, seen, pins, warp, tail = {}, {}, [], {}, [], {}
         for i, d in enumerate(cfg['devices']):
@@ -277,7 +277,7 @@ class Fleet:
         if tail:
             (self.root / 'tailnet.json').write_text(json.dumps(dict(
                 BackendState='Running', CurrentTailnet=dict(Name='tailnet', MagicDNSSuffix='tailnet.ts.net'),
-                Self=dict(HostName='tranquility', DNSName='tranquility.tailnet.ts.net.',
+                Self=dict(HostName='thistledown', DNSName='thistledown.tailnet.ts.net.',
                           TailscaleIPs=['100.100.0.1'], Online=True, OS='linux'), Peer=tail)))
         if warp:
             self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Worker)
@@ -543,7 +543,7 @@ def check(cfg, tier, size, text, dump, alive, lab):
     lines = text.split('\n')
     if not alive or 'panicked' in text:
         return ['viewer died or panicked']
-    names = ['tranquility'] + [d['name'] for d in cfg['devices']]
+    names = ['thistledown'] + [d['name'] for d in cfg['devices']]
     welcome = len(names) == 1 and not cfg['sessions']
     strip = strip_row(lines)
     band = strip if strip is not None else max(rows - 3, 1)

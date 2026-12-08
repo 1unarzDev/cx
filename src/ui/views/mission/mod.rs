@@ -655,6 +655,37 @@ impl<'a> Cx<'a> {
             }
         }
     }
+    /// A stopped session's tile fading out: every cell of `r` blended toward the
+    /// background by `t` (0..1000, thousandths), then cleared past most of the way. Without
+    /// blends (16 colours, no colour) the tile clears at the fade's midpoint.
+    pub fn fade(&self, buf: &mut Buffer, r: Rect, t: u16) {
+        if t == 0 {
+            return;
+        }
+        let r = r.intersection(buf.area);
+        let t = f32::from(t.min(1000)) / 1000.0;
+        if !self.tc() || t >= 0.85 {
+            if t >= 0.5 {
+                self.fill(buf, r, Style::default());
+            }
+            return;
+        }
+        let bg = self.bg0();
+        let toward = |c: Color| match c {
+            Color::Rgb(r, g, b) => {
+                let (r, g, b) = mix((r, g, b), bg, t);
+                Color::Rgb(r, g, b)
+            }
+            other => other,
+        };
+        for y in r.top()..r.bottom() {
+            for x in r.left()..r.right() {
+                let c = &mut buf[(x, y)];
+                c.fg = toward(c.fg);
+                c.bg = toward(c.bg);
+            }
+        }
+    }
     /// Patch a style over existing cells (keeps symbols).
     pub fn paint(&self, buf: &mut Buffer, r: Rect, st: Style) {
         let r = r.intersection(buf.area);
@@ -834,9 +865,24 @@ impl<'a> Cx<'a> {
         text: &str,
         focused: bool,
     ) -> u16 {
+        self.label_by(buf, x, y, max, text, focused, true)
+    }
+    /// [`Cx::label`], its focus shown by the title's ink alone when `barred` is false
+    /// (a zone of one-row entries, where a bar beside its title reads as a stray mark).
+    #[allow(clippy::too_many_arguments)]
+    pub fn label_by(
+        &self,
+        buf: &mut Buffer,
+        x: u16,
+        y: u16,
+        max: u16,
+        text: &str,
+        focused: bool,
+        barred: bool,
+    ) -> u16 {
         let (bar, st) = if focused {
             (
-                self.g("▌", "  "),
+                if barred { self.g("▌", "  ") } else { " " },
                 self.st(Tok::Accent).add_modifier(Modifier::BOLD),
             )
         } else {

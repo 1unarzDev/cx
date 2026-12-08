@@ -748,7 +748,7 @@ impl std::fmt::Display for ConnectionFailure {
             Self::Unresolved => "Name does not resolve (DNS) · check its address, then Refresh",
             Self::Refused => "SSH connection refused · check that its SSH server runs, then Refresh",
             Self::Unreachable => "No route or connect timed out · check its connection, then Refresh",
-            Self::Authentication => "SSH authentication failed · unlock or authenticate, then Refresh",
+            Self::Authentication => "SSH authentication failed",
             Self::HostKey => "SSH host identity could not be verified · review the host key before reconnecting",
             Self::MissingHelper => "cx helper unavailable on device · run cx add to repair enrollment",
             Self::Closed => "Session metadata connection closed · Refresh to reconnect; terminal state is unconfirmed",
@@ -967,7 +967,7 @@ pub fn list_pages(
     }
 }
 fn request_once(d: &Device, op: Operation, hover: bool) -> Result<serde_json::Value> {
-    let result = request_attempt(d, op, hover);
+    let result = request_attempt(d, op, hover).map_err(|error| repair_hint(d, error));
     if let (Err(error), Some(target)) = (&result, &d.target) {
         if matches!(
             error.downcast_ref::<ConnectionFailure>(),
@@ -977,21 +977,154 @@ fn request_once(d: &Device, op: Operation, hover: bool) -> Result<serde_json::Va
                     | ConnectionFailure::Unreachable
             )
         ) {
-            find_fallback(d, target);
+            pick_route(d, target, true);
         }
+    } else if let (Ok(_), Some(target)) = (&result, &d.target) {
+        // A device that works: now and then, whether another way is faster.
+        pick_route(d, target, false);
     }
     result
 }
 
-/// After `target` did not resolve or connect: in the background, try the addresses cx
-/// has seen the device answer on, in order: the user's ssh config resolution of its
-/// name and host, its last overlay address, its last LAN address, then `<host>.local`
-/// (mDNS). Each probe is a BatchMode `exit 0` that must present the host key pinned
-/// for the original host name (`HostKeyAlias`); the first that answers is remembered
-/// (`store::Addresses::via`) and every later connection uses it. A remembered address
-/// that fails is forgotten first. At most one search per target every 30 s; never
-/// changes networking or DNS configuration.
-fn find_fallback(d: &Device, target: &str) {
+/// What to do about a refused login: unlock or authenticate (your own keys), or, for
+/// an enrolled peer refusing cx's own key (it never uses yours there), pair again.
+fn repair_hint(d: &Device, error: anyhow::Error) -> anyhow::Error {
+    let Some(target) = d.target.as_deref() else {
+        return error;
+    };
+    if error.downcast_ref::<ConnectionFailure>() != Some(&ConnectionFailure::Authentication) {
+        return error;
+    }
+    if matches!(crate::peer_ssh::options(target), Ok(Some(_))) {
+        restore_key_soon(d, target);
+        error.context(format!(
+            "{} no longer accepts cx's key · putting it back through your own SSH login; \
+             if that needs a password: cx add {target}",
+            d.name
+        ))
+    } else {
+        error.context("unlock or authenticate, then Refresh")
+    }
+}
+
+/// Appends cx's restricted key line (read from stdin) to the account's
+/// authorized_keys unless it is there; refuses (exit 3) when another line already
+/// names the key, and never rewrites a line. POSIX sh, no single quotes (it runs
+/// as `sh -c '…'` under any login shell); nothing of it comes from the device.
+const RESTORE_KEY_SCRIPT: &str = "set -e; umask 077; read -r line; d=\"$HOME/.ssh\"; \
+f=\"$d/authorized_keys\"; mkdir -p \"$d\"; chmod 700 \"$d\"; [ -e \"$f\" ] || : > \"$f\"; \
+[ -f \"$f\" ] && [ ! -L \"$f\" ] || exit 4; \
+key=$(printf \"%s\\n\" \"$line\" | cut -d \" \" -f 2,3); \
+if grep -qxF \"$line\" \"$f\"; then echo present; exit 0; fi; \
+if grep -qF \"$key\" \"$f\"; then echo conflict; exit 3; fi; \
+if [ -s \"$f\" ] && [ -n \"$(tail -c 1 \"$f\")\" ]; then echo >> \"$f\"; fi; \
+printf \"%s\\n\" \"$line\" >> \"$f\"; chmod 600 \"$f\"; echo added";
+
+/// A paired device that refused cx's key (its `~/.ssh` was recreated, say): once
+/// per 10 min, in the background, cx puts its own restricted key line back through
+/// the user's own SSH login to it. Never prompts (BatchMode: a login that needs a
+/// password or a locked key fails and `cx add` stays the way), only reaches a host
+/// presenting the host key pinned at pairing, only appends cx's exact managed line,
+/// and only where this device's edge policy allows SSH to it.
+fn restore_key_soon(d: &Device, target: &str) {
+    static TRIED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::LazyLock::new(Default::default);
+    {
+        let Ok(mut tried) = TRIED.lock() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        tried.retain(|_, at| now.duration_since(*at) < ROUTE_RECHECK);
+        if tried.contains_key(target) || tried.len() >= 64 {
+            return;
+        }
+        tried.insert(target.to_owned(), now);
+    }
+    let d = d.clone();
+    let target = target.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("cx-restore-key".into())
+        .spawn(move || {
+            let _ = restore_key(&d, &target);
+        });
+}
+
+/// See [`restore_key_soon`]. Ok(true) once cx's line is on the device.
+fn restore_key(d: &Device, target: &str) -> Result<bool> {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    crate::edges::guard(d)?;
+    let (_, known_hosts) = crate::peer_ssh::options(target)?.context("not a paired endpoint")?;
+    let key = crate::peer_ssh::client_key()?.context("no cx client key")?;
+    let line = crate::peer_ssh::managed_line(&key);
+    let (account, host) = target.split_once('@').context("invalid managed endpoint")?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    // The pinned name, then the device's own name (a `Host` entry of the user's
+    // ssh config may say how to log in there); the pin decides either way.
+    let mut names = vec![host.to_owned()];
+    if valid_target(&d.name) && d.name != host {
+        names.push(d.name.clone());
+    }
+    for name in names {
+        let mut c = Command::new("ssh");
+        c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"])
+            .args(["-o", "StrictHostKeyChecking=yes"])
+            .arg("-o")
+            .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
+            .args(["-o", "GlobalKnownHostsFile=/dev/null"])
+            .arg("-o")
+            .arg(format!("HostKeyAlias={host}"))
+            .arg("-o")
+            .arg(format!("User={account}"))
+            .args(["-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no"])
+            .args(["-o", "RequestTTY=no", "-o", "ControlPath=none"])
+            .arg("--")
+            .arg(&name)
+            .arg(format!("sh -c '{RESTORE_KEY_SCRIPT}'"))
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut child) = c.spawn() else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "{line}");
+        }
+        let stdout = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut out = String::new();
+            if let Some(s) = stdout {
+                let _ = s.take(256).read_to_string(&mut out);
+            }
+            out
+        });
+        let pid = child.id() as i32;
+        let done = wait_bounded(&mut child, std::time::Duration::from_secs(20)) == Some(true);
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let out = reader.join().unwrap_or_default();
+        if done && matches!(out.trim(), "added" | "present") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// How often a device that works is checked for a faster way to reach it.
+const ROUTE_RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// In the background, the fastest way to reach `d` now: its own address and each one
+/// cx has seen it answer on (the user's ssh config resolution of its name and host,
+/// its last overlay address, its last LAN address, `<host>.local` by mDNS), probed at
+/// once, each a BatchMode `exit 0` that must present the host key pinned for the
+/// original name (`HostKeyAlias`). The quickest that answers is remembered
+/// (`store::Addresses::via`; its own address clears it) and every later connection
+/// uses it. After `failed` (the address in use did not resolve or connect) that
+/// address is forgotten first and not tried again; otherwise (a device that works,
+/// every [`ROUTE_RECHECK`]) a route only changes for one that answered faster. At
+/// most one search per target every 30 s; never changes networking or DNS.
+fn pick_route(d: &Device, target: &str, failed: bool) {
     static SEARCHED: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     > = std::sync::LazyLock::new(Default::default);
@@ -1000,23 +1133,34 @@ fn find_fallback(d: &Device, target: &str) {
             return;
         };
         let now = std::time::Instant::now();
-        searched.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_secs(30));
-        if searched.contains_key(target) || searched.len() >= 64 {
+        let window = if failed {
+            std::time::Duration::from_secs(30)
+        } else {
+            ROUTE_RECHECK
+        };
+        if searched
+            .get(target)
+            .is_some_and(|at| now.duration_since(*at) < window)
+        {
+            return;
+        }
+        searched.retain(|_, at| now.duration_since(*at) < ROUTE_RECHECK);
+        if searched.len() >= 64 {
             return;
         }
         searched.insert(target.to_owned(), now);
     }
     let (target, name, host) = (target.to_owned(), d.name.clone(), d.host.clone());
     let _ = std::thread::Builder::new()
-        .name("cx-ssh-fallback".into())
+        .name("cx-ssh-route".into())
         .spawn(move || {
             let known = crate::store::addresses(&target);
-            let failed = known.via.clone();
-            if failed.is_some() {
+            let in_use = known.via.clone();
+            if failed && in_use.is_some() {
                 let _ = crate::store::update_addresses(&target, |a| a.via = None);
             }
             let own = target.rsplit_once('@').map_or(target.as_str(), |(_, h)| h);
-            let own = own.trim_start_matches('[').trim_end_matches(']');
+            let own = own.trim_start_matches('[').trim_end_matches(']').to_owned();
             // The name its known_hosts entry is under, as OpenSSH writes it.
             let alias = known
                 .alias
@@ -1029,32 +1173,64 @@ fn find_fallback(d: &Device, target: &str) {
                         format!("[{host}]:{port}")
                     })
                 })
-                .unwrap_or_else(|| own.to_owned());
+                .unwrap_or_else(|| own.clone());
+            // After a failure the address that failed is no candidate (its own
+            // address too when that was the one in use).
+            let failed_one = failed.then(|| in_use.clone().unwrap_or_else(|| own.clone()));
             let short = host.split('.').next().unwrap_or("").to_owned();
-            let mut tried = vec![alias.clone(), own.to_owned()];
-            tried.extend(failed);
             let configured = |n: &str| ssh_config(n).map(|(h, _)| h);
-            let candidates = [
+            let mut candidates: Vec<String> = Vec::new();
+            for address in [
+                Some(own.clone()),
                 configured(&name),
                 configured(&host),
                 known.overlay,
                 known.lan,
                 (!short.is_empty()).then(|| format!("{short}.local")),
-            ];
-            for address in candidates.into_iter().flatten() {
-                if tried.contains(&address) || !crate::store::valid_address(&address) {
-                    continue;
-                }
-                tried.push(address.clone());
-                if fallback_answers(&target, &address, &alias) {
-                    let _ = crate::store::update_addresses(&target, |a| {
-                        a.via = Some(address);
-                        a.alias = Some(alias);
-                    });
-                    return;
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !candidates.contains(&address)
+                    && failed_one.as_ref() != Some(&address)
+                    && (address == own || crate::store::valid_address(&address))
+                {
+                    candidates.push(address);
                 }
             }
+            let Some((best, _)) = fastest(&candidates, |address| {
+                let t = std::time::Instant::now();
+                fallback_answers(&target, address, &alias).then(|| t.elapsed())
+            }) else {
+                return;
+            };
+            let via = (best != own).then_some(best);
+            if failed || via != in_use {
+                let _ = crate::store::update_addresses(&target, |a| {
+                    a.via = via;
+                    a.alias = Some(alias);
+                });
+            }
         });
+}
+
+/// Of `candidates`, probed all at once, the one whose probe answered quickest (with
+/// its time); None when none answered.
+fn fastest(
+    candidates: &[String],
+    probe: impl Fn(&str) -> Option<std::time::Duration> + Sync,
+) -> Option<(String, std::time::Duration)> {
+    let probe = &probe;
+    std::thread::scope(|scope| {
+        let probes: Vec<_> = candidates
+            .iter()
+            .map(|c| scope.spawn(move || probe(c).map(|t| (c.clone(), t))))
+            .collect();
+        probes
+            .into_iter()
+            .filter_map(|p| p.join().ok().flatten())
+            .min_by_key(|(_, t)| *t)
+    })
 }
 
 /// `ssh -G <name>`'s `hostname` and `port` (the user's own configuration, read-only;
@@ -1853,6 +2029,82 @@ fn run_bounded_update_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The route kept is the quickest that answered, not the first in the list (a
+    /// mesh name answering slowly no longer wins over the LAN beside it).
+    #[test]
+    fn restore_key_script_appends_once_and_never_rewrites() {
+        let home = tempfile::tempdir().unwrap();
+        let line = "no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc \
+                    ssh-ed25519 AAAAC3Nza1 cx-managed-peer";
+        let run = |input: &str| {
+            let mut c = Command::new("sh")
+                .args(["-c", RESTORE_KEY_SCRIPT])
+                .env("HOME", home.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            writeln!(c.stdin.take().unwrap(), "{input}").unwrap();
+            let out = c.wait_with_output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            )
+        };
+        // It runs as `sh -c '…'` under whatever login shell the account has.
+        assert!(!RESTORE_KEY_SCRIPT.contains('\''));
+        let file = home.path().join(".ssh/authorized_keys");
+        // A missing ~/.ssh (the case that lost the key) is created privately.
+        assert_eq!(run(line), (Some(0), "added".into()));
+        assert_eq!(run(line), (Some(0), "present".into()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{line}\n"));
+        // Other keys stay; a last line without a newline is not glued onto.
+        std::fs::write(&file, "ssh-ed25519 OTHER me@laptop").unwrap();
+        assert_eq!(run(line), (Some(0), "added".into()));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("ssh-ed25519 OTHER me@laptop\n{line}\n")
+        );
+        // The key under other options is the user's choice: refuse, leave it.
+        let mine = "restrict ssh-ed25519 AAAAC3Nza1 cx-managed-peer\n";
+        std::fs::write(&file, mine).unwrap();
+        assert_eq!(run(line), (Some(3), "conflict".into()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&home.path().join(".ssh")), 0o700);
+    }
+
+    #[test]
+    fn the_fastest_answering_route_wins() {
+        use std::time::Duration;
+        let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let probe = |c: &str| match c {
+            "odyssey.example.mesh" => Some(Duration::from_millis(60)),
+            "odyssey.local" => Some(Duration::from_millis(5)),
+            _ => None,
+        };
+        let candidates = list(&["odyssey.example.mesh", "10.0.0.9", "odyssey.local"]);
+        assert_eq!(
+            fastest(&candidates, probe).map(|(c, _)| c).as_deref(),
+            Some("odyssey.local")
+        );
+        // They run at once: three 100 ms probes take about 100 ms, not 300.
+        let t = std::time::Instant::now();
+        let slow = |_: &str| {
+            std::thread::sleep(Duration::from_millis(100));
+            Some(Duration::from_millis(100))
+        };
+        assert!(fastest(&list(&["a", "b", "c"]), slow).is_some());
+        assert!(
+            t.elapsed() < Duration::from_millis(250),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(fastest(&list(&["x"]), |_| None), None);
+    }
     /// A lost channel reads the same whichever side of the pipe noticed first (an idle
     /// hub's offline status never alternates), and a protocol error keeps its cause.
     #[test]
@@ -2114,7 +2366,7 @@ mod tests {
         for s in ["-oProxyCommand=evil", "x;id", "x\ny", "$(id)", "a b"] {
             assert!(!valid_target(s))
         }
-        assert!(valid_target("peace@host.example"));
+        assert!(valid_target("bob@host.example"));
     }
     #[test]
     fn update_coalescing_limits_and_cooldowns() {
@@ -2210,8 +2462,7 @@ mod tests {
     }
     #[test]
     fn mediated_update_requires_same_identity_architecture_and_newer_version() {
-        let before =
-            serde_json::json!({"version":"0.1.32","machine_id":"robot","account":"roboboat"});
+        let before = serde_json::json!({"version":"0.1.32","machine_id":"robot","account":"robot"});
         let mut after = before.clone();
         after["version"] = "0.1.34".into();
         assert!(mediated_identity(&before, &before));

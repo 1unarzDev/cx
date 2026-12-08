@@ -1321,7 +1321,7 @@ fn the_link_editor_draws_the_pair_it_was_opened_on() {
     assert_eq!(a.edge.as_ref().unwrap().id, "1-2");
     let text = draw(&a, 140, 45);
     assert!(
-        text.contains("innovation") && text.contains("nas"),
+        text.contains("ironbridge") && text.contains("nas"),
         "{text}"
     );
     assert!(text.contains("password"), "{text}");
@@ -1539,7 +1539,7 @@ fn every_drawn_target_is_a_known_action() {
         ("picker, a device down", || {
             let (mut a, _) = queued_app();
             sessions(&mut a, 0, 2);
-            a.work[1].error = Some("peace@laptop: timeout".into());
+            a.work[1].error = Some("bob@laptop: timeout".into());
             a.open_picker();
             a
         }),
@@ -1610,7 +1610,7 @@ fn sessions_without_current_evidence_are_unknown() {
     sessions(&mut a, 1, 1);
     let state = |a: &App| viewmodel::ViewModel::from(a).state.sessions[0].state;
     assert_ne!(state(&a), views::SessionState::Unknown);
-    a.work[1].error = Some("peace@laptop: timeout".into());
+    a.work[1].error = Some("bob@laptop: timeout".into());
     assert_eq!(state(&a), views::SessionState::Unknown);
     a.work[1].error = None;
     a.work[1].fetched = transport::now() - 120;
@@ -1625,7 +1625,7 @@ fn sessions_without_current_evidence_are_unknown() {
 fn the_ticker_names_the_device_and_a_short_reason() {
     let (mut a, _rx) = queued_app();
     a.work[1].error = Some(
-        "tester@workstation: peace@laptop: Device unreachable over SSH · check its connection, then Refresh"
+        "tester@workstation: bob@laptop: Device unreachable over SSH · check its connection, then Refresh"
             .into(),
     );
     let vm = viewmodel::ViewModel::from(&a);
@@ -1648,11 +1648,11 @@ fn a_device_keeps_its_hue_when_another_leaves() {
             .unwrap()
             .hue
     };
-    let local = hue(&a, "tranquility");
+    let local = hue(&a, "thistledown");
     assert_eq!(local, crate::ui::theme::swatch_index("local"));
     a.devices.remove(1);
     a.work.remove(1);
-    assert_eq!(hue(&a, "tranquility"), local);
+    assert_eq!(hue(&a, "thistledown"), local);
     assert_eq!(hue(&a, "nas"), crate::ui::theme::swatch_index("nas"));
 }
 
@@ -1704,7 +1704,7 @@ fn a_routed_link_is_a_jump_through_its_relay() {
         routes_over: 0,
     }];
     a.network_jump_routes
-        .insert(2, Some(vec!["innovation".into()]));
+        .insert(2, Some(vec!["ironbridge".into()]));
     let vm = viewmodel::ViewModel::from(&a);
     assert_eq!(vm.state.edges[0].kind, views::EdgeKind::Jump("1".into()));
 }
@@ -2445,6 +2445,85 @@ fn device_and_peek_show_the_stop_question_and_a_second_backspace_stops() {
         .any(|t| matches!(t.op, Operation::StopSession { id, .. } if id == armed.id)));
 }
 
+/// A second `⌫` takes the tile out at once (after its short fade), before the stop
+/// answers: a listing already on its way never puts it back, and a stop that fails
+/// lists it again.
+#[test]
+fn a_stopped_tile_leaves_at_once_and_a_failed_stop_brings_it_back() {
+    let (mut a, rx) = queued_app();
+    sessions(&mut a, 0, 3);
+    a.open_device(0);
+    let _ = rx.try_iter().count();
+    let ids =
+        |a: &App| -> Vec<String> { a.work[0].sessions.iter().map(|s| s.id.clone()).collect() };
+    let all = a.work[0].sessions.clone();
+    bksp(&mut a);
+    let (_, armed) = a.stop_armed.clone().expect("armed");
+    bksp(&mut a);
+    let op = rx
+        .try_iter()
+        .map(|t| t.op)
+        .find(|o| matches!(o, Operation::StopSession { .. }))
+        .expect("stop sent");
+    // Fading where it was: still drawn, then gone with the fade (or the next key).
+    assert!(a.leaving.is_some());
+    a.finish_leave();
+    assert!(!ids(&a).contains(&armed.id), "{:?}", ids(&a));
+    assert!(a.selected_session().is_some_and(|(_, s)| s.id != armed.id));
+    // A listing taken before the stop landed still has it: it stays out.
+    a.apply(reply(
+        &a,
+        0,
+        Operation::Sessions,
+        Ok(serde_json::json!(all.clone())),
+    ));
+    assert!(!ids(&a).contains(&armed.id), "{:?}", ids(&a));
+    // The stop failed: the next listing has it again.
+    let _ = rx.try_iter().count();
+    a.apply(reply(
+        &a,
+        0,
+        op,
+        Err(anyhow::anyhow!("invalid managed session identity")),
+    ));
+    assert!(
+        rx.try_iter().any(|t| matches!(t.op, Operation::Sessions)),
+        "a failed stop asks for the list"
+    );
+    a.apply(reply(
+        &a,
+        0,
+        Operation::Sessions,
+        Ok(serde_json::json!(all)),
+    ));
+    assert!(ids(&a).contains(&armed.id), "{:?}", ids(&a));
+}
+
+/// A session whose pane ended reads as ended (no stale screen), refuses an attach with
+/// how to remove it, and `⌫ ⌫` sends its stop.
+#[test]
+fn a_session_whose_pane_ended_reads_ended_and_stops() {
+    let (mut a, rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    a.open_device(0);
+    let (_, picked) = a.selected_session().expect("a tile");
+    for x in &mut a.work[0].sessions {
+        if x.id == picked.id {
+            x.started = "100:unknown".into();
+        }
+    }
+    let _ = rx.try_iter().count();
+    let screen = draw(&a, 120, 40);
+    assert!(screen.contains("ended · ⌫ ⌫ removes it"), "{screen}");
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(a.pending_attach.is_none() && a.attach_check.is_none());
+    bksp(&mut a);
+    bksp(&mut a);
+    assert!(rx.try_iter().any(
+        |t| matches!(t.op, Operation::StopSession { started, .. } if started == "100:unknown")
+    ));
+}
+
 /// A remote capability check older than a minute no longer costs a third `⌫`: the
 /// question is asked at once while Info refreshes, and only an answer that says
 /// "unsupported" refuses at the confirm.
@@ -2453,7 +2532,7 @@ fn one_double_backspace_stops_a_remote_session_with_a_stale_check() {
     let (mut a, rx) = queued_app();
     let mut s = disposable_shell();
     s.provider = "claude".into();
-    a.work[1].sessions = vec![s];
+    a.work[1].sessions = vec![s.clone()];
     a.work[1].fetched = transport::now();
     a.providers.insert(
         1,
@@ -2472,6 +2551,7 @@ fn one_double_backspace_stops_a_remote_session_with_a_stale_check() {
         ),
         "{ops:?}"
     );
+    restore_stopped(&mut a, 1, s);
     // An old helper: the refreshed answer arrives between the two presses.
     a.providers
         .insert(1, (vec!["claude".into()], transport::now() - 120));
@@ -2492,7 +2572,7 @@ fn backspace_stops_an_outside_agent_through_stop_external() {
     let (mut a, rx) = queued_app();
     let outside: Session = serde_json::from_value(serde_json::json!({
         "id":"ext-0123456789abcdef","name":"claude · proj","directory":"/proj","provider":"claude",
-        "host":"laptop","account":"peace","pid":700,"started":"ext:900","boot_id":"boot",
+        "host":"laptop","account":"bob","pid":700,"started":"ext:900","boot_id":"boot",
         "external":true,"socket":null,
         "origin":{"kind":"terminal","tty":"/dev/pts/4","leader":{"pid":700,"start_ticks":"900"},
                   "holder":{"pid":699,"start_ticks":"899"}}
@@ -2604,8 +2684,9 @@ fn outside_terminals_list_in_their_own_panel_never_tiles() {
         rule.contains("1 · no preview") && rule.contains("show"),
         "{text}"
     );
-    assert!(!text.contains("/home/peace/api"), "{text}");
-    // `U` opens it on its row (the keys of the tiles unchanged); the row is barred.
+    assert!(!text.contains("/home/bob/api"), "{text}");
+    // `U` opens it on its row (the keys of the tiles unchanged); one-row entries carry
+    // no bar (the picked one is washed and bold), nor does their title.
     press(&mut a, 'd');
     a.pending_attach = None;
     a.attach_check = None;
@@ -2615,10 +2696,10 @@ fn outside_terminals_list_in_their_own_panel_never_tiles() {
     assert_eq!(keys(&a), managed, "an outside terminal took a key");
     let text = draw(&a, 120, 40);
     let row = text.lines().find(|l| l.contains("~/api")).unwrap_or("");
-    assert!(row.contains("▌") && row.contains("claude"), "{text}");
+    assert!(!row.contains("▌") && row.contains("claude"), "{text}");
     assert!(
         text.lines()
-            .any(|l| l.contains("OUTSIDE CX") && l.contains("hide")),
+            .any(|l| l.contains("OUTSIDE CX") && l.contains("hide") && !l.contains("▌")),
         "{text}"
     );
     if std::env::var_os("CX_PRINT").is_some() {
@@ -3043,10 +3124,10 @@ fn a_typed_home_path_lists_the_devices_home_and_tab_completes() {
         &mut a,
         1,
         "~",
-        "/home/peace",
+        "/home/bob",
         serde_json::json!([
-            folder("/home/peace", "notes", "directory"),
-            folder("/home/peace", "proj", "directory"),
+            folder("/home/bob", "notes", "directory"),
+            folder("/home/bob", "proj", "directory"),
         ]),
     );
     type_text(&mut a, "pr");
@@ -3061,8 +3142,8 @@ fn a_typed_home_path_lists_the_devices_home_and_tab_completes() {
         &mut a,
         1,
         "~/proj",
-        "/home/peace/proj",
-        serde_json::json!([folder("/home/peace/proj", "cx", "directory")]),
+        "/home/bob/proj",
+        serde_json::json!([folder("/home/bob/proj", "cx", "directory")]),
     );
     a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));

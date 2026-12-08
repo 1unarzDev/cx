@@ -394,7 +394,7 @@ pub fn configure(
     )
 }
 /// The authorized_keys line of a paired peer's client key: what configure appends and revoke/unpin remove.
-fn managed_line(key: &str) -> String {
+pub(crate) fn managed_line(key: &str) -> String {
     format!(
         "no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc {key} cx-managed-peer"
     )

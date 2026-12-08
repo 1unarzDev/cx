@@ -26,9 +26,9 @@ ADDRESSES = json.loads(subprocess.check_output(["ip", "-j", "address", "show", "
 LOCAL_ADDRESS = next(a["local"] for interface in ADDRESSES for a in interface.get("addr_info", [])
                      if a.get("family") == "inet")
 PEERS = {
-    "innovation": ("tester", LOCAL_ADDRESS),
-    "creation": ("conception", "creation.example"),
-    "tranquility": ("peace", "tranquility.example"),
+    "ironbridge": ("tester", LOCAL_ADDRESS),
+    "concerto": ("carol", "concerto.example"),
+    "thistledown": ("bob", "thistledown.example"),
     "robot": ("robot", "robot.example"),
 }
 
@@ -54,14 +54,14 @@ for name,(account,host) in peers.items():
 assert endpoint is not None,'unknown fixture SSH endpoint'
 with (root/'connections.jsonl').open('a') as log:
     log.write(json.dumps(dict(source=os.environ['CX_MESH_ORIGIN'],target=endpoint,args=args,pid=os.getpid()))+'\n')
-if target=='innovation' and os.environ['CX_MESH_ORIGIN']!='innovation' and os.environ['CX_MESH_MODE']=='stale-alias':
-    sys.stderr.write('Could not resolve hostname innovation\n');sys.exit(255)
-if endpoint=='tranquility' and os.environ['CX_MESH_MODE']=='offline':
+if target=='ironbridge' and os.environ['CX_MESH_ORIGIN']!='ironbridge' and os.environ['CX_MESH_MODE']=='stale-alias':
+    sys.stderr.write('Could not resolve hostname ironbridge\n');sys.exit(255)
+if endpoint=='thistledown' and os.environ['CX_MESH_MODE']=='offline':
     sys.stderr.write('No route to host\n');sys.exit(255)
 account=peers[endpoint][0]
 env=dict(os.environ,HOME=str(root/endpoint/'home'),XDG_STATE_HOME=str(root/endpoint/'state'),
          USER=account,CX_MESH_ORIGIN=endpoint,
-         SSH_CONNECTION=peers['innovation'][1]+' 40000 '+peers['innovation'][1]+' 22')
+         SSH_CONNECTION=peers['ironbridge'][1]+' 40000 '+peers['ironbridge'][1]+' 22')
 child=subprocess.Popen([os.environ['CX_MESH_BINARY'],'helper'],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,umask=0o002)
 def read(stream):
     header=stream.readline()
@@ -86,8 +86,8 @@ try:
             continue
         if endpoint=='robot':
             raise AssertionError('Directed device received bootstrap mutation')
-        if (os.environ['CX_MESH_MODE']=='reverse-barrier' and endpoint=='innovation'
-                and os.environ['CX_MESH_ORIGIN']=='creation' and request['op']['op']=='info'):
+        if (os.environ['CX_MESH_MODE']=='reverse-barrier' and endpoint=='ironbridge'
+                and os.environ['CX_MESH_ORIGIN']=='concerto' and request['op']['op']=='info'):
             (root/'barrier-reached').touch()
             deadline=time.monotonic()+15
             while not (root/'barrier-release').exists():
@@ -97,7 +97,7 @@ try:
         if request['op']['op']=='peer_enroll' and response.get('error'):
             with (root/'errors.jsonl').open('a') as log:
                 log.write(json.dumps(dict(target=endpoint,error=response['error']))+'\n')
-        if endpoint=='creation' and os.environ['CX_MESH_MODE']=='changed-host-key' and request['op']['op']=='peer_identity':
+        if endpoint=='concerto' and os.environ['CX_MESH_MODE']=='changed-host-key' and request['op']['op']=='peer_identity':
             fields=response['result']['host_key'].split()
             raw=bytearray(base64.b64decode(fields[1]));raw[-1]^=1
             fields[1]=base64.b64encode(raw).decode()
@@ -134,11 +134,11 @@ class Fixture:
             self.state(endpoint).mkdir(parents=True)
             self.state(endpoint).chmod(0o700)
             self.write(endpoint, "devices.json", [device(endpoint, local=True)])
-        self.write("innovation", "devices.json", [device("innovation", local=True),
-                                                   device("creation"), device("tranquility"), device("robot")])
-        self.write("innovation", "device-policies.json", {"devices": {
+        self.write("ironbridge", "devices.json", [device("ironbridge", local=True),
+                                                   device("concerto"), device("thistledown"), device("robot")])
+        self.write("ironbridge", "device-policies.json", {"devices": {
             f"{MACHINE}:{PEERS[name][0]}": {"access": "core", "availability": "usually_up"}
-            for name in ("creation", "tranquility")
+            for name in ("concerto", "thistledown")
         }})
 
     def state(self, endpoint):
@@ -152,11 +152,11 @@ class Fixture:
         return json.loads((self.state(endpoint) / filename).read_text())
 
     def env(self, mode="success"):
-        return dict(os.environ, HOME=str(self.root / "innovation/home"),
-                    XDG_STATE_HOME=str(self.root / "innovation/state"), USER="tester",
+        return dict(os.environ, HOME=str(self.root / "ironbridge/home"),
+                    XDG_STATE_HOME=str(self.root / "ironbridge/state"), USER="tester",
                     PATH=str(self.root / "tools") + os.pathsep + os.environ["PATH"],
                     CX_MESH_FIXTURE=str(self.root), CX_MESH_PEERS=json.dumps(PEERS),
-                    CX_MESH_BINARY=BINARY, CX_MESH_ORIGIN="innovation", CX_MESH_MODE=mode)
+                    CX_MESH_BINARY=BINARY, CX_MESH_ORIGIN="ironbridge", CX_MESH_MODE=mode)
 
     def sync(self, mode="success"):
         return subprocess.run([BINARY, "device", "sync"], env=self.env(mode), umask=0o002,
@@ -209,16 +209,16 @@ class Fixture:
 
     def revoke_during_reverse(self, action):
         """A local user action wins while an authenticated reverse probe waits."""
-        peer = device("innovation")
+        peer = device("ironbridge")
         peer["target"] = f"tester@{LOCAL_ADDRESS}"
-        self.write("creation", "devices.json", [device("creation", local=True), peer])
-        self.write("creation", "device-policies.json", {"devices": {
+        self.write("concerto", "devices.json", [device("concerto", local=True), peer])
+        self.write("concerto", "device-policies.json", {"devices": {
             peer["id"]: {"access": "core", "availability": "usually_up"}
         }})
         environment = self.env("reverse-barrier")
-        environment.update(HOME=str(self.root / "creation/home"),
-                           XDG_STATE_HOME=str(self.root / "creation/state"),
-                           USER="conception", CX_MESH_ORIGIN="creation")
+        environment.update(HOME=str(self.root / "concerto/home"),
+                           XDG_STATE_HOME=str(self.root / "concerto/state"),
+                           USER="carol", CX_MESH_ORIGIN="concerto")
         request = dict(version=1, id="barrier", op=dict(op="peer_enroll", args=dict(peer=peer, replace_stale=True)))
         payload = json.dumps(request).encode()
         process = subprocess.Popen([BINARY, "helper"], env=environment, stdin=subprocess.PIPE,
@@ -231,11 +231,11 @@ class Fixture:
                 assert process.poll() is None, "helper exited before reverse barrier"
                 assert time.monotonic() < deadline, "helper never attempted reverse probe"
                 time.sleep(.01)
-            command = [BINARY, "device", action, "innovation"]
+            command = [BINARY, "device", action, "ironbridge"]
             mutation = subprocess.run(command, env=environment, capture_output=True, timeout=5)
             assert mutation.returncode == 0, mutation.stderr
-            expected_devices = (self.state("creation") / "devices.json").read_bytes()
-            expected_policy_path = self.state("creation") / "device-policies.json"
+            expected_devices = (self.state("concerto") / "devices.json").read_bytes()
+            expected_policy_path = self.state("concerto") / "device-policies.json"
             expected_policy = expected_policy_path.read_bytes()
             (self.root / "barrier-release").touch()
             process.stdin.close()
@@ -245,10 +245,10 @@ class Fixture:
             header, payload = output.split(b"\n", 1)
             assert header == b"CX1 " + str(len(payload)).encode()
             assert json.loads(payload)["error"], "concurrent local revocation was ignored"
-            assert (self.state("creation") / "devices.json").read_bytes() == expected_devices
+            assert (self.state("concerto") / "devices.json").read_bytes() == expected_devices
             assert expected_policy_path.read_bytes() == expected_policy
             if action == "remove":
-                assert all(p["id"] != peer["id"] for p in self.read("creation", "devices.json"))
+                assert all(p["id"] != peer["id"] for p in self.read("concerto", "devices.json"))
                 # A fresh enrollment also respects the removal tombstone.
                 retry = subprocess.run([BINARY, "helper"], env=environment,
                                        input=b"CX1 " + str(len(json.dumps(request).encode())).encode() + b"\n" + json.dumps(request).encode(),
@@ -256,7 +256,7 @@ class Fixture:
                 assert retry.returncode == 0, retry.stderr
                 assert json.loads(retry.stdout.split(b"\n", 1)[1])["error"]
             else:
-                policy = self.read("creation", "device-policies.json")
+                policy = self.read("concerto", "device-policies.json")
                 assert policy["devices"][peer["id"]]["access"] == "directed"
         finally:
             (self.root / "barrier-release").touch()
@@ -281,18 +281,18 @@ class Fixture:
                    ("peer_identity", "peer_configure", "peer_enroll") for line in requests.splitlines())
 
     def assert_mesh(self):
-        for endpoint in ("innovation", "creation", "tranquility"):
+        for endpoint in ("ironbridge", "concerto", "thistledown"):
             peers = self.read(endpoint, "devices.json")
-            expected = {f"{MACHINE}:{PEERS[name][0]}" for name in ("innovation", "creation", "tranquility")
+            expected = {f"{MACHINE}:{PEERS[name][0]}" for name in ("ironbridge", "concerto", "thistledown")
                         if name != endpoint}
             observed = {peer["id"] for peer in peers if peer["target"] and peer["account"] != "robot"}
             assert expected == observed, (endpoint, expected, observed)
-            if endpoint != "innovation":
+            if endpoint != "ironbridge":
                 assert all(peer["account"] != "robot" for peer in peers), endpoint
 
     def private_keys(self):
         found = {}
-        for endpoint in ("innovation", "creation", "tranquility"):
+        for endpoint in ("ironbridge", "concerto", "thistledown"):
             keys = []
             for path in (self.root / endpoint).rglob("*"):
                 if path.is_file() and path.stat().st_size <= 16384:
@@ -306,7 +306,7 @@ class Fixture:
 
     def managed_trust(self):
         result = {}
-        for endpoint in ("innovation", "creation", "tranquility"):
+        for endpoint in ("ironbridge", "concerto", "thistledown"):
             for path in (self.state(endpoint) / "peer-ssh/known_hosts",
                          self.state(endpoint) / "peer-ssh/peers.json",
                          self.root / endpoint / "home/.ssh/authorized_keys"):
@@ -328,28 +328,28 @@ with tempfile.TemporaryDirectory(prefix="cx-ui-") as temporary:
 
 with tempfile.TemporaryDirectory(prefix="cx-rt-") as temporary:
     fixture = Fixture(pathlib.Path(temporary))
-    fixture.write("innovation", "routes.json", {"creation": ["fixture-gateway"]})
-    previous = (fixture.state("innovation") / "routes.json").read_bytes()
+    fixture.write("ironbridge", "routes.json", {"concerto": ["fixture-gateway"]})
+    previous = (fixture.state("ironbridge") / "routes.json").read_bytes()
     fixture.sync()
     requests = [json.loads(line) for line in (fixture.root / "requests.jsonl").read_text().splitlines()]
-    assert not any(r["target"] == "creation" for r in requests), requests
-    assert (fixture.state("innovation") / "routes.json").read_bytes() == previous
-    assert len(fixture.read("creation", "devices.json")) == 1
-    assert not any(p["id"] == f"{MACHINE}:conception" for p in fixture.read("tranquility", "devices.json"))
+    assert not any(r["target"] == "concerto" for r in requests), requests
+    assert (fixture.state("ironbridge") / "routes.json").read_bytes() == previous
+    assert len(fixture.read("concerto", "devices.json")) == 1
+    assert not any(p["id"] == f"{MACHINE}:carol" for p in fixture.read("thistledown", "devices.json"))
     fixture.security_invariants()
 
 with tempfile.TemporaryDirectory(prefix="cx-old-") as temporary:
     fixture = Fixture(pathlib.Path(temporary))
     # Alias meaningful on the viewer was previously persisted on the receiver.
     # It is stale there; automatic setup must adopt the proven portable address.
-    fixture.write("creation", "devices.json", [device("creation", local=True), device("innovation")])
-    fixture.write("creation", "device-policies.json", {"devices": {
+    fixture.write("concerto", "devices.json", [device("concerto", local=True), device("ironbridge")])
+    fixture.write("concerto", "device-policies.json", {"devices": {
         f"{MACHINE}:tester": {"access": "core", "availability": "usually_up"}
     }})
     repaired = fixture.sync("stale-alias")
     assert repaired.returncode == 0, repaired.stderr
     fixture.assert_mesh()
-    repaired_peer = next(peer for peer in fixture.read("creation", "devices.json")
+    repaired_peer = next(peer for peer in fixture.read("concerto", "devices.json")
                          if peer["id"] == f"{MACHINE}:tester")
     assert repaired_peer["target"] == f"tester@{LOCAL_ADDRESS}", repaired_peer
     fixture.security_invariants()
@@ -359,10 +359,10 @@ with tempfile.TemporaryDirectory(prefix="cx-peer-mesh-") as temporary:
     # Start with no managed key, reciprocal enrollment or private host trust.
     offline = fixture.sync("offline")
     assert offline.returncode in (0, 1), offline.stderr
-    tranquility = fixture.read("tranquility", "devices.json")
-    assert len(tranquility) == 1 and tranquility[0]["target"] is None, tranquility
-    creation = fixture.read("creation", "devices.json")
-    assert any(peer["id"] == f"{MACHINE}:tester" for peer in creation), offline.stderr
+    thistledown = fixture.read("thistledown", "devices.json")
+    assert len(thistledown) == 1 and thistledown[0]["target"] is None, thistledown
+    concerto = fixture.read("concerto", "devices.json")
+    assert any(peer["id"] == f"{MACHINE}:tester" for peer in concerto), offline.stderr
     fixture.security_invariants()
 
     # An ordinary retry recovers an offline core peer and completes every edge.
@@ -373,7 +373,7 @@ with tempfile.TemporaryDirectory(prefix="cx-peer-mesh-") as temporary:
     original_keys = fixture.private_keys()
     original_authorizations = {
         endpoint: (fixture.root / endpoint / "home/.ssh/authorized_keys").read_bytes()
-        for endpoint in ("innovation", "creation", "tranquility")
+        for endpoint in ("ironbridge", "concerto", "thistledown")
     }
 
     repeated = fixture.sync()
@@ -396,24 +396,24 @@ with tempfile.TemporaryDirectory(prefix="cx-peer-mesh-") as temporary:
 
 with tempfile.TemporaryDirectory(prefix="cx-edge-") as temporary:
     fixture = Fixture(pathlib.Path(temporary))
-    creation, tranquility = f"{MACHINE}:conception", f"{MACHINE}:peace"
-    # Viewer-local edge policy, one-way as stored: creation -> tranquility key, reverse none.
-    fixture.write("innovation", "edges.json", {"version": 1, "edges": [
-        {"from": creation, "to": tranquility, "policy": "key", "updated_at": 1},
-        {"from": tranquility, "to": creation, "policy": "none", "updated_at": 1}]})
+    concerto, thistledown = f"{MACHINE}:carol", f"{MACHINE}:bob"
+    # Viewer-local edge policy, one-way as stored: concerto -> thistledown key, reverse none.
+    fixture.write("ironbridge", "edges.json", {"version": 1, "edges": [
+        {"from": concerto, "to": thistledown, "policy": "key", "updated_at": 1},
+        {"from": thistledown, "to": concerto, "policy": "none", "updated_at": 1}]})
     result = fixture.sync()
     assert result.returncode == 0, result.stderr
     output = json.loads(result.stdout)
-    pair = next(r for r in output["ready"] if {r["from"], r["to"]} == {"creation", "tranquility"})
+    pair = next(r for r in output["ready"] if {r["from"], r["to"]} == {"concerto", "thistledown"})
     assert pair["bidirectional"] is False and pair["forward"] != pair["reverse"], pair
     key = lambda endpoint: " ".join((fixture.state(endpoint) / "peer-ssh/id_ed25519.pub").read_text().split()[:2])
     authorized = lambda endpoint: (fixture.root / endpoint / "home/.ssh/authorized_keys").read_text()
-    assert key("creation") in authorized("tranquility"), "one-way forward key missing"
-    assert key("tranquility") not in authorized("creation"), "one-way reverse key installed"
-    assert any(p["id"] == tranquility for p in fixture.read("creation", "devices.json"))
-    assert not any(p["id"] == creation for p in fixture.read("tranquility", "devices.json"))
+    assert key("concerto") in authorized("thistledown"), "one-way forward key missing"
+    assert key("thistledown") not in authorized("concerto"), "one-way reverse key installed"
+    assert any(p["id"] == thistledown for p in fixture.read("concerto", "devices.json"))
+    assert not any(p["id"] == concerto for p in fixture.read("thistledown", "devices.json"))
     # Viewer edges keep their migrated core posture.
-    assert key("innovation") in authorized("creation") and key("creation") in authorized("innovation")
+    assert key("ironbridge") in authorized("concerto") and key("concerto") in authorized("ironbridge")
     fixture.security_invariants()
 
 print(json.dumps(dict(result="PASS", real_helpers=True, three_core_devices=True, one_way_core_edge=True,

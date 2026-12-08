@@ -1356,7 +1356,7 @@ exec /bin/sh -c "$@"
     #[test]
     fn only_full_ids_are_targets() {
         assert!(valid_id(&"a".repeat(64)));
-        for s in ["roboboat_dev", "-x", "abc", "$(touch PWN)"] {
+        for s in ["robot_dev", "-x", "abc", "$(touch PWN)"] {
             assert!(!valid_id(s));
         }
     }

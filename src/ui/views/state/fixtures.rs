@@ -80,7 +80,7 @@ fn dev(
         hotkey: key,
         hue: 0,
         os: os.into(),
-        account: "lunar".into(),
+        account: "dana".into(),
         host: format!("{id}.lab.invalid"),
         status,
         evidence: evidence.into(),
@@ -195,9 +195,10 @@ fn codex_screen() -> Vec<String> {
 
 fn ros_screen() -> Vec<String> {
     let mut v = vec![
-        "\x1b[1mlunar@blastoise-odroid\x1b[0m:\x1b[1;34m~/ros_ws\x1b[0m$ roslaunch base bringup.launch".into(),
-        "... logging to /home/lunar/.ros/log/7f3e/roslaunch-blastoise-odroid-2211.log".into(),
-        "\x1b[1mstarted roslaunch server\x1b[0m http://blastoise-odroid:41233/".into(),
+        "\x1b[1mdana@bramble-arm-node\x1b[0m:\x1b[1;34m~/ros_ws\x1b[0m$ roslaunch base bringup.launch"
+            .into(),
+        "... logging to /home/dana/.ros/log/7f3e/roslaunch-bramble-arm-node-2211.log".into(),
+        "\x1b[1mstarted roslaunch server\x1b[0m http://bramble-arm-node:41233/".into(),
         String::new(),
         "SUMMARY".into(),
         "========".into(),
@@ -244,7 +245,7 @@ fn ros_screen() -> Vec<String> {
 fn build_screen() -> Vec<String> {
     vec![
         "\x1b[2m[Running 'cargo build --locked']\x1b[0m".into(),
-        "\x1b[1;32m   Compiling\x1b[0m cx v0.1.95 (/home/lunar/cx)".into(),
+        "\x1b[1;32m   Compiling\x1b[0m cx v0.1.95 (/home/dana/cx)".into(),
         "\x1b[1;33mwarning\x1b[0m\x1b[1m: unused variable: `peer`\x1b[0m".into(),
         "   \x1b[1;34m-->\x1b[0m src/mesh.rs:212:13".into(),
         "    \x1b[1;34m|\x1b[0m".into(),
@@ -259,9 +260,9 @@ fn build_screen() -> Vec<String> {
 
 fn shell_screen(device: &str, cmd: &str) -> Vec<String> {
     vec![
-        format!("\x1b[1mlunar@{device}\x1b[0m:\x1b[1;34m~\x1b[0m$ {cmd}"),
+        format!("\x1b[1mdana@{device}\x1b[0m:\x1b[1;34m~\x1b[0m$ {cmd}"),
         "ok".into(),
-        format!("\x1b[1mlunar@{device}\x1b[0m:\x1b[1;34m~\x1b[0m$ "),
+        format!("\x1b[1mdana@{device}\x1b[0m:\x1b[1;34m~\x1b[0m$ "),
     ]
 }
 
@@ -310,6 +311,7 @@ fn session(
         key: None,
         outside_row: false,
         pinned: false,
+        leaving: 0,
     }
 }
 
@@ -518,11 +520,11 @@ pub fn typical() -> LabState {
     jet.cpu_hist = vec![0.0; 32];
     let mut guest = metrics(7, 0.22, 0.47, 16.0, Some(51.0), 8, "1h 12m");
     guest.battery = Some(0.83);
-    let mut inno = metrics(2, 0.48, 0.62, 64.0, Some(61.0), 16, "11d 4h");
-    inno.gpu = Some(0.35);
+    let mut ironbridge = metrics(2, 0.48, 0.62, 64.0, Some(61.0), 16, "11d 4h");
+    ironbridge.gpu = Some(0.35);
     let mut devices = vec![
         dev(
-            "tranquility",
+            "thistledown",
             't',
             "arch linux",
             Local,
@@ -533,18 +535,18 @@ pub fn typical() -> LabState {
             true,
         ),
         dev(
-            "innovation",
+            "ironbridge",
             'i',
             "arch linux",
             Online,
             "14ms · 3s ago",
             3,
-            Some(inno),
+            Some(ironbridge),
             &[cf],
             true,
         ),
         dev(
-            "creation",
+            "concerto",
             'd',
             "ubuntu 24.04",
             Online,
@@ -555,18 +557,18 @@ pub fn typical() -> LabState {
             true,
         ),
         dev(
-            "blastoise-odroid",
+            "bramble-arm-node",
             'b',
             "ubuntu 20.04 arm64",
             Online,
-            "via creation · 3.1ms · 4s",
+            "via concerto · 3.1ms · 4s",
             4,
             Some(robot),
             &[so],
             false,
         ),
         dev(
-            "squirtle-jetson",
+            "skimmer-gpu-box",
             's',
             "jetpack 5.1",
             Down,
@@ -605,8 +607,8 @@ pub fn typical() -> LabState {
     devices[6].joined_via = Some("cloudflare invite 7QW-2PL".into());
     let edges = vec![
         edge(
-            "tranquility",
-            "innovation",
+            "thistledown",
+            "ironbridge",
             EdgeKind::Mesh(cf.into()),
             Key,
             Key,
@@ -615,8 +617,8 @@ pub fn typical() -> LabState {
             rtt(11, 14.0, 4.0, &[]),
         ),
         edge(
-            "tranquility",
-            "creation",
+            "thistledown",
+            "concerto",
             EdgeKind::Lan,
             Key,
             Key,
@@ -625,7 +627,7 @@ pub fn typical() -> LabState {
             rtt(12, 0.6, 0.2, &[]),
         ),
         edge(
-            "tranquility",
+            "thistledown",
             "nas",
             EdgeKind::Lan,
             Password,
@@ -635,7 +637,7 @@ pub fn typical() -> LabState {
             rtt(13, 1.2, 0.3, &[]),
         ),
         edge(
-            "tranquility",
+            "thistledown",
             "laptop-guest",
             EdgeKind::Mesh(cf.into()),
             Key,
@@ -645,9 +647,9 @@ pub fn typical() -> LabState {
             rtt(14, 40.0, 18.0, &[20, 27]),
         ),
         edge(
-            "tranquility",
-            "blastoise-odroid",
-            EdgeKind::Jump("creation".into()),
+            "thistledown",
+            "bramble-arm-node",
+            EdgeKind::Jump("concerto".into()),
             Key,
             Denied,
             true,
@@ -655,8 +657,8 @@ pub fn typical() -> LabState {
             rtt(15, 3.1, 1.0, &[]),
         ),
         edge(
-            "innovation",
-            "creation",
+            "ironbridge",
+            "concerto",
             EdgeKind::Mesh(cf.into()),
             Key,
             Key,
@@ -665,7 +667,7 @@ pub fn typical() -> LabState {
             rtt(16, 15.0, 3.0, &[]),
         ),
         edge(
-            "innovation",
+            "ironbridge",
             "laptop-guest",
             EdgeKind::Mesh(cf.into()),
             Denied,
@@ -675,8 +677,8 @@ pub fn typical() -> LabState {
             rtt(17, 38.0, 10.0, &[]),
         ),
         edge(
-            "creation",
-            "blastoise-odroid",
+            "concerto",
+            "bramble-arm-node",
             EdgeKind::Mesh(so.into()),
             Key,
             Key,
@@ -685,8 +687,8 @@ pub fn typical() -> LabState {
             rtt(18, 2.4, 0.8, &[9]),
         ),
         edge(
-            "creation",
-            "squirtle-jetson",
+            "concerto",
+            "skimmer-gpu-box",
             EdgeKind::Mesh(so.into()),
             Key,
             Key,
@@ -701,7 +703,7 @@ pub fn typical() -> LabState {
             },
         ),
         edge(
-            "creation",
+            "concerto",
             "nas",
             EdgeKind::Lan,
             Key,
@@ -716,26 +718,26 @@ pub fn typical() -> LabState {
             id: cf.into(),
             name: "cloudflare-warp".into(),
             backend: MeshBackend::CloudflareWarp,
-            members: ["tranquility", "innovation", "creation", "laptop-guest"]
+            members: ["thistledown", "ironbridge", "concerto", "laptop-guest"]
                 .map(String::from)
                 .to_vec(),
             healthy: true,
-            detail: "account lunar-lab · 4 members · tunnel ok".into(),
+            detail: "account dana-lab · 4 members · tunnel ok".into(),
         },
         LabMesh {
             id: so.into(),
             name: "ssh-overlay".into(),
             backend: MeshBackend::SshOverlay,
-            members: ["creation", "blastoise-odroid", "squirtle-jetson"]
+            members: ["concerto", "bramble-arm-node", "skimmer-gpu-box"]
                 .map(String::from)
                 .to_vec(),
             healthy: false,
-            detail: "hub creation · 3 members · 1 unreachable".into(),
+            detail: "hub concerto · 3 members · 1 unreachable".into(),
         },
     ];
     let neighbors = vec![
         LabNeighbor {
-            seen_from: "tranquility".into(),
+            seen_from: "thistledown".into(),
             name: "pi-hole".into(),
             addr: "10.0.0.x".into(),
             vendor: "Raspberry Pi".into(),
@@ -743,7 +745,7 @@ pub fn typical() -> LabState {
             seen_secs: 40,
         },
         LabNeighbor {
-            seen_from: "tranquility".into(),
+            seen_from: "thistledown".into(),
             name: "printer-hp".into(),
             addr: "10.0.0.x".into(),
             vendor: "HP".into(),
@@ -751,7 +753,7 @@ pub fn typical() -> LabState {
             seen_secs: 300,
         },
         LabNeighbor {
-            seen_from: "tranquility".into(),
+            seen_from: "thistledown".into(),
             name: "tv-livingroom".into(),
             addr: "10.0.0.x".into(),
             vendor: "LG".into(),
@@ -759,7 +761,7 @@ pub fn typical() -> LabState {
             seen_secs: 900,
         },
         LabNeighbor {
-            seen_from: "creation".into(),
+            seen_from: "concerto".into(),
             name: "lidar-ouster".into(),
             addr: "192.168.8.x".into(),
             vendor: "Ouster".into(),
@@ -771,7 +773,7 @@ pub fn typical() -> LabState {
         session(
             "refactor",
             "refactor transport",
-            "innovation",
+            "ironbridge",
             Provider::Claude,
             SessionState::Working,
             "~/cx",
@@ -784,7 +786,7 @@ pub fn typical() -> LabState {
         session(
             "flaky",
             "fix flaky test",
-            "tranquility",
+            "thistledown",
             Provider::Codex,
             SessionState::AwaitingInput,
             "~/cx",
@@ -797,7 +799,7 @@ pub fn typical() -> LabState {
         session(
             "roscore",
             "ros core",
-            "blastoise-odroid",
+            "bramble-arm-node",
             Provider::Shell,
             SessionState::Running,
             "~/ros_ws",
@@ -810,7 +812,7 @@ pub fn typical() -> LabState {
         session(
             "watch",
             "build watcher",
-            "creation",
+            "concerto",
             Provider::Shell,
             SessionState::Running,
             "~/cx",
@@ -823,7 +825,7 @@ pub fn typical() -> LabState {
         session(
             "docs",
             "docs pass",
-            "tranquility",
+            "thistledown",
             Provider::Claude,
             SessionState::Idle,
             "~/cx/docs",
@@ -835,7 +837,7 @@ pub fn typical() -> LabState {
         ),
     ];
     sessions[0].clients = 1;
-    // Pinned (`P`): its tiles wear the pin mark (first on innovation already).
+    // Pinned (`P`): its tiles wear the pin mark (first on ironbridge already).
     sessions[0].pinned = true;
     sessions[1].unread = true;
     for (i, d) in devices.iter_mut().enumerate() {
@@ -854,26 +856,26 @@ pub fn typical() -> LabState {
     }
     let mut s = LabState {
         fixture: "typical",
-        viewer: "tranquility".into(),
+        viewer: "thistledown".into(),
         devices,
         meshes,
         edges,
         neighbors,
         sessions,
-        files: files_fixture("innovation"),
+        files: files_fixture("ironbridge"),
         secrets: secrets(true),
         invite: Some(invite()),
         secret_entry: None,
         notifications: vec![LabNotice {
             kind: NoticeKind::Warn,
-            device: Some("squirtle-jetson".into()),
-            text: "squirtle-jetson unreachable via ssh-overlay for 3h".into(),
+            device: Some("skimmer-gpu-box".into()),
+            text: "skimmer-gpu-box unreachable via ssh-overlay for 3h".into(),
             age_secs: 3 * 3600,
             action: Some("retry".into()),
         }],
         transfers: vec![LabTransfer {
-            from: "creation".into(),
-            to: "tranquility".into(),
+            from: "concerto".into(),
+            to: "thistledown".into(),
             path: "~/bags/run-0412.bag".into(),
             done: 1_610_612_736,
             total: 2_791_728_742,
@@ -892,7 +894,7 @@ pub fn typical() -> LabState {
 
 pub fn small() -> LabState {
     let t = typical();
-    let keep = ["tranquility", "innovation", "nas"];
+    let keep = ["thistledown", "ironbridge", "nas"];
     let mut s = LabState {
         fixture: "small",
         viewer: t.viewer.clone(),
@@ -903,8 +905,8 @@ pub fn small() -> LabState {
             .cloned()
             .collect(),
         meshes: vec![LabMesh {
-            members: vec!["tranquility".into(), "innovation".into()],
-            detail: "account lunar-lab · 2 members · tunnel ok".into(),
+            members: vec!["thistledown".into(), "ironbridge".into()],
+            detail: "account dana-lab · 2 members · tunnel ok".into(),
             ..t.meshes[0].clone()
         }],
         edges: t
@@ -1008,15 +1010,15 @@ pub fn large() -> LabState {
         d.hue = (s.devices.len() % crate::ui::theme::SWATCHES as usize) as u8;
         s.devices.push(d);
         let via = if i % 4 == 1 {
-            EdgeKind::Jump("creation".into())
+            EdgeKind::Jump("concerto".into())
         } else {
             EdgeKind::Mesh(mesh.into())
         };
         let (from, fwd, rev) = if i % 5 == 4 {
-            ("innovation", Access::Key, Access::Password)
+            ("ironbridge", Access::Key, Access::Password)
         } else {
             (
-                "tranquility",
+                "thistledown",
                 Access::Key,
                 if i % 2 == 0 {
                     Access::Key
@@ -1156,12 +1158,12 @@ pub fn nebula(n: usize) -> LabState {
         })
         .collect();
     const NAMES: [&str; 25] = [
-        "innovation",
-        "creation",
+        "ironbridge",
+        "concerto",
         "nas",
         "laptop-guest",
-        "blastoise-odroid",
-        "squirtle-jetson",
+        "bramble-arm-node",
+        "skimmer-gpu-box",
         "render-farm-a",
         "render-farm-b",
         "pixel-9-termux",
@@ -1232,9 +1234,9 @@ pub fn nebula(n: usize) -> LabState {
         };
         let (from, fwd, rev) = match relay {
             Some(r) => (r, Access::Key, Access::Key),
-            None if i % 3 == 1 => ("tranquility", Access::Key, Access::Denied),
-            None if i % 7 == 6 => ("tranquility", Access::Password, Access::Password),
-            None => ("tranquility", Access::Key, Access::Key),
+            None if i % 3 == 1 => ("thistledown", Access::Key, Access::Denied),
+            None if i % 7 == 6 => ("thistledown", Access::Password, Access::Password),
+            None => ("thistledown", Access::Key, Access::Key),
         };
         s.edges.push(edge(
             from,
@@ -1308,7 +1310,7 @@ pub fn mirror() -> LabState {
             );
             d.hue = j as u8;
             s.devices.push(d);
-            let from = relay.map_or("tranquility".to_string(), |r| format!("{p}-{r}"));
+            let from = relay.map_or("thistledown".to_string(), |r| format!("{p}-{r}"));
             s.edges.push(edge(
                 &from,
                 &id,
@@ -1353,21 +1355,21 @@ pub fn bare() -> LabState {
     s
 }
 
-/// Creation's work has ended: two finished sessions and the folders they ran in.
+/// Concerto's work has ended: two finished sessions and the folders they ran in.
 pub fn ended() -> LabState {
     let mut s = typical();
     s.fixture = "ended";
     let mut gone: Vec<LabSession> = s
         .sessions
         .iter()
-        .filter(|x| x.device == "creation")
+        .filter(|x| x.device == "concerto")
         .cloned()
         .collect();
-    s.sessions.retain(|x| x.device != "creation");
+    s.sessions.retain(|x| x.device != "concerto");
     let mut map = session(
         "mapmerge",
         "merge lidar maps",
-        "creation",
+        "concerto",
         Provider::Claude,
         SessionState::Exited,
         "~/ros_ws/src/mapping",
@@ -1383,11 +1385,11 @@ pub fn ended() -> LabState {
         x.last_activity_secs = 3 * 3600;
     }
     gone.insert(0, map);
-    // squirtle-jetson's last recording ended before it dropped off (memory, no keys).
+    // skimmer-gpu-box's last recording ended before it dropped off (memory, no keys).
     let mut rec = session(
         "bagrec",
         "record run-0412",
-        "squirtle-jetson",
+        "skimmer-gpu-box",
         Provider::Shell,
         SessionState::Exited,
         "~/bags",
@@ -1402,10 +1404,10 @@ pub fn ended() -> LabState {
     s.ended = gone;
     for (id, recent) in [
         (
-            "creation",
+            "concerto",
             &["~/ros_ws/src/mapping", "~/cx", "~/datasets/lidar"][..],
         ),
-        ("squirtle-jetson", &["~/bags", "~/ros_ws"][..]),
+        ("skimmer-gpu-box", &["~/bags", "~/ros_ws"][..]),
     ] {
         if let Some(d) = s.devices.iter_mut().find(|d| d.id == id) {
             d.recent = recent.iter().map(|x| x.to_string()).collect();
@@ -1458,7 +1460,7 @@ pub fn nomesh() -> LabState {
     s
 }
 
-/// Innovation runs 24 sessions, past the 21 keys of the pool (one in the middle ended
+/// Ironbridge runs 24 sessions, past the 21 keys of the pool (one in the middle ended
 /// and gave its key to the first that had none).
 /// `typical` with eleven terminals outside cx on this device, folded into one row.
 pub fn outside() -> LabState {
@@ -1467,6 +1469,49 @@ pub fn outside() -> LabState {
     let viewer = s.viewer.clone();
     if let Some(d) = s.devices.iter_mut().find(|d| d.id == viewer) {
         d.outside = 11;
+    }
+    s
+}
+
+/// `outside` opened: three of its terminals listed as rows under the tiles.
+pub fn outside_open() -> LabState {
+    let mut s = outside();
+    s.fixture = "outside-open";
+    let viewer = s.viewer.clone();
+    if let Some(d) = s.devices.iter_mut().find(|d| d.id == viewer) {
+        d.outside = 3;
+        d.outside_open = true;
+    }
+    let Some(base) = s.sessions.iter().find(|x| x.device == viewer).cloned() else {
+        return s;
+    };
+    for (i, (provider, cwd, age)) in [
+        (Provider::Shell, "~/work/robot", 120),
+        (
+            Provider::Claude,
+            "~/work/a-rather-long-project-directory-name/sub",
+            3_600,
+        ),
+        (Provider::Shell, "~", 86_400),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.sessions.push(LabSession {
+            id: format!("ext:{i}"),
+            title: String::new(),
+            provider,
+            state: SessionState::Unknown,
+            cwd: cwd.into(),
+            last_activity_secs: age,
+            screen: Vec::new(),
+            external: true,
+            outside_row: true,
+            key: None,
+            pinned: false,
+            note: Some("outside cx · ⏎ moves it in".into()),
+            ..base.clone()
+        });
     }
     s
 }
@@ -1483,11 +1528,11 @@ pub fn crowded() -> LabState {
     for i in 1..25u32 {
         let (p, st) = kinds[i as usize % kinds.len()];
         let id = format!("job{i:02}");
-        let screen = shell_screen("innovation", &format!("make job{i:02}"));
+        let screen = shell_screen("ironbridge", &format!("make job{i:02}"));
         s.sessions.push(session(
             &id,
             &format!("job {i:02}"),
-            "innovation",
+            "ironbridge",
             p,
             st,
             "~/cx",

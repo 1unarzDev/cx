@@ -234,6 +234,9 @@ pub(super) const WHEEL_BURST: Duration = Duration::from_millis(2);
 #[derive(Default)]
 pub(super) struct WheelReports {
     last: Option<(MouseEvent, Instant)>,
+    /// Over SSH separate detents arrive bunched in one packet, microseconds apart as a
+    /// burst of one would: every report counts there.
+    pub(super) remote: bool,
 }
 pub(super) fn wheel_report(input: &Event) -> Option<MouseEvent> {
     match input {
@@ -254,6 +257,9 @@ impl WheelReports {
             self.last = None;
             return true;
         };
+        if self.remote {
+            return true;
+        }
         if self.last.is_some_and(|(previous, at)| {
             previous == mouse && observed.saturating_duration_since(at) < WHEEL_BURST
         }) {
@@ -633,7 +639,7 @@ fn frame_interval(app: &App) -> Duration {
 /// How long the event loop may block before its next pass. Input, replies
 /// and helper events wake it at once; this covers only timers.
 pub(super) fn loop_wait(app: &App, now: Instant, frame_wait: Option<Duration>) -> Duration {
-    let mut wait = notifications::poll_interval(app.notice_started, app.notice_deadline, now);
+    let mut wait = notifications::poll_interval(app.notice_start(), app.notice_deadline, now);
     if matches!(app.view, View::Work | View::Network) {
         wait = wait.min(Duration::from_millis(250));
     }
@@ -652,7 +658,7 @@ pub(super) fn loop_wait(app: &App, now: Instant, frame_wait: Option<Duration>) -
     if let Some(next) = app.motion.wait(now) {
         wait = wait.min(next);
     }
-    if app.expanding(now) {
+    if app.expanding(now) || app.leaving.is_some() {
         wait = wait.min(FRAME_INTERVAL);
     }
     for deadline in [app.press_deadline()].into_iter().flatten() {
@@ -1397,6 +1403,27 @@ pub(super) fn queue_position(
 // lane. A device has up to seven lanes (metadata, capabilities, bulk, interactive, panel,
 // files, hover), and opening a lane's helper channel blocks its worker for a handshake:
 // with fewer workers a Files read waited on another lane's channel setup.
+/// Workers held back for this device's own lanes: a fleet of slow or unreachable
+/// devices (each request waiting out its timeout) never leaves this device's listing
+/// waiting seconds for a free worker.
+const LOCAL_WORKERS: usize = 2;
+const WORKERS: usize = 8;
+
+/// The next task a free worker takes: the first whose lane is idle, a remote one only
+/// while fewer than `WORKERS - LOCAL_WORKERS` remote lanes are busy.
+pub(super) fn next_task(
+    tasks: &VecDeque<Task>,
+    busy: &BTreeSet<String>,
+    endpoint: impl Fn(&Task) -> String,
+) -> Option<usize> {
+    let local = |lane: &str| lane.contains("<local");
+    let remote_busy = busy.iter().filter(|l| !local(l)).count();
+    tasks.iter().position(|task| {
+        let lane = endpoint(task);
+        !busy.contains(&lane) && (local(&lane) || remote_busy < WORKERS - LOCAL_WORKERS)
+    })
+}
+
 // Both the incoming channel and scheduler backlog are bounded. Sleeping workers use a
 // condition variable, so an idle fleet causes no polling or redraw loop.
 pub(super) fn start_task_workers<W: From<Reply> + Send + 'static>(
@@ -1480,7 +1507,7 @@ pub(super) fn start_task_workers<W: From<Reply> + Send + 'static>(
         lock.lock().unwrap().closed = true;
         changed.notify_all();
     });
-    for _ in 0..8 {
+    for _ in 0..WORKERS {
         let shared = shared.clone();
         let replies = replies.clone();
         thread::spawn(move || {
@@ -1489,11 +1516,7 @@ pub(super) fn start_task_workers<W: From<Reply> + Send + 'static>(
                 let (task, host) = {
                     let mut queue = lock.lock().unwrap();
                     loop {
-                        if let Some(index) = queue
-                            .tasks
-                            .iter()
-                            .position(|task| !queue.busy.contains(&endpoint(task)))
-                        {
+                        if let Some(index) = next_task(&queue.tasks, &queue.busy, endpoint) {
                             let task = queue.tasks.remove(index).unwrap();
                             let host = endpoint(&task);
                             queue.busy.insert(host.clone());
@@ -1924,7 +1947,11 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
     let mut update_report_requested = false;
     let mut last_update_check = Instant::now();
     let mut last_interaction = Instant::now();
-    let mut wheel_reports = WheelReports::default();
+    let mut wheel_reports = WheelReports {
+        remote: std::env::var_os("SSH_CONNECTION").is_some()
+            || std::env::var_os("SSH_TTY").is_some(),
+        ..WheelReports::default()
+    };
     let mut last_refresh = Instant::now();
     let mut last_session_refresh = Instant::now();
     let mut last_containers = Instant::now();
@@ -1932,6 +1959,9 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
     let mut last_vitals = Instant::now() - super::vitals::EVERY;
     let mut last_transfer_frame = Instant::now();
     let mut notice_was_animating = false;
+    // The notice last drawn (when it came): a new one draws at once even when it does
+    // not animate in (reduced motion).
+    let mut notice_drawn: Option<Instant> = None;
     // A persistent askpass broker lets `sudo` while moving a terminal prompt
     // for a password without blocking the event loop or the loader animation.
     let askpass = crate::auth::Broker::start().ok();
@@ -2423,7 +2453,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
             screen.terminal.clear()?;
             dirty = true;
         }
-        if native_preview.cleanup(&mut io::stdout())? {
+        if native_preview.cleanup(&mut io::stdout())? || std::mem::take(&mut app.repaint) {
             screen.terminal.clear()?;
             dirty = true;
         }
@@ -2434,7 +2464,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
                 && app
                     .session_rows()
                     .iter()
-                    .any(|(d, s)| session_activity_current(&app.work[*d]) && session_busy(s))))
+                    .any(|(d, s)| session_activity_current(&app, *d) && session_busy(s))))
             && last_transfer_frame.elapsed() >= Duration::from_millis(160)
         {
             app.transfer_frame = app.transfer_frame.wrapping_add(1);
@@ -2442,9 +2472,13 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
             dirty = true;
         }
         let notice_is_animating =
-            notifications::animating(app.notice_started, app.notice_deadline, Instant::now());
+            notifications::animating(app.notice_start(), app.notice_deadline, Instant::now());
         dirty |= notice_is_animating || notice_was_animating;
         notice_was_animating = notice_is_animating;
+        if app.notice_started != notice_drawn {
+            notice_drawn = app.notice_started;
+            dirty = true;
+        }
         // Capture wheel reports throughout cx so the emulator does not replace
         // them with accelerated arrow-key bursts. suspend() releases this before
         // handing the terminal to SSH/tmux/native commands.
@@ -2478,6 +2512,13 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
             dirty = true;
         } else if app.expand.is_some() && app.pending_attach.is_none() {
             app.expand = None;
+            dirty = true;
+        }
+        // A stopped tile fades each frame, then its row leaves.
+        if let Some(l) = &app.leaving {
+            if l.progress(now).is_none() {
+                app.finish_leave();
+            }
             dirty = true;
         }
         dirty |= app.tick_press(now);

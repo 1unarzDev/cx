@@ -1039,6 +1039,53 @@ impl Canvas {
         }
         out
     }
+    /// Whether sub-cell dot (`sx`, `sy`) can show: on the canvas and not under a label.
+    fn open(&self, sx: i32, sy: i32) -> bool {
+        self.free(sx.div_euclid(2), sy.div_euclid(4))
+    }
+    /// Whether a dot already lies within `r` sub-cell dots of (`sx`, `sy`).
+    fn near_dot(&self, sx: i32, sy: i32, r: f32) -> bool {
+        const B: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+        let k = r.ceil() as i32;
+        (-k..=k).any(|dy| {
+            (-k..=k).any(|dx| {
+                let (x, y) = (sx + dx, sy + dy);
+                ((dx * dx + dy * dy) as f32).sqrt() <= r
+                    && self.cell(x.div_euclid(2), y.div_euclid(4)).is_some_and(|i| {
+                        self.bits[i] & B[x.rem_euclid(2) as usize][y.rem_euclid(4) as usize]
+                            != 0
+                    })
+            })
+        })
+    }
+    /// A link's dots (canvas sub-cell coordinates, after `flip`): each the first point
+    /// of the line a gap (straight, not along the staircase) from the last, so they
+    /// never touch whatever the slope. The count restarts where a label hides the line
+    /// (a link between close labels keeps its dots), and a dot is left out where
+    /// another link already has one close by (bundled links share one trunk of dots,
+    /// not a pile of them).
+    fn spaced(&self, pts: &[P], gap: f32, flip: impl Fn(i32) -> i32) -> Vec<(i32, i32)> {
+        let mut out = Vec::new();
+        let mut last: Option<(i32, i32)> = None;
+        for (sx, sy) in Self::raster(pts) {
+            let q = (flip(sx), sy);
+            if !self.open(q.0, q.1) {
+                last = None;
+                continue;
+            }
+            let due = last.is_none_or(|(px, py)| {
+                (((q.0 - px).pow(2) + (q.1 - py).pow(2)) as f32).sqrt() >= gap
+            });
+            if !due {
+                continue;
+            }
+            last = Some(q);
+            if !self.near_dot(q.0, q.1, gap - 0.5) {
+                out.push(q);
+            }
+        }
+        out
+    }
     /// Stroke `pts` (right-half coordinates) on `side`: rings and orbits step by dot.
     fn stroke(&mut self, pts: &[P], side: i32, pat: Pat, st: Style, pri: u8) {
         self.stroke_by(pts, side, pat, st, pri, false)
@@ -1050,26 +1097,18 @@ impl Canvas {
     fn stroke_by(&mut self, pts: &[P], side: i32, pat: Pat, st: Style, pri: u8, even: bool) {
         let a2 = 2 * self.a - 1;
         let flip = |sx: i32| if side < 0 { a2 - sx } else { sx };
-        let mut last: Option<(i32, i32)> = None;
-        for (i, (sx, sy)) in Self::raster(pts).into_iter().enumerate() {
-            // A ring leaves the cell on the mirror axis empty: both halves' dots would
-            // crowd it, and one alone would break the mirror.
-            let seam = pat == Pat::Ring && (a2 - 2 * sx).abs() <= 1;
-            let on = if even {
-                // The next dot: the first point a gap (straight, not along the
-                // staircase) from the last one.
-                let on = last.is_none_or(|(px, py)| {
-                    (((sx - px).pow(2) + (sy - py).pow(2)) as f32).sqrt() >= pat.gap()
-                });
-                if on {
-                    last = Some((sx, sy));
+        if even {
+            for (sx, sy) in self.spaced(pts, pat.gap(), flip) {
+                self.dot(sx, sy, st, pri);
+            }
+        } else {
+            for (i, (sx, sy)) in Self::raster(pts).into_iter().enumerate() {
+                // A ring leaves the cell on the mirror axis empty: both halves' dots
+                // would crowd it, and one alone would break the mirror.
+                let seam = pat == Pat::Ring && (a2 - 2 * sx).abs() <= 1;
+                if pat.on(i) && !seam {
+                    self.dot(flip(sx), sy, st, pri);
                 }
-                on
-            } else {
-                pat.on(i)
-            };
-            if on && !seam {
-                self.dot(flip(sx), sy, st, pri);
             }
         }
         for (ci, (x, y)) in ascii_path(pts).into_iter().enumerate() {
@@ -1734,8 +1773,9 @@ pub(super) fn draw(
         let on = lit.contains(&i);
         let (a, c, b) = link_geom(&p, &items, i, f);
         let pts = curve(a, c, b);
-        // A bundle's branches wear their cluster's hue until lit.
-        let tok = if it.bundle.is_some() && !on {
+        // A bundle's branches wear their cluster's hue until lit; a down one keeps its
+        // own colour (its sparse dots alone would read as a thin link, not a down one).
+        let tok = if it.bundle.is_some() && !on && e.up {
             p.cls[it.group].tok
         } else {
             orbit::edge_tok(cx, e)
@@ -2222,6 +2262,58 @@ fn brief(cx: &Cx, buf: &mut Buffer, p: &Plan, it: &It) {
 mod tests {
     use super::*;
 
+    /// Every dot on `cv`, in sub-cell coordinates.
+    fn dots_of(cv: &Canvas) -> Vec<(i32, i32)> {
+        let w = i32::from(cv.r.width);
+        const B: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+        let mut out = Vec::new();
+        for (i, &bits) in cv.bits.iter().enumerate() {
+            let (cx, cy) = (i as i32 % w, i as i32 / w);
+            for (dx, col) in B.iter().enumerate() {
+                for (dy, m) in col.iter().enumerate() {
+                    if bits & m != 0 {
+                        out.push((cx * 2 + dx as i32, cy * 4 + dy as i32));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn nearest(dots: &[(i32, i32)], (x, y): (i32, i32)) -> f32 {
+        dots.iter()
+            .filter(|&&q| q != (x, y))
+            .map(|&(qx, qy)| (((qx - x).pow(2) + (qy - y).pow(2)) as f32).sqrt())
+            .fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn bundled_links_share_one_trunk_of_dots() {
+        // Three branches leave one root through a shared fork (as an expanded cluster
+        // draws them): where they run together, the trunk is as dense as one link.
+        let mut cv = Canvas::new(Rect::new(0, 0, 60, 24), 0);
+        let (a, fork) = ((1.0, 2.0), (30.0, 10.0));
+        for b in [(55.0, 4.0), (56.0, 12.0), (52.0, 21.0)] {
+            let c = lerp(bow(a, b, 0.12), fork, 0.7);
+            cv.link(&curve(a, c, b), 1, Pat::Dots, Style::default(), 4);
+        }
+        let dots = dots_of(&cv);
+        for &d in &dots {
+            let near = nearest(&dots, d);
+            assert!(near >= 1.5, "dots pile up: {near} at {d:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_keeps_its_dots_after_a_label() {
+        let mut cv = Canvas::new(Rect::new(0, 0, 40, 6), 0);
+        cv.block(R { x: 4, y: 0, w: 6, h: 6 });
+        cv.link(&curve((1.0, 2.0), (6.0, 2.0), (12.0, 2.0)), 1, Pat::Dots, Style::default(), 4);
+        // The first dot past the label sits at its edge, not up to a gap later.
+        let past: Vec<i32> = dots_of(&cv).iter().map(|d| d.0).filter(|&x| x >= 20).collect();
+        assert_eq!(past.first(), Some(&20), "{past:?}");
+    }
+
     #[test]
     fn a_link_dots_evenly_along_any_slope() {
         for b in [(40.0, 2.0), (40.0, 12.0), (8.0, 14.0)] {
@@ -2234,41 +2326,12 @@ mod tests {
                 Style::default(),
                 4,
             );
-            let dots: Vec<(i32, i32)> = (0..cv.bits.len())
-                .flat_map(|i| {
-                    let (cx, cy) = ((i % 60) as i32, (i / 60) as i32);
-                    let bits = cv.bits[i];
-                    [
-                        (0, 0x01),
-                        (0, 0x02),
-                        (0, 0x04),
-                        (0, 0x40),
-                        (1, 0x08),
-                        (1, 0x10),
-                        (1, 0x20),
-                        (1, 0x80),
-                    ]
-                    .into_iter()
-                    .filter(move |(_, m)| bits & m != 0)
-                    .map(move |(dx, m)| {
-                        let dy = [0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80]
-                            .iter()
-                            .position(|&x| x == m)
-                            .unwrap() as i32
-                            % 4;
-                        (cx * 2 + dx, cy * 4 + dy)
-                    })
-                })
-                .collect();
+            let dots = dots_of(&cv);
             assert!(dots.len() >= 4, "{b:?}");
             // Every dot's nearest neighbour sits 2 to 3 sub-cell dots away: about a
             // cell apart, never touching.
             for &(x, y) in &dots {
-                let near = dots
-                    .iter()
-                    .filter(|&&q| q != (x, y))
-                    .map(|&(qx, qy)| (((qx - x).pow(2) + (qy - y).pow(2)) as f32).sqrt())
-                    .fold(f32::MAX, f32::min);
+                let near = nearest(&dots, (x, y));
                 assert!((1.9..=3.0).contains(&near), "{b:?}: {near} at {x},{y}");
             }
         }

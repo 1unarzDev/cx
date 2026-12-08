@@ -1397,6 +1397,27 @@ pub(super) fn queue_position(
 // lane. A device has up to seven lanes (metadata, capabilities, bulk, interactive, panel,
 // files, hover), and opening a lane's helper channel blocks its worker for a handshake:
 // with fewer workers a Files read waited on another lane's channel setup.
+/// Workers held back for this device's own lanes: a fleet of slow or unreachable
+/// devices (each request waiting out its timeout) never leaves this device's listing
+/// waiting seconds for a free worker.
+const LOCAL_WORKERS: usize = 2;
+const WORKERS: usize = 8;
+
+/// The next task a free worker takes: the first whose lane is idle, a remote one only
+/// while fewer than `WORKERS - LOCAL_WORKERS` remote lanes are busy.
+pub(super) fn next_task(
+    tasks: &VecDeque<Task>,
+    busy: &BTreeSet<String>,
+    endpoint: impl Fn(&Task) -> String,
+) -> Option<usize> {
+    let local = |lane: &str| lane.contains("<local");
+    let remote_busy = busy.iter().filter(|l| !local(l)).count();
+    tasks.iter().position(|task| {
+        let lane = endpoint(task);
+        !busy.contains(&lane) && (local(&lane) || remote_busy < WORKERS - LOCAL_WORKERS)
+    })
+}
+
 // Both the incoming channel and scheduler backlog are bounded. Sleeping workers use a
 // condition variable, so an idle fleet causes no polling or redraw loop.
 pub(super) fn start_task_workers<W: From<Reply> + Send + 'static>(
@@ -1480,7 +1501,7 @@ pub(super) fn start_task_workers<W: From<Reply> + Send + 'static>(
         lock.lock().unwrap().closed = true;
         changed.notify_all();
     });
-    for _ in 0..8 {
+    for _ in 0..WORKERS {
         let shared = shared.clone();
         let replies = replies.clone();
         thread::spawn(move || {
@@ -1489,11 +1510,7 @@ pub(super) fn start_task_workers<W: From<Reply> + Send + 'static>(
                 let (task, host) = {
                     let mut queue = lock.lock().unwrap();
                     loop {
-                        if let Some(index) = queue
-                            .tasks
-                            .iter()
-                            .position(|task| !queue.busy.contains(&endpoint(task)))
-                        {
+                        if let Some(index) = next_task(&queue.tasks, &queue.busy, endpoint) {
                             let task = queue.tasks.remove(index).unwrap();
                             let host = endpoint(&task);
                             queue.busy.insert(host.clone());
@@ -2434,7 +2451,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
                 && app
                     .session_rows()
                     .iter()
-                    .any(|(d, s)| session_activity_current(&app.work[*d]) && session_busy(s))))
+                    .any(|(d, s)| session_activity_current(&app, *d) && session_busy(s))))
             && last_transfer_frame.elapsed() >= Duration::from_millis(160)
         {
             app.transfer_frame = app.transfer_frame.wrapping_add(1);

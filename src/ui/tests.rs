@@ -5294,7 +5294,7 @@ fn stale_activity_does_not_keep_a_session_spinning() {
     s.activity = Some("running".into());
     a.work[0].sessions.push(s);
     a.work[0].fetched = transport::now().saturating_sub(6);
-    assert!(!session_activity_current(&a.work[0]));
+    assert!(!session_activity_current(&a, 0));
     let capture = capture_app(&a, 120);
     assert!(
         !capture.contains("running") && !capture.contains("working"),
@@ -7619,6 +7619,36 @@ fn starting_or_stopping_a_session_runs_next_on_its_lane() {
     let other = task(0, Operation::CreateYolo(spec));
     let tasks: VecDeque<Task> = [task(1, Operation::Sessions)].into();
     assert_eq!(runtime::queue_position(&tasks, &other, lane), 1);
+}
+
+/// Slow remote devices (each request waiting out a timeout) once took every worker,
+/// and this device's 60 ms listing waited 11 s for one: two always stay for its lanes.
+#[test]
+fn slow_remote_lanes_never_take_the_workers_this_device_needs() {
+    let (a, _rx) = queued_app();
+    let task = |device: usize| Task {
+        device,
+        execution: a.devices[device].clone(),
+        op: Operation::Sessions,
+        generation: 0,
+        hover: false,
+    };
+    let lane = |t: &Task| {
+        if t.device == 0 {
+            "<local>".to_string()
+        } else {
+            format!("remote-{}", t.generation)
+        }
+    };
+    let mut remote = task(1);
+    remote.generation = 99;
+    let tasks: VecDeque<Task> = [remote, task(0)].into();
+    let busy = |n: usize| -> BTreeSet<String> { (0..n).map(|i| format!("remote-{i}")).collect() };
+    // Room left: the remote task goes first, in queue order.
+    assert_eq!(runtime::next_task(&tasks, &busy(5), lane), Some(0));
+    // Six remote lanes busy: only this device's work may start.
+    assert_eq!(runtime::next_task(&tasks, &busy(6), lane), Some(1));
+    assert_eq!(runtime::next_task(&tasks, &busy(7), lane), Some(1));
 }
 
 // ------------------------------------------------- quick launch (`c x n C X`, Files `!`)

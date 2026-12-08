@@ -1674,10 +1674,16 @@ fn popup(area: Rect, width: u16, height: u16) -> Rect {
         h,
     )
 }
-fn session_activity_current(cache: &Cached) -> bool {
+/// Whether device `d`'s listing still says what its sessions do now: under 5 s old, or
+/// while its list is pushed, under 35 s (a watch sends at once on any change and at
+/// least every 30 s, so silence there means nothing changed: an idle agent stays idle
+/// rather than turning unknown 5 s after each listing).
+fn session_activity_current(app: &App, d: usize) -> bool {
+    let cache = &app.work[d];
+    let age = transport::now().saturating_sub(cache.fetched);
     cache.error.is_none()
         && cache.fetched > 0
-        && transport::now().saturating_sub(cache.fetched) <= 5
+        && (age <= 5 || (age <= 35 && app.sessions_pushed(d)))
 }
 fn session_busy(session: &Session) -> bool {
     matches!(

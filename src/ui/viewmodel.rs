@@ -521,7 +521,7 @@ fn session_state(app: &App, d: usize, s: &Session) -> SessionState {
         return SessionState::Exited;
     }
     // Activity from an old listing says nothing about now.
-    if s.activity.is_some() && !session_activity_current(&app.work[d]) {
+    if s.activity.is_some() && !session_activity_current(app, d) {
         return SessionState::Unknown;
     }
     match s.activity.as_deref() {

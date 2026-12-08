@@ -1117,6 +1117,14 @@ impl App {
             .watches
             .get(&id)
             .is_some_and(|w| w.live);
+        // Its first list comes as soon as it starts, often before the watch's own
+        // reply marks it live: taken too (the next comes only on a change, or 30 s
+        // later), so a device's tiles never wait that long for current states.
+        let started = self
+            .session_preview
+            .watches
+            .get(&id)
+            .is_some_and(|w| w.requested.is_some() && w.retry_at.is_none());
         match event["kind"].as_str() {
             Some("closed") => {
                 if let Some(w) = self.session_preview.watches.get_mut(&id) {
@@ -1128,7 +1136,7 @@ impl App {
                 self.session_preview.last = None;
                 (false, false)
             }
-            Some("sessions") if live => {
+            Some("sessions") if live || started => {
                 // The same path as a polled list, so selection and caches agree.
                 self.pending_requests.set(self.pending_requests.get() + 1);
                 self.apply(Reply {

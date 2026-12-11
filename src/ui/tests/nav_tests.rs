@@ -2346,7 +2346,8 @@ fn every_launch_panel_keycap_does_what_its_tap_does() {
             .collect();
         assert!(targets.len() >= 5, "hub {hub}: {targets:?}\n{text}");
         for (r, action) in targets {
-            // The key: the last one-letter cap before the row's words.
+            // The key: the last one-letter cap before the row's words (a card's sits
+            // in its top edge, among its frame).
             let cells: String = rows[r.y as usize]
                 .chars()
                 .skip(r.x as usize)
@@ -2354,6 +2355,7 @@ fn every_launch_panel_keycap_does_what_its_tap_does() {
                 .collect();
             let key = cells
                 .split_whitespace()
+                .filter(|t| !t.chars().all(|c| "╭╮─".contains(c)))
                 .take_while(|t| t.chars().count() == 1)
                 .last()
                 .and_then(|t| t.chars().next())
@@ -2393,7 +2395,8 @@ fn a_lone_device_starts_from_its_screen_with_one_key() {
     a.onboarding_dismissed = true;
     a.go_home();
     let text = draw(&a, 120, 40);
-    assert!(text.contains(" x  codex"), "{text}");
+    // (Nothing runs: the launch keys are cards, `x` on codex's.)
+    assert!(text.contains("─ x ─") && text.contains("codex"), "{text}");
     let _ = rx.try_iter().count();
     // (`x` asks where first: `⏎` takes the folder cx was started in.)
     press(&mut a, 'x');

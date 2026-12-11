@@ -1266,11 +1266,25 @@ pub(super) fn launch_panel(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) ->
         y += 1;
     } else if y < r.bottom() {
         group(&mut y);
-        label(buf, y, "start");
-        let x = launch_keys(cx, buf, cx0, y, r.right(), d, cx.key_style());
-        // Where its keys start.
-        start_hint(cx, buf, x, y, right, d);
-        y += 1;
+        // Nothing runs and there is room: the launch keys as cards (each agent in its
+        // own colour, its key on the frame), where they start under them.
+        let rest = ni + nr + nf + groups;
+        let cards = (idle && !cx.touch() && r.height >= 4 + rest)
+            .then(|| launch_cards(cx, buf, cx0, y, right, d))
+            .flatten();
+        if let Some(h) = cards {
+            label(buf, y + 1, "start");
+            y += h;
+            if start_hint(cx, buf, cx0.saturating_sub(1), y, right, d) > 0 {
+                y += 1;
+            }
+        } else {
+            label(buf, y, "start");
+            let x = launch_keys(cx, buf, cx0, y, r.right(), d, cx.key_style());
+            // Where its keys start.
+            start_hint(cx, buf, x, y, right, d);
+            y += 1;
+        }
     }
     // Only this device so far: the way to a second one, its own group.
     if invite && y + u16::from(started.get() && gap) < r.bottom() {
@@ -1407,6 +1421,70 @@ pub(super) fn launch_panel(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) ->
 /// words do not all fit (phones, narrow panes), every key stays, its letter in its
 /// provider's colour. One component wherever a session can start (the empty panel and
 /// under the tiles).
+/// The launch keys as a row of cards, three rows tall: a rounded frame tinted with
+/// the agent's colour, its key set in the top edge, its name centred in its colour.
+/// Each card is its launch's tap target. None (nothing drawn) when they do not fit.
+fn launch_cards(
+    cx: &Cx,
+    buf: &mut Buffer,
+    x0: u16,
+    y: u16,
+    right: u16,
+    d: &LabDevice,
+) -> Option<u16> {
+    if y + 3 > buf.area.bottom() {
+        return None;
+    }
+    let items: Vec<(String, &str, String, Tok)> = super::offered(d)
+        .map(|a| {
+            let tok = super::provider_tok(crate::ui::views::Provider::of(a.id));
+            (a.key.to_string(), a.id, a.label.to_lowercase(), tok)
+        })
+        .chain([("n".to_string(), "shell", "shell".to_string(), Tok::Shell)])
+        .collect();
+    // One width for every card (the longest name and its margins), a cell apart.
+    let inner = items
+        .iter()
+        .map(|(_, _, w, _)| super::width(w, cx.uni()))
+        .max()
+        .unwrap_or(5)
+        + 4;
+    let cw = inner + 2;
+    let n = items.len() as u16;
+    if x0 + n * (cw + 1) > right + 1 {
+        return None;
+    }
+    let [tl, tr, bl, br, h, v] = if cx.uni() {
+        ["╭", "╮", "╰", "╯", "─", "│"]
+    } else {
+        ["+", "+", "+", "+", "-", "|"]
+    };
+    let mut x = x0;
+    for (k, id, word, tok) in items {
+        let edge = cx.ink(tok, 0.45);
+        let rule = h.repeat(usize::from(inner));
+        cx.put(buf, x, y, cw, &format!("{tl}{rule}{tr}"), edge);
+        cx.put(buf, x, y + 2, cw, &format!("{bl}{rule}{br}"), edge);
+        cx.put(buf, x, y + 1, 1, v, edge);
+        cx.put(buf, x + cw - 1, y + 1, 1, v, edge);
+        // The key on the top edge, a cell in.
+        cx.keycap(buf, x + 2, y, 3, &k, cx.key_style());
+        let ww = super::width(&word, cx.uni());
+        let pad = (inner - ww) / 2;
+        cx.put(
+            buf,
+            x + 1 + pad,
+            y + 1,
+            ww,
+            &word,
+            cx.st(tok).add_modifier(Modifier::BOLD),
+        );
+        cx.hit(Rect::new(x, y, cw, 3), format!("new:{}:{id}", d.id));
+        x += cw + 1;
+    }
+    Some(3)
+}
+
 fn launch_keys(
     cx: &Cx,
     buf: &mut Buffer,

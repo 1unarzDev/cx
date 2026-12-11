@@ -4,6 +4,10 @@ use super::*;
 
 impl App {
     pub(super) fn dialog_key(&mut self, key: KeyEvent, dialog: Dialog) {
+        if matches!(dialog, Dialog::PasteConflict(..)) {
+            self.paste_conflict_key(key);
+            return;
+        }
         if matches!(dialog, Dialog::Jobs | Dialog::Device(_))
             && matches!(key.code, KeyCode::Char('/' | 'f'))
             && !key
@@ -34,6 +38,7 @@ impl App {
             Dialog::Jobs => self.job_rows().len(),
             Dialog::AgentTasks(_, session) => session.agent_tasks.len(),
             Dialog::Delete(..) => 2,
+            Dialog::PasteConflict(..) => self.paste_choices().len(),
             Dialog::PendingExit(_) => 2,
             Dialog::Peer(_) => 5,
             Dialog::RemoveDevice(_) => 2,
@@ -240,8 +245,50 @@ impl App {
             _ => {}
         }
     }
+    /// The paste prompt's keys: its letters choose at once (`r` replace all, `b` keep
+    /// both), ←→ hjkl Tab move, ⏎ chooses, Esc cancels.
+    fn paste_conflict_key(&mut self, key: KeyEvent) {
+        let choices = self.paste_choices();
+        let n = choices.len();
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
+        let pick = match key.code {
+            KeyCode::Esc => Some(n - 1),
+            KeyCode::Enter => Some(self.dialog_selected.min(n - 1)),
+            KeyCode::Char(c) => choices
+                .iter()
+                .position(|(k, _, _)| k.len() == 1 && k.starts_with(c)),
+            _ => None,
+        };
+        if let Some(i) = pick {
+            self.dialog = None;
+            self.dialog_selected = 0;
+            if let Some(policy) = choices[i].2 {
+                let before = self.conflict;
+                self.conflict = policy;
+                self.submit_transfer();
+                self.conflict = before;
+                self.transfer_drawer = false;
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Left | KeyCode::Up | KeyCode::Char('h' | 'k') | KeyCode::BackTab => {
+                self.dialog_selected = self.dialog_selected.saturating_sub(1)
+            }
+            KeyCode::Right | KeyCode::Down | KeyCode::Char('l' | 'j') | KeyCode::Tab => {
+                self.dialog_selected = (self.dialog_selected + 1).min(n - 1)
+            }
+            _ => {}
+        }
+    }
     fn dialog_enter(&mut self, dialog: Dialog) {
         match dialog {
+            Dialog::PasteConflict(..) => {}
             dialog @ (Dialog::SessionChooser(..)
             | Dialog::Provider(..)
             | Dialog::Permissions(..)
@@ -632,6 +679,78 @@ pub(super) fn confirmation_popup(area: Rect, detail: &str) -> Rect {
         .sum::<usize>()
         .clamp(2, 6);
     popup(area, 68, lines as u16 + 7)
+}
+/// A row of boxed choices (the confirm buttons' look, any count): each shows its key
+/// and label, the selected one bold in a heavy border. A choice with a replace policy
+/// (`Some(1)`) wears the warning tone; cancel is faint.
+pub(super) fn choice_buttons(
+    frame: &mut Frame,
+    area: Rect,
+    selected: usize,
+    choices: &[(&str, &str, Option<usize>)],
+) {
+    frame.render_widget(Clear, area);
+    let n = choices.len().max(1) as u32;
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(vec![Constraint::Ratio(1, n); n as usize])
+        .split(area);
+    for (i, (key, label, policy)) in choices.iter().enumerate() {
+        let active = selected == i;
+        let tone = match policy {
+            Some(1) => warn(),
+            Some(_) => accent(),
+            None => muted(),
+        };
+        let style = if active {
+            tone.add_modifier(Modifier::BOLD)
+        } else {
+            tone
+        };
+        let wide = usize::from(columns[i].width.saturating_sub(4));
+        let full = key.chars().count() + 1 + label.chars().count() + 2;
+        let line = Line::from(vec![
+            Span::styled(
+                if active {
+                    if ascii() {
+                        "> "
+                    } else {
+                        "› "
+                    }
+                } else {
+                    "  "
+                },
+                style,
+            ),
+            // (A narrow button drops its key before its label.)
+            Span::styled(
+                if full <= wide {
+                    format!("{key} ")
+                } else {
+                    String::new()
+                },
+                tone.add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(*label, style),
+        ]);
+        let button = Rect::new(
+            columns[i].x + u16::from(i > 0),
+            columns[i].y,
+            columns[i].width.saturating_sub(1),
+            columns[i].height,
+        );
+        frame.render_widget(
+            Paragraph::new(line)
+                .alignment(ratatui::layout::Alignment::Center)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_set(border_set(active))
+                        .border_style(if active { style } else { faint() }),
+                ),
+            button,
+        );
+    }
 }
 #[derive(Clone, Copy)]
 pub(super) enum ConfirmationLayout {

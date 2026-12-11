@@ -998,12 +998,19 @@ impl App {
                 if self.clipboard.is_none() {
                     return;
                 }
-                // p never replaces: an existing name gets a numbered copy (yazi's); P
-                // overwrites.
-                let before = self.conflict;
-                self.conflict = if force { 1 } else { 2 };
-                self.submit_transfer();
-                self.conflict = before;
+                // p asks when a name is taken (replace all, keep both, cancel); P
+                // replaces without asking.
+                if force {
+                    let before = self.conflict;
+                    self.conflict = 1;
+                    self.submit_transfer();
+                    self.conflict = before;
+                } else {
+                    let before = self.conflict;
+                    self.conflict = 2;
+                    self.paste();
+                    self.conflict = before;
+                }
                 self.transfer_drawer = false;
             }
             Unyank => {

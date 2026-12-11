@@ -507,6 +507,36 @@ fn render_frame(
                     if entries.iter().any(|e| e.kind == "directory") { "No undo · folders include their contents." } else { "Deletion cannot be undone." }, identity(&app.devices[*d]),
                     entries.iter().map(|e| format!("{} {}", if ascii() { "-" } else { "•" }, safe_label(&e.name))).collect::<Vec<_>>().join("\n")),
             ),
+            Dialog::PasteConflict(names) => {
+                let (to, verb) = app
+                    .browser
+                    .as_ref()
+                    .map(|b| {
+                        (
+                            format!("{} · {}", identity(&app.devices[b.device]), safe_label(&b.display_path)),
+                            if app.clipboard.as_ref().is_some_and(|c| c.cut) { "Move" } else { "Copy" },
+                        )
+                    })
+                    .unwrap_or_default();
+                let n = names.len();
+                (
+                    format!("{n} {} already there", if n == 1 { "name is" } else { "names are" }),
+                    Vec::new(),
+                    format!(
+                        "{verb} into {to}\n{}\n{}",
+                        names
+                            .iter()
+                            .map(|name| format!("{} {}", if ascii() { "-" } else { "•" }, safe_label(name)))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        if app.paste_can_replace() {
+                            "Replace all overwrites them · Keep both adds numbered copies"
+                        } else {
+                            "A move here never replaces · Keep both adds numbered copies"
+                        }
+                    ),
+                )
+            }
             Dialog::PendingExit(count) => (
                 "File actions are still being submitted".into(),
                 vec!["Stay · finish submitting".into(), "Quit · discard unsubmitted actions".into()],
@@ -582,6 +612,37 @@ fn render_frame(
             Dialog::SessionChooser(..) | Dialog::ContainerProvider(..)
         ) {
             render_session_chooser(frame, app, area, dialog, &title, &detail);
+        } else if matches!(dialog, Dialog::PasteConflict(..)) {
+            let rect = confirmation_popup(area, &detail);
+            frame.render_widget(Clear, rect);
+            frame.render_widget(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_set(overlay_border())
+                    .border_style(warn())
+                    .title(Line::from(Span::styled(
+                        format!(" {title} "),
+                        warn().add_modifier(Modifier::BOLD),
+                    ))),
+                rect,
+            );
+            let inner = Rect::new(
+                rect.x + 2,
+                rect.y + 1,
+                rect.width.saturating_sub(4),
+                rect.height.saturating_sub(2),
+            );
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(2),
+                    Constraint::Length(1),
+                    Constraint::Length(3),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+            frame.render_widget(Paragraph::new(detail).wrap(Wrap { trim: false }), rows[0]);
+            choice_buttons(frame, rows[2], app.dialog_selected, &app.paste_choices());
         } else if matches!(
             dialog,
             Dialog::Delete(..) | Dialog::RemoveDevice(..) | Dialog::Reset

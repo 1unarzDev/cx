@@ -565,6 +565,9 @@ enum Dialog {
     AgentTasks(String, Session),
     Links(Vec<crate::markdown_links::Link>),
     Delete(usize, Vec<Entry>),
+    /// A paste whose names are already in the folder: these names (replace them all,
+    /// keep both with numbered copies, or cancel).
+    PasteConflict(Vec<String>),
     PendingExit(usize),
     Peer(usize),
     RemoveDevice(usize),

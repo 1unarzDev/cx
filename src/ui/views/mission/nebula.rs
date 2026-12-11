@@ -1088,7 +1088,8 @@ impl Canvas {
         }
         out
     }
-    /// Stroke `pts` (right-half coordinates) on `side`: rings and orbits step by dot.
+    /// Stroke `pts` (right-half coordinates) on `side`, stepping by dot (the welcome
+    /// page's orbits).
     fn stroke(&mut self, pts: &[P], side: i32, pat: Pat, st: Style, pri: u8) {
         self.stroke_by(pts, side, pat, st, pri, false)
     }
@@ -1105,10 +1106,7 @@ impl Canvas {
             }
         } else {
             for (i, (sx, sy)) in Self::raster(pts).into_iter().enumerate() {
-                // A ring leaves the cell on the mirror axis empty: both halves' dots
-                // would crowd it, and one alone would break the mirror.
-                let seam = pat == Pat::Ring && (a2 - 2 * sx).abs() <= 1;
-                if pat.on(i) && !seam {
+                if pat.on(i) {
                     self.dot(flip(sx), sy, st, pri);
                 }
             }
@@ -1124,6 +1122,65 @@ impl Canvas {
             if pri >= self.st[j].0 {
                 self.st[j] = (pri, st);
             }
+        }
+    }
+    /// A ring's half (right-half cell coordinates, top to bottom) on `side`: dots
+    /// spaced evenly by arc length, as wide as tall on screen, so the orbit reads as
+    /// one even loop whatever its slope. Each half starts and ends half a gap off the
+    /// mirror axis, so where the halves meet is spaced like the rest. Only a label
+    /// (the mask) leaves a gap.
+    fn ring(&mut self, pts: &[P], side: i32, st: Style) {
+        let gap = Pat::Ring.gap();
+        let axis = self.a as f32;
+        let a2 = 2 * self.a - 1;
+        // Sub-dot coordinates, finely resampled, the band at the axis left out.
+        let mut q: Vec<(f32, f32)> = Vec::new();
+        for w in pts.windows(2) {
+            let (a, b) = ((w[0].0 * 2.0, w[0].1 * 4.0), (w[1].0 * 2.0, w[1].1 * 4.0));
+            let n = ((b.0 - a.0).hypot(b.1 - a.1) * 4.0).ceil().max(1.0) as usize;
+            for k in 0..n {
+                let t = k as f32 / n as f32;
+                let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                if p.0 - axis >= gap / 2.0 {
+                    q.push(p);
+                }
+            }
+        }
+        if q.len() < 2 {
+            return;
+        }
+        let len: f32 = q
+            .windows(2)
+            .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
+            .sum();
+        let n = (len / gap).round().max(1.0) as usize;
+        let step = len / n as f32;
+        let (mut at, mut next, mut k) = (0.0f32, 0.0f32, 0usize);
+        let put = |c: &mut Self, p: (f32, f32)| {
+            let (sx, sy) = (p.0.floor() as i32, p.1.floor() as i32);
+            let x = if side < 0 { a2 - sx } else { sx };
+            if c.open(x, sy) {
+                c.dot(x, sy, st, 1);
+            }
+        };
+        for w in q.windows(2) {
+            let d = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+            while k <= n && next <= at + d {
+                let t = if d > 0.0 { (next - at) / d } else { 0.0 };
+                put(
+                    self,
+                    (
+                        w[0].0 + (w[1].0 - w[0].0) * t,
+                        w[0].1 + (w[1].1 - w[0].1) * t,
+                    ),
+                );
+                k += 1;
+                next = step * k as f32;
+            }
+            at += d;
+        }
+        if k <= n {
+            put(self, *q.last().unwrap_or(&(0.0, 0.0)));
         }
     }
     /// Copy `o`'s dots into cells empty here with no dot of ours beside them (rings and
@@ -1822,7 +1879,7 @@ pub(super) fn draw(
         for (rx, ry) in ellipses.into_iter().filter(|&(rx, ry)| whole(rx, ry)) {
             let pts = half_ellipse(c, rx, ry);
             for side in [1, -1] {
-                rc.stroke(&pts, side, Pat::Ring, faint, 1);
+                rc.ring(&pts, side, faint);
             }
         }
         cv.merge_clear(&rc);
@@ -2263,6 +2320,48 @@ fn brief(cx: &Cx, buf: &mut Buffer, p: &Plan, it: &It) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An orbit's dots sit an even distance from their neighbours all the way round
+    /// (flanks, top, bottom and where the two halves meet): one even loop.
+    #[test]
+    fn ring_dots_are_evenly_spaced_all_the_way_round() {
+        for (rx, ry) in [(30.0, 10.0), (22.0, 6.0), (40.0, 13.0)] {
+            // (`a` is twice the mirror axis: x mirrors to a - 1 - x.)
+            let mut cv = Canvas::new(Rect::new(0, 0, 100, 32), 100);
+            let pts = half_ellipse((50.0, 16.0), rx, ry);
+            for side in [1, -1] {
+                cv.ring(&pts, side, Style::default());
+            }
+            const B: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+            let mut dots = Vec::new();
+            for (i, bits) in cv.bits.iter().enumerate() {
+                let (x, y) = ((i % 100) as i32, (i / 100) as i32);
+                for (dx, col) in B.iter().enumerate() {
+                    for (dy, b) in col.iter().enumerate() {
+                        if bits & b != 0 {
+                            dots.push((x * 2 + dx as i32, y * 4 + dy as i32));
+                        }
+                    }
+                }
+            }
+            // Round the loop in angle order: each step to the next dot.
+            let gap = Pat::Ring.gap();
+            let ang = |&(x, y): &(i32, i32)| (y as f32 + 0.5 - 64.0).atan2(x as f32 + 0.5 - 100.0);
+            dots.sort_by(|a, b| ang(a).total_cmp(&ang(b)));
+            let steps: Vec<f32> = dots
+                .iter()
+                .zip(dots.iter().cycle().skip(1))
+                .map(|(a, b)| ((b.0 - a.0) as f32).hypot((b.1 - a.1) as f32))
+                .collect();
+            let (lo, hi) = steps
+                .iter()
+                .fold((f32::MAX, 0.0f32), |(lo, hi), &d| (lo.min(d), hi.max(d)));
+            assert!(
+                lo >= gap * 0.7 && hi <= gap * 1.3,
+                "ring {rx}x{ry}: steps from {lo} to {hi} (gap {gap})"
+            );
+        }
+    }
 
     /// Every dot on `cv`, in sub-cell coordinates.
     fn dots_of(cv: &Canvas) -> Vec<(i32, i32)> {

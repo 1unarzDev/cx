@@ -277,11 +277,22 @@ impl App {
             && self.invite.is_none()
             && self.edge.is_none()
             && !self.peek;
-        map.then(|| {
-            self.hub_device
-                .clone()
-                .unwrap_or_else(|| dev_id(self.local_index()))
-        })
+        if map {
+            return Some(
+                self.hub_device
+                    .clone()
+                    .unwrap_or_else(|| dev_id(self.local_index())),
+            );
+        }
+        // A device's LINKS with the keys: its selected link's far device (the glide
+        // between links is the picker's).
+        let links = self.view == View::Work
+            && self.device > 0
+            && !self.onboarding()
+            && !self.help
+            && self.invite.is_none()
+            && self.edge.is_none();
+        links.then(|| self.device_link.clone()).flatten()
     }
     /// The device whose map is on screen: the picker's centre (this device) or the
     /// open device's (its LINKS); None off the maps or under an overlay. The animation

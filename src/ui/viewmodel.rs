@@ -74,9 +74,11 @@ impl From<&App> for ViewModel {
         let motion = app.motion.motion(std::time::Instant::now(), |id| {
             state.devices.iter().position(|d| d.id == id)
         });
-        // The highlight's glide is the picker's; the root's (between devices) is every
-        // map's.
-        caps.motion = if view == LabView::Hub && caps.focus == Some(Pane::Graph) {
+        // The highlight's glide is every map's with the keys (the picker's, a device's
+        // LINKS); the root's (between devices) is every map's.
+        caps.motion = if matches!(view, LabView::Hub | LabView::DeviceFocus(_))
+            && caps.focus == Some(Pane::Graph)
+        {
             motion
         } else {
             views::Motion {

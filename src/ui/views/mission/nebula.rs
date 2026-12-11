@@ -1767,13 +1767,13 @@ pub(super) fn draw(
         .and_then(|i| s.devices.get(usize::from(i)))
         .map(|d| d.id.as_str())
         .filter(|f| *f != root && mo.root_moving());
-    // (The highlight's glide is the picker's: its selection moves between the viewer's
-    // nodes.)
+    // (The highlight's glide: the selection moving between the nodes of this map, the
+    // picker's or a device's LINKS.)
     let from = mo
         .from
         .and_then(|i| s.devices.get(usize::from(i)))
         .map(|d| d.id.as_str())
-        .filter(|f| *f != sel && mo.moving() && root == s.viewer && from_root.is_none());
+        .filter(|f| *f != sel && mo.moving() && from_root.is_none());
     let t = ease(if from_root.is_some() {
         mo.root_at()
     } else {

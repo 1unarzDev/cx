@@ -2867,6 +2867,28 @@ fn device_letters_open_devices_from_every_device_screen() {
     assert!(a.slot_pool().iter().all(|c| !"cxaonefhjkl".contains(*c)));
 }
 
+/// A device's LINKS glides its highlight between links as the picker does: the map's
+/// selection is the selected link's device, and the frame gets the glide's motion.
+#[test]
+fn links_glide_between_links_like_the_picker() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    a.go_home();
+    assert_eq!(a.map_selection(), None, "the tiles have the keys");
+    a.motion = motion::Clock::new(false);
+    let t0 = std::time::Instant::now();
+    let to = viewmodel::dev_id(1);
+    // (From this device's own node to the link: a change of selection.)
+    a.motion.track(Some(&viewmodel::dev_id(0)), t0);
+    a.device_link = Some(to.clone());
+    assert_eq!(a.map_selection(), Some(to));
+    a.motion.track(a.map_selection().as_deref(), t0);
+    assert!(a.motion.animating(t0));
+    let vm = viewmodel::ViewModel::from(&a);
+    assert!(matches!(vm.view, crate::ui::views::LabView::DeviceFocus(_)));
+    assert_eq!(vm.caps.motion.from, Some(0), "the glide reaches the frame");
+}
+
 /// The device map under a device's sessions is a way there: `⏎` on its selected node
 /// opens that device's screen (its link's editor stays `e` and its letter).
 #[test]

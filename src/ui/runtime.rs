@@ -481,15 +481,57 @@ pub(super) fn resume_input() {
     state.pauses = state.pauses.saturating_sub(1);
     changed.notify_all();
 }
-/// The banner a dropped remote attach shows on the bottom row while it reconnects.
-pub(super) fn reconnect_banner(retry_in: Option<Duration>) -> String {
-    match retry_in {
-        Some(wait) => format!(
-            "connection lost · reconnecting ({}s) · esc to leave",
-            wait.as_millis().div_ceil(1000).max(1)
-        ),
-        None => "connection lost · reconnecting… · esc to leave".into(),
-    }
+/// What a dropped remote attach says while it reconnects: what happened, then the
+/// device and when it tries next (whole seconds, never 0), and the way out.
+pub(super) fn reconnect_banner(name: &str, retry_in: Option<Duration>) -> [String; 2] {
+    let when = match retry_in {
+        Some(wait) => format!("next try in {}s", wait.as_millis().div_ceil(1000).max(1)),
+        None => "trying now".into(),
+    };
+    [
+        "connection lost · reconnecting".into(),
+        format!("{name} · {when} · esc leaves"),
+    ]
+}
+/// The reconnect card, centred over the session's last screen: a rounded frame, the
+/// banner, and a one-dot orbit beside it (a braille dot circling its cell, a frame per
+/// tick; `|/-\` in ASCII; still when motion is reduced).
+pub(super) fn reconnect_card(
+    lines: &[String; 2],
+    tick: usize,
+    ascii: bool,
+    still: bool,
+) -> Vec<String> {
+    const ORBIT: [&str; 8] = ["⠁", "⠈", "⠐", "⠠", "⢀", "⡀", "⠄", "⠂"];
+    const ASCII: [&str; 4] = ["|", "/", "-", "\\"];
+    let spin = match (ascii, still) {
+        (true, true) => "*",
+        (true, false) => ASCII[tick % ASCII.len()],
+        (false, true) => "⠶",
+        (false, false) => ORBIT[tick % ORBIT.len()],
+    };
+    let lines = lines
+        .clone()
+        .map(|l| if ascii { l.replace('·', "-") } else { l });
+    let width = |s: &str| Line::raw(s).width();
+    let inner = lines.iter().map(|l| width(l)).max().unwrap_or(0) + 3;
+    let [tl, tr, bl, br, h, v] = if ascii {
+        ["+", "+", "+", "+", "-", "|"]
+    } else {
+        ["╭", "╮", "╰", "╯", "─", "│"]
+    };
+    let row = |lead: &str, text: &str| {
+        format!(
+            "{v} {lead}  {text}{} {v}",
+            " ".repeat(inner - 3 - width(text))
+        )
+    };
+    vec![
+        format!("{tl}{}{tr}", h.repeat(inner + 2)),
+        row(spin, &lines[0]),
+        row(" ", &lines[1]),
+        format!("{bl}{}{br}", h.repeat(inner + 2)),
+    ]
 }
 /// Wait before the next reconnect attempt after `attempts` failed ones: at once,
 /// then 0.5 s, 1 s, 2 s, 4 s, then every 5 s.
@@ -526,22 +568,56 @@ fn reconnect(device: &Device, session: &Session, observe: bool) -> Result<Option
     };
     terminal::enable_raw_mode()?;
     quiet(&mut io::stdout())?;
+    let name = safe_label(&device.name);
+    let still = motion::Clock::for_terminal().reduced();
+    let start = Instant::now();
     loop {
         let now = Instant::now();
-        let text = reconnect_banner(probe.is_none().then(|| next.saturating_duration_since(now)));
+        let lines = reconnect_banner(
+            &name,
+            probe.is_none().then(|| next.saturating_duration_since(now)),
+        );
+        let tick = (now.duration_since(start).as_millis() / 100) as usize;
+        let card = reconnect_card(&lines, tick, ascii(), still);
+        let text = card.join("\n");
         if text != shown {
-            let (_, rows) = terminal::size()?;
+            let (cols, rows) = terminal::size()?;
+            let w = Line::raw(card[0].as_str()).width() as u16;
+            let x = cols.saturating_sub(w) / 2;
+            let y = rows.saturating_sub(card.len() as u16) / 2;
             let mut out = io::stdout();
-            crossterm::queue!(
-                out,
-                cursor::SavePosition,
-                cursor::MoveTo(0, rows.saturating_sub(1)),
-                terminal::Clear(terminal::ClearType::CurrentLine),
-                style::SetAttribute(style::Attribute::Dim),
-                style::Print(&text),
-                style::SetAttribute(style::Attribute::Reset),
-                cursor::RestorePosition
-            )?;
+            crossterm::queue!(out, cursor::SavePosition)?;
+            for (i, line) in card.iter().enumerate() {
+                crossterm::queue!(out, cursor::MoveTo(x, y + i as u16))?;
+                if i == 1 {
+                    // The orbit in the accent hue, the words plain, the frame dim.
+                    let (frame, rest) =
+                        line.split_at(line.char_indices().nth(2).map_or(0, |(i, _)| i));
+                    let (spin, rest) = rest.split_at(rest.chars().next().map_or(0, char::len_utf8));
+                    crossterm::queue!(
+                        out,
+                        style::SetAttribute(style::Attribute::Dim),
+                        style::Print(frame),
+                        style::SetAttribute(style::Attribute::Reset),
+                        style::SetForegroundColor(style::Color::Cyan),
+                        style::SetAttribute(style::Attribute::Bold),
+                        style::Print(spin),
+                        style::SetAttribute(style::Attribute::Reset),
+                        style::Print(&rest[..rest.len() - 3]),
+                        style::SetAttribute(style::Attribute::Dim),
+                        style::Print(&rest[rest.len() - 3..]),
+                        style::SetAttribute(style::Attribute::Reset),
+                    )?;
+                } else {
+                    crossterm::queue!(
+                        out,
+                        style::SetAttribute(style::Attribute::Dim),
+                        style::Print(line),
+                        style::SetAttribute(style::Attribute::Reset),
+                    )?;
+                }
+            }
+            crossterm::queue!(out, cursor::RestorePosition)?;
             out.flush()?;
             shown = text;
         }

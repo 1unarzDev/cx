@@ -229,6 +229,11 @@ try:
         before, started = pane_pid(), time.monotonic()
         cut()
         settle(lambda: BANNER in raw, f'{case}: no reconnect banner', 10)
+        # ssh's own "(Shared) connection to … closed." stays off the screen (its stderr
+        # goes to cx's state, not over the session's last screen).
+        said = bytes(raw[:raw.find(BANNER)]).lower()
+        assert b'connection to' not in said and b'closed' not in said, \
+            f'{case}: ssh printed over the screen: {said[-200:]!r}'
         settle(lambda: clients() == 1 and 'detach' in v.screen.display[-1],
                f'{case}: never reattached', 15)
         took = round(time.monotonic() - started, 2)

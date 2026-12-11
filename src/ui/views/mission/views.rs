@@ -2707,7 +2707,8 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str, cursor: usize
     };
     if start && !rows.is_empty() && !cx.touch() {
         // (A typed path: Tab completes the selected folder, as a shell does.)
-        let path = crate::ui::launch::where_path_query(q, "~").is_some();
+        let path = crate::ui::launch::where_path_query(q, "~").is_some()
+            || !crate::ui::launch::where_word_dirs(q, "~").is_empty();
         chips.insert(2, ("tab", if path { "complete" } else { "files" }, ""));
     }
     cx.chips(buf, inner.x, hint_y, inner.right(), &chips);

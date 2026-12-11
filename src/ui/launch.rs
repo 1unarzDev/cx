@@ -62,6 +62,20 @@ pub(in crate::ui) fn where_path_query(query: &str, base: &str) -> Option<(String
     Some((dir, fragment.to_owned()))
 }
 
+/// A bare word where an agent starts (no `/`, not `~…`): the folders whose child
+/// folders it may name, the launch folder first, then the home (`cx` finds `~/cx`).
+pub(in crate::ui) fn where_word_dirs(query: &str, base: &str) -> Vec<String> {
+    let query = query.trim();
+    if query.is_empty() || query.contains('/') || query.starts_with('~') {
+        return Vec::new();
+    }
+    let mut dirs = vec![base.to_owned()];
+    if base != "~" {
+        dirs.push("~".into());
+    }
+    dirs
+}
+
 impl App {
     /// Record sessions that ended on device `d` (newest first, at most 32 in all).
     pub(super) fn note_ended(&mut self, d: usize, gone: Vec<Session>) {
@@ -547,22 +561,34 @@ impl App {
         let (dir, fragment) = where_path_query(&self.text, &self.launch_dir(d))?;
         Some((d, dir, fragment))
     }
-    /// After the query changed: ask the device for the folder a typed path names, once
-    /// per folder while the palette is open (a warm read: never blocks, never notifies).
+    /// A bare word typed where an agent starts on device `d`: the folders it may name a
+    /// child of (`where_word_dirs`) and the word.
+    pub(super) fn where_word(&self) -> Option<(usize, Vec<String>, String)> {
+        let (d, _, _) = self.launch_where?;
+        let dirs = where_word_dirs(&self.text, &self.launch_dir(d));
+        (!dirs.is_empty()).then(|| (d, dirs, self.text.trim().to_owned()))
+    }
+    /// After the query changed: ask the device for the folder a typed path names (or,
+    /// for a bare word, the launch folder and the home), once per folder while the
+    /// palette is open (a warm read: never blocks, never notifies).
     pub(super) fn where_request_listing(&mut self) {
-        let Some((d, dir, _)) = self.where_path() else {
-            return;
+        let (d, dirs) = match (self.where_path(), self.where_word()) {
+            (Some((d, dir, _)), _) => (d, vec![dir]),
+            (None, Some((d, dirs, _))) => (d, dirs),
+            (None, None) => return,
         };
-        let key = (d, dir);
-        if self.where_listings.contains_key(&key) {
-            return;
-        }
-        if self.where_listings.len() >= WHERE_LISTINGS {
-            self.where_listings.retain(|_, l| *l == WhereListing::Asked);
-        }
-        let path = key.1.clone();
-        if self.send_warm(d, Operation::List { path }, false) {
-            self.where_listings.insert(key, WhereListing::Asked);
+        for dir in dirs {
+            let key = (d, dir);
+            if self.where_listings.contains_key(&key) {
+                continue;
+            }
+            if self.where_listings.len() >= WHERE_LISTINGS {
+                self.where_listings.retain(|_, l| *l == WhereListing::Asked);
+            }
+            let path = key.1.clone();
+            if self.send_warm(d, Operation::List { path }, false) {
+                self.where_listings.insert(key, WhereListing::Asked);
+            }
         }
     }
     /// A listing reply (`Operation::List` of `asked`): the typed path's folders, when it
@@ -575,7 +601,10 @@ impl App {
         }
         let current = self
             .where_path()
-            .is_some_and(|(at, dir, _)| at == d && dir == asked);
+            .is_some_and(|(at, dir, _)| at == d && dir == asked)
+            || self
+                .where_word()
+                .is_some_and(|(at, dirs, _)| at == d && dirs.iter().any(|x| x == asked));
         let listing = match result {
             _ if !current => None,
             Ok(value) => value["entries"].as_array().map(|entries| {
@@ -624,7 +653,9 @@ impl App {
     /// nothing follows the last `/`), then the usual folders that match the whole query.
     /// None when the query is no path.
     pub(super) fn where_path_rows(&self) -> Option<Vec<super::actions::PaletteItem>> {
-        let (d, dir, fragment) = self.where_path()?;
+        let Some((d, dir, fragment)) = self.where_path() else {
+            return self.where_word_rows();
+        };
         let item = |dir: &str, label: String, detail: &str| super::actions::PaletteItem {
             section: "Start in",
             id: format!("where:{}:{dir}", self.devices[d].id),
@@ -634,11 +665,12 @@ impl App {
             target: super::actions::PaletteTarget::Launch(d, dir.to_owned()),
         };
         let mut rows = Vec::new();
+        let listing = self.where_listings.get(&(d, dir.clone()));
         if let Some(WhereListing::Listed {
             path,
             label,
             folders,
-        }) = self.where_listings.get(&(d, dir))
+        }) = listing
         {
             let dots = fragment.starts_with('.');
             let mut matched: Vec<_> = folders
@@ -660,6 +692,15 @@ impl App {
             } else {
                 rows.push(here);
             }
+        } else if fragment.is_empty() && listing == Some(&WhereListing::Asked) {
+            // (Its listing is on the way: the folder as typed is already a place to
+            // start, so Tab then ⏎ never waits on the reply.)
+            let typed = self.text.trim().trim_end_matches('/');
+            rows.push(item(
+                &dir,
+                safe_label(if typed.is_empty() { "/" } else { typed }),
+                "this folder",
+            ));
         }
         let query = self.text.trim();
         let mut others: Vec<_> = self
@@ -673,6 +714,75 @@ impl App {
             .collect();
         others.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         rows.extend(others.into_iter().map(|(_, _, i)| i));
+        Some(rows)
+    }
+    /// The palette rows while a bare word is typed where an agent starts: child folders
+    /// of the launch folder and the home whose name starts with the word (an exact name
+    /// first, the launch folder's before the home's), then the usual folders matching
+    /// it, then other child folders it fuzzily matches. None when the query is no word.
+    fn where_word_rows(&self) -> Option<Vec<super::actions::PaletteItem>> {
+        let (d, dirs, word) = self.where_word()?;
+        let item = |dir: &str, label: String, detail: &'static str| super::actions::PaletteItem {
+            section: "Start in",
+            id: format!("where:{}:{dir}", self.devices[d].id),
+            label,
+            detail: detail.into(),
+            key: "Enter".into(),
+            target: super::actions::PaletteTarget::Launch(d, dir.to_owned()),
+        };
+        let lower = word.to_lowercase();
+        let dots = word.starts_with('.');
+        // (exact, which folder, score, order, path, label)
+        let mut strong = Vec::new();
+        let mut weak = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (at, dir) in dirs.iter().enumerate() {
+            let Some(WhereListing::Listed { folders, .. }) =
+                self.where_listings.get(&(d, dir.clone()))
+            else {
+                continue;
+            };
+            for (i, f) in folders.iter().enumerate().filter(|(_, f)| dots || !f.3) {
+                let Some(score) = fuzzy_score(&word, &f.0) else {
+                    continue;
+                };
+                if !seen.insert(f.1.clone()) {
+                    continue;
+                }
+                let name = f.0.to_lowercase();
+                let row = (name != lower, at, -score, i, f.1.clone(), f.2.clone());
+                if name.starts_with(&lower) {
+                    strong.push(row);
+                } else {
+                    weak.push(row);
+                }
+            }
+        }
+        strong.sort();
+        weak.sort_by(|a, b| a.2.cmp(&b.2).then(a.1.cmp(&b.1)).then(a.3.cmp(&b.3)));
+        let mut rows: Vec<_> = strong
+            .into_iter()
+            .take(WHERE_ROWS)
+            .map(|r| item(&r.4, r.5, ""))
+            .collect();
+        let mut others: Vec<_> = self
+            .where_folders(d)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (_, label, _))| !rows.iter().any(|r| r.label == *label))
+            .filter_map(|(i, (dir, label, why))| {
+                Some((fuzzy_score(&word, &label)?, i, item(&dir, label, why)))
+            })
+            .collect();
+        others.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        rows.extend(others.into_iter().map(|(_, _, i)| i));
+        rows.extend(
+            weak.into_iter()
+                .filter(|r| !rows.iter().any(|x| x.label == r.5))
+                .take(WHERE_ROWS)
+                .map(|r| item(&r.4, r.5, ""))
+                .collect::<Vec<_>>(),
+        );
         Some(rows)
     }
     /// Tab while a path is typed, or Right at the query's end: the query becomes the

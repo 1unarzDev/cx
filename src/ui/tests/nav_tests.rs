@@ -3069,6 +3069,78 @@ fn a_typed_path_lists_its_folders_fuzzy_and_asks_once() {
     assert_eq!(c.directory, "/srv/robot-arm");
 }
 
+/// A bare word where an agent starts names a folder in the launch folder or the home:
+/// both are listed once, a name starting with the word leads (an exact name first, the
+/// launch folder's before the home's), recent folders follow, and Tab completes it.
+#[test]
+fn a_bare_word_finds_folders_in_the_launch_folder_and_the_home() {
+    let (mut a, rx) = queued_app();
+    a.here = Some("/work/proj".into());
+    a.go_home();
+    press(&mut a, 'c');
+    let _ = rx.try_iter().count();
+    type_text(&mut a, "cx");
+    assert_eq!(
+        where_asked(&rx),
+        [(0, "/work/proj".to_string()), (0, "~".to_string())],
+        "the launch folder and the home, once each"
+    );
+    type_text(&mut a, "-");
+    assert!(
+        where_asked(&rx).is_empty(),
+        "not again for the same folders"
+    );
+    a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    where_reply(
+        &mut a,
+        0,
+        "/work/proj",
+        "/work/proj",
+        serde_json::json!([
+            folder("/work/proj", "cx-notes", "directory"),
+            folder("/work/proj", "src", "directory"),
+        ]),
+    );
+    where_reply(
+        &mut a,
+        0,
+        "~",
+        "/home/me",
+        serde_json::json!([
+            folder("/home/me", "cx", "directory"),
+            folder("/home/me", "cx.txt", "file"),
+            folder("/home/me", "docs-xc", "directory"),
+            folder("/home/me", ".cx", "directory"),
+        ]),
+    );
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(
+        rows[..2],
+        ["/home/me/cx", "/work/proj/cx-notes"],
+        "{rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.ends_with(".cx") || r.ends_with(".txt")),
+        "{rows:?}"
+    );
+    let text = draw(&a, 120, 40);
+    assert!(text.contains("tab complete"), "{text}");
+    a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(a.text, "/home/me/cx/");
+    assert!(a.launch_where.is_some(), "still asking where");
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let c = rx
+        .try_iter()
+        .find_map(|t| match t.op {
+            Operation::Create(c) | Operation::CreateYolo(c) => Some(c),
+            _ => None,
+        })
+        .expect("claude started");
+    assert_eq!(c.directory, "/home/me/cx");
+}
+
 /// A listing that arrives after the query moved to another folder is not shown (and the
 /// folder is asked again if the query comes back to it).
 #[test]

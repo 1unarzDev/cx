@@ -2657,7 +2657,8 @@ fn cx_starts_on_this_device_and_a_picker_handoff_lands_there_too() {
 }
 
 /// Outside-cx terminals never take a tile or a key: they are OUTSIDE CX's rows, under
-/// the tiles, folded to its rule until `U` (or Down, or Tab) opens it on its first row;
+/// the tiles, folded to a `U N outside` chip at the SESSIONS rule's end (no row of
+/// their own) until `U` (or Down, or Tab) opens it on its first row;
 /// Esc folds it and gives the tiles the focus back, on the tile it left.
 #[test]
 fn outside_terminals_list_in_their_own_panel_never_tiles() {
@@ -2676,13 +2677,11 @@ fn outside_terminals_list_in_their_own_panel_never_tiles() {
     let managed = keys(&a);
     assert_eq!(managed.len(), 2, "{managed:?}");
     let text = draw(&a, 120, 40);
-    let rule = text
-        .lines()
-        .find(|l| l.contains("OUTSIDE CX"))
-        .unwrap_or("");
+    let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
+    assert!(rule.contains("U 1 outside"), "{text}");
     assert!(
-        rule.contains("1 · no preview") && rule.contains("show"),
-        "{text}"
+        !text.contains("OUTSIDE CX"),
+        "folded: no row of its own\n{text}"
     );
     assert!(!text.contains("/home/bob/api"), "{text}");
     // `U` opens it on its row (the keys of the tiles unchanged); one-row entries carry

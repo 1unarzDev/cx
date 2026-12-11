@@ -70,6 +70,9 @@ pub struct TileScroll {
     pub wheel: i16,
     /// Glide (false: jump, with reduced motion).
     pub glide: bool,
+    /// The window's height when last laid out: a panel opening or closing under the
+    /// tiles keeps the tile row at the window's foot in sight.
+    pub view: u16,
 }
 
 impl TileScroll {

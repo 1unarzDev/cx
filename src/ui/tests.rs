@@ -7565,10 +7565,7 @@ fn remote_outside_terminals_are_marked_tiles_not_managed_sessions() {
     assert_eq!(vm.state.device("1").map(|d| d.outside), Some(1));
     a.open_device(1);
     let screen = draw_h(&a, 120, 30);
-    assert!(
-        screen.contains("OUTSIDE CX") && screen.contains("1 · no preview"),
-        "{screen}"
-    );
+    assert!(screen.contains("U 1 outside"), "{screen}");
     assert!(a.view_action("outside:1"));
     let vm = viewmodel::ViewModel::from(&a);
     let row = vm.state.sessions_on("1").next().unwrap();

@@ -264,7 +264,7 @@ try:
     viewer = pty_lib.Pty([str(device / '.local/bin/cx')], env, home, 160, 45)
     settle(lambda: 'zephyr' in viewer.text(), 'the hub never showed the device', 20)
     viewer.write(b'z')
-    settle(lambda: 'OUTSIDE CX' in viewer.text(), 'no OUTSIDE CX on the device', 25)
+    settle(lambda: ' outside' in viewer.text(), 'no outside terminal on the device', 25)
     viewer.write(b'U')  # (open, the rule says how ⏎ moves it in)
     settle(lambda: '⏎ installs cx-reptyr' in viewer.text(),
            'a sudo-only device does not offer the one-time install', 25)
@@ -279,7 +279,7 @@ try:
     settle(lambda: 'zephyr' in viewer.text(), 'the hub never showed the device', 20)
     viewer.write(b'z')
     try:
-        settle(lambda: 'OUTSIDE CX' in viewer.text(), 'no OUTSIDE CX on the device', 25)
+        settle(lambda: ' outside' in viewer.text(), 'no outside terminal on the device', 25)
         viewer.write(b'U')
         settle(lambda: '⏎ adopt' in viewer.text() and 'move in' in viewer.text(),
                'the agent terminal is not offered to adopt', 25)

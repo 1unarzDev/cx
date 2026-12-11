@@ -7,7 +7,7 @@ usage: tests/isolate.sh python tests/dead_terminals_pty.py BINARY
 A private HOME inside private namespaces (pty_lib.isolate) with two managed shells and
 one outside-tmux interactive bash on a PTY of its own; the viewer runs on a 160x45 PTY
 and opens the device's screen (`t`).
-  1. The outside bash is counted on OUTSIDE CX's rule (`OUTSIDE CX  1`). Its leader is
+  1. The outside bash is counted on the SESSIONS rule (`U 1 outside`). Its leader is
      killed: the panel goes within two device polls (outside terminals are re-scanned every 6 s;
      it took the 30 s fleet refresh before).
   2. The focused managed shell is killed behind the viewer's back and Enter pressed at
@@ -80,10 +80,10 @@ def main():
         viewer.write(b't')
         settle(lambda: device_screen() and all(n in text() for n in NAMES), "the device's screen", 15)
         # 1. The outside bash: on OUTSIDE CX, then gone within one device poll of its end.
-        settle(lambda: 'OUTSIDE CX  1' in text(), 'the outside bash is not listed', 15)
+        settle(lambda: 'U 1 outside' in text(), 'the outside bash is not listed', 15)
         os.kill(outside.proc.pid, signal.SIGKILL)
         killed = time.monotonic()
-        settle(lambda: 'OUTSIDE CX' not in text(), 'the closed outside terminal stayed offered', 7.5)
+        settle(lambda: ' outside' not in text().split('SESSIONS', 1)[-1].split('\n', 1)[0], 'the closed outside terminal stayed offered', 7.5)
         outside_gone = time.monotonic() - killed
         # 2. The focused managed shell ends behind the viewer's back; Enter at once.
         settle(lambda: focused(), 'no focused shell tile')

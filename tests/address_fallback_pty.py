@@ -176,7 +176,7 @@ try:
     assert any(f'HostKeyAlias=[{NAME}]:{port}' in a and 'StrictHostKeyChecking=yes' in a
                and 'HostName=127.0.0.1' in a for a in probes), 'no strict alias probe'
     settle(v, lambda: 'via 127.0.0.1' in v.text(), 'the device never said via 127.0.0.1', 10)
-    settle(v, lambda: 'OUTSIDE CX  1' in v.text(), 'the outside agent terminal is not counted', 20)
+    settle(v, lambda: 'U 1 outside' in v.text(), 'the outside agent terminal is not counted', 20)
     assert '1 session listed' in v.text(), v.text()
     v.write(b'U')
     settle(v, lambda: 'claude' in v.text().split('OUTSIDE CX', 1)[1].split('LINKS', 1)[0],

@@ -672,11 +672,20 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     };
     let row_sel = on_rows.then(|| cx.c.selected - list.len());
     let sessions_focus = !links_focus && !on_rows;
-    // OUTSIDE CX under the launch keys: its rule (with `U show` while folded) and, open,
-    // a row per terminal (up to 6, the selection kept in view).
+    // OUTSIDE CX: folded, a quiet `U N outside` chip at the SESSIONS rule's end (no
+    // row of its own); open (`U`), its rule under the launch keys and a row per
+    // terminal (up to 6, the selection kept in view).
     let row_cap: u16 = if sz == Size::Xs { 4 } else { 6 };
     let rows_vis = (rows.len() as u16).min(row_cap);
-    let outside_h: u16 = if d.outside > 0 { 2 + rows_vis } else { 0 };
+    let outside_open = d.outside > 0 && d.outside_open && !rows.is_empty();
+    // (Phones keep the folded rule: their tap target, with no `U` to press.)
+    let outside_h: u16 = if outside_open {
+        2 + rows_vis
+    } else if d.outside > 0 && cx.touch() {
+        2
+    } else {
+        0
+    };
     // The start row is one row under the tiles (`new c claude x codex n shell`), so the
     // sessions take the full width; with none, the launch panel (no card) takes their
     // place, one row under the header, and the links take every row it leaves.
@@ -793,7 +802,25 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     };
     // Sessions without a key: `/ +9 more` (the rest scroll into view).
     let keyless = list.iter().filter(|x| x.key.is_none()).count();
-    let hw = more_chip(cx, buf, right, main.y.saturating_sub(1), keyless);
+    let mut hw = more_chip(cx, buf, right, main.y.saturating_sub(1), keyless);
+    // Terminals outside cx, folded: tucked at the rule's end, `U` (or a tap) opens them.
+    if d.outside > 0 && !outside_open && !cx.touch() {
+        let act = format!("outside:{}", d.id);
+        let label = format!("{} outside", d.outside);
+        let chip = [("U", label.as_str(), act.as_str())];
+        let cw = cx.chips_w(&chip);
+        let x0 = right.saturating_sub(hw + cw + 1);
+        if x0 > main.x + 24 {
+            let y = main.y.saturating_sub(1);
+            cx.fill(
+                buf,
+                Rect::new(x0.saturating_sub(1), y, cw + 2, 1),
+                Style::default(),
+            );
+            cx.chips(buf, x0, y, right.saturating_sub(hw), &chip);
+            hw += cw + 2;
+        }
+    }
     let below = list.len().saturating_sub(above + shown);
     let label = if list.is_empty() {
         "SESSIONS".to_string()
@@ -836,7 +863,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         d,
     );
     let mut fy = main.y + used;
-    if d.outside > 0 && fy < r.bottom() {
+    if (outside_open || (d.outside > 0 && cx.touch())) && fy < r.bottom() {
         fy += outside_panel(cx, buf, main.x, fy, right, r.bottom(), d, &rows, row_sel);
     }
     let edges: Vec<&LabEdge> = s.edges_of(&d.id).collect();
@@ -1512,7 +1539,22 @@ fn scrolled(
             }
             sc.seen = id;
         }
+    } else if sel_top.is_none()
+        && sc.view != 0
+        && sc.stride != 0
+        && (sc.view != view_h || sc.stride != stride)
+    {
+        // Another panel has the keys and opened or closed under the tiles (their rows
+        // may change height): the tile row at the window's foot stays in sight.
+        let top = ((sc.target + sc.view).saturating_sub(1) / sc.stride) * stride;
+        if top < target {
+            target = top;
+        } else if top + th > target + view_h {
+            target = (top + th).saturating_sub(view_h);
+        }
+        target = target.min(max);
     }
+    sc.view = view_h;
     sc.stride = stride;
     sc.target = target.min(max);
     let from = sc.shown.min(max);

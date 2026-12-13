@@ -1,5 +1,6 @@
 mod access;
 mod adoption;
+mod agent_control;
 mod auth;
 mod cli;
 mod containers;
@@ -178,6 +179,103 @@ enum Cmd {
         /// When the session ends or you detach, return to the shell instead of cx.
         #[arg(long)]
         no_ui: bool,
+        /// Start it without attaching and print its id as JSON (see `cx send`).
+        #[arg(long, conflicts_with = "no_ui")]
+        detach: bool,
+        /// With --detach: once its prompt shows, type this command.
+        #[arg(long, requires = "detach")]
+        prompt: Option<String>,
+    },
+    /// Type into a session started here with --detach (exact id): TEXT then Enter, or keys.
+    Send {
+        id: String,
+        /// The text; several lines go as one paste.
+        text: Option<String>,
+        /// Send this file's text instead (up to 64 KiB).
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// A key after the text: enter, escape, tab, c-c, up, down (repeatable).
+        #[arg(long = "key")]
+        keys: Vec<String>,
+        /// Type the text without pressing Enter.
+        #[arg(long)]
+        no_enter: bool,
+        /// Print what would be sent, and where, without sending.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Print a session's screen as plain text (exact id).
+    Read {
+        id: String,
+        /// Only the last N lines.
+        #[arg(short = 'n', long)]
+        lines: Option<usize>,
+        /// Include up to 500 lines of scrollback.
+        #[arg(long)]
+        scrollback: bool,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Wait until a session settles (idle, or waiting on a question): exit 0; 2 on
+    /// timeout; 3 when it is gone. Prints its state as JSON.
+    Wait {
+        id: String,
+        /// Seconds without output that count as settled.
+        #[arg(long, default_value_t = 3)]
+        quiet: u64,
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Wait for this text on its screen instead.
+        #[arg(long = "for")]
+        text: Option<String>,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Start a fresh conversation in an idle agent started here with --detach, then
+    /// have it read a handoff (or --discard its context).
+    Clear {
+        id: String,
+        /// The handoff file it continues from (must exist and hold something).
+        #[arg(long, required_unless_present = "discard")]
+        handoff: Option<String>,
+        /// Clear without a handoff, losing its context.
+        #[arg(long, conflicts_with = "handoff")]
+        discard: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Compact an idle agent's conversation (optionally with what to focus on) and wait.
+    Compact {
+        id: String,
+        focus: Vec<String>,
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Have an idle agent write a handoff document; prints its path once written.
+    Handoff {
+        id: String,
+        /// Where (default: a new file in the temp folder).
+        #[arg(long)]
+        out: Option<String>,
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// The cx-orchestrate skill for Claude Code: `install` writes it to ~/.claude/skills.
+    Skill {
+        #[command(subcommand)]
+        command: SkillCmd,
     },
     /// Stop a session by id or name: CX-managed, adopted, or an agent terminal outside CX.
     Kill {
@@ -1807,15 +1905,75 @@ fn run() -> Result<()> {
         Some(Cmd::Codex(a)) => cli::launch(model::CODEX.id, a),
         Some(Cmd::Agy(a)) => cli::launch(model::AGY.id, a),
         Some(Cmd::Opencode(a)) => cli::launch(model::OPENCODE.id, a),
-        Some(Cmd::Shell { dir, device, no_ui }) => cli::launch(
+        Some(Cmd::Shell {
+            dir,
+            device,
+            no_ui,
+            detach,
+            prompt,
+        }) => cli::launch(
             "shell",
             cli::LaunchArgs {
                 dir,
                 device,
                 no_ui,
+                detach,
+                prompt,
                 ..Default::default()
             },
         ),
+        Some(Cmd::Send {
+            id,
+            text,
+            file,
+            keys,
+            no_enter,
+            dry_run,
+            device,
+        }) => agent_control::send(&id, text, file, keys, no_enter, device, dry_run),
+        Some(Cmd::Read {
+            id,
+            lines,
+            scrollback,
+            device,
+        }) => agent_control::read(&id, lines, scrollback, device),
+        Some(Cmd::Wait {
+            id,
+            quiet,
+            timeout,
+            text,
+            device,
+        }) => agent_control::wait(&id, quiet, timeout, text, device),
+        Some(Cmd::Clear {
+            id,
+            handoff,
+            discard,
+            dry_run,
+            device,
+        }) => agent_control::clear(&id, handoff, discard, device, dry_run),
+        Some(Cmd::Compact {
+            id,
+            focus,
+            timeout,
+            dry_run,
+            device,
+        }) => agent_control::compact(&id, focus, timeout, device, dry_run),
+        Some(Cmd::Handoff {
+            id,
+            out,
+            timeout,
+            dry_run,
+            device,
+        }) => agent_control::handoff(&id, out, timeout, device, dry_run),
+        Some(Cmd::Skill {
+            command: SkillCmd::Install { force },
+        }) => agent_control::install_skill(force),
+        Some(Cmd::Skill {
+            command: SkillCmd::Show,
+        }) => {
+            print!("{}", agent_control::SKILL);
+            Ok(())
+        }
         Some(Cmd::Kill {
             session,
             device,
@@ -2025,6 +2183,17 @@ fn replaced_exe(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     let owner = m.uid() == unsafe { libc::geteuid() } || m.uid() == 0;
     (m.is_file() && m.mode() & 0o111 != 0 && owner).then_some(path)
 }
+#[derive(Subcommand)]
+enum SkillCmd {
+    /// Write it to ~/.claude/skills/cx-orchestrate/SKILL.md (--force replaces an edited copy).
+    Install {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print it.
+    Show,
+}
+
 fn main() {
     if auth::is_askpass_client() {
         std::process::exit(if auth::askpass_client().is_ok() { 0 } else { 1 });

@@ -28,6 +28,16 @@ pub struct LaunchArgs {
     /// When the session ends or you detach, return to the shell instead of cx.
     #[arg(long)]
     pub no_ui: bool,
+    /// Start it without attaching and print its id as JSON; `cx send`, `cx read` and
+    /// `cx wait` then drive it (only from this terminal).
+    #[arg(long, conflicts_with = "no_ui")]
+    pub detach: bool,
+    /// With --detach: once it is ready, type this as its first prompt.
+    #[arg(long, requires = "detach", conflicts_with = "handoff")]
+    pub prompt: Option<String>,
+    /// With --detach: once it is ready, have it read this handoff file and continue.
+    #[arg(long, requires = "detach")]
+    pub handoff: Option<String>,
 }
 
 /// `cx claude …`: lend/revoke/list stay the gateway lending commands (docs/claude.md);
@@ -96,8 +106,40 @@ pub fn launch(provider: &str, a: LaunchArgs) -> Result<()> {
     } else {
         Operation::Create(spec)
     };
+    let first = match (&a.prompt, &a.handoff) {
+        (Some(p), _) => Some(p.clone()),
+        (None, Some(f)) => Some(handoff_prompt(&d, f)?),
+        _ => None,
+    };
+    if a.detach {
+        crate::agent_control::require_capability(&d)?;
+    }
     let session: Session = serde_json::from_value(transport::request(&d, op)?)?;
-    attach(&d, &session, !a.no_ui)
+    if !a.detach {
+        return attach(&d, &session, !a.no_ui);
+    }
+    crate::agent_control::own(&d, &session)?;
+    println!(
+        "{}",
+        serde_json::json!({"id": session.id, "name": session.name, "provider": session.provider,
+            "device": d.name, "directory": crate::files::decode_path(&session.directory)
+                .map(|p| p.display().to_string()).unwrap_or(session.directory.clone())})
+    );
+    std::io::stdout().flush()?;
+    match first {
+        Some(text) => crate::agent_control::first_prompt(&d, &session, &text),
+        None => Ok(()),
+    }
+}
+
+/// The first prompt for `--handoff FILE`, checked before anything starts: the file
+/// must exist and hold something.
+fn handoff_prompt(d: &Device, file: &str) -> Result<String> {
+    let (path, size) = crate::agent_control::device_file(d, file)?;
+    anyhow::ensure!(size > 0, "{file} is missing or empty");
+    Ok(crate::agent_control::handoff_prompt(
+        &crate::files::decode_path(&path)?.display().to_string(),
+    ))
 }
 
 /// The folder to send: local paths resolve here (relative to this folder, `~` to
@@ -224,6 +266,7 @@ pub fn kill(session: &str, device: Option<String>, yes: bool) -> Result<()> {
         );
     }
     transport::request(&d, op)?;
+    crate::agent_control::forget(&d.id, &s.id);
     eprintln!("stopped {}", label(s));
     Ok(())
 }

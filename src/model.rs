@@ -62,6 +62,11 @@ pub struct Session {
     /// hosts cannot distort it. Older helpers omit it; viewers render `·`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_seconds: Option<u64>,
+    /// The agent's current conversation id, by its own record (Claude's session id,
+    /// Codex's exact thread); a new conversation in place changes it. Older helpers
+    /// omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
     /// Terminal evidence for a session started outside CX. Adoption re-verifies it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<ExternalOrigin>,
@@ -489,6 +494,10 @@ pub struct Agent {
     /// policy) still goes to it as SGR mouse bytes. Only for an agent shown to parse them
     /// then; otherwise such a wheel does nothing (never arrow keys).
     pub sgr_wheel_fallback: bool,
+    /// Typed to start a fresh conversation in place (`cx clear`); `None`: not offered.
+    pub clear: Option<&'static str>,
+    /// Typed to compact the conversation (`cx compact`); `None`: not offered.
+    pub compact: Option<&'static str>,
 }
 pub const CLAUDE: Agent = Agent {
     id: "claude",
@@ -505,6 +514,8 @@ pub const CLAUDE: Agent = Agent {
     not_agent_args: &[],
     container: true,
     sgr_wheel_fallback: false,
+    clear: Some("/clear"),
+    compact: Some("/compact"),
 };
 pub const CODEX: Agent = Agent {
     id: "codex",
@@ -521,6 +532,8 @@ pub const CODEX: Agent = Agent {
     not_agent_args: &[],
     container: true,
     sgr_wheel_fallback: true,
+    clear: Some("/new"),
+    compact: Some("/compact"),
 };
 /// agy's settings for its sessions: always full screen, so the wheel scrolls its own
 /// transcript (`--settings` applies to that run only and is never saved).
@@ -558,6 +571,8 @@ pub const AGY: Agent = Agent {
     ],
     container: false,
     sgr_wheel_fallback: false,
+    clear: None,
+    compact: None,
 };
 /// opencode, each session with its own server (`--standalone`), so stopping the
 /// session stops it.
@@ -580,6 +595,8 @@ pub const OPENCODE: Agent = Agent {
     ],
     container: false,
     sgr_wheel_fallback: false,
+    clear: None,
+    compact: None,
 };
 pub const AGENTS: &[Agent] = &[CLAUDE, CODEX, AGY, OPENCODE];
 pub fn agent(id: &str) -> Option<&'static Agent> {

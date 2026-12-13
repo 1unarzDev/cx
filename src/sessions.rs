@@ -104,6 +104,10 @@ fn identity() -> (String, String, String) {
         .to_string();
     (host, user, boot)
 }
+/// This machine's boot id, as sessions report it.
+pub(crate) fn boot_id() -> String {
+    identity().2
+}
 fn ids(managed: bool) -> Result<Vec<String>> {
     Ok(snapshot(managed)?.into_iter().map(|s| s.id).collect())
 }
@@ -919,6 +923,7 @@ fn inspect_observed(
             None
         }
     });
+    let conversation = native.as_ref().and_then(|m| m.conversation.clone());
     let agent_tasks = native
         .map(|m| {
             m.agents
@@ -970,6 +975,7 @@ fn inspect_observed(
         activity,
         agent_tasks,
         idle_seconds: idle_seconds(last_output),
+        conversation,
         origin: prior.as_ref().and_then(|s| s.origin.clone()),
         container: prior.as_ref().and_then(|s| s.container.clone()),
         launcher: prior.as_ref().and_then(|s| s.launcher.clone()),
@@ -1223,6 +1229,7 @@ fn external_terminal(terminal: &crate::adoption::Terminal) -> Option<Session> {
                 .into()
             })
         });
+    let conversation = native.as_ref().and_then(|m| m.conversation.clone());
     let agent_tasks = native
         .map(|m| {
             m.agents
@@ -1256,6 +1263,7 @@ fn external_terminal(terminal: &crate::adoption::Terminal) -> Option<Session> {
         activity,
         agent_tasks,
         idle_seconds: None,
+        conversation,
         origin: Some(origin(terminal)),
     })
 }
@@ -3469,6 +3477,7 @@ fn create_with_permissions(
         activity: None,
         agent_tasks: vec![],
         idle_seconds: None,
+        conversation: None,
         origin: None,
         container: container.cloned(),
     };
@@ -6613,6 +6622,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             activity: None,
             agent_tasks: vec![],
             idle_seconds: None,
+            conversation: None,
             origin: None,
             container: None,
         };

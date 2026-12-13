@@ -7,6 +7,8 @@ description: Start and drive other agent sessions (Claude, Codex, shells) throug
 
 cx runs each session in its own managed terminal. These commands let you drive sessions **you start yourself** with `--detach`. cx refuses to write to anything else: the user's sessions, other orchestrators, or your own terminal.
 
+If `cx send --help` fails, the `cx` on PATH is too old for this skill. Tell the user which cx you found (`cx --version`); don't drive sessions with tmux instead.
+
 ## The one rule: ids you captured, nothing else
 
 - Every session you drive comes from your own `--detach` output. Save the `id` from that JSON and use only that exact id.
@@ -27,6 +29,20 @@ cx shell  --detach DIR --prompt "make test"   # a shell, its command typed once 
 - These print `{"id": …, "name": …, "provider": …, "device": …, "directory": …}`. Record the id.
 - With `--prompt` or `--handoff`, cx waits until the agent reports itself idle, then types the prompt. If the agent is asking a startup question (folder trust, permissions mode), cx says so and types nothing. Read the screen and answer it (see "Steer it"), then send the prompt yourself.
 - Give each worker its own folder or git worktree. Two agents editing one checkout collide.
+
+## Show it to the user
+
+When the user wants to watch a worker ("open a terminal for it", "on this monitor"), open a new terminal window that observes it. `--observe` is read-only, so you still drive the worker:
+
+```sh
+setsid -f env -u TMUX -u TMUX_PANE -u CX_VIEWER_THEME foot SH -ic 'cx attach --observe --no-ui ID' >/dev/null 2>&1
+```
+
+- `SH` is the shell the user's terminal normally starts (the `shell=` in its config, e.g. `~/.config/foot/foot.ini`, else `$SHELL`). Running through it interactively applies the user's colour scheme. Without it the window has the terminal's default colours.
+- Unset `TMUX`/`TMUX_PANE`: attach refuses to nest inside tmux. Unset `CX_VIEWER_THEME`: inside a cx pane it tells the shell to skip its palette.
+- `setsid -f` detaches the window from your shell call. It opens on the focused monitor.
+- Use the user's terminal: `$TERMINAL` if set, otherwise the first one installed. `foot`, `kitty` and `wezterm start` take the command directly. `alacritty` and `ghostty` need `-e`, and `gnome-terminal` needs `--`.
+- The window closes by itself when the session stops.
 
 ## Check on it
 

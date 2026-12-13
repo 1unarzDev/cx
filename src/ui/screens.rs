@@ -890,6 +890,30 @@ impl App {
         self.open_device(d);
         self.select_session(d, key);
     }
+    /// `⌫ *` on a stale session: stop every stale session on device `d`, each by the
+    /// runtime identity listed now (rechecked on its device), never by position.
+    fn stop_stale(&mut self, d: usize) {
+        let stale: Vec<Session> = self.work[d]
+            .sessions
+            .iter()
+            .filter(|s| viewmodel::is_stale(self, d, s) && !self.is_stopping(d, s))
+            .cloned()
+            .collect();
+        let mut sent = 0;
+        for s in stale {
+            if self.stoppable(d, &s) {
+                self.send_stop(d, s);
+                sent += 1;
+            }
+        }
+        if sent > 0 {
+            self.set_notice(format!(
+                "Stopping {sent} stale {} on {}…",
+                if sent == 1 { "session" } else { "sessions" },
+                identity(&self.devices[d])
+            ));
+        }
+    }
     /// `⌫`: the selected session asks inline; a second `⌫` stops it.
     fn arm_stop(&mut self) {
         // Off a device's screen only a session you can see: peek.
@@ -1329,11 +1353,13 @@ impl App {
                 return true;
             }
         }
-        // `⌫` asked; a second `⌫` stops, a slot key (in a device) asks for that
-        // session instead (`⌫ s ⌫`), every other key keeps the session.
+        // `⌫` asked; a second `⌫` stops, `*` on a stale one stops every stale session
+        // on its device, a slot key (in a device) asks for that session instead
+        // (`⌫ s ⌫`), every other key keeps the session.
         if let Some((d, session)) = self.stop_armed.take() {
             match key.code {
                 KeyCode::Backspace => self.send_stop(d, session),
+                KeyCode::Char('*') if viewmodel::is_stale(self, d, &session) => self.stop_stale(d),
                 KeyCode::Char(c)
                     if plain && self.view == View::Work && self.slot_pool().contains(&c) =>
                 {

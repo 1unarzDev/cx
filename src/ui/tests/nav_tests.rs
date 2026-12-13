@@ -2869,6 +2869,76 @@ fn device_letters_open_devices_from_every_device_screen() {
     assert!(a.slot_pool().iter().all(|c| !"cxaonefhjkl".contains(*c)));
 }
 
+/// A session idle for two days or more (not pinned, not working or waiting) shows as
+/// stale, dimmed, and the SESSIONS rule counts them; `⌫ *` on one stops every stale
+/// session on the device by its listed identity, and nothing else. `*` on a session
+/// that is not stale keeps it, as any other key does.
+#[test]
+fn stale_sessions_show_and_one_stop_clears_them() {
+    let (mut a, rx) = queued_app();
+    sessions(&mut a, 0, 4);
+    for (i, idle) in [
+        (0, 3 * 86400),
+        (1, 600),
+        (2, 9 * 86400),
+        (3, 2 * 86400 - 60),
+    ] {
+        let s = &mut a.work[0].sessions[i];
+        s.idle_seconds = Some(idle);
+        s.pid = 4000 + i as u32;
+    }
+    a.go_home();
+    let vm = viewmodel::ViewModel::from(&a);
+    let here = viewmodel::dev_id(0);
+    let stale: Vec<&str> = vm
+        .state
+        .sessions_on(&here)
+        .filter(|x| x.stale)
+        .map(|x| x.title.as_str())
+        .collect();
+    assert_eq!(stale, ["nav 0 00", "nav 0 02"]);
+    let text = draw(&a, 120, 40);
+    let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
+    assert!(rule.contains("2 stale"), "{text}");
+    assert!(text.contains("stale"), "{text}");
+    // `*` on a fresh session keeps everything.
+    let key = |a: &App, i: usize| workspaces::runtime_key(&a.work[0].sessions[i]);
+    let k = key(&a, 1);
+    a.reconcile_session_selection(Some((0, k)));
+    let _ = rx.try_iter().count();
+    bksp(&mut a);
+    assert!(a.stop_armed.is_some());
+    press(&mut a, '*');
+    assert!(a.stop_armed.is_none());
+    assert!(!rx
+        .try_iter()
+        .any(|t| matches!(t.op, Operation::StopSession { .. })));
+    // `⌫ *` on a stale one: both stale ones stop, by their own identities.
+    let k = key(&a, 2);
+    a.reconcile_session_selection(Some((0, k)));
+    bksp(&mut a);
+    let text = draw(&a, 120, 60);
+    assert!(
+        text.contains("all 2 stale") && text.contains("⌫  stop"),
+        "{text}"
+    );
+    press(&mut a, '*');
+    let stopped: Vec<(String, u32)> = rx
+        .try_iter()
+        .filter_map(|t| match t.op {
+            Operation::StopSession { id, pid, .. } => Some((id, pid)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stopped,
+        [
+            ("nav-0-00".to_string(), 4000),
+            ("nav-0-02".to_string(), 4002)
+        ]
+    );
+}
+
 /// A device's LINKS glides its highlight between links as the picker does: the map's
 /// selection is the selected link's device, and the frame gets the glide's motion.
 #[test]

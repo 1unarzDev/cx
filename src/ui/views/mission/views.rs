@@ -783,7 +783,12 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
                 if i == sel && armed(cx) {
                     stop_confirm(cx, buf, tr, x);
                 }
-                cx.fade(buf, tr, x.leaving);
+                // A stale tile sits back (the selected one stays clear to read).
+                cx.fade(
+                    buf,
+                    tr,
+                    x.leaving.max(if x.stale && i != sel { 330 } else { 0 }),
+                );
             });
             if ci + 1 < cols && i + 1 < tiles_n as usize {
                 let y0 = top.max(0) as u16;
@@ -845,6 +850,12 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
             (a, b) => format!(" {} {a}  {} {b} ", cx.g("↑", "^"), cx.g("↓", "v")),
         };
         lx += 1 + cx.put(buf, lx + 1, main.y - 1, 20, &t, cx.ink(Tok::Muted, 0.9));
+    }
+    // Sessions idle for days: how many, on the rule (`⌫ *` on one stops them all).
+    let stale = list.iter().filter(|x| x.stale).count();
+    if stale > 0 {
+        let t = format!(" {} {stale} stale ", cx.g("◇", "-"));
+        lx += 1 + cx.put(buf, lx + 1, main.y - 1, 16, &t, cx.ink(Tok::Warn, 0.7));
     }
     // Said on the rule, not as a row of its own.
     let quiet = list.is_empty() && (d.status != DeviceStatus::Down || d.id == s.viewer);
@@ -1566,7 +1577,11 @@ fn device_sessions_rows(
         if i == sel && armed(cx) {
             stop_confirm(cx, buf, row, x);
         }
-        cx.fade(buf, row, x.leaving);
+        cx.fade(
+            buf,
+            row,
+            x.leaving.max(if x.stale && i != sel { 330 } else { 0 }),
+        );
         shown += 1;
         y += h + 1;
     }
@@ -1710,8 +1725,24 @@ pub(super) fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) 
     let row = Rect::new(tr.x + 1, y, tr.width.saturating_sub(1), 1);
     cx.fill(buf, row, Style::default());
     let keys = "⌫";
-    let tail = "again to stop, any key keeps it";
+    // A stale one also offers every stale session on its device: `* all N stale`.
+    let stale = if x.stale {
+        cx.s.sessions_on(&x.device).filter(|s| s.stale).count()
+    } else {
+        0
+    };
+    let all = format!("all {stale} stale");
+    let tail = if stale > 1 {
+        "stop"
+    } else {
+        "again to stop, any key keeps it"
+    };
     let kw = cx.key_w(keys);
+    let extra = if stale > 1 {
+        cx.key_w("*") + 1 + super::width(&all, cx.uni()) + 2
+    } else {
+        0
+    };
     let mut xx = row.x + 1;
     // Name the target: provider (unless the title says it) and folder, the folder
     // cut from the left so its last parts stay.
@@ -1734,7 +1765,7 @@ pub(super) fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) 
     };
     let room = row
         .width
-        .saturating_sub(kw + 3 + super::width(tail, cx.uni()).min(16));
+        .saturating_sub(kw + 3 + super::width(tail, cx.uni()).min(16) + extra);
     xx += cx.put(
         buf,
         xx,
@@ -1746,14 +1777,31 @@ pub(super) fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) 
     let k0 = xx;
     xx += cx.keycap(buf, xx, y, kw, keys, cx.key_style()) + 1;
     cx.hit(Rect::new(k0, y, kw, 1), "stop");
-    cx.put(
+    let tw = row
+        .right()
+        .saturating_sub(xx + 1 + extra)
+        .min(super::width(tail, cx.uni()));
+    xx += cx.put(
         buf,
         xx,
         y,
-        row.right().saturating_sub(xx + 1),
-        &fit(tail, row.right().saturating_sub(xx + 1) as usize, cx.uni()),
+        tw,
+        &fit(tail, tw as usize, cx.uni()),
         cx.ink(Tok::Fg, 0.85),
     );
+    if stale > 1 {
+        xx += 2;
+        xx += cx.keycap(buf, xx, y, cx.key_w("*"), "*", cx.key_style()) + 1;
+        let w = row.right().saturating_sub(xx + 1);
+        cx.put(
+            buf,
+            xx,
+            y,
+            w,
+            &fit(&all, w as usize, cx.uni()),
+            cx.ink(Tok::Warn, 0.85),
+        );
+    }
 }
 
 /// The launch row under a device's tiles: `start  c claude  x codex  n shell`, the same

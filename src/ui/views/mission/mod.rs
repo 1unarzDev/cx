@@ -820,6 +820,8 @@ impl<'a> Cx<'a> {
             // device (`*` stays the agents' own bullet); what needs you is an alert, `^`.
             SessionState::Working => (self.g("●", " "), "working", self.st(Tok::Accent)),
             SessionState::Running => (self.g("●", " "), "running", self.st(Tok::Ok)),
+            // Idle for days: likely forgotten (`⌫ *` clears them all).
+            SessionState::Idle if x.stale => (self.g("◇", "-"), "stale", self.ink(Tok::Warn, 0.7)),
             SessionState::Idle => (self.g("○", "-"), "idle", self.st(Tok::Muted)),
             // No current evidence (the device is unreachable or the listing is old).
             SessionState::Unknown => (self.g("◌", "?"), "unknown", self.st(Tok::Muted)),

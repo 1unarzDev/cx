@@ -221,6 +221,9 @@ pub struct LabSession {
     pub leaving: u16,
     /// Pinned (`P`): first among its device's tiles, marked, and in Ctrl+P's Pinned.
     pub pinned: bool,
+    /// Idle for days, not pinned, not working or waiting on you: likely forgotten, a
+    /// candidate for cleanup (`viewmodel::STALE_SECS`).
+    pub stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

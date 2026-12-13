@@ -1807,6 +1807,7 @@ fn command_panel_session(panel: &CommandPanel) -> Session {
         activity: None,
         agent_tasks: vec![],
         idle_seconds: None,
+        conversation: None,
         origin: None,
         terminal: None,
     }

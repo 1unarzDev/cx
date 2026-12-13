@@ -132,6 +132,7 @@ fn private_state_name(name: &str) -> Result<()> {
                 | "addresses.json"
                 | "providers.json"
                 | "launch-modes.json"
+                | "agent-sessions.json"
         ),
         "invalid private state name"
     );

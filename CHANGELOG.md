@@ -2,6 +2,19 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.4
+
+Scripts and agents can start, drive and stop their own sessions.
+
+### Features
+- **Drive sessions from scripts and agents.**
+  - `cx claude|codex|shell … --detach` starts a session without attaching and prints its id. `--prompt` or `--handoff FILE` types its first prompt once it is ready, and never into a startup question.
+  - `cx send`, `cx read` and `cx wait` type into, read and wait on a session.
+  - `cx handoff`, `cx clear --handoff FILE` and `cx compact` rotate an agent's context.
+  - Typing reaches only sessions you started with `--detach` from the same terminal, by exact id, and still the same terminal and process. Everything else is refused, with nothing sent.
+  - All of these work with `-d DEVICE`.
+- **`cx skill install`** adds the `cx-orchestrate` skill, so a Claude session can start and run its own workers, and show one to you in a read-only terminal window.
+
 ## v0.8.3
 
 Sessions that show up at once, stop at once, and devices reached the fastest way that works.

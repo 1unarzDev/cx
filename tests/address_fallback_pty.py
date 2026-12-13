@@ -179,7 +179,8 @@ try:
     settle(v, lambda: 'U 1 outside' in v.text(), 'the outside agent terminal is not counted', 20)
     assert '1 session listed' in v.text(), v.text()
     v.write(b'U')
-    settle(v, lambda: 'claude' in v.text().split('OUTSIDE CX', 1)[1].split('LINKS', 1)[0],
+    settle(v, lambda: 'OUTSIDE CX' in v.text()
+           and 'claude' in v.text().split('OUTSIDE CX', 1)[1].split('LINKS', 1)[0],
            'U did not list the outside agent terminal', 5)
     results['fallback'] = dict(listed_s=listed_after, via='127.0.0.1', alias=book[target]['alias'],
                                outside_row=True, managed_count=1)

@@ -3925,3 +3925,44 @@ fn palette_pin_not_confirmed_ended_never_starts_anything() {
         .try_iter()
         .any(|t| matches!(t.op, Operation::Create(_) | Operation::CreateYolo(_))));
 }
+
+/// The picker is the fleet's view: every device's sessions at once, each under its
+/// device's letter with the slot that attaches it, and the devices running nothing on
+/// one line (a device's own screen shows only its own).
+#[test]
+fn the_picker_shows_every_devices_sessions_at_once() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    sessions(&mut a, 1, 1);
+    a.open_picker();
+    let text = draw(&a, 140, 44);
+    let rows: Vec<&str> = text.lines().collect();
+    let head = |d: usize| {
+        let name = a.devices[d].name.clone();
+        rows.iter()
+            .position(|l| {
+                l.contains(&format!("{} {name}", letter(&a, d))) && !l.contains("this device")
+            })
+            .unwrap_or_else(|| panic!("no board column for {name}\n{text}"))
+    };
+    let (h0, h1) = (head(0), head(1));
+    assert_eq!(h0, h1, "the columns share a header row\n{text}");
+    let under: String = rows[h0 + 1..h0 + 3].join("\n");
+    for s in ["nav 0 00", "nav 0 01", "nav 1 00"] {
+        assert!(under.contains(s), "{s} not on the board\n{text}");
+    }
+    if a.devices.len() > 2 {
+        let quiet = rows
+            .iter()
+            .find(|l| l.contains("nothing running"))
+            .unwrap_or_else(|| panic!("no quiet line\n{text}"));
+        assert!(quiet.contains(&a.devices[2].name), "{text}");
+    }
+    // A row is the session's tap target, as its tile on its device's screen.
+    let s = a.work[1].sessions[0].clone();
+    act(&format!(
+        "session:{}:{}",
+        viewmodel::dev_id(1),
+        workspaces::runtime_key(&s)
+    ));
+}

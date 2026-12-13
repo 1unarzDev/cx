@@ -1,9 +1,10 @@
-//! The device picker (`H`): the network map, the selected device's vitals strip and
-//! the alert ticker that pairs each problem with the keys that fix it. Sessions live on
-//! their device's screen, where cx opens. Phones get the indented device tree (relays
+//! The device picker (`H`): the network map, the selected device's vitals strip, the
+//! fleet board (every device's sessions side by side, what needs you first) and the
+//! alert ticker that pairs each problem with the keys that fix it. A session's screen
+//! lives on its device's screen, where cx opens. Phones get the indented device tree (relays
 //! above the devices reached through them).
 use super::{fit, nebula, orbit, tiles, Cx, Size};
-use crate::ui::views::{Access, LabDevice, NoticeKind, SessionState, Tok};
+use crate::ui::views::{fmt, Access, LabDevice, LabSession, NoticeKind, SessionState, Tok};
 use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
 
 pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
@@ -12,17 +13,18 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
     }
     let sz = cx.size();
     // One block, centred between the top bar and the ticker: the map, the selected
-    // device's vitals strip, then that device's own sessions as large live screens (the
-    // picker's preview of where a letter takes you; only one device's at a time). The
-    // screens' rows are kept whichever device is selected, so the map never jumps.
+    // device's vitals strip, then the fleet board: every device's sessions at once, a
+    // column each (a device's own screen shows one device's; this is the whole fleet).
+    // The board's rows are kept whichever device is selected, so the map never jumps.
     let tick_h = u16::from(!alerts(cx).is_empty());
     let vit_h: u16 = if sz >= Size::M { 2 } else { 1 };
     let avail = r.height.saturating_sub(1 + tick_h * 2);
-    let cols: u16 = if sz >= Size::M { 3 } else { 2 };
     let th: u16 = if cx.s.sessions.is_empty() {
         0
     } else {
-        (avail / 3).clamp(6, 14)
+        // (The screen's size alone sets it: a session starting or ending never moves
+        // the map.)
+        (avail / 4).clamp(5, 9)
     };
     let thumbs_h = if th > 0 { th + 1 } else { 0 };
     // (One column in: a label at the map's edge stays on the text's gutter.)
@@ -71,7 +73,7 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
         if th > 0 {
             // (On the vitals strip's text column.)
             let grid = Rect::new(r.x, y + vit_h + 1, r.width.saturating_sub(1), th);
-            previews(cx, buf, grid, d, cols);
+            fleet(cx, buf, grid, &ids, &sel_id);
         }
     }
     if tick_h > 0 {
@@ -83,28 +85,223 @@ pub(super) fn hub(cx: &Cx, buf: &mut Buffer, r: Rect) {
     }
 }
 
-/// The selected device's first sessions (slot order) as live screens, side by side and
-/// sharing the full width; quiet words when nothing runs there.
-fn previews(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice, cols: u16) {
-    let list: Vec<_> = cx.s.sessions_on(&d.id).take(usize::from(cols)).collect();
-    if list.is_empty() {
-        let t = if cx.up(d) {
-            "nothing running there"
-        } else {
-            "unreachable"
-        };
-        cx.put(buf, r.x + 1, r.y, r.width, t, cx.ink(Tok::Muted, 0.8));
+/// The fleet board's devices: those with sessions or out of reach get a column (map
+/// order); the quiet rest share one line under them.
+fn board<'a>(cx: &Cx<'a>, ids: &[String]) -> (Vec<&'a LabDevice>, Vec<&'a LabDevice>) {
+    ids.iter()
+        .filter_map(|id| cx.s.device(id))
+        .partition(|d| !cx.up(d) || cx.s.sessions_on(&d.id).any(|x| !x.outside_row))
+}
+
+/// The fleet board: a column per device with sessions or out of reach (the selected
+/// one's window in view), each its sessions by attention with the keys that attach from
+/// here; the quiet devices on one line under them. The selected device's name takes the
+/// accent, as its node on the map.
+fn fleet(cx: &Cx, buf: &mut Buffer, r: Rect, ids: &[String], sel_id: &str) {
+    const MIN_W: u16 = 30;
+    let gap = 3u16;
+    let (devs, quiet) = board(cx, ids);
+    if r.height < 1 {
         return;
     }
-    let gap = 2u16;
-    let n = list.len() as u16;
-    let tw = (r.width + gap) / n - gap;
-    for (i, x) in list.iter().enumerate() {
-        let tr = Rect::new(r.x + i as u16 * (tw + gap), r.y, tw, r.height);
-        tiles::thumb(cx, buf, tr, x, None);
-        if (i as u16) + 1 < n {
-            cx.vsep(buf, tr.right(), tr.y, r.height);
+    let quiet_h = u16::from(!quiet.is_empty());
+    let cols_h = r
+        .height
+        .saturating_sub(quiet_h + u16::from(quiet_h > 0 && !devs.is_empty()));
+    if !devs.is_empty() && cols_h >= 2 {
+        let fit_n = usize::from(((r.width + gap) / (MIN_W + gap)).max(1));
+        let n = devs.len().min(fit_n);
+        let si = devs.iter().position(|d| d.id == sel_id).unwrap_or(0);
+        let start = si.saturating_sub(n - 1).min(devs.len() - n);
+        // Columns past the board's width: `‹` / `›` at its edges.
+        let hidden_r = devs.len() - start - n;
+        let cw = (r.width + gap) / n as u16 - gap;
+        let toks = nebula::letter_toks(cx);
+        let attention = cx.by_attention();
+        for (i, d) in devs[start..start + n].iter().enumerate() {
+            let x0 = r.x + 1 + i as u16 * (cw + gap);
+            let col = Rect::new(x0, r.y, cw.saturating_sub(1), cols_h);
+            column(cx, buf, col, d, d.id == sel_id, &toks, &attention);
+            if i + 1 < n {
+                cx.vsep(buf, x0 + cw + 1, r.y, cols_h);
+            }
         }
+        let more = cx.ink(Tok::Muted, 0.7);
+        if start > 0 {
+            cx.put(buf, r.x, r.y, 1, cx.g("‹", "<"), more);
+        }
+        if hidden_r > 0 {
+            cx.put_r(buf, r.right(), r.y, cx.g("›", ">"), more);
+        }
+    }
+    if quiet_h > 0 {
+        let y = r.bottom() - 1;
+        let right = r.right().saturating_sub(1);
+        let mut x = r.x + 1;
+        let lab = cx.ink(Tok::Muted, 0.7);
+        x += cx.put(buf, x, y, 16, "nothing running ", lab) + 1;
+        for d in quiet {
+            let w = 2 + super::width(&d.name, cx.uni());
+            if x + w > right {
+                cx.put(buf, x, y, 1, cx.g("…", "+"), lab);
+                break;
+            }
+            let x0 = x;
+            x += cx.put(buf, x, y, 1, &d.hotkey.to_string(), cx.key_style()) + 1;
+            let nst = if d.id == sel_id {
+                cx.st(Tok::Accent).add_modifier(Modifier::BOLD)
+            } else {
+                cx.ink(Tok::Fg, 0.85)
+            };
+            x += cx.put(buf, x, y, right.saturating_sub(x), &d.name, nst) + 3;
+            cx.hit(Rect::new(x0, y, x - x0 - 2, 1), format!("device:{}", d.id));
+        }
+    }
+}
+
+/// One device on the fleet board: its letter and name over its sessions (`slot state
+/// title … age`), or why it cannot be reached.
+fn column(
+    cx: &Cx,
+    buf: &mut Buffer,
+    r: Rect,
+    d: &LabDevice,
+    sel: bool,
+    toks: &[(String, Tok)],
+    attention: &[&LabSession],
+) {
+    let right = r.right();
+    let tok = toks
+        .iter()
+        .find(|(id, _)| *id == d.id)
+        .map_or(Tok::Fg, |e| e.1);
+    let up = cx.up(d);
+    let mut x = r.x;
+    let lst = cx.ink(tok, 1.0).add_modifier(Modifier::BOLD);
+    x += cx.put(buf, x, r.y, 1, &d.hotkey.to_string(), lst) + 1;
+    let nst = if sel {
+        cx.st(Tok::Accent).add_modifier(Modifier::BOLD)
+    } else if up {
+        cx.ink(Tok::Fg, 0.95).add_modifier(Modifier::BOLD)
+    } else {
+        cx.st(Tok::Muted)
+    };
+    let list: Vec<&LabSession> = attention
+        .iter()
+        .copied()
+        .filter(|x| x.device == d.id && !x.outside_row)
+        .collect();
+    let (g, gst) = cx.status(d.status);
+    let tail = if up {
+        let n = list.len();
+        if n == 0 {
+            String::new()
+        } else {
+            n.to_string()
+        }
+    } else {
+        cx.meta(d)
+    };
+    let tw = super::width(&tail, cx.uni());
+    let room = right.saturating_sub(x + tw + 3);
+    x += cx.put(
+        buf,
+        x,
+        r.y,
+        room,
+        &fit(&d.name, usize::from(room), cx.uni()),
+        nst,
+    ) + 1;
+    if !up {
+        cx.put(buf, x, r.y, 1, g, gst);
+    }
+    let tst = if up {
+        cx.ink(Tok::Muted, 0.8)
+    } else {
+        cx.ink(Tok::Err, 0.85)
+    };
+    cx.put_r(buf, right, r.y, &tail, tst);
+    cx.hit(Rect::new(r.x, r.y, r.width, 1), format!("device:{}", d.id));
+    let rows = r.height.saturating_sub(1);
+    if !up || list.is_empty() {
+        let t = if !up {
+            if d.why.is_empty() {
+                "unreachable".to_string()
+            } else {
+                format!("unreachable {} {}", cx.g("·", "-"), d.why)
+            }
+        } else {
+            "nothing running".to_string()
+        };
+        if rows > 0 {
+            cx.put(
+                buf,
+                r.x + 2,
+                r.y + 1,
+                r.width.saturating_sub(2),
+                &t,
+                cx.ink(Tok::Muted, 0.7),
+            );
+        }
+        return;
+    }
+    let over = list.len() > usize::from(rows);
+    let shown = if over { rows.saturating_sub(1) } else { rows };
+    for (i, s) in list.iter().take(usize::from(shown)).enumerate() {
+        let y = r.y + 1 + i as u16;
+        let mut x = r.x;
+        let key = cx.slot(s).map_or(" ".to_string(), |k| k.to_string());
+        x += cx.put(buf, x, y, 1, &key, cx.key_style()) + 1;
+        let (g, word, st) = cx.sstate(s);
+        let age = fmt::age(s.last_activity_secs);
+        // A wide column says the state as a tile's header does (`◆ needs you 1m`); a
+        // narrow one keeps its glyph before the title.
+        let badge = format!("{g} {word}");
+        let wide = r.width >= 29 || s.state == SessionState::AwaitingInput;
+        if !wide {
+            x += cx.put(buf, x, y, 1, g, st) + 1;
+        }
+        let aw = super::width(&age, cx.uni());
+        let bw = if wide {
+            super::width(&badge, cx.uni()) + 1
+        } else {
+            0
+        };
+        let room = right.saturating_sub(x + aw + bw + 1);
+        let tst = match s.state {
+            SessionState::AwaitingInput => cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD),
+            SessionState::Idle | SessionState::Unknown | SessionState::Exited => {
+                cx.ink(Tok::Muted, if s.stale { 0.6 } else { 0.85 })
+            }
+            _ => cx.ink(Tok::Fg, 0.9),
+        };
+        cx.put(
+            buf,
+            x,
+            y,
+            room,
+            &fit(&s.title, usize::from(room), cx.uni()),
+            tst,
+        );
+        let ax = cx.put_r(buf, right, y, &age, cx.ink(Tok::Muted, 0.6));
+        if wide {
+            cx.put_r(buf, right.saturating_sub(ax + 1), y, &badge, st);
+        }
+        cx.hit(
+            Rect::new(r.x, y, r.width, 1),
+            format!("session:{}:{}", d.id, s.id),
+        );
+    }
+    if over {
+        let t = format!("+{} more", list.len() - usize::from(shown));
+        cx.put(
+            buf,
+            r.x + 4,
+            r.y + 1 + shown,
+            r.width.saturating_sub(4),
+            &t,
+            cx.ink(Tok::Muted, 0.7),
+        );
     }
 }
 

@@ -16,6 +16,9 @@ once; nothing is contacted); the viewer runs on a 120x40 PTY.
     new screen in the first frame after the key while its map glides, then stops: 0
     bytes once the screen has settled; with reduced motion it is one burst or two.
   * CX_REDUCED_MOTION=1: a key draws exactly what it changes, in one frame burst.
+  * The ambient life (rings drifting, stars; `CX_AMBIENT=0` is set for the checks
+    above): at most ~8 small frames a second while it plays, under 8 KiB/s; none with
+    reduced motion.
 """
 import json, os, pathlib, sys, time
 
@@ -43,6 +46,8 @@ def start(env_extra=None):
     (env.state / 'devices.json').write_text(json.dumps(devices))
     env.env['PATH'] = f"{fake}:{env.env.get('PATH', '/usr/bin:/bin')}"
     env.env.pop('CX_REDUCED_MOTION', None)
+    # (The ambient life is checked on its own: the transitions' checks count silence.)
+    env.env['CX_AMBIENT'] = '0'
     env.env.update(env_extra or {})
     viewer = pty_lib.Pty([str(pathlib.Path(sys.argv[1]).resolve())], env.env, env.root, COLS, ROWS)
     return env, viewer
@@ -221,6 +226,31 @@ def main():
     finally:
         viewer.close()
         env.cleanup()
+    # The ambient life: small frames at a steady low rate on the map, none reduced.
+    for extra, alive in (({'CX_AMBIENT': '1'}, True),
+                         ({'CX_AMBIENT': '1', 'CX_REDUCED_MOTION': '1'}, False)):
+        env, viewer = start(extra)
+        try:
+            end = time.monotonic() + 10
+            while 'cx ›' not in viewer.text():
+                assert time.monotonic() < end, 'nothing drawn:\n' + viewer.text()
+                viewer.read(0.1)
+            viewer.write(b'H')
+            if alive:
+                window(viewer, 0.5)
+            else:
+                settle(viewer)
+            total, bursts = window(viewer, 2.0)
+            if alive:
+                assert 4 <= bursts <= 2 * 9, f'ambient: {bursts} frames in 2 s'
+                assert total < 2 * 8192, f'ambient: {total} bytes in 2 s'
+            else:
+                assert total == 0, f'reduced motion: the idle map wrote {total} bytes'
+            print(f'hub_motion: ambient {"on" if alive else "reduced"}: '
+                  f'{bursts} frames, {total} bytes in 2 s')
+        finally:
+            viewer.close()
+            env.cleanup()
     print('hub_motion_pty: ok')
 
 

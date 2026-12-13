@@ -13,11 +13,11 @@
 //! and the left half is its mirror (cells, braille dots and labels), so a symmetric
 //! network draws as an exact mirror image.
 use super::{fit, orbit, spatial, tiles, Cx, Size};
-use crate::ui::views::{Access, DeviceStatus, EdgeKind, LabDevice, LabEdge, Tok};
+use crate::ui::views::{Access, DeviceStatus, EdgeKind, LabDevice, LabEdge, SessionState, Tok};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
 };
 use std::f32::consts::PI;
 
@@ -1006,6 +1006,15 @@ impl Canvas {
     fn free(&self, x: i32, y: i32) -> bool {
         self.cell(x, y).is_some_and(|i| !self.mask[i])
     }
+    /// A cell with nothing in or beside it (no dot, no label): room for a star.
+    fn clear_around(&self, x: i32, y: i32) -> bool {
+        (-1..=1).all(|dy| {
+            (-2..=2).all(|dx| {
+                self.cell(x + dx, y + dy)
+                    .is_none_or(|i| !self.mask[i] && self.bits[i] == 0)
+            })
+        }) && self.free(x, y)
+    }
     fn dot(&mut self, sx: i32, sy: i32, st: Style, pri: u8) {
         let Some(i) = self.cell(sx.div_euclid(2), sy.div_euclid(4)) else {
             return;
@@ -1126,14 +1135,16 @@ impl Canvas {
     }
     /// A ring's half (right-half cell coordinates, top to bottom) on `side`: dots
     /// spaced evenly by arc length, as wide as tall on screen, so the orbit reads as
-    /// one even loop whatever its slope. Each half starts and ends half a gap off the
-    /// mirror axis, so where the halves meet is spaced like the rest. Only a label
-    /// (the mask) leaves a gap.
-    fn ring(&mut self, pts: &[P], side: i32, st: Style) {
+    /// one even loop whatever its slope. The loop's dots sit half a step either side of
+    /// the mirror axis, so where the halves meet is spaced like the rest. `drift`
+    /// (0..1 of a step) turns the whole loop clockwise: the right half's dots move down
+    /// as the left half's move up, and a dot leaving one half enters the other. Only a
+    /// label (the mask) leaves a gap.
+    fn ring(&mut self, pts: &[P], side: i32, st: Style, drift: f32) {
         let gap = Pat::Ring.gap();
         let axis = self.a as f32;
         let a2 = 2 * self.a - 1;
-        // Sub-dot coordinates, finely resampled, the band at the axis left out.
+        // Sub-dot coordinates, finely resampled, from the axis round to the axis.
         let mut q: Vec<(f32, f32)> = Vec::new();
         for w in pts.windows(2) {
             let (a, b) = ((w[0].0 * 2.0, w[0].1 * 4.0), (w[1].0 * 2.0, w[1].1 * 4.0));
@@ -1141,10 +1152,13 @@ impl Canvas {
             for k in 0..n {
                 let t = k as f32 / n as f32;
                 let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-                if p.0 - axis >= gap / 2.0 {
+                if p.0 >= axis {
                     q.push(p);
                 }
             }
+        }
+        if let Some(&l) = pts.last() {
+            q.push((l.0 * 2.0, l.1 * 4.0));
         }
         if q.len() < 2 {
             return;
@@ -1155,7 +1169,9 @@ impl Canvas {
             .sum();
         let n = (len / gap).round().max(1.0) as usize;
         let step = len / n as f32;
-        let (mut at, mut next, mut k) = (0.0f32, 0.0f32, 0usize);
+        // The halves are traced top to bottom: clockwise is forward on the right and
+        // back on the left.
+        let off = (0.5 + if side > 0 { drift } else { -drift }).rem_euclid(1.0);
         let put = |c: &mut Self, p: (f32, f32)| {
             let (sx, sy) = (p.0.floor() as i32, p.1.floor() as i32);
             let x = if side < 0 { a2 - sx } else { sx };
@@ -1163,9 +1179,11 @@ impl Canvas {
                 c.dot(x, sy, st, 1);
             }
         };
+        let (mut at, mut k) = (0.0f32, 0usize);
+        let mut next = step * off;
         for w in q.windows(2) {
             let d = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
-            while k <= n && next <= at + d {
+            while next < len && next <= at + d {
                 let t = if d > 0.0 { (next - at) / d } else { 0.0 };
                 put(
                     self,
@@ -1175,12 +1193,9 @@ impl Canvas {
                     ),
                 );
                 k += 1;
-                next = step * k as f32;
+                next = step * (k as f32 + off);
             }
             at += d;
-        }
-        if k <= n {
-            put(self, *q.last().unwrap_or(&(0.0, 0.0)));
         }
     }
     /// Copy `o`'s dots into cells empty here with no dot of ours beside them (rings and
@@ -1822,6 +1837,8 @@ pub(super) fn draw(
     }
     let mut arrows: Vec<(Vec<P>, &'static str, Style)> = Vec::new();
     let mut taps: Vec<(P, &LabEdge)> = Vec::new();
+    // (A busy link's dots, its packet's style, and its index: links start apart.)
+    let mut packets: Vec<Packet> = Vec::new();
     for (i, it) in items.iter().enumerate() {
         let (Some(f), Some(e)) = (it.from, it.edge) else {
             continue;
@@ -1845,6 +1862,19 @@ pub(super) fn draw(
         let mut st = cx.ink(tok, alpha);
         if on {
             st = st.add_modifier(Modifier::BOLD);
+        }
+        // A device at work sends a packet home along its link while the ambient life
+        // plays (the link's own dots, found before they are drawn).
+        let busy = it.d.is_some_and(|d| {
+            s.sessions_on(&d.id)
+                .any(|x| x.state == SessionState::Working)
+        });
+        if busy && e.up && mo.alive() && cx.uni() {
+            let a2 = 2 * p.a - 1;
+            let side = it.side;
+            let flip = |sx: i32| if side < 0 { a2 - sx } else { sx };
+            let dots = cv.spaced(&pts, pattern(e).gap(), flip);
+            packets.push((dots, cx.ink(tok, 1.0).add_modifier(Modifier::BOLD), i));
         }
         // Lit or not, a link keeps its dotted pattern (brighter and bold when lit).
         cv.link(&pts, it.side, pattern(e), st, if on { 6 } else { 4 });
@@ -1876,13 +1906,34 @@ pub(super) fn draw(
                 && c.0 - rx >= f32::from(band.x)
                 && c.0 + rx < f32::from(band.right())
         };
-        for (rx, ry) in ellipses.into_iter().filter(|&(rx, ry)| whole(rx, ry)) {
+        for (ri, (rx, ry)) in ellipses
+            .into_iter()
+            .filter(|&(rx, ry)| whole(rx, ry))
+            .enumerate()
+        {
             let pts = half_ellipse(c, rx, ry);
+            // Drifting while the ambient life plays: a step every few seconds, the
+            // inner orbits faster, alternate ones the other way round.
+            let period = 24.0 + 8.0 * ri as f32;
+            let turn = (mo.phase() as f32 % period) / period;
+            let drift = if ri % 2 == 0 { turn } else { 1.0 - turn };
             for side in [1, -1] {
-                rc.ring(&pts, side, faint);
+                rc.ring(&pts, side, faint, drift);
             }
         }
         cv.merge_clear(&rc);
+    }
+    // Packets: along each busy link's own dots, from the device toward its parent.
+    for (dots, st, i) in &packets {
+        let n = dots.len();
+        if n < 3 {
+            continue;
+        }
+        // (Links start a lap apart, so they never pulse in step.)
+        let at = (mo.phase() as usize + i * 7) % (n + 4);
+        if let Some(&(x, y)) = dots.get(n.saturating_sub(1 + at)) {
+            cv.dot(x, y, *st, 8);
+        }
     }
     // The highlight's glide: a short bright run along the way between the two.
     if let (Some(f), true) = (from, t < 1.0) {
@@ -1907,7 +1958,33 @@ pub(super) fn draw(
             }
         }
     }
+    // Stars: a sparse fixed field in the map's empty sky (never beside a dot or a
+    // label), one now and then brighter while the ambient life plays.
+    let stars: Vec<(u16, u16, bool)> = if cx.uni() && p.mode != Mode::Key {
+        let mut v = Vec::new();
+        for y in band.y..band.bottom() {
+            for x in band.x..band.right() {
+                let h = star_hash(x - band.x, y - band.y);
+                if h % 53 != 0 || !cv.clear_around(i32::from(x), i32::from(y)) {
+                    continue;
+                }
+                let lit = mo.alive() && (mo.phase() + h / 53) % 40 < 3;
+                v.push((x, y, lit));
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
     cv.flush(cx, buf);
+    for (x, y, lit) in stars {
+        let st = if lit {
+            cx.ink(Tok::Fg, 0.75)
+        } else {
+            cx.ink(Tok::Faint, if cx.dark() { 0.55 } else { 0.7 })
+        };
+        cx.put(buf, x, y, 1, if lit { "✦" } else { "·" }, st);
+    }
     for (spots, g, st) in arrows {
         let gw = i32::from(super::width(g, cx.uni()));
         if let Some(q) = spots.iter().find(|q| {
@@ -1995,6 +2072,30 @@ pub(super) fn draw(
     cx.unclash(mark, true);
 }
 
+type Packet = (Vec<(i32, i32)>, Style, usize);
+
+/// A cell's fixed pseudo-random number (the star field: the same sky every frame).
+fn star_hash(x: u16, y: u16) -> u32 {
+    let mut h = u32::from(x).wrapping_mul(0x9e37_79b1) ^ u32::from(y).wrapping_mul(0x85eb_ca77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^ (h >> 12)
+}
+
+/// `base` toward `to` by `k` (0..1): a blend in truecolor, else a switch past half.
+fn faded_to(cx: &Cx, base: Style, to: Tok, k: f32) -> Style {
+    if cx.tc() {
+        if let Some(Color::Rgb(r, g, b)) = base.fg {
+            return cx.rgb_fg(super::mix((r, g, b), cx.rgb(to), k));
+        }
+    }
+    if k >= 0.5 {
+        cx.st(to)
+    } else {
+        base
+    }
+}
+
 /// Mix the accent in by `k` (the focus fade), else the plain style.
 fn faded(cx: &Cx, base: Tok, base_a: f32, k: f32) -> Style {
     if k <= 0.0 {
@@ -2052,6 +2153,22 @@ fn label(cx: &Cx, buf: &mut Buffer, p: &Plan, it: &It, r: R, pick: Option<bool>,
                 cx.g("◉", "@")
             } else {
                 g
+            };
+            // Something needs you (on any device): this device's mark breathes in the
+            // alert's colour while the ambient life plays.
+            let mo = cx.c.motion;
+            let calls = mo.alive()
+                && cx
+                    .s
+                    .sessions
+                    .iter()
+                    .any(|x| x.state == SessionState::AwaitingInput);
+            let gst = if calls {
+                let k = (mo.phase() % 16) as f32 / 16.0;
+                let wave = 0.5 - 0.5 * (k * 2.0 * PI).cos();
+                faded_to(cx, gst, Tok::Warn, wave)
+            } else {
+                gst
             };
             cx.put(buf, x, y, 1, g, gst);
             let st = faded(cx, Tok::Fg, 1.0, sel_k).add_modifier(Modifier::BOLD);
@@ -2325,12 +2442,28 @@ mod tests {
     /// (flanks, top, bottom and where the two halves meet): one even loop.
     #[test]
     fn ring_dots_are_evenly_spaced_all_the_way_round() {
-        for (rx, ry) in [(30.0, 10.0), (22.0, 6.0), (40.0, 13.0)] {
+        let mut still = Vec::new();
+        for drift in [0.0, 0.37, 0.81] {
+            for (rx, ry) in [(30.0, 10.0), (22.0, 6.0), (40.0, 13.0)] {
+                let dots = ring_even(rx, ry, drift);
+                if drift == 0.0 {
+                    still.push(dots);
+                } else {
+                    assert_ne!(still.remove(0), dots, "a drift moves the dots");
+                    still.push(dots);
+                }
+            }
+        }
+    }
+
+    /// One ring drifted by `drift`, checked even all the way round; its dots.
+    fn ring_even(rx: f32, ry: f32, drift: f32) -> Vec<(i32, i32)> {
+        {
             // (`a` is twice the mirror axis: x mirrors to a - 1 - x.)
             let mut cv = Canvas::new(Rect::new(0, 0, 100, 32), 100);
             let pts = half_ellipse((50.0, 16.0), rx, ry);
             for side in [1, -1] {
-                cv.ring(&pts, side, Style::default());
+                cv.ring(&pts, side, Style::default(), drift);
             }
             const B: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
             let mut dots = Vec::new();
@@ -2358,8 +2491,9 @@ mod tests {
                 .fold((f32::MAX, 0.0f32), |(lo, hi), &d| (lo.min(d), hi.max(d)));
             assert!(
                 lo >= gap * 0.7 && hi <= gap * 1.3,
-                "ring {rx}x{ry}: steps from {lo} to {hi} (gap {gap})"
+                "ring {rx}x{ry} drift {drift}: steps from {lo} to {hi} (gap {gap})"
             );
+            dots
         }
     }
 
@@ -2747,5 +2881,57 @@ mod link_tests {
             }
         }
         assert!(glided > 4, "the glide shows part-way ({glided})");
+    }
+
+    /// The ambient life: each tick moves something (rings, packets, the halo, a star)
+    /// while the map's targets stay put; at rest the frame is the same whatever the
+    /// time, so a resting cx draws nothing. Packets ride only links to devices at work.
+    #[test]
+    fn ambient_ticks_move_the_sky_but_never_the_targets() {
+        let s = LabState::fixture("typical").unwrap();
+        let tick = |t| Motion {
+            ambient: Some(t),
+            ..Motion::default()
+        };
+        for view in [LabView::Hub, LabView::DeviceFocus(s.viewer.clone())] {
+            let (still, targets) = frame(&view, &s, Motion::default(), 140, 42);
+            let mut seen = vec![still.clone()];
+            for t in [1, 2, 3, 5, 8, 13] {
+                let (f, tg) = frame(&view, &s, tick(t), 140, 42);
+                assert_eq!(tg, targets, "{view:?} tick {t}: targets moved");
+                assert!(!seen.contains(&f), "{view:?} tick {t}: nothing moved");
+                seen.push(f);
+            }
+        }
+        // A packet: a bright dot on the busy device's link that is not on the still map.
+        let mut quiet = s.clone();
+        for x in &mut quiet.sessions {
+            if x.state == SessionState::Working {
+                x.state = SessionState::Idle;
+            }
+        }
+        let busy = s.sessions.iter().any(|x| x.state == SessionState::Working);
+        assert!(busy, "the fixture has work in flight");
+        // (The map's rows only: the corner satellite also follows work in flight.)
+        let diff = |a: &Buffer, b: &Buffer| {
+            a.content
+                .iter()
+                .zip(&b.content)
+                .take(140 * 24)
+                .filter(|(x, y)| x != y)
+                .count()
+        };
+        // (Idle sessions change the board and the bar too: the packet is what ticking
+        // adds to the difference.)
+        let gap = |m: Motion| {
+            let (with, _) = frame(&LabView::Hub, &s, m, 140, 42);
+            let (without, _) = frame(&LabView::Hub, &quiet, m, 140, 42);
+            diff(&with, &without)
+        };
+        let still = gap(Motion::default());
+        assert!(
+            (1..12).any(|t| gap(tick(t)) > still),
+            "no packet on the busy link"
+        );
     }
 }

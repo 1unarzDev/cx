@@ -492,7 +492,23 @@ fn footer(cx: &Cx, buf: &mut Buffer, r: Rect, items: Keys) {
             (k, l, a)
         })
         .collect();
-    let (x0, right) = (r.x + 1, r.right().saturating_sub(1));
+    let (x0, mut right) = (r.x + 1, r.right().saturating_sub(1));
+    // The corner satellite: while work runs somewhere and the ambient life plays, a
+    // dot circles in the bottom-right cell (the chips keep clear of it).
+    let mo = cx.c.motion;
+    if mo.alive()
+        && cx.uni()
+        && cx
+            .s
+            .sessions
+            .iter()
+            .any(|x| x.state == crate::ui::views::SessionState::Working)
+    {
+        const ORBIT: [&str; 8] = ["⠁", "⠈", "⠐", "⠠", "⢀", "⡀", "⠄", "⠂"];
+        let g = ORBIT[(mo.phase() % 8) as usize];
+        cx.put(buf, right, r.y, 1, g, cx.st(Tok::Accent));
+        right = right.saturating_sub(3);
+    }
     // How many of `items` fit one row (as `chips` spaces them).
     let fits = |items: &[(&str, &str, &str)]| {
         let mut x = x0;

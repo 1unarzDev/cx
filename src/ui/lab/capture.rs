@@ -104,6 +104,9 @@ fn lab_capture() {
                     ..Default::default()
                 };
             }
+            // CX_LAB_AMBIENT=<tick>: the ambient life at that tick (rings drifted,
+            // packets placed, the halo's pulse).
+            caps.motion.ambient = env::var("CX_LAB_AMBIENT").ok().and_then(|v| v.parse().ok());
             // CX_LAB_ROOT_MOTION=<device id>:<thousandths>: a device switch part-way,
             // the map gliding from that device's.
             if let Some((from, t)) = env::var("CX_LAB_ROOT_MOTION").ok().and_then(|v| {

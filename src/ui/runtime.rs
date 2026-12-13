@@ -2580,6 +2580,8 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
         app.motion.track(sel.as_deref(), now);
         app.motion.track_root(app.map_root().as_deref(), now);
         dirty |= app.motion.animating(now);
+        // The map's ambient life: a frame per tick while it plays.
+        dirty |= app.motion.ambient_due(now);
         // SESSIONS gliding to its scroll: a frame each pass until it lands.
         dirty |= app.view == View::Work && app.tile_scroll.get().moving();
         // The expand / shrink draws every frame while it plays; once done, one plain
@@ -2637,7 +2639,10 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
                 .chain(std::iter::from_fn(|| wake_rx.try_recv().ok()).take(255))
             {
                 match wake {
-                    Wake::Input(input, at) => batch.push((input, at)),
+                    Wake::Input(input, at) => {
+                        app.motion.poke(at);
+                        batch.push((input, at))
+                    }
                     Wake::Reply(reply) => {
                         let (redraw, cached) = apply_reply(&mut app, *reply);
                         dirty |= redraw;

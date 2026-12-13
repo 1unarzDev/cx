@@ -103,6 +103,26 @@ pub struct Motion {
     pub from_root: Option<u16>,
     /// That glide's progress in thousandths (1000 or no `from_root`: settled).
     pub root_t: u16,
+    /// The ambient clock: ticks of [`AMBIENT_TICK`] while the map's quiet life plays
+    /// (rings drifting, stars twinkling, packets on busy links, the halo's pulse, the
+    /// corner satellite); None when it rests (reduced motion, or no key for a while):
+    /// the scene then draws still, as one frame of it.
+    pub ambient: Option<u32>,
+}
+
+/// One step of the ambient clock (8 frames a second: a few cells change per step,
+/// and ratatui sends only those).
+pub const AMBIENT_TICK: std::time::Duration = std::time::Duration::from_millis(125);
+
+impl Motion {
+    /// The ambient phase (0 at rest).
+    pub fn phase(&self) -> u32 {
+        self.ambient.unwrap_or(0)
+    }
+    /// Whether the ambient life plays.
+    pub fn alive(&self) -> bool {
+        self.ambient.is_some()
+    }
 }
 
 impl Motion {

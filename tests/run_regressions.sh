@@ -179,7 +179,9 @@ if [ $list = 1 ]; then
     exit 0
 fi
 
-unset TMUX TMUX_PANE
+# (An SSH login's variables tell cx its terminal is remote, which turns motion off:
+# the fixtures that time animations would then see none.)
+unset TMUX TMUX_PANE SSH_CONNECTION SSH_CLIENT SSH_TTY
 private=$(mktemp -d "${TMPDIR:-/tmp}/cx-regressions.XXXXXX")
 chmod 700 "$private"
 export TMUX_TMPDIR="$private/tmux"

@@ -255,7 +255,12 @@ def image_flows():
                 # Sharp: the bitmap sent is the preview's pixel box (10x20 px cells here),
                 # fitted to the 640x480 photo: no upscaling, no thumbnail stretched.
                 size = bitmap_size(name, raw)
-                cols = len(r.lines()[0]) * 3 // 8 - 1
+                # The preview column: right of the current column's second border
+                # (less yazi's unused last column).
+                body = r.lines()[2]
+                bars = [x for x, ch in enumerate(body) if ch in '│|']
+                width = r.v.screen.columns  # (placeholder cells carry combining marks)
+                cols = (width - bars[1] - 2) if len(bars) >= 2 else width * 3 // 8 - 1
                 rows = len(r.lines()) - 2
                 box = (cols * 10, rows * 20)
                 fit = min(box[0] / 640, box[1] / 480, 1)

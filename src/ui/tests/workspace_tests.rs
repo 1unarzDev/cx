@@ -8,18 +8,49 @@ fn reconnect_backoff_and_banner() {
         .map(|n| runtime::reconnect_backoff(n).as_millis() as u64)
         .collect();
     assert_eq!(waits, [0, 500, 1000, 2000, 4000, 5000, 5000, 5000]);
+    let said = |wait| runtime::reconnect_banner("laptop", wait)[1].clone();
     assert_eq!(
-        runtime::reconnect_banner(Some(Duration::from_millis(1500))),
-        "connection lost · reconnecting (2s) · esc to leave"
+        said(Some(Duration::from_millis(1500))),
+        "laptop · next try in 2s · esc leaves"
     );
     assert_eq!(
-        runtime::reconnect_banner(Some(Duration::ZERO)),
-        "connection lost · reconnecting (1s) · esc to leave"
+        said(Some(Duration::ZERO)),
+        "laptop · next try in 1s · esc leaves"
+    );
+    assert_eq!(said(None), "laptop · trying now · esc leaves");
+}
+
+/// The reconnect card: a closed rounded frame, every row as wide, the orbit dot
+/// moving a step each tick (round its cell in eight), still when motion is reduced,
+/// and plain ASCII where the terminal has no Unicode.
+#[test]
+fn reconnect_card_frames_an_orbiting_dot() {
+    let lines = runtime::reconnect_banner("laptop", Some(Duration::from_secs(2)));
+    let card = runtime::reconnect_card(&lines, 0, false, false);
+    let w = |s: &str| ratatui::text::Line::raw(s).width();
+    assert_eq!(card.len(), 4);
+    assert!(card.iter().all(|l| w(l) == w(&card[0])), "{card:#?}");
+    assert!(card[0].starts_with('╭') && card[3].ends_with('╯'));
+    assert!(
+        card[1].contains("⠁  connection lost · reconnecting"),
+        "{card:#?}"
+    );
+    let dots: std::collections::BTreeSet<String> = (0..8)
+        .map(|t| runtime::reconnect_card(&lines, t, false, false)[1].clone())
+        .collect();
+    assert_eq!(dots.len(), 8, "a new place each tick");
+    assert_eq!(
+        runtime::reconnect_card(&lines, 8, false, false),
+        card,
+        "then round again"
     );
     assert_eq!(
-        runtime::reconnect_banner(None),
-        "connection lost · reconnecting… · esc to leave"
+        runtime::reconnect_card(&lines, 0, false, true),
+        runtime::reconnect_card(&lines, 5, false, true),
+        "still when motion is reduced"
     );
+    let plain = runtime::reconnect_card(&lines, 1, true, false);
+    assert!(plain.iter().all(|l| l.is_ascii()), "{plain:#?}");
 }
 
 #[test]

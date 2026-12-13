@@ -372,7 +372,7 @@ impl App {
                     }
                 }
             }
-            Action::Paste => self.submit_transfer(),
+            Action::Paste => self.paste(),
             Action::Mkdir => {
                 self.input = Some(Input::Mkdir);
                 self.text.clear();

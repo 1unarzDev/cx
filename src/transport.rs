@@ -1450,6 +1450,7 @@ pub(crate) fn channel_class(op: &Operation) -> Channel {
         | Operation::PreviewPage { .. }
         | Operation::PreviewImage { .. }
         | Operation::ReadChunk { .. }
+        | Operation::Volumes
         | Operation::FileInfo { .. } => Channel::Files,
         _ => Channel::Metadata,
     }

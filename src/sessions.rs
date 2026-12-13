@@ -4424,6 +4424,38 @@ fn dropped(device: &Device, status: std::process::ExitStatus) -> bool {
     use std::os::unix::process::ExitStatusExt;
     device.target.is_some() && (status.code() == Some(255) || status.signal().is_some())
 }
+/// Where an attach's ssh writes its own messages instead of the terminal: when a link
+/// drops, ssh prints "Connection to … closed by remote host." (at every LogLevel) over
+/// the session's last screen while cx's reconnect shows. Prompts (passwords, host
+/// keys) use the tty, not this. One file in cx's private state, replaced per attach.
+const ATTACH_SSH_LOG: &str = "attach-ssh.log";
+fn quiet_attach_ssh(c: &mut Command) {
+    if let Ok(f) = state().and_then(|root| Ok(fs::File::create(root.join(ATTACH_SSH_LOG))?)) {
+        c.stderr(f);
+    }
+}
+/// The last thing the attach's ssh said (for a failure that is not a drop), bounded
+/// and made safe to show.
+fn attach_ssh_said() -> Option<String> {
+    let text = fs::read(crate::store::state_dir().join(ATTACH_SSH_LOG)).ok()?;
+    let tail = &text[text.len().saturating_sub(4096)..];
+    let line = String::from_utf8_lossy(tail)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect::<String>();
+    (!line.is_empty()).then_some(line)
+}
+fn with_ssh_said(device: &Device, message: String) -> String {
+    match attach_ssh_said().filter(|_| device.target.is_some()) {
+        Some(said) => format!("{message} · ssh: {said}"),
+        None => message,
+    }
+}
 /// How a spawned attach (`attach_command`) ended.
 /// The `pane-died` hook of an agent's first STARTUP_GRACE: a pane held by
 /// `remain-on-exit failed` stays only for a launch failure (126/127); any other status
@@ -4448,7 +4480,10 @@ pub fn attach_ended(device: &Device, result: std::process::ExitStatus) -> Result
         return Err(Dropped.into());
     }
     if !result.success() {
-        bail!("native terminal attachment ended with {result}");
+        bail!(with_ssh_said(
+            device,
+            format!("native terminal attachment ended with {result}")
+        ));
     }
     Ok(())
 }
@@ -4483,6 +4518,7 @@ fn attach_terminal_session(device: &Device, session: &Session, observe: bool) ->
             "~/.local/bin/cx native-attach-checked {}",
             quote(&payload)
         ));
+        quiet_attach_ssh(&mut command);
         let status = command
             .status()
             .context("checked remote attachment failed")?;
@@ -4501,7 +4537,10 @@ fn remote_attach_ended(device: &Device, status: std::process::ExitStatus) -> Res
     }
     anyhow::ensure!(
         status.success(),
-        "checked remote attachment ended with {status}"
+        with_ssh_said(
+            device,
+            format!("checked remote attachment ended with {status}")
+        )
     );
     Ok(())
 }
@@ -4541,6 +4580,7 @@ fn attach_tmux_command(device: &Device, session: &Session, observe: bool) -> Res
         let ssh_args = c.get_args().map(|a| a.to_os_string()).collect::<Vec<_>>();
         let mut with_pty = Command::new("ssh");
         with_pty.arg("-t").args(ssh_args);
+        quiet_attach_ssh(&mut with_pty);
         c = with_pty;
         let prefix = if session.external {
             "~/.local/bin/cx native-attach --external".to_string()

@@ -492,7 +492,23 @@ fn footer(cx: &Cx, buf: &mut Buffer, r: Rect, items: Keys) {
             (k, l, a)
         })
         .collect();
-    let (x0, right) = (r.x + 1, r.right().saturating_sub(1));
+    let (x0, mut right) = (r.x + 1, r.right().saturating_sub(1));
+    // The corner satellite: while work runs somewhere and the ambient life plays, a
+    // dot circles in the bottom-right cell (the chips keep clear of it).
+    let mo = cx.c.motion;
+    if mo.alive()
+        && cx.uni()
+        && cx
+            .s
+            .sessions
+            .iter()
+            .any(|x| x.state == crate::ui::views::SessionState::Working)
+    {
+        const ORBIT: [&str; 8] = ["⠁", "⠈", "⠐", "⠠", "⢀", "⡀", "⠄", "⠂"];
+        let g = ORBIT[(mo.phase() % 8) as usize];
+        cx.put(buf, right, r.y, 1, g, cx.st(Tok::Accent));
+        right = right.saturating_sub(3);
+    }
     // How many of `items` fit one row (as `chips` spaces them).
     let fits = |items: &[(&str, &str, &str)]| {
         let mut x = x0;
@@ -672,11 +688,20 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     };
     let row_sel = on_rows.then(|| cx.c.selected - list.len());
     let sessions_focus = !links_focus && !on_rows;
-    // OUTSIDE CX under the launch keys: its rule (with `U show` while folded) and, open,
-    // a row per terminal (up to 6, the selection kept in view).
+    // OUTSIDE CX: folded, a quiet `U N outside` chip at the SESSIONS rule's end (no
+    // row of its own); open (`U`), its rule under the launch keys and a row per
+    // terminal (up to 6, the selection kept in view).
     let row_cap: u16 = if sz == Size::Xs { 4 } else { 6 };
     let rows_vis = (rows.len() as u16).min(row_cap);
-    let outside_h: u16 = if d.outside > 0 { 2 + rows_vis } else { 0 };
+    let outside_open = d.outside > 0 && d.outside_open && !rows.is_empty();
+    // (Phones keep the folded rule: their tap target, with no `U` to press.)
+    let outside_h: u16 = if outside_open {
+        2 + rows_vis
+    } else if d.outside > 0 && cx.touch() {
+        2
+    } else {
+        0
+    };
     // The start row is one row under the tiles (`new c claude x codex n shell`), so the
     // sessions take the full width; with none, the launch panel (no card) takes their
     // place, one row under the header, and the links take every row it leaves.
@@ -774,7 +799,12 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
                 if i == sel && armed(cx) {
                     stop_confirm(cx, buf, tr, x);
                 }
-                cx.fade(buf, tr, x.leaving);
+                // A stale tile sits back (the selected one stays clear to read).
+                cx.fade(
+                    buf,
+                    tr,
+                    x.leaving.max(if x.stale && i != sel { 330 } else { 0 }),
+                );
             });
             if ci + 1 < cols && i + 1 < tiles_n as usize {
                 let y0 = top.max(0) as u16;
@@ -793,7 +823,25 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     };
     // Sessions without a key: `/ +9 more` (the rest scroll into view).
     let keyless = list.iter().filter(|x| x.key.is_none()).count();
-    let hw = more_chip(cx, buf, right, main.y.saturating_sub(1), keyless);
+    let mut hw = more_chip(cx, buf, right, main.y.saturating_sub(1), keyless);
+    // Terminals outside cx, folded: tucked at the rule's end, `U` (or a tap) opens them.
+    if d.outside > 0 && !outside_open && !cx.touch() {
+        let act = format!("outside:{}", d.id);
+        let label = format!("{} outside", d.outside);
+        let chip = [("U", label.as_str(), act.as_str())];
+        let cw = cx.chips_w(&chip);
+        let x0 = right.saturating_sub(hw + cw + 1);
+        if x0 > main.x + 24 {
+            let y = main.y.saturating_sub(1);
+            cx.fill(
+                buf,
+                Rect::new(x0.saturating_sub(1), y, cw + 2, 1),
+                Style::default(),
+            );
+            cx.chips(buf, x0, y, right.saturating_sub(hw), &chip);
+            hw += cw + 2;
+        }
+    }
     let below = list.len().saturating_sub(above + shown);
     let label = if list.is_empty() {
         "SESSIONS".to_string()
@@ -819,6 +867,12 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         };
         lx += 1 + cx.put(buf, lx + 1, main.y - 1, 20, &t, cx.ink(Tok::Muted, 0.9));
     }
+    // Sessions idle for days: how many, on the rule (`⌫ *` on one stops them all).
+    let stale = list.iter().filter(|x| x.stale).count();
+    if stale > 0 {
+        let t = format!(" {} {stale} stale ", cx.g("◇", "-"));
+        lx += 1 + cx.put(buf, lx + 1, main.y - 1, 16, &t, cx.ink(Tok::Warn, 0.7));
+    }
     // Said on the rule, not as a row of its own.
     let quiet = list.is_empty() && (d.status != DeviceStatus::Down || d.id == s.viewer);
     if quiet {
@@ -836,7 +890,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         d,
     );
     let mut fy = main.y + used;
-    if d.outside > 0 && fy < r.bottom() {
+    if (outside_open || (d.outside > 0 && cx.touch())) && fy < r.bottom() {
         fy += outside_panel(cx, buf, main.x, fy, right, r.bottom(), d, &rows, row_sel);
     }
     let edges: Vec<&LabEdge> = s.edges_of(&d.id).collect();
@@ -1239,11 +1293,25 @@ pub(super) fn launch_panel(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) ->
         y += 1;
     } else if y < r.bottom() {
         group(&mut y);
-        label(buf, y, "start");
-        let x = launch_keys(cx, buf, cx0, y, r.right(), d, cx.key_style());
-        // Where its keys start.
-        start_hint(cx, buf, x, y, right, d);
-        y += 1;
+        // Nothing runs and there is room: the launch keys as cards (each agent in its
+        // own colour, its key on the frame), where they start under them.
+        let rest = ni + nr + nf + groups;
+        let cards = (idle && !cx.touch() && r.height >= 4 + rest)
+            .then(|| launch_cards(cx, buf, cx0, y, right, d))
+            .flatten();
+        if let Some(h) = cards {
+            label(buf, y + 1, "start");
+            y += h;
+            if start_hint(cx, buf, cx0.saturating_sub(1), y, right, d) > 0 {
+                y += 1;
+            }
+        } else {
+            label(buf, y, "start");
+            let x = launch_keys(cx, buf, cx0, y, r.right(), d, cx.key_style());
+            // Where its keys start.
+            start_hint(cx, buf, x, y, right, d);
+            y += 1;
+        }
     }
     // Only this device so far: the way to a second one, its own group.
     if invite && y + u16::from(started.get() && gap) < r.bottom() {
@@ -1380,6 +1448,70 @@ pub(super) fn launch_panel(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) ->
 /// words do not all fit (phones, narrow panes), every key stays, its letter in its
 /// provider's colour. One component wherever a session can start (the empty panel and
 /// under the tiles).
+/// The launch keys as a row of cards, three rows tall: a rounded frame tinted with
+/// the agent's colour, its key set in the top edge, its name centred in its colour.
+/// Each card is its launch's tap target. None (nothing drawn) when they do not fit.
+fn launch_cards(
+    cx: &Cx,
+    buf: &mut Buffer,
+    x0: u16,
+    y: u16,
+    right: u16,
+    d: &LabDevice,
+) -> Option<u16> {
+    if y + 3 > buf.area.bottom() {
+        return None;
+    }
+    let items: Vec<(String, &str, String, Tok)> = super::offered(d)
+        .map(|a| {
+            let tok = super::provider_tok(crate::ui::views::Provider::of(a.id));
+            (a.key.to_string(), a.id, a.label.to_lowercase(), tok)
+        })
+        .chain([("n".to_string(), "shell", "shell".to_string(), Tok::Shell)])
+        .collect();
+    // One width for every card (the longest name and its margins), a cell apart.
+    let inner = items
+        .iter()
+        .map(|(_, _, w, _)| super::width(w, cx.uni()))
+        .max()
+        .unwrap_or(5)
+        + 4;
+    let cw = inner + 2;
+    let n = items.len() as u16;
+    if x0 + n * (cw + 1) > right + 1 {
+        return None;
+    }
+    let [tl, tr, bl, br, h, v] = if cx.uni() {
+        ["╭", "╮", "╰", "╯", "─", "│"]
+    } else {
+        ["+", "+", "+", "+", "-", "|"]
+    };
+    let mut x = x0;
+    for (k, id, word, tok) in items {
+        let edge = cx.ink(tok, 0.45);
+        let rule = h.repeat(usize::from(inner));
+        cx.put(buf, x, y, cw, &format!("{tl}{rule}{tr}"), edge);
+        cx.put(buf, x, y + 2, cw, &format!("{bl}{rule}{br}"), edge);
+        cx.put(buf, x, y + 1, 1, v, edge);
+        cx.put(buf, x + cw - 1, y + 1, 1, v, edge);
+        // The key on the top edge, a cell in.
+        cx.keycap(buf, x + 2, y, 3, &k, cx.key_style());
+        let ww = super::width(&word, cx.uni());
+        let pad = (inner - ww) / 2;
+        cx.put(
+            buf,
+            x + 1 + pad,
+            y + 1,
+            ww,
+            &word,
+            cx.st(tok).add_modifier(Modifier::BOLD),
+        );
+        cx.hit(Rect::new(x, y, cw, 3), format!("new:{}:{id}", d.id));
+        x += cw + 1;
+    }
+    Some(3)
+}
+
 fn launch_keys(
     cx: &Cx,
     buf: &mut Buffer,
@@ -1461,7 +1593,11 @@ fn device_sessions_rows(
         if i == sel && armed(cx) {
             stop_confirm(cx, buf, row, x);
         }
-        cx.fade(buf, row, x.leaving);
+        cx.fade(
+            buf,
+            row,
+            x.leaving.max(if x.stale && i != sel { 330 } else { 0 }),
+        );
         shown += 1;
         y += h + 1;
     }
@@ -1512,7 +1648,22 @@ fn scrolled(
             }
             sc.seen = id;
         }
+    } else if sel_top.is_none()
+        && sc.view != 0
+        && sc.stride != 0
+        && (sc.view != view_h || sc.stride != stride)
+    {
+        // Another panel has the keys and opened or closed under the tiles (their rows
+        // may change height): the tile row at the window's foot stays in sight.
+        let top = ((sc.target + sc.view).saturating_sub(1) / sc.stride) * stride;
+        if top < target {
+            target = top;
+        } else if top + th > target + view_h {
+            target = (top + th).saturating_sub(view_h);
+        }
+        target = target.min(max);
     }
+    sc.view = view_h;
     sc.stride = stride;
     sc.target = target.min(max);
     let from = sc.shown.min(max);
@@ -1590,8 +1741,24 @@ pub(super) fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) 
     let row = Rect::new(tr.x + 1, y, tr.width.saturating_sub(1), 1);
     cx.fill(buf, row, Style::default());
     let keys = "⌫";
-    let tail = "again to stop, any key keeps it";
+    // A stale one also offers every stale session on its device: `* all N stale`.
+    let stale = if x.stale {
+        cx.s.sessions_on(&x.device).filter(|s| s.stale).count()
+    } else {
+        0
+    };
+    let all = format!("all {stale} stale");
+    let tail = if stale > 1 {
+        "stop"
+    } else {
+        "again to stop, any key keeps it"
+    };
     let kw = cx.key_w(keys);
+    let extra = if stale > 1 {
+        cx.key_w("*") + 1 + super::width(&all, cx.uni()) + 2
+    } else {
+        0
+    };
     let mut xx = row.x + 1;
     // Name the target: provider (unless the title says it) and folder, the folder
     // cut from the left so its last parts stay.
@@ -1614,7 +1781,7 @@ pub(super) fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) 
     };
     let room = row
         .width
-        .saturating_sub(kw + 3 + super::width(tail, cx.uni()).min(16));
+        .saturating_sub(kw + 3 + super::width(tail, cx.uni()).min(16) + extra);
     xx += cx.put(
         buf,
         xx,
@@ -1626,14 +1793,31 @@ pub(super) fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) 
     let k0 = xx;
     xx += cx.keycap(buf, xx, y, kw, keys, cx.key_style()) + 1;
     cx.hit(Rect::new(k0, y, kw, 1), "stop");
-    cx.put(
+    let tw = row
+        .right()
+        .saturating_sub(xx + 1 + extra)
+        .min(super::width(tail, cx.uni()));
+    xx += cx.put(
         buf,
         xx,
         y,
-        row.right().saturating_sub(xx + 1),
-        &fit(tail, row.right().saturating_sub(xx + 1) as usize, cx.uni()),
+        tw,
+        &fit(tail, tw as usize, cx.uni()),
         cx.ink(Tok::Fg, 0.85),
     );
+    if stale > 1 {
+        xx += 2;
+        xx += cx.keycap(buf, xx, y, cx.key_w("*"), "*", cx.key_style()) + 1;
+        let w = row.right().saturating_sub(xx + 1);
+        cx.put(
+            buf,
+            xx,
+            y,
+            w,
+            &fit(&all, w as usize, cx.uni()),
+            cx.ink(Tok::Warn, 0.85),
+        );
+    }
 }
 
 /// The launch row under a device's tiles: `start  c claude  x codex  n shell`, the same
@@ -2707,7 +2891,8 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str, cursor: usize
     };
     if start && !rows.is_empty() && !cx.touch() {
         // (A typed path: Tab completes the selected folder, as a shell does.)
-        let path = crate::ui::launch::where_path_query(q, "~").is_some();
+        let path = crate::ui::launch::where_path_query(q, "~").is_some()
+            || !crate::ui::launch::where_word_dirs(q, "~").is_empty();
         chips.insert(2, ("tab", if path { "complete" } else { "files" }, ""));
     }
     cx.chips(buf, inner.x, hint_y, inner.right(), &chips);

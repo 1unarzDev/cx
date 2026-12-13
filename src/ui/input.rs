@@ -159,7 +159,10 @@ impl App {
             }
             // Where an agent starts, Tab completes a typed path (as a shell does) and
             // otherwise browses the selected folder in Files.
-            KeyCode::Tab if mode == Input::Palette && self.where_path().is_some() => {
+            KeyCode::Tab
+                if mode == Input::Palette
+                    && (self.where_path().is_some() || self.where_word().is_some()) =>
+            {
                 self.where_complete()
             }
             KeyCode::Tab if mode == Input::Palette && self.launch_where.is_some() => {

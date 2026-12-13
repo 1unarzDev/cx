@@ -3,6 +3,7 @@
 //! tabs that may live on different devices, and `'` + a hub letter to move the view to
 //! another device. Listings, previews and transfers are cx's (any device, through the
 //! helper); this module turns keys into those actions and the App into a `View`.
+pub(super) mod places;
 pub(super) mod render;
 pub(super) mod theme;
 mod toml;
@@ -91,6 +92,10 @@ pub(super) enum Y {
     NotInCx(&'static str),
     /// cx's own: the send-to popup (kept from the earlier Files view).
     SendTo,
+    /// `M` (and yazi's `plugin mount`): the volumes chooser.
+    Volumes,
+    /// `-` / `_`: symlink the yanked entries here (relative with `_`).
+    Link(bool),
     /// cx's own: `!` `<Enter>` (and `n` outside a find), the full new-session chooser for
     /// this folder (`!` is free in yazi; `T` stays cx's transfers, as everywhere else).
     NewSession,
@@ -198,14 +203,15 @@ pub(super) fn keymap() -> &'static [Bind] {
             ),
             b!(
                 ["-"],
-                NotInCx("Symlinks are not in cx"),
+                NotInCx("- is cx's last session · _ links yanked files here"),
                 "Symlink the absolute path of yanked files"
             ),
             b!(
                 ["_"],
-                NotInCx("Symlinks are not in cx"),
+                Link(true),
                 "Symlink the relative path of yanked files"
             ),
+            b!(["M"], Volumes, "Volumes: open, mount, unmount (cx's)"),
             b!(
                 ["<C-->"],
                 NotInCx("Hardlinks are not in cx"),
@@ -399,6 +405,11 @@ fn prepend_run(run: &str, desc: &str) -> Y {
     let run = run.trim();
     if run == "open --interactive" {
         Y::OpenInteractive
+    } else if run == "plugin mount" {
+        // yazi's mount plugin: cx's own volumes chooser.
+        Y::Volumes
+    } else if run == "link" || run == "link --relative" {
+        Y::Link(run.ends_with("--relative"))
     } else if let Some(cmd) = run.strip_prefix("shell") {
         let cmd = cmd.trim();
         let block = cmd.starts_with("--block");
@@ -483,6 +494,8 @@ pub(super) enum YPop {
         device: usize,
         entries: Vec<Entry>,
     },
+    /// `M`: the browsed device's places (`places::Place`), the selected row.
+    Volumes { selected: usize },
     /// Openers for the hovered file (local), or facts (Tab spot).
     Pick {
         title: String,
@@ -776,6 +789,23 @@ impl App {
                     typing,
                 });
             }
+            YPop::Volumes { selected } => {
+                let last = self.places().len().saturating_sub(1);
+                let at = |selected| Some(YPop::Volumes { selected });
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q' | 'M') => self.yz.popup = None,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.yz.popup = at((selected + 1).min(last))
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.yz.popup = at(selected.saturating_sub(1))
+                    }
+                    // (Going closes the chooser; a mount keeps it until it lands.)
+                    KeyCode::Enter | KeyCode::Char('o' | 'l') => self.open_place(selected),
+                    KeyCode::Char('u') => self.unmount_place(selected),
+                    _ => {}
+                }
+            }
             YPop::Pick {
                 title,
                 items,
@@ -998,12 +1028,19 @@ impl App {
                 if self.clipboard.is_none() {
                     return;
                 }
-                // p never replaces: an existing name gets a numbered copy (yazi's); P
-                // overwrites.
-                let before = self.conflict;
-                self.conflict = if force { 1 } else { 2 };
-                self.submit_transfer();
-                self.conflict = before;
+                // p asks when a name is taken (replace all, keep both, cancel); P
+                // replaces without asking.
+                if force {
+                    let before = self.conflict;
+                    self.conflict = 1;
+                    self.submit_transfer();
+                    self.conflict = before;
+                } else {
+                    let before = self.conflict;
+                    self.conflict = 2;
+                    self.paste();
+                    self.conflict = before;
+                }
                 self.transfer_drawer = false;
             }
             Unyank => {
@@ -1185,6 +1222,8 @@ impl App {
                 self.set_notice(format!("{desc} is a yazi plugin · not in cx"));
             }
             SendTo => self.send_pick = true,
+            Volumes => self.volumes_popup(),
+            Link(relative) => self.link_yanked(relative),
             NewSession => self.session_shortcut(),
             Launch(provider) => match self.browser.as_ref() {
                 // A container's folder: its chooser (its agents run inside it).
@@ -1705,14 +1744,52 @@ impl App {
                 .push_str(&format!(" (find: {})", safe_label(&b.search)));
         }
         if self.devices.len() > 1 {
-            // Which device this is: its hub letter and name, after the path.
-            let letter = self.hotkeys().get(&self.devices[device].id).copied();
-            v.flags.push_str(&format!(
-                "  {}{}",
-                letter.map(|l| format!("{l} ")).unwrap_or_default(),
-                safe_label(&self.devices[device].name)
-            ));
+            // Which device this is, as its node elsewhere: `◉` here, else its letter.
+            let mark = if device == self.local_index() {
+                if crate::ui::caps::caps().unicode {
+                    "◉"
+                } else {
+                    "@"
+                }
+                .to_string()
+            } else {
+                self.hotkeys()
+                    .get(&self.devices[device].id)
+                    .map_or_else(|| "·".to_string(), |l| l.to_string())
+            };
+            v.node = Some((mark, safe_label(&self.devices[device].name)));
         }
+        v.space = b.space;
+        let places = self.places();
+        let here = self.place_here(&places);
+        v.places = places
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let (kind, detail, used) = match &p.volume {
+                    None => (render::PlaceKind::Home, String::new(), None),
+                    Some(vol) if vol.mounted => (
+                        if vol.removable {
+                            render::PlaceKind::Removable
+                        } else {
+                            render::PlaceKind::Volume
+                        },
+                        vol.free.map(render::readable_size).unwrap_or_default(),
+                        vol.free
+                            .filter(|_| vol.size > 0)
+                            .map(|f| 1.0 - f as f32 / vol.size as f32),
+                    ),
+                    Some(_) => (render::PlaceKind::Unmounted, "mount".into(), None),
+                };
+                render::PlaceRow {
+                    label: p.label.clone(),
+                    detail,
+                    kind,
+                    here: here == Some(i),
+                    used,
+                }
+            })
+            .collect();
         // Committed selections only: a live visual range is not counted (yazi's).
         let committed = if b.visual_anchor.is_some() {
             &b.visual_base
@@ -2046,6 +2123,20 @@ impl App {
                 items: items.iter().map(|(l, _)| l.clone()).collect(),
                 selected: *selected,
             },
+            YPop::Volumes { selected } => {
+                let rows = self.volume_rows();
+                Popup::Pick {
+                    title: if self.mounting.is_some() {
+                        "Volumes · working…".into()
+                    } else if rows.len() <= 1 {
+                        "Volumes · asking…".into()
+                    } else {
+                        "Volumes · ⏎ open".into()
+                    },
+                    selected: (*selected).min(rows.len().saturating_sub(1)),
+                    items: rows,
+                }
+            }
         })
     }
 }
@@ -2339,7 +2430,7 @@ desc = "Choose an application"
         assert_eq!(
             runs,
             vec![
-                ("M".into(), Y::Unsupported("Mount manager".into())),
+                ("M".into(), Y::Volumes),
                 (
                     "<C-n>".into(),
                     Y::LocalShell("dragon-drop -x -i -T %s".into(), false)

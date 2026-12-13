@@ -337,7 +337,7 @@ impl App {
                         && self.browser.as_ref().is_some_and(|b| b.preview.is_none())
                     {
                         if self.browser.as_ref().is_some_and(|b| !b.loading) {
-                            self.submit_transfer();
+                            self.paste();
                         }
                     } else if let Some(b) = &self.browser {
                         if let Some(e) = self.visible_entries().get(b.selected).cloned() {
@@ -654,6 +654,7 @@ impl App {
             self.dialog,
             Some(
                 Dialog::Delete(..)
+                    | Dialog::PasteConflict(..)
                     | Dialog::PendingExit(..)
                     | Dialog::ContainerConfirm(..)
                     | Dialog::DevcontainerUp(..)

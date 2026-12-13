@@ -35,7 +35,7 @@ pub fn display(text: &str) -> String {
         .collect()
 }
 /// A path for display with this account's home shown as `~` (as yazi's header does).
-fn home_relative(path: &Path) -> String {
+pub(crate) fn home_relative(path: &Path) -> String {
     let text = path.to_string_lossy();
     match std::env::var_os("HOME").filter(|h| h.len() > 1) {
         Some(home) => {
@@ -239,6 +239,22 @@ pub fn handle(op: &Operation) -> Result<Value> {
             let name = Anchor::cstr(&anchor.name)?;
             if unsafe { libc::mkdirat(anchor.dir.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
                 return Err(std::io::Error::last_os_error()).context("create anchored directory");
+            }
+            Ok(json!({"path":encode_path(&path)}))
+        }
+        Operation::Symlink { path, target } => {
+            let path = absolute(&decode_path(path)?)?;
+            let target = decode_path(target)?;
+            if target.as_os_str().is_empty() {
+                bail!("a link needs a target");
+            }
+            let anchor = Anchor::parent(&path)?;
+            let name = Anchor::cstr(&anchor.name)?;
+            let to = std::ffi::CString::new(target.as_os_str().as_encoded_bytes())
+                .context("link target")?;
+            // (symlinkat never replaces: an existing name fails with EEXIST.)
+            if unsafe { libc::symlinkat(to.as_ptr(), anchor.dir.as_raw_fd(), name.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("create the link");
             }
             Ok(json!({"path":encode_path(&path)}))
         }
@@ -540,11 +556,30 @@ fn list_page(path: &Path, offset: u64, limit: u32) -> Result<Value> {
         "total":snapshot.len(),
         "incomplete":incomplete,
     });
+    // The filesystem's size and what is free (Files' header gauge; older viewers
+    // ignore it).
+    if offset == 0 {
+        if let Some((size, free)) = space(&path) {
+            page["space"] = json!({"size": size, "free": free});
+        }
+    }
     // Moved in: `json!` would copy every entry (it serializes its values), which took
     // as long as building them.
     page["entries"] = Value::Array(entries);
     Ok(page)
 }
+/// (size, free to this user) in bytes of the filesystem holding `path`.
+pub fn space(path: &Path) -> Option<(u64, u64)> {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid C string and a zeroed out-parameter.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 || s.f_blocks == 0 {
+        return None;
+    }
+    let unit = s.f_frsize as u64;
+    Some((s.f_blocks as u64 * unit, s.f_bavail as u64 * unit))
+}
+
 fn open_read(path: &Path) -> Result<File> {
     // Reject special files before opening them: opening a device can itself have
     // hardware side effects, even if we never read any bytes.

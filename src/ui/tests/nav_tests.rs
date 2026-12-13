@@ -2346,7 +2346,8 @@ fn every_launch_panel_keycap_does_what_its_tap_does() {
             .collect();
         assert!(targets.len() >= 5, "hub {hub}: {targets:?}\n{text}");
         for (r, action) in targets {
-            // The key: the last one-letter cap before the row's words.
+            // The key: the last one-letter cap before the row's words (a card's sits
+            // in its top edge, among its frame).
             let cells: String = rows[r.y as usize]
                 .chars()
                 .skip(r.x as usize)
@@ -2354,6 +2355,7 @@ fn every_launch_panel_keycap_does_what_its_tap_does() {
                 .collect();
             let key = cells
                 .split_whitespace()
+                .filter(|t| !t.chars().all(|c| "╭╮─".contains(c)))
                 .take_while(|t| t.chars().count() == 1)
                 .last()
                 .and_then(|t| t.chars().next())
@@ -2393,7 +2395,8 @@ fn a_lone_device_starts_from_its_screen_with_one_key() {
     a.onboarding_dismissed = true;
     a.go_home();
     let text = draw(&a, 120, 40);
-    assert!(text.contains(" x  codex"), "{text}");
+    // (Nothing runs: the launch keys are cards, `x` on codex's.)
+    assert!(text.contains("─ x ─") && text.contains("codex"), "{text}");
     let _ = rx.try_iter().count();
     // (`x` asks where first: `⏎` takes the folder cx was started in.)
     press(&mut a, 'x');
@@ -2657,7 +2660,8 @@ fn cx_starts_on_this_device_and_a_picker_handoff_lands_there_too() {
 }
 
 /// Outside-cx terminals never take a tile or a key: they are OUTSIDE CX's rows, under
-/// the tiles, folded to its rule until `U` (or Down, or Tab) opens it on its first row;
+/// the tiles, folded to a `U N outside` chip at the SESSIONS rule's end (no row of
+/// their own) until `U` (or Down, or Tab) opens it on its first row;
 /// Esc folds it and gives the tiles the focus back, on the tile it left.
 #[test]
 fn outside_terminals_list_in_their_own_panel_never_tiles() {
@@ -2676,13 +2680,11 @@ fn outside_terminals_list_in_their_own_panel_never_tiles() {
     let managed = keys(&a);
     assert_eq!(managed.len(), 2, "{managed:?}");
     let text = draw(&a, 120, 40);
-    let rule = text
-        .lines()
-        .find(|l| l.contains("OUTSIDE CX"))
-        .unwrap_or("");
+    let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
+    assert!(rule.contains("U 1 outside"), "{text}");
     assert!(
-        rule.contains("1 · no preview") && rule.contains("show"),
-        "{text}"
+        !text.contains("OUTSIDE CX"),
+        "folded: no row of its own\n{text}"
     );
     assert!(!text.contains("/home/bob/api"), "{text}");
     // `U` opens it on its row (the keys of the tiles unchanged); one-row entries carry
@@ -2865,6 +2867,98 @@ fn device_letters_open_devices_from_every_device_screen() {
     assert_eq!((a.view, a.device), (View::Work, 1));
     // The verbs moved to Shift: `R` retries, the lowercase letters are free.
     assert!(a.slot_pool().iter().all(|c| !"cxaonefhjkl".contains(*c)));
+}
+
+/// A session idle for two days or more (not pinned, not working or waiting) shows as
+/// stale, dimmed, and the SESSIONS rule counts them; `⌫ *` on one stops every stale
+/// session on the device by its listed identity, and nothing else. `*` on a session
+/// that is not stale keeps it, as any other key does.
+#[test]
+fn stale_sessions_show_and_one_stop_clears_them() {
+    let (mut a, rx) = queued_app();
+    sessions(&mut a, 0, 4);
+    for (i, idle) in [
+        (0, 3 * 86400),
+        (1, 600),
+        (2, 9 * 86400),
+        (3, 2 * 86400 - 60),
+    ] {
+        let s = &mut a.work[0].sessions[i];
+        s.idle_seconds = Some(idle);
+        s.pid = 4000 + i as u32;
+    }
+    a.go_home();
+    let vm = viewmodel::ViewModel::from(&a);
+    let here = viewmodel::dev_id(0);
+    let stale: Vec<&str> = vm
+        .state
+        .sessions_on(&here)
+        .filter(|x| x.stale)
+        .map(|x| x.title.as_str())
+        .collect();
+    assert_eq!(stale, ["nav 0 00", "nav 0 02"]);
+    let text = draw(&a, 120, 40);
+    let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
+    assert!(rule.contains("2 stale"), "{text}");
+    assert!(text.contains("stale"), "{text}");
+    // `*` on a fresh session keeps everything.
+    let key = |a: &App, i: usize| workspaces::runtime_key(&a.work[0].sessions[i]);
+    let k = key(&a, 1);
+    a.reconcile_session_selection(Some((0, k)));
+    let _ = rx.try_iter().count();
+    bksp(&mut a);
+    assert!(a.stop_armed.is_some());
+    press(&mut a, '*');
+    assert!(a.stop_armed.is_none());
+    assert!(!rx
+        .try_iter()
+        .any(|t| matches!(t.op, Operation::StopSession { .. })));
+    // `⌫ *` on a stale one: both stale ones stop, by their own identities.
+    let k = key(&a, 2);
+    a.reconcile_session_selection(Some((0, k)));
+    bksp(&mut a);
+    let text = draw(&a, 120, 60);
+    assert!(
+        text.contains("all 2 stale") && text.contains("⌫  stop"),
+        "{text}"
+    );
+    press(&mut a, '*');
+    let stopped: Vec<(String, u32)> = rx
+        .try_iter()
+        .filter_map(|t| match t.op {
+            Operation::StopSession { id, pid, .. } => Some((id, pid)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stopped,
+        [
+            ("nav-0-00".to_string(), 4000),
+            ("nav-0-02".to_string(), 4002)
+        ]
+    );
+}
+
+/// A device's LINKS glides its highlight between links as the picker does: the map's
+/// selection is the selected link's device, and the frame gets the glide's motion.
+#[test]
+fn links_glide_between_links_like_the_picker() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    a.go_home();
+    assert_eq!(a.map_selection(), None, "the tiles have the keys");
+    a.motion = motion::Clock::new(false);
+    let t0 = std::time::Instant::now();
+    let to = viewmodel::dev_id(1);
+    // (From this device's own node to the link: a change of selection.)
+    a.motion.track(Some(&viewmodel::dev_id(0)), t0);
+    a.device_link = Some(to.clone());
+    assert_eq!(a.map_selection(), Some(to));
+    a.motion.track(a.map_selection().as_deref(), t0);
+    assert!(a.motion.animating(t0));
+    let vm = viewmodel::ViewModel::from(&a);
+    assert!(matches!(vm.view, crate::ui::views::LabView::DeviceFocus(_)));
+    assert_eq!(vm.caps.motion.from, Some(0), "the glide reaches the frame");
 }
 
 /// The device map under a device's sessions is a way there: `⏎` on its selected node
@@ -3067,6 +3161,78 @@ fn a_typed_path_lists_its_folders_fuzzy_and_asks_once() {
         })
         .expect("claude started");
     assert_eq!(c.directory, "/srv/robot-arm");
+}
+
+/// A bare word where an agent starts names a folder in the launch folder or the home:
+/// both are listed once, a name starting with the word leads (an exact name first, the
+/// launch folder's before the home's), recent folders follow, and Tab completes it.
+#[test]
+fn a_bare_word_finds_folders_in_the_launch_folder_and_the_home() {
+    let (mut a, rx) = queued_app();
+    a.here = Some("/work/proj".into());
+    a.go_home();
+    press(&mut a, 'c');
+    let _ = rx.try_iter().count();
+    type_text(&mut a, "cx");
+    assert_eq!(
+        where_asked(&rx),
+        [(0, "/work/proj".to_string()), (0, "~".to_string())],
+        "the launch folder and the home, once each"
+    );
+    type_text(&mut a, "-");
+    assert!(
+        where_asked(&rx).is_empty(),
+        "not again for the same folders"
+    );
+    a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    where_reply(
+        &mut a,
+        0,
+        "/work/proj",
+        "/work/proj",
+        serde_json::json!([
+            folder("/work/proj", "cx-notes", "directory"),
+            folder("/work/proj", "src", "directory"),
+        ]),
+    );
+    where_reply(
+        &mut a,
+        0,
+        "~",
+        "/home/me",
+        serde_json::json!([
+            folder("/home/me", "cx", "directory"),
+            folder("/home/me", "cx.txt", "file"),
+            folder("/home/me", "docs-xc", "directory"),
+            folder("/home/me", ".cx", "directory"),
+        ]),
+    );
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(
+        rows[..2],
+        ["/home/me/cx", "/work/proj/cx-notes"],
+        "{rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.ends_with(".cx") || r.ends_with(".txt")),
+        "{rows:?}"
+    );
+    let text = draw(&a, 120, 40);
+    assert!(text.contains("tab complete"), "{text}");
+    a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(a.text, "/home/me/cx/");
+    assert!(a.launch_where.is_some(), "still asking where");
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let c = rx
+        .try_iter()
+        .find_map(|t| match t.op {
+            Operation::Create(c) | Operation::CreateYolo(c) => Some(c),
+            _ => None,
+        })
+        .expect("claude started");
+    assert_eq!(c.directory, "/home/me/cx");
 }
 
 /// A listing that arrives after the query moved to another folder is not shown (and the
@@ -3758,4 +3924,45 @@ fn palette_pin_not_confirmed_ended_never_starts_anything() {
     assert!(!rx
         .try_iter()
         .any(|t| matches!(t.op, Operation::Create(_) | Operation::CreateYolo(_))));
+}
+
+/// The picker is the fleet's view: every device's sessions at once, each under its
+/// device's letter with the slot that attaches it, and the devices running nothing on
+/// one line (a device's own screen shows only its own).
+#[test]
+fn the_picker_shows_every_devices_sessions_at_once() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    sessions(&mut a, 1, 1);
+    a.open_picker();
+    let text = draw(&a, 140, 44);
+    let rows: Vec<&str> = text.lines().collect();
+    let head = |d: usize| {
+        let name = a.devices[d].name.clone();
+        rows.iter()
+            .position(|l| {
+                l.contains(&format!("{} {name}", letter(&a, d))) && !l.contains("this device")
+            })
+            .unwrap_or_else(|| panic!("no board column for {name}\n{text}"))
+    };
+    let (h0, h1) = (head(0), head(1));
+    assert_eq!(h0, h1, "the columns share a header row\n{text}");
+    let under: String = rows[h0 + 1..h0 + 3].join("\n");
+    for s in ["nav 0 00", "nav 0 01", "nav 1 00"] {
+        assert!(under.contains(s), "{s} not on the board\n{text}");
+    }
+    if a.devices.len() > 2 {
+        let quiet = rows
+            .iter()
+            .find(|l| l.contains("nothing running"))
+            .unwrap_or_else(|| panic!("no quiet line\n{text}"));
+        assert!(quiet.contains(&a.devices[2].name), "{text}");
+    }
+    // A row is the session's tap target, as its tile on its device's screen.
+    let s = a.work[1].sessions[0].clone();
+    act(&format!(
+        "session:{}:{}",
+        viewmodel::dev_id(1),
+        workspaces::runtime_key(&s)
+    ));
 }

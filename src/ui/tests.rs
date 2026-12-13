@@ -3,6 +3,7 @@ use ratatui::backend::TestBackend;
 mod container_agent_tests;
 mod dead_tests;
 mod nav_tests;
+mod places_tests;
 mod workspace_tests;
 fn app() -> App {
     crate::store::isolate_test_state();
@@ -1433,6 +1434,112 @@ fn rename_is_one_component_and_input_owns_file_shortcuts() {
     );
     assert!(a.clipboard.is_none());
 }
+/// Browse to an empty `/destination` (its listing, not the source folder's).
+fn to_empty_destination(a: &mut App) {
+    let b = a.browser.as_mut().unwrap();
+    b.path = "/destination".into();
+    b.entries = Vec::new().into();
+}
+/// The clipboard's names as they stand in `/destination` already (a listing with
+/// alpha.txt and beta.txt there).
+fn to_crowded_destination(a: &mut App) {
+    let b = a.browser.as_mut().unwrap();
+    b.path = "/destination".into();
+    b.entries = b
+        .entries
+        .iter()
+        .filter(|e| e.name == "alpha.txt" || e.name == "beta.txt")
+        .map(|e| Entry {
+            path: format!("/destination/{}", e.name),
+            identity: None,
+            ..e.clone()
+        })
+        .collect();
+}
+fn transfers(rx: &mpsc::Receiver<Task>) -> Vec<crate::model::TransferSpec> {
+    rx.try_iter()
+        .filter_map(|t| match t.op {
+            Operation::Transfer(s) => Some(s),
+            _ => None,
+        })
+        .collect()
+}
+/// A paste onto names already in the folder asks first: replace all, keep both
+/// (numbered copies; where ⏎ lands) or cancel, each one key; nothing is sent until
+/// it is answered. A paste with no clash, or a copy into its own folder, never asks.
+#[test]
+fn a_paste_onto_taken_names_asks_replace_keep_both_or_cancel() {
+    // Esc cancels: nothing sent.
+    let (mut a, rx) = file_app();
+    press(&mut a, ' ');
+    press(&mut a, ' ');
+    press(&mut a, 'y');
+    to_crowded_destination(&mut a);
+    press(&mut a, 'p');
+    assert!(
+        matches!(&a.dialog, Some(Dialog::PasteConflict(n)) if n == &["alpha.txt", "beta.txt"]),
+        "asked"
+    );
+    assert!(transfers(&rx).is_empty(), "nothing sent while it asks");
+    let text = draw_h(&a, 100, 30);
+    assert!(
+        text.contains("2 names are already there")
+            && text.contains("r Replace all")
+            && text.contains("b Keep both")
+            && text.contains("esc Cancel")
+            && text.contains("alpha.txt"),
+        "{text}"
+    );
+    if std::env::var_os("CX_PRINT").is_some() {
+        println!("{text}");
+    }
+    a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(a.dialog.is_none());
+    assert!(transfers(&rx).is_empty(), "cancelled");
+    assert!(a.clipboard.is_some(), "the clipboard stays for another try");
+    // ⏎ on the default keeps both.
+    press(&mut a, 'p');
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let sent = transfers(&rx);
+    assert_eq!(sent.len(), 1, "the first of the serialized batch");
+    assert_eq!(sent[0].conflict, "rename");
+    // `r` replaces them all.
+    let (mut a, rx) = file_app();
+    press(&mut a, 'y');
+    to_crowded_destination(&mut a);
+    press(&mut a, 'p');
+    press(&mut a, 'r');
+    let sent = transfers(&rx);
+    assert_eq!(
+        (sent[0].conflict.as_str(), sent[0].destination_path.as_str()),
+        ("overwrite", "/destination")
+    );
+    assert_eq!(a.conflict, 2, "the standing policy is left as it was");
+    // A move within the device never replaces: keep both or cancel.
+    let (mut a, rx) = file_app();
+    press(&mut a, 'x');
+    to_crowded_destination(&mut a);
+    press(&mut a, 'p');
+    assert_eq!(a.paste_choices().len(), 2);
+    press(&mut a, 'r');
+    assert!(
+        a.dialog.is_some() && transfers(&rx).is_empty(),
+        "r is not offered"
+    );
+    press(&mut a, 'b');
+    assert_eq!(transfers(&rx)[0].conflict, "rename");
+    // No clash: straight through. A copy into its own folder: numbered, no question.
+    for crowded in [false, true] {
+        let (mut a, rx) = file_app();
+        press(&mut a, 'y');
+        if !crowded {
+            to_empty_destination(&mut a);
+        }
+        press(&mut a, 'p');
+        assert!(a.dialog.is_none());
+        assert_eq!(transfers(&rx)[0].conflict, "rename");
+    }
+}
 #[test]
 fn copy_batch_stays_in_folder_and_paste_is_nonmodal_and_serialized() {
     let (mut a, rx) = file_app();
@@ -1441,7 +1548,7 @@ fn copy_batch_stays_in_folder_and_paste_is_nonmodal_and_serialized() {
     press(&mut a, 'y');
     assert!(a.dialog.is_none());
     assert_eq!(a.clipboard.as_ref().unwrap().entries.len(), 2);
-    a.browser.as_mut().unwrap().path = "/destination".into();
+    to_empty_destination(&mut a);
     press(&mut a, 'p');
     let first = rx.try_recv().unwrap();
     let Operation::Transfer(ref spec) = first.op else {
@@ -1471,7 +1578,7 @@ fn copy_batch_stays_in_folder_and_paste_is_nonmodal_and_serialized() {
 fn cut_captures_identity_and_queued_quit_requires_intent() {
     let (mut a, rx) = file_app();
     press(&mut a, 'x');
-    a.browser.as_mut().unwrap().path = "/destination".into();
+    to_empty_destination(&mut a);
     press(&mut a, 'p');
     assert!(
         matches!(rx.try_recv().unwrap().op, Operation::Transfer(s) if s.cut && s.source_identity.as_deref()==Some("identity-alpha.txt"))
@@ -7459,10 +7566,7 @@ fn remote_outside_terminals_are_marked_tiles_not_managed_sessions() {
     assert_eq!(vm.state.device("1").map(|d| d.outside), Some(1));
     a.open_device(1);
     let screen = draw_h(&a, 120, 30);
-    assert!(
-        screen.contains("OUTSIDE CX") && screen.contains("1 · no preview"),
-        "{screen}"
-    );
+    assert!(screen.contains("U 1 outside"), "{screen}");
     assert!(a.view_action("outside:1"));
     let vm = viewmodel::ViewModel::from(&a);
     let row = vm.state.sessions_on("1").next().unwrap();

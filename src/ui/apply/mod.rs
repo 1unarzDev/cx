@@ -53,6 +53,7 @@ impl App {
             Operation::Remove { .. }
                 | Operation::Trash { .. }
                 | Operation::Rename { .. }
+                | Operation::Symlink { .. }
                 | Operation::ReceivePrepare { .. }
                 | Operation::ReceiveFinalize { .. }
                 | Operation::Transfer(_)
@@ -210,8 +211,14 @@ impl App {
         let notify_error = notify_error
             && !matches!(
                 reply.op,
-                Operation::ExternalSessions | Operation::Sessions | Operation::RecentFolders
+                Operation::ExternalSessions
+                    | Operation::Sessions
+                    | Operation::RecentFolders
+                    | Operation::Volumes
             );
+        if matches!(reply.op, Operation::Mount { .. }) && reply.result.is_err() {
+            self.mount_failed();
+        }
         let listing_offset = match &reply.op {
             Operation::ListPage { offset, .. } => *offset,
             _ => 0,
@@ -447,6 +454,14 @@ impl App {
                     }
                 }
             }
+        }
+        if matches!(
+            reply.op,
+            Operation::Volumes | Operation::Mount { .. } | Operation::Symlink { .. }
+        ) {
+            let op = reply.op.clone();
+            self.apply_places_reply(reply.device, &op, value);
+            return;
         }
         // Session caches remain useful across view changes; navigation responses do not.
         if matches!(

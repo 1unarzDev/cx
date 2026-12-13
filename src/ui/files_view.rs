@@ -81,6 +81,10 @@ impl App {
     /// prefetch a folder highlighted for 150 ms, load the inline peek of a highlighted
     /// file, and keep a streaming preview fed. Returns true when a redraw is needed.
     pub(super) fn files_tick(&mut self, now: Instant) -> bool {
+        if self.view == View::Files {
+            // The places rail asks the device for its volumes now and then.
+            self.request_volumes(false);
+        }
         // What the previous pass queued (the runtime flushes after each frame).
         self.flush_hover();
         if self.view != View::Files {
@@ -617,6 +621,62 @@ impl App {
             }
         }
         keys
+    }
+    /// Names the clipboard would land on in the browser's folder (from its listing):
+    /// empty when nothing clashes. A copy into its own folder never counts (it always
+    /// becomes a numbered copy).
+    pub(super) fn paste_conflicts(&self) -> Vec<String> {
+        let (Some(clip), Some(b)) = (self.clipboard.as_ref(), self.browser.as_ref()) else {
+            return Vec::new();
+        };
+        let here = crate::files::decode_path(&b.path).ok();
+        let same_endpoint = clip.device == b.device && clip.container == b.container;
+        let taken: BTreeSet<&str> = b.entries.iter().map(|e| e.name.as_str()).collect();
+        clip.entries
+            .iter()
+            .filter(|e| {
+                !(same_endpoint
+                    && here.is_some()
+                    && crate::files::decode_path(&e.path)
+                        .ok()
+                        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+                        == here)
+            })
+            .filter(|e| taken.contains(e.name.as_str()))
+            .map(|e| e.name.clone())
+            .collect()
+    }
+    /// Whether the paste's clashes can be replaced: a move within one device renames
+    /// in place and never replaces.
+    pub(super) fn paste_can_replace(&self) -> bool {
+        match (self.clipboard.as_ref(), self.browser.as_ref()) {
+            (Some(c), Some(b)) => !(c.cut && c.device == b.device && c.container == b.container),
+            _ => false,
+        }
+    }
+    /// Paste into the browser's folder: at once when no name is taken there, else ask
+    /// (replace all, keep both, cancel) first.
+    pub(super) fn paste(&mut self) {
+        let names = self.paste_conflicts();
+        if names.is_empty() {
+            self.submit_transfer();
+            return;
+        }
+        self.dialog = Some(Dialog::PasteConflict(names));
+        // (Keep both: the choice that loses nothing is where Enter lands.)
+        self.dialog_selected = usize::from(self.paste_can_replace());
+        self.dialog_detail_focus = false;
+        self.dialog_scroll = 0;
+    }
+    /// The paste prompt's choices in order: (key, label, policy; None cancels).
+    pub(super) fn paste_choices(&self) -> Vec<(&'static str, &'static str, Option<usize>)> {
+        let mut v = Vec::new();
+        if self.paste_can_replace() {
+            v.push(("r", "Replace all", Some(1)));
+        }
+        v.push(("b", "Keep both", Some(2)));
+        v.push(("esc", "Cancel", None));
+        v
     }
     pub(super) fn submit_transfer(&mut self) {
         let (Some(clip), Some(b)) = (self.clipboard.clone(), self.browser.as_ref()) else {

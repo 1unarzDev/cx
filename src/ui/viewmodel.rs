@@ -74,9 +74,11 @@ impl From<&App> for ViewModel {
         let motion = app.motion.motion(std::time::Instant::now(), |id| {
             state.devices.iter().position(|d| d.id == id)
         });
-        // The highlight's glide is the picker's; the root's (between devices) is every
-        // map's.
-        caps.motion = if view == LabView::Hub && caps.focus == Some(Pane::Graph) {
+        // The highlight's glide is every map's with the keys (the picker's, a device's
+        // LINKS); the root's (between devices) is every map's.
+        caps.motion = if matches!(view, LabView::Hub | LabView::DeviceFocus(_))
+            && caps.focus == Some(Pane::Graph)
+        {
             motion
         } else {
             views::Motion {
@@ -509,6 +511,24 @@ fn edges(app: &App, devices: &[LabDevice]) -> Vec<LabEdge> {
     out
 }
 
+/// Idle this long (no output on its device's own clock) a managed session counts as
+/// stale: two days.
+pub(super) const STALE_SECS: u64 = 2 * 24 * 3600;
+/// A managed session idle for `STALE_SECS` or more, not pinned and not working or
+/// waiting on you: shown as stale, and `⌫ *` stops every one on its device.
+pub(super) fn is_stale(app: &App, d: usize, s: &Session) -> bool {
+    !s.external
+        && !app.pinned(d, s)
+        && s.idle_seconds.is_some_and(|i| i >= STALE_SECS)
+        && session_state(app, d, s) == SessionState::Idle
+}
+/// How long ago a managed session started: its tmux `session_created` (the head of
+/// `started`, the device's epoch seconds; a skew of minutes is nothing at this scale).
+fn managed_age(s: &Session) -> Option<u32> {
+    let created: u64 = s.started.split_once(':')?.0.parse().ok()?;
+    let now = transport::now();
+    (created <= now + 300).then(|| now.saturating_sub(created).min(u64::from(u32::MAX)) as u32)
+}
 fn session_state(app: &App, d: usize, s: &Session) -> SessionState {
     match app.session_status(d, s) {
         // A fresh listing without it: ended.
@@ -617,7 +637,7 @@ fn sessions(app: &App) -> Vec<LabSession> {
                 command: safe_label(&s.provider),
                 last_activity_secs: age
                     .unwrap_or(s.idle_seconds.unwrap_or(0).min(u64::from(u32::MAX)) as u32),
-                age_secs: age.unwrap_or(0),
+                age_secs: age.or_else(|| managed_age(s)).unwrap_or(0),
                 activity: app
                     .session_list
                     .levels(&app.devices[d], s, transport::now()),
@@ -629,6 +649,7 @@ fn sessions(app: &App) -> Vec<LabSession> {
                 key: slot,
                 outside_row,
                 pinned: app.pinned(d, s),
+                stale: is_stale(app, d, s),
                 leaving: app
                     .leaving
                     .as_ref()
@@ -723,6 +744,7 @@ fn ended(app: &App) -> Vec<LabSession> {
                 key: None,
                 outside_row: false,
                 pinned: app.pinned(d, s),
+                stale: false,
                 leaving: 0,
             })
         })

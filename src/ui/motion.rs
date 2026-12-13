@@ -8,9 +8,15 @@
 //! draws no frame at all. No thread: the loop's own frame pacing (at most ~60 fps)
 //! drives it.
 //!
+//! Ambient life (rings drifting, stars, packets on busy links, the halo's pulse, the
+//! corner satellite) ticks at 8 frames a second while a map is on screen, and rests
+//! after [`AMBIENT_REST`] without a key: cx left open for days draws nothing. Each
+//! tick changes a few cells, and only those reach the terminal.
+//!
 //! Motion is off with `CX_REDUCED_MOTION=1`, on phones, and where the terminal is
 //! reached over a slow link (its startup query answered after more than 80 ms).
-use super::views::Motion;
+//! `CX_AMBIENT=0` turns the ambient life alone off (transitions still play).
+use super::views::{Motion, AMBIENT_TICK};
 use std::time::{Duration, Instant};
 
 /// How long a transition takes.
@@ -84,6 +90,9 @@ impl Leave {
     }
 }
 
+/// The ambient life rests this long after the last key (or tap).
+pub(super) const AMBIENT_REST: Duration = Duration::from_secs(60);
+
 /// Above this terminal round trip, frames are better spent elsewhere.
 const SLOW_LINK_MS: u32 = 80;
 
@@ -97,6 +106,15 @@ pub(super) struct Clock {
     root_from: Option<String>,
     root_start: Option<Instant>,
     reduced: bool,
+    /// The ambient life is off (`CX_AMBIENT=0`), transitions or not.
+    still: bool,
+    /// The ambient clock's epoch, and the last input (it rests after `AMBIENT_REST`).
+    epoch: Instant,
+    poked: Option<Instant>,
+    /// Whether a map is on screen (the ambient life plays only there).
+    on_map: bool,
+    /// The ambient tick the last frame drew.
+    drawn: Option<u32>,
 }
 
 /// Whether this terminal gets reduced motion (see the module comment). Over SSH a
@@ -125,7 +143,42 @@ impl Clock {
             root_from: None,
             root_start: None,
             reduced,
+            still: false,
+            epoch: Instant::now(),
+            poked: None,
+            on_map: false,
+            drawn: None,
         }
+    }
+
+    /// Input arrived: the ambient life plays (again) for `AMBIENT_REST`.
+    pub(super) fn poke(&mut self, now: Instant) {
+        self.poked = Some(now);
+    }
+
+    /// The ambient tick now, None while it rests.
+    pub(super) fn ambient(&self, now: Instant) -> Option<u32> {
+        let poked = self.poked?;
+        if self.reduced
+            || self.still
+            || !self.on_map
+            || now.saturating_duration_since(poked) > AMBIENT_REST
+        {
+            return None;
+        }
+        let t = now.saturating_duration_since(self.epoch);
+        Some((t.as_millis() / AMBIENT_TICK.as_millis()) as u32)
+    }
+
+    /// Whether the ambient life wants a frame now (a new tick since the last drawn),
+    /// recording it as drawn. Once it rests, one last frame draws it still.
+    pub(super) fn ambient_due(&mut self, now: Instant) -> bool {
+        let tick = self.ambient(now);
+        if tick == self.drawn {
+            return false;
+        }
+        self.drawn = tick;
+        true
     }
 
     /// Motion is off for this terminal (the attach expand follows it too).
@@ -136,12 +189,16 @@ impl Clock {
     /// The terminal's own setting (environment, phone, measured link).
     pub(super) fn for_terminal() -> Self {
         let c = super::caps::caps();
-        Self::new(reduced(
+        let mut clock = Self::new(reduced(
             std::env::var("CX_REDUCED_MOTION").ok().as_deref(),
             c.phone,
             super::caps::terminal_rtt_ms(),
             std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some(),
-        ))
+        ));
+        clock.still = std::env::var("CX_AMBIENT").is_ok_and(|v| v.trim() == "0");
+        // (Startup counts as input: the map comes up alive.)
+        clock.poke(Instant::now());
+        clock
     }
 
     /// The selection the next frame draws on the map (None off the map). A change
@@ -168,6 +225,7 @@ impl Clock {
     /// under an overlay). A change between two devices starts the map's glide from the
     /// old one, unless motion is reduced; leaving the map drops it.
     pub(super) fn track_root(&mut self, root: Option<&str>, now: Instant) {
+        self.on_map = root.is_some();
         if self.root.as_deref() == root {
             return;
         }
@@ -200,8 +258,16 @@ impl Clock {
 
     /// How long the loop may sleep before the next frame is due (None: settled).
     pub(super) fn wait(&self, now: Instant) -> Option<Duration> {
-        self.animating(now)
-            .then(|| super::runtime::FRAME_INTERVAL.min(GLIDE))
+        if self.animating(now) {
+            return Some(super::runtime::FRAME_INTERVAL.min(GLIDE));
+        }
+        // The next ambient tick (or the rest's one still frame).
+        let tick = self.ambient(now)?;
+        let next = self.epoch + AMBIENT_TICK * (tick + 1);
+        Some(
+            next.saturating_duration_since(now)
+                .max(Duration::from_millis(1)),
+        )
     }
 
     /// What the view draws now; `index` maps a device id to its view-model index.
@@ -215,6 +281,7 @@ impl Clock {
             m.from_root = index(from).and_then(|i| u16::try_from(i).ok());
             m.root_t = (t * 1000.0) as u16;
         }
+        m.ambient = self.ambient(now);
         m
     }
 }
@@ -301,6 +368,39 @@ mod tests {
             shrink.reach(t0 + SHRINK / 4).unwrap() < 0.6,
             "and leaves it at once"
         );
+    }
+
+    #[test]
+    fn ambient_life_ticks_on_the_map_and_rests_without_input() {
+        let mut c = Clock::new(false);
+        let t0 = c.epoch;
+        assert_eq!(c.ambient(t0), None, "nothing plays before the first key");
+        c.track_root(Some("0"), t0);
+        c.poke(t0);
+        assert_eq!(c.ambient(t0), Some(0));
+        assert!(c.ambient_due(t0));
+        assert!(!c.ambient_due(t0), "one frame per tick");
+        let t1 = t0 + AMBIENT_TICK;
+        assert_eq!(c.wait(t0 + AMBIENT_TICK / 2), Some(AMBIENT_TICK / 2));
+        assert!(c.ambient_due(t1));
+        // Off the map: it rests (one still frame), and waits for nothing.
+        c.track_root(None, t1);
+        assert!(c.ambient_due(t1));
+        assert!(!c.ambient_due(t1 + AMBIENT_TICK));
+        assert_eq!(c.wait(t1), None);
+        // A minute without a key: still, and no frames wanted.
+        c.track_root(Some("0"), t1);
+        let late = t1 + AMBIENT_REST + AMBIENT_TICK;
+        assert_eq!(c.ambient(late), None);
+        assert_eq!(c.wait(late), None);
+        c.poke(late);
+        assert!(c.ambient(late).is_some());
+        // Reduced motion: never.
+        let mut r = Clock::new(true);
+        r.track_root(Some("0"), t0);
+        r.poke(t0);
+        assert_eq!(r.ambient(t0), None);
+        assert_eq!(r.wait(t0), None);
     }
 
     #[test]

@@ -57,8 +57,10 @@ for width, height in [(120, 40), (80, 24), (48, 24)]:
         def filter_name(value): send(b'f\x15'+value.encode()+b'\r')
         try:
             wait_for(lambda: 'alpha.txt' in text() and 'beta.txt' in text())
-            # yazi's Files: the current column is x=width/8..width*5/8; find shows in the header.
-            lo, hi = width // 8, width * 5 // 8
+            # Files: the current column sits between the first two column borders (where
+            # they fall depends on whether the places rail shows); find shows in the header.
+            bars = [x for x, ch in enumerate(screen.display[2]) if ch in '│|']
+            lo, hi = (bars[0], bars[1]) if len(bars) >= 2 else (width // 8, width * 5 // 8)
             def finding(): return '(find: ' in screen.display[0]
             send(b'/alpha')
             wait_for(finding)

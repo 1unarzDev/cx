@@ -328,6 +328,9 @@ struct Browser {
     /// (persisted with a big folder's head).
     #[serde(default)]
     total: Option<u64>,
+    /// The folder's filesystem: (size, free) bytes, from its listing (newer helpers).
+    #[serde(default)]
+    space: Option<(u64, u64)>,
     /// Child folders whose first listing page is being prefetched.
     #[serde(skip)]
     prefetch: BTreeSet<String>,
@@ -400,6 +403,7 @@ impl Browser {
             restore_selection: None,
             index: Default::default(),
             total: None,
+            space: None,
             prefetch: BTreeSet::new(),
             settle: None,
             peek: None,
@@ -565,6 +569,9 @@ enum Dialog {
     AgentTasks(String, Session),
     Links(Vec<crate::markdown_links::Link>),
     Delete(usize, Vec<Entry>),
+    /// A paste whose names are already in the folder: these names (replace them all,
+    /// keep both with numbered copies, or cancel).
+    PasteConflict(Vec<String>),
     PendingExit(usize),
     Peer(usize),
     RemoveDevice(usize),
@@ -756,6 +763,10 @@ struct App {
     launch_where: Option<(usize, &'static str, bool)>,
     /// Each device's zoxide folders (`RecentFolders`) and when they were asked for.
     recent_folders: BTreeMap<usize, (Vec<String>, u64)>,
+    /// Each device's volumes (Files' places rail) and when they were asked for.
+    volumes: BTreeMap<usize, (Vec<yazi::places::Volume>, u64)>,
+    /// A mount or unmount in flight: (device, block device).
+    mounting: Option<(usize, String)>,
     /// Folders a path typed where an agent starts lists: (device, folder as asked) →
     /// its listing, asked for once per folder while the palette is open (`where_paths`).
     where_listings: BTreeMap<(usize, String), launch::WhereListing>,
@@ -985,6 +996,8 @@ impl App {
             last_tile: None,
             launch_where: None,
             recent_folders: BTreeMap::new(),
+            volumes: BTreeMap::new(),
+            mounting: None,
             where_listings: BTreeMap::new(),
             device_link: None,
             hub_order: Default::default(),

@@ -89,6 +89,31 @@ Moving a terminal into CX (Enter on an `outside cx` tile) opens the moved sessio
 
 `cx kill ID|NAME [-d DEVICE] [-y]` stops a session after asking: a CX-managed or moved session ends with everything it started, and an agent terminal outside tmux (its id from the hub, or `cx adopt`'s list) is hung up after its identity is re-checked. `cx adopt [PID|TTY] [-d DEVICE]` moves an agent terminal started outside CX into CX (by its shell's pid or its `/dev/pts/N`; without one it lists them to choose) and attaches; a sudo password, when the move needs one, is asked with echo off. `cx new` and `cx sessions` stay as scripting commands that print JSON.
 
+### Driving sessions from scripts and agents
+
+`--detach` on `cx claude|codex|agy|opencode|shell` starts the session without attaching and prints `{"id", "name", "provider", "device", "directory"}`. With `--prompt TEXT` or `--handoff FILE` (agents) it waits until the agent is ready, then types that prompt (for a handoff: `Read FILE and continue from it.`). The agent counts as ready when it reports itself idle, or, if it reports nothing yet, after 4 s without output. A shell takes `--prompt CMD`. If the agent is asking a startup question (folder trust, a permissions-mode warning, an update menu, sign-in), cx types nothing and says so.
+
+| Command | What it does |
+| --- | --- |
+| `cx send ID TEXT` (or `--file F`) | Types the text, then Enter. Several lines go as one bracketed paste. `--key enter\|escape\|tab\|c-c\|up\|down` sends keys, `--no-enter` holds the Enter, `--dry-run` prints the target and bytes. |
+| `cx read ID [-n N] [--scrollback]` | The screen as plain text. |
+| `cx wait ID [--quiet S] [--timeout S] [--for TEXT]` | Waits until the session settles: not running, and no output for `--quiet` seconds. Prints `{"state": "idle"\|"waiting"\|"quiet", …}`. Exits 2 on timeout, 3 when the session is gone. |
+| `cx handoff ID [--out PATH]` | Asks an idle agent to write a handoff document, waits for the file, prints its path. |
+| `cx clear ID --handoff FILE` (or `--discard`) | Starts a fresh conversation (Claude `/clear`, Codex `/new`), then has the agent read the handoff. |
+| `cx compact ID [FOCUS…]` | Compacts the conversation and waits. |
+
+`cx read` and `cx wait` take any managed session by exact id. The commands that type (`send`, `clear`, `compact`, `handoff`) only reach a session that you started with `--detach` from the same terminal: the same tmux pane, or outside tmux. Its ownership is recorded in `~/.local/state/cx/agent-sessions.json`, together with its terminal, process and boot identity. The typing commands refuse, and send nothing, when:
+
+- the target is the user's own session, another orchestrator's, or this terminal itself;
+- a name is given instead of an id;
+- the session changed since it started (a server restart, a split or respawned pane, a replaced agent process).
+
+Input is never retried: check with `cx read`. `clear`, `compact` and `handoff` need the agent to report itself idle; unknown activity counts as busy. `clear` needs `--handoff` with a non-empty file, or an explicit `--discard`. It is confirmed by the agent's own conversation id changing. If the id did not change, cx sends nothing more; if the helper does not report one, cx says the clear is unconfirmed.
+
+All of these take `-d DEVICE`. The device's cx needs session previews (0.1.86 or later). `cx kill` of a started session also forgets it.
+
+`cx skill install` writes the `cx-orchestrate` skill for Claude Code to `~/.claude/skills`. It teaches an agent these commands and their rules: use only ids you captured, never pick by position, read before clearing. Use `--force` to replace an edited copy, and `cx skill show` to print it.
+
 ### When a device cannot be reached
 
 A device CX cannot reach says why on its picker node, its strip and every one of its tiles, within the connect timeout: its name does not resolve (DNS), the connection was refused, no route or the connect timed out, its host key could not be verified, or SSH authentication failed, with when it was last seen. No tile waits blank.

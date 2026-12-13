@@ -24,6 +24,9 @@ pub struct NativeMetadata {
     pub activity: Option<String>,
     pub agents: Vec<NativeAgentTask>,
     pub current_thread_unknown: bool,
+    /// The agent's current conversation (Claude's session id, Codex's exact thread):
+    /// changes when the agent starts a new one in place.
+    pub conversation: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -211,6 +214,10 @@ fn claude_record_metadata(record: &Value, pid: u32, start: u64) -> Option<Native
             .map(str::to_owned),
         agents: Vec::new(),
         current_thread_unknown: false,
+        conversation: record
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     })
 }
 
@@ -395,7 +402,7 @@ fn codex_metadata(pid: u32, selected_title: Option<&str>) -> Option<NativeMetada
     if let Some(name) = native_name {
         metadata.title = Some(name);
     }
-
+    metadata.conversation = Some(id);
     Some(metadata)
 }
 
@@ -952,6 +959,8 @@ mod tests {
         assert!(metadata.title.is_none());
         assert_eq!(metadata.directory.as_deref(), Some("/project/current"));
         assert_eq!(metadata.activity.as_deref(), Some("working"));
+        // The current conversation, which a /clear replaces in the same process.
+        assert_eq!(metadata.conversation.as_deref(), Some(ID));
         record["cwd"] = serde_json::json!("relative/path");
         record["status"] = serde_json::json!("invented");
         let metadata = claude_record_metadata(&record, 7, 42).unwrap();

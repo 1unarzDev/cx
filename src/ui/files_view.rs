@@ -81,6 +81,10 @@ impl App {
     /// prefetch a folder highlighted for 150 ms, load the inline peek of a highlighted
     /// file, and keep a streaming preview fed. Returns true when a redraw is needed.
     pub(super) fn files_tick(&mut self, now: Instant) -> bool {
+        if self.view == View::Files {
+            // The places rail asks the device for its volumes now and then.
+            self.request_volumes(false);
+        }
         // What the previous pass queued (the runtime flushes after each frame).
         self.flush_hover();
         if self.view != View::Files {

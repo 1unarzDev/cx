@@ -24,31 +24,16 @@ impl App {
                 } else {
                     None
                 };
+                // Agents, and every capability string (`name-v1`): a hand-kept list
+                // here once dropped the ones checked elsewhere (rename, recent folders,
+                // stopping outside terminals, rebuilds), which then never worked.
                 let available = value["capabilities"]
                     .as_array()
                     .map(|caps| {
                         caps.iter()
                             .filter_map(Value::as_str)
-                            .filter(|p| {
-                                crate::model::agent(p).is_some()
-                                    || [
-                                        "native-command-v1",
-                                        "session-preview-v1",
-                                        "live-session-pane-v1",
-                                        "watch-v1",
-                                        "stop-session-v1",
-                                        "stop-agent-session-v1",
-                                        "session-yolo-v1",
-                                        "adopt-session-v1",
-                                        "adopt-reptyr-v1",
-                                        "containers-v1",
-                                        "container-agents-v1",
-                                        "pdf-pages-v1",
-                                        "stable-update-v1",
-                                        "metrics-v1",
-                                    ]
-                                    .contains(p)
-                            })
+                            .filter(|p| crate::model::agent(p).is_some() || capability_name(p))
+                            .take(256)
                             .map(str::to_owned)
                             .collect()
                     })
@@ -429,4 +414,18 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// A capability string as helpers spell them: lowercase words joined by `-`, ending in
+/// a version (`volumes-v1`), at most 64 characters.
+fn capability_name(s: &str) -> bool {
+    s.len() <= 64
+        && s.rsplit_once("-v").is_some_and(|(name, v)| {
+            !name.is_empty()
+                && !v.is_empty()
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }

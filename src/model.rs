@@ -280,6 +280,23 @@ pub enum Operation {
     Mkdir {
         path: String,
     },
+    /// A symlink at `path` pointing to `target` (as given: absolute, or relative to
+    /// `path`'s folder); never replaces an existing entry. Capability `symlink-v1`;
+    /// older helpers reject the variant.
+    Symlink {
+        path: String,
+        target: String,
+    },
+    /// The device's volumes for Files' places rail: mounted filesystems worth browsing
+    /// (size, free) and partitions udisks could mount. Capability `volumes-v1`; older
+    /// helpers reject the variant.
+    Volumes,
+    /// Mount (`mount: true`) or unmount a block device (`/dev/...`) through udisks,
+    /// never prompting for a password. Capability `volumes-v1`. Never retried.
+    Mount {
+        device: String,
+        mount: bool,
+    },
     Rename {
         path: String,
         name: String,

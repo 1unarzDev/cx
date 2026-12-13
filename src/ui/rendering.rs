@@ -119,6 +119,9 @@ fn render_yazi(
     for (r, key) in &d.keys {
         hitmap::register_action(*r, &format!("yazi:{key}"), &HashMap::new());
     }
+    for (r, i) in &d.places {
+        hitmap::register_action(*r, &format!("place:{i}"), &HashMap::new());
+    }
     // The rows drawn are the visible ones from the scroll offset `yazi_view` kept.
     let first = app.browser.as_ref().map_or(0, |b| b.offset.get());
     for i in 0..v.current.rows.len() {

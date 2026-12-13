@@ -26,6 +26,7 @@ mod transfers;
 mod transport;
 mod ui;
 mod update;
+mod volumes;
 mod wm;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -506,6 +507,8 @@ fn info() -> Result<serde_json::Value> {
     caps.push("recent-folders-v1");
     caps.push("transfer-follow-v1");
     caps.push("session-rename-v1");
+    caps.push("volumes-v1");
+    caps.push("symlink-v1");
     // A relay that needs sudo can only move a terminal where a password prompt reaches
     // it: a viewer on this device. A helper reached over SSH has none, so a remote
     // viewer is offered the one-time cap_sys_ptrace install instead.
@@ -678,6 +681,8 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
         Operation::PaneClose { ref id } => sessions::pane_close(id),
         Operation::Network => network::observe(),
         Operation::Metrics => Ok(metrics::read_all()),
+        Operation::Volumes => volumes::list(),
+        Operation::Mount { device, mount } => volumes::mount(&device, mount),
         Operation::NetworkCandidates => network::candidates(),
         Operation::ProbeCandidate { address, interface } => {
             network::probe_candidate(&address, interface.as_deref())

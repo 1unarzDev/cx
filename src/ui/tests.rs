@@ -3,6 +3,7 @@ use ratatui::backend::TestBackend;
 mod container_agent_tests;
 mod dead_tests;
 mod nav_tests;
+mod places_tests;
 mod workspace_tests;
 fn app() -> App {
     crate::store::isolate_test_state();

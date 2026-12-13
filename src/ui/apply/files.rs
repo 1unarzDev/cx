@@ -383,6 +383,11 @@ impl App {
             apply_location(b, value);
             let entries = parse_entries(value);
             b.total = value["total"].as_u64();
+            if listing_offset == 0 {
+                b.space = value["space"]["size"]
+                    .as_u64()
+                    .zip(value["space"]["free"].as_u64());
+            }
             let range_finished = b.visual_anchor.take().is_some();
             if range_finished {
                 b.visual_base.clear();

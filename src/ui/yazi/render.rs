@@ -150,6 +150,35 @@ pub(crate) struct View {
     pub linemode: Linemode,
     /// Today as unix seconds (relative day labels), for deterministic fixtures.
     pub now: i64,
+    /// The device browsed, as the header's node: (mark, name); the mark is `◉` on this
+    /// device, else its hub letter.
+    pub node: Option<(String, String)>,
+    /// The folder's filesystem: (size, free) bytes, the header's gauge.
+    pub space: Option<(u64, u64)>,
+    /// The places rail (where yazi has its parent column) when the device lists them.
+    pub places: Vec<PlaceRow>,
+}
+
+/// One row of the places rail.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(crate) struct PlaceRow {
+    pub label: String,
+    /// Right-aligned: free space, or `mount` for one not mounted.
+    pub detail: String,
+    pub kind: PlaceKind,
+    /// The browsed folder is in it.
+    pub here: bool,
+    /// Used fraction (mounted volumes), for the row's thin gauge.
+    pub used: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum PlaceKind {
+    #[default]
+    Home,
+    Volume,
+    Removable,
+    Unmounted,
 }
 
 /// What the terminal can show.
@@ -173,6 +202,8 @@ pub(crate) struct Drawn {
     pub parent: Rect,
     pub cursor: Option<(u16, u16)>,
     pub tabs: Vec<(Rect, usize)>,
+    /// The places rail's rows (a tap opens place `i`).
+    pub places: Vec<(Rect, usize)>,
     /// Tappable key hints (the header's back chip, the status line's hint) and the
     /// key each one presses.
     pub keys: Vec<(Rect, char)>,
@@ -410,6 +441,20 @@ impl Pen<'_> {
             self.put(x, r.y, right, &t, ts);
         }
     }
+}
+
+/// The body columns with the places rail first: wide enough for a volume's name and
+/// its free space (16 to 24 columns), the rest split as yazi's current and preview.
+pub(crate) fn columns_railed(body: Rect) -> (Rect, Rect, Rect) {
+    let w = body.width;
+    let a = (w / 6).clamp(16, 24).min(w / 4);
+    let rest = w - a;
+    let b = rest * 4 / 7;
+    (
+        Rect::new(body.x, body.y, a, body.height),
+        Rect::new(body.x + a, body.y, b, body.height),
+        Rect::new(body.x + a + b, body.y, rest - b, body.height),
+    )
 }
 
 /// The body columns: parent, current, preview (yazi's 1:4:3 over the full width).
@@ -1115,7 +1160,18 @@ pub(crate) fn render(v: &View, t: &Theme, look: Look, area: Rect, buf: &mut Buff
             },
         )
     });
-    let rw = right.as_ref().map_or(0, |(s, _)| width(s) as u16 + 1);
+    let mut rw = right.as_ref().map_or(0, |(s, _)| width(s) as u16 + 1);
+    // The filesystem's gauge at the right: `110G free ━━━━──` (when it fits beside the
+    // path).
+    let gauge = v.space.filter(|(size, _)| *size > 0).map(|(size, free)| {
+        let used = 1.0 - free as f32 / size as f32;
+        (format!("{} free ", readable_size(free)), used)
+    });
+    let gauge_w = gauge.as_ref().map_or(0, |(t, _)| width(t) as u16 + 10);
+    let gauge = gauge.filter(|_| header.width >= 70 + gauge_w + rw);
+    if gauge.is_some() {
+        rw += gauge_w;
+    }
     // A dim, tappable way out first (it presses q).
     let back = if look.unicode { "‹ back" } else { "< back" };
     let mut x = header.x;
@@ -1130,14 +1186,48 @@ pub(crate) fn render(v: &View, t: &Theme, look: Look, area: Rect, buf: &mut Buff
         d.keys
             .push((Rect::new(header.x, header.y, x - header.x, 1), 'q'));
         x = p.put(x, header.y, header.right() - rw, " ", t.cwd);
+        // The device, as everywhere in cx: `◉ name ›` here, `t name ›` elsewhere.
+        if let Some((mark, name)) = &v.node {
+            let bold = t.cwd.add_modifier(Modifier::BOLD);
+            x = p.put(x, header.y, header.right() - rw, &format!(" {mark} "), bold);
+            x = p.put(x, header.y, header.right() - rw, name, bold);
+            let sep = if look.unicode { " › " } else { " > " };
+            x = p.put(
+                x,
+                header.y,
+                header.right() - rw,
+                sep,
+                Style::default().add_modifier(Modifier::DIM),
+            );
+        }
     }
     let left_room = (header.right() - rw).saturating_sub(x) as usize;
     let flags_w = width(&v.flags).min(left_room / 2);
     let cwd = ellipsis_left(&v.cwd, left_room - flags_w, look.unicode);
     let x = p.put(x, header.y, header.right() - rw, &cwd, t.cwd);
     p.put(x, header.y, header.right() - rw, &v.flags, t.cwd);
+    if let Some((text, used)) = &gauge {
+        let x0 = header.right() - rw;
+        let dim = Style::default().add_modifier(Modifier::DIM);
+        let x = p.put(x0, header.y, header.right(), text, dim);
+        let full = (used * 8.0).round() as u16;
+        let (on, off) = if look.unicode {
+            ("━", "─")
+        } else {
+            ("=", "-")
+        };
+        let fill = if *used >= 0.9 { t.count_cut } else { t.cwd };
+        for i in 0..8u16 {
+            let (g, st) = if i < full {
+                (on, fill)
+            } else {
+                (off, t.border)
+            };
+            p.put(x + i, header.y, header.right(), g, st);
+        }
+    }
     if let Some((s, st)) = &right {
-        let x = header.right() - rw;
+        let x = header.right() - right.as_ref().map_or(0, |(s, _)| width(s) as u16 + 1);
         p.put(x, header.y, header.right(), s, *st);
     }
     // Tabs.
@@ -1157,7 +1247,12 @@ pub(crate) fn render(v: &View, t: &Theme, look: Look, area: Rect, buf: &mut Buff
             d.tabs.push((Rect::new(start, y, x - start, 1), i));
         }
     }
-    let (pr, cr, vr) = columns(body);
+    let railed = !v.places.is_empty() && body.width >= 60;
+    let (pr, cr, vr) = if railed {
+        columns_railed(body)
+    } else {
+        columns(body)
+    };
     // Parent list: inset one cell on the left (yazi's).
     let parent_list = Rect::new(
         pr.x + pr.width.min(1),
@@ -1192,7 +1287,9 @@ pub(crate) fn render(v: &View, t: &Theme, look: Look, area: Rect, buf: &mut Buff
             p.put(cr.right() - 1, y, cr.right(), sym, t.border);
         }
     }
-    if let Some(parent) = &v.parent {
+    if railed {
+        rail(&mut p, t, parent_list, &v.places, &mut d.places);
+    } else if let Some(parent) = &v.parent {
         column(
             &mut p,
             t,
@@ -1245,6 +1342,80 @@ pub(crate) fn render(v: &View, t: &Theme, look: Look, area: Rect, buf: &mut Buff
     }
     status(&mut p, t, status_r, &v.status, &mut d.keys);
     d
+}
+
+/// The places rail: `PLACES`, then home and each volume (its free space at the
+/// right, a thin used-space line under a mounted one where rows allow); the one the
+/// browsed folder is in carries the bar. Rows are taps (`d.places`).
+fn rail(p: &mut Pen, t: &Theme, r: Rect, rows: &[PlaceRow], taps: &mut Vec<(Rect, usize)>) {
+    if r.width < 8 || r.height < 2 {
+        return;
+    }
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let right = r.right().saturating_sub(1);
+    p.put(r.x + 1, r.y, right, "PLACES", dim);
+    // Two rows a volume (name, then its gauge) when they all fit so; else one.
+    let tall = 2 + rows.len() * 2 <= usize::from(r.height);
+    let mut y = r.y + 2;
+    for (i, row) in rows.iter().enumerate() {
+        let h = if tall && row.used.is_some() { 2 } else { 1 };
+        if y + h > r.bottom() {
+            break;
+        }
+        let g = match (row.kind, p.look.unicode) {
+            (PlaceKind::Home, true) => "⌂",
+            (PlaceKind::Volume, true) => "●",
+            (PlaceKind::Removable, true) => "◆",
+            (PlaceKind::Unmounted, true) => "○",
+            (PlaceKind::Home, false) => "~",
+            (PlaceKind::Volume | PlaceKind::Removable, false) => "*",
+            (PlaceKind::Unmounted, false) => "o",
+        };
+        let (gst, nst) = if row.here {
+            (t.cwd, t.cwd.add_modifier(Modifier::BOLD))
+        } else if row.kind == PlaceKind::Unmounted {
+            (dim, dim)
+        } else {
+            (t.border.remove_modifier(Modifier::DIM), Style::default())
+        };
+        if row.here {
+            let bar = if p.look.unicode { "▌" } else { ">" };
+            p.put(r.x, y, r.x + 1, bar, t.cwd);
+        }
+        p.put(r.x + 1, y, right, g, gst);
+        let dw = width(&row.detail) as u16;
+        let room = right.saturating_sub(r.x + 3 + dw + 1) as usize;
+        p.put(
+            r.x + 3,
+            y,
+            right,
+            &ellipsis(&row.label, room, false, p.look.unicode),
+            nst,
+        );
+        p.put(right.saturating_sub(dw), y, right, &row.detail, dim);
+        if h == 2 {
+            if let Some(used) = row.used {
+                let w = right.saturating_sub(r.x + 3);
+                let full = (used * f32::from(w)).round() as u16;
+                let (on, off) = if p.look.unicode {
+                    ("━", "─")
+                } else {
+                    ("=", "-")
+                };
+                let fill = if used >= 0.9 { t.count_cut } else { t.cwd };
+                for k in 0..w {
+                    let (s, st) = if k < full {
+                        (on, fill)
+                    } else {
+                        (off, t.border)
+                    };
+                    p.put(r.x + 3 + k, y + 1, right, s, st);
+                }
+            }
+        }
+        taps.push((Rect::new(r.x, y, r.width, h), i));
+        y += h + u16::from(tall && h == 1);
+    }
 }
 
 /// The which-key panel and popups, drawn after the app's preview body.
@@ -1379,6 +1550,29 @@ mod tests {
                 popup: popup.clone(),
                 linemode: modes[i % modes.len()],
                 now: 1_794_484_800,
+                // Half the cases with the places rail, the node and the gauge.
+                node: (i % 2 == 0).then(|| ("◉".into(), "a-long-device-name".into())),
+                space: (i % 2 == 0).then_some((1 << 40, 1 << 36)),
+                places: if i % 2 == 0 {
+                    [
+                        PlaceKind::Home,
+                        PlaceKind::Volume,
+                        PlaceKind::Removable,
+                        PlaceKind::Unmounted,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, kind)| PlaceRow {
+                        label: format!("volume-with-a-long-label-{k}"),
+                        detail: "110.5G".into(),
+                        kind,
+                        here: k == 1,
+                        used: (k == 1).then_some(0.93),
+                    })
+                    .collect()
+                } else {
+                    Vec::new()
+                },
             };
             for unicode in [true, false] {
                 let look = Look {

@@ -2017,6 +2017,12 @@ impl App {
                     self.key(KeyEvent::new(KeyCode::Char(c), shift));
                 }
             }
+            // Files' places rail: open (or mount) that place.
+            ("place", Some(i), _) => {
+                if let Ok(i) = i.parse() {
+                    self.open_place(i);
+                }
+            }
             // The top bar's device count: the map; its transfer readout: `T`.
             ("devices", None, _) => self.open_picker(),
             ("transfers", None, _) => self.run_cmd(keymap::Cmd::Jobs),

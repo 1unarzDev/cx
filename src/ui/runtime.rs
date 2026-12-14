@@ -2582,6 +2582,9 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
         dirty |= app.motion.animating(now);
         // The map's ambient life: a frame per tick while it plays.
         dirty |= app.motion.ambient_due(now);
+        // Pings: something happened on a device; its ripple draws each frame.
+        app.motion.observe(now, viewmodel::pulses(&app));
+        dirty |= app.motion.ping_due(now);
         // SESSIONS gliding to its scroll: a frame each pass until it lands.
         dirty |= app.view == View::Work && app.tile_scroll.get().moving();
         // The expand / shrink draws every frame while it plays; once done, one plain

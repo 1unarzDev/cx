@@ -8,7 +8,9 @@ pub mod caps;
 pub mod mission;
 pub mod state;
 
-pub use caps::{ColorLevel, LabCaps, Motion, Pane, Theme, TileScroll, Tok, AMBIENT_TICK};
+pub use caps::{
+    ColorLevel, LabCaps, Motion, Pane, Ping, PingTone, Theme, TileScroll, Tok, AMBIENT_TICK,
+};
 pub use state::*;
 
 use ratatui::{layout::Rect, text::Line};

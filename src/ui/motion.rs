@@ -8,16 +8,54 @@
 //! draws no frame at all. No thread: the loop's own frame pacing (at most ~60 fps)
 //! drives it.
 //!
-//! Ambient life (rings drifting, stars, packets on busy links, the halo's pulse, the
-//! corner satellite) ticks at 8 frames a second while a map is on screen, and rests
+//! Pings: when something happens on a device (a session asks for you or finishes its
+//! work; the device comes back or drops), one ripple leaves its node and fades in about
+//! a second, drawn every frame while it plays. Nothing happening, nothing drawn.
+//!
+//! Ambient life (packets on busy links, the halo's pulse, the corner satellite) ticks at 8 frames a second while a map is on screen, and rests
 //! after [`AMBIENT_REST`] without a key: cx left open for days draws nothing. Each
 //! tick changes a few cells, and only those reach the terminal.
 //!
 //! Motion is off with `CX_REDUCED_MOTION=1`, on phones, and where the terminal is
 //! reached over a slow link (its startup query answered after more than 80 ms).
 //! `CX_AMBIENT=0` turns the ambient life alone off (transitions still play).
-use super::views::{Motion, AMBIENT_TICK};
+use super::views::{Motion, Ping, PingTone, AMBIENT_TICK};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+/// How long a ping's ripple plays.
+pub(super) const PING: Duration = Duration::from_millis(1100);
+
+/// What a device shows for pings: whether it answers (None: no evidence yet), its
+/// sessions, and how many wait on you or work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Pulse {
+    pub up: Option<bool>,
+    pub sessions: u16,
+    pub waiting: u16,
+    pub working: u16,
+}
+
+impl Pulse {
+    /// What changed from `was` to here, if worth a ping. Sessions count only between
+    /// two answered listings (the first listing, or one after an outage, is news to
+    /// cx, not an event); a session stopped mid-work is not "done".
+    fn ping(was: Pulse, now: Pulse) -> Option<PingTone> {
+        match (was.up, now.up) {
+            (Some(false), Some(true)) => return Some(PingTone::Back),
+            (Some(true), Some(false)) => return Some(PingTone::Lost),
+            (Some(true), Some(true)) => {}
+            _ => return None,
+        }
+        if now.waiting > was.waiting {
+            Some(PingTone::Calls)
+        } else if now.working < was.working && now.sessions >= was.sessions {
+            Some(PingTone::Done)
+        } else {
+            None
+        }
+    }
+}
 
 /// How long a transition takes.
 pub(super) const GLIDE: Duration = Duration::from_millis(160);
@@ -115,6 +153,11 @@ pub(super) struct Clock {
     on_map: bool,
     /// The ambient tick the last frame drew.
     drawn: Option<u32>,
+    /// Each device's last pulse, and the pings playing (oldest first).
+    seen: HashMap<String, Pulse>,
+    pings: Vec<(String, PingTone, Instant)>,
+    /// Whether the last frame drew a ping (one more frame clears it).
+    ping_drawn: bool,
 }
 
 /// Whether this terminal gets reduced motion (see the module comment). Over SSH a
@@ -148,7 +191,55 @@ impl Clock {
             poked: None,
             on_map: false,
             drawn: None,
+            seen: HashMap::new(),
+            pings: Vec::new(),
+            ping_drawn: false,
         }
+    }
+
+    /// Each device's pulse now (device id, pulse): a change worth it starts a ping.
+    /// Whether one started.
+    pub(super) fn observe(
+        &mut self,
+        now: Instant,
+        pulses: impl IntoIterator<Item = (String, Pulse)>,
+    ) -> bool {
+        self.pings
+            .retain(|p| now.saturating_duration_since(p.2) < PING);
+        let quiet = self.reduced || self.still || !self.on_map;
+        let mut started = false;
+        for (id, pulse) in pulses {
+            let Some(was) = self.seen.insert(id.clone(), pulse) else {
+                continue;
+            };
+            let Some(tone) = Pulse::ping(was, pulse).filter(|_| !quiet) else {
+                continue;
+            };
+            self.pings.retain(|p| p.0 != id);
+            if self.pings.len() == 4 {
+                self.pings.remove(0);
+            }
+            self.pings.push((id, tone, now));
+            started = true;
+        }
+        started
+    }
+
+    /// Whether a ping plays now.
+    fn pinging(&self, now: Instant) -> bool {
+        self.on_map
+            && self
+                .pings
+                .iter()
+                .any(|p| now.saturating_duration_since(p.2) < PING)
+    }
+
+    /// Whether pings want a frame now (each frame while one plays, then one to clear).
+    pub(super) fn ping_due(&mut self, now: Instant) -> bool {
+        let on = self.pinging(now);
+        let due = on || self.ping_drawn;
+        self.ping_drawn = on;
+        due
     }
 
     /// Input arrived: the ambient life plays (again) for `AMBIENT_REST`.
@@ -258,7 +349,7 @@ impl Clock {
 
     /// How long the loop may sleep before the next frame is due (None: settled).
     pub(super) fn wait(&self, now: Instant) -> Option<Duration> {
-        if self.animating(now) {
+        if self.animating(now) || self.pinging(now) || self.ping_drawn {
             return Some(super::runtime::FRAME_INTERVAL.min(GLIDE));
         }
         // The next ambient tick (or the rest's one still frame).
@@ -282,6 +373,19 @@ impl Clock {
             m.root_t = (t * 1000.0) as u16;
         }
         m.ambient = self.ambient(now);
+        if self.on_map {
+            let live = self.pings.iter().filter_map(|(id, tone, at)| {
+                let t = now.saturating_duration_since(*at).as_secs_f32() / PING.as_secs_f32();
+                Some(Ping {
+                    dev: u16::try_from(index(id)?).ok()?,
+                    t: (t < 1.0).then_some((t * 1000.0) as u16)?,
+                    tone: *tone,
+                })
+            });
+            for (slot, p) in m.pings.iter_mut().zip(live) {
+                *slot = Some(p);
+            }
+        }
         m
     }
 }
@@ -295,6 +399,70 @@ fn span(start: Option<Instant>, now: Instant) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pings come from events only: a session asking for you or finishing, a device
+    /// coming back or dropping. Not the first sight of a device, not its first
+    /// listing, not a session stopped mid-work; never with reduced motion. A ping
+    /// draws each frame for about a second, then one frame clears it.
+    #[test]
+    fn pings_come_from_events_and_fade_out() {
+        let up = |sessions, waiting, working| Pulse {
+            up: Some(true),
+            sessions,
+            waiting,
+            working,
+        };
+        let unknown = Pulse::default();
+        let down = Pulse {
+            up: Some(false),
+            ..Pulse::default()
+        };
+        use PingTone::*;
+        let cases = [
+            (up(1, 0, 0), up(1, 1, 0), Some(Calls)),
+            (up(1, 0, 1), up(1, 0, 0), Some(Done)),
+            (up(2, 0, 1), up(1, 0, 0), None),
+            (up(1, 0, 0), up(2, 0, 1), None),
+            (down, up(1, 1, 0), Some(Back)),
+            (up(1, 1, 0), down, Some(Lost)),
+            (unknown, up(1, 1, 0), None),
+            (up(1, 1, 0), unknown, None),
+            (up(1, 1, 0), up(1, 1, 0), None),
+        ];
+        for (was, now, want) in cases {
+            assert_eq!(Pulse::ping(was, now), want, "{was:?} -> {now:?}");
+        }
+
+        let t0 = Instant::now();
+        let mut c = Clock::new(false);
+        c.track_root(Some("0"), t0);
+        let at = |c: &mut Clock, t, p| c.observe(t, [("1".to_string(), p)]);
+        assert!(!at(&mut c, t0, up(1, 0, 0)), "first sight is no event");
+        assert!(!c.ping_due(t0));
+        assert!(at(&mut c, t0, up(1, 1, 0)));
+        let m = c.motion(t0, |id| id.parse().ok());
+        assert_eq!(
+            m.pings[0],
+            Some(Ping {
+                dev: 1,
+                t: 0,
+                tone: Calls
+            })
+        );
+        assert!(c.ping_due(t0) && c.wait(t0).is_some());
+        let mid = t0 + PING / 2;
+        assert!(c.ping_due(mid));
+        let end = t0 + PING;
+        at(&mut c, end, up(1, 1, 0));
+        assert!(c.ping_due(end), "one frame clears the last ripple");
+        assert!(!c.ping_due(end));
+        assert_eq!(c.motion(end, |id| id.parse().ok()).pings, [None; 4]);
+
+        let mut r = Clock::new(true);
+        r.track_root(Some("0"), t0);
+        at(&mut r, t0, up(1, 0, 0));
+        assert!(!at(&mut r, t0, up(1, 1, 0)), "reduced motion: no ripple");
+    }
 
     #[test]
     fn a_change_animates_briefly_then_settles_to_nothing() {

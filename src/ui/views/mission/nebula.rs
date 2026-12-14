@@ -13,7 +13,9 @@
 //! and the left half is its mirror (cells, braille dots and labels), so a symmetric
 //! network draws as an exact mirror image.
 use super::{fit, orbit, spatial, tiles, Cx, Size};
-use crate::ui::views::{Access, DeviceStatus, EdgeKind, LabDevice, LabEdge, SessionState, Tok};
+use crate::ui::views::{
+    Access, DeviceStatus, EdgeKind, LabDevice, LabEdge, PingTone, SessionState, Tok,
+};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -925,8 +927,6 @@ enum Pat {
     Sparse,
     /// Nothing crosses (closed or down).
     Quiet,
-    /// Rings and the halo.
-    Ring,
 }
 
 impl Pat {
@@ -935,7 +935,6 @@ impl Pat {
             Pat::Dots => i % 2 == 0,
             Pat::Sparse => i % 4 == 0,
             Pat::Quiet => i % 6 == 0,
-            Pat::Ring => i % 5 == 0,
         }
     }
 }
@@ -949,7 +948,7 @@ impl Pat {
         match self {
             Pat::Dots => 2.0,
             Pat::Sparse => 3.0,
-            Pat::Quiet | Pat::Ring => 6.0,
+            Pat::Quiet => 6.0,
         }
     }
 }
@@ -1005,15 +1004,6 @@ impl Canvas {
     }
     fn free(&self, x: i32, y: i32) -> bool {
         self.cell(x, y).is_some_and(|i| !self.mask[i])
-    }
-    /// A cell with nothing in or beside it (no dot, no label): room for a star.
-    fn clear_around(&self, x: i32, y: i32) -> bool {
-        (-1..=1).all(|dy| {
-            (-2..=2).all(|dx| {
-                self.cell(x + dx, y + dy)
-                    .is_none_or(|i| !self.mask[i] && self.bits[i] == 0)
-            })
-        }) && self.free(x, y)
     }
     fn dot(&mut self, sx: i32, sy: i32, st: Style, pri: u8) {
         let Some(i) = self.cell(sx.div_euclid(2), sy.div_euclid(4)) else {
@@ -1133,90 +1123,26 @@ impl Canvas {
             }
         }
     }
-    /// A ring's half (right-half cell coordinates, top to bottom) on `side`: dots
-    /// spaced evenly by arc length, as wide as tall on screen, so the orbit reads as
-    /// one even loop whatever its slope. The loop's dots sit half a step either side of
-    /// the mirror axis, so where the halves meet is spaced like the rest. `drift`
-    /// (0..1 of a step) turns the whole loop clockwise: the right half's dots move down
-    /// as the left half's move up, and a dot leaving one half enters the other. Only a
-    /// label (the mask) leaves a gap.
-    fn ring(&mut self, pts: &[P], side: i32, st: Style, drift: f32) {
-        let gap = Pat::Ring.gap();
-        let axis = self.a as f32;
-        let a2 = 2 * self.a - 1;
-        // Sub-dot coordinates, finely resampled, from the axis round to the axis.
-        let mut q: Vec<(f32, f32)> = Vec::new();
-        for w in pts.windows(2) {
-            let (a, b) = ((w[0].0 * 2.0, w[0].1 * 4.0), (w[1].0 * 2.0, w[1].1 * 4.0));
-            let n = ((b.0 - a.0).hypot(b.1 - a.1) * 4.0).ceil().max(1.0) as usize;
-            for k in 0..n {
-                let t = k as f32 / n as f32;
-                let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-                if p.0 >= axis {
-                    q.push(p);
-                }
+    /// One ripple ring round `c` (cell coordinates): `r` cells across, half as tall
+    /// (a cell is about twice as tall as wide), dots evenly spaced.
+    fn ripple(&mut self, c: P, r: f32, st: Style) {
+        let (rx, ry) = (r * 2.0, r * 1.8);
+        let n = ((rx.max(ry) * 2.0 * PI) / 3.0).round().max(8.0) as usize;
+        for k in 0..n {
+            let a = 2.0 * PI * k as f32 / n as f32;
+            let (sx, sy) = (
+                (c.0 * 2.0 + 1.0 + rx * a.cos()).floor() as i32,
+                (c.1 * 4.0 + 2.0 + ry * a.sin()).floor() as i32,
+            );
+            if self.open(sx, sy) {
+                self.dot(sx, sy, st, 2);
             }
-        }
-        if let Some(&l) = pts.last() {
-            q.push((l.0 * 2.0, l.1 * 4.0));
-        }
-        if q.len() < 2 {
-            return;
-        }
-        let len: f32 = q
-            .windows(2)
-            .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
-            .sum();
-        let n = (len / gap).round().max(1.0) as usize;
-        let step = len / n as f32;
-        // The halves are traced top to bottom: clockwise is forward on the right and
-        // back on the left.
-        let off = (0.5 + if side > 0 { drift } else { -drift }).rem_euclid(1.0);
-        let put = |c: &mut Self, p: (f32, f32)| {
-            let (sx, sy) = (p.0.floor() as i32, p.1.floor() as i32);
-            let x = if side < 0 { a2 - sx } else { sx };
-            if c.open(x, sy) {
-                c.dot(x, sy, st, 1);
-            }
-        };
-        let (mut at, mut k) = (0.0f32, 0usize);
-        let mut next = step * off;
-        for w in q.windows(2) {
-            let d = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
-            while next < len && next <= at + d {
-                let t = if d > 0.0 { (next - at) / d } else { 0.0 };
-                put(
-                    self,
-                    (
-                        w[0].0 + (w[1].0 - w[0].0) * t,
-                        w[0].1 + (w[1].1 - w[0].1) * t,
-                    ),
-                );
-                k += 1;
-                next = step * (k as f32 + off);
-            }
-            at += d;
         }
     }
-    /// Copy `o`'s dots into cells empty here with no dot of ours beside them (rings and
-    /// the halo never touch a link).
-    fn merge_clear(&mut self, o: &Canvas) {
-        let w = i32::from(self.r.width);
-        let h = i32::from(self.r.height);
-        // (Against the links alone: a dot merged here never keeps its neighbour out.)
-        let ours = self.bits.clone();
+    /// Copy `o`'s dots into cells with nothing drawn here.
+    fn fill_empty(&mut self, o: &Canvas) {
         for i in 0..self.bits.len() {
-            if o.bits[i] == 0 {
-                continue;
-            }
-            let (x, y) = (i as i32 % w, i as i32 / w);
-            let near = (-1..=1).any(|dy| {
-                (-1..=1).any(|dx| {
-                    let (nx, ny) = (x + dx, y + dy);
-                    nx >= 0 && ny >= 0 && nx < w && ny < h && ours[(ny * w + nx) as usize] != 0
-                })
-            });
-            if !near {
+            if o.bits[i] != 0 && self.bits[i] == 0 {
                 self.bits[i] = o.bits[i];
                 self.st[i] = o.st[i];
             }
@@ -1292,7 +1218,6 @@ fn ascii_for(pat: Pat, i: usize) -> char {
                 ' '
             }
         }
-        Pat::Ring => ' ',
     }
 }
 
@@ -1705,20 +1630,6 @@ fn ringed(cx: &Cx, mode: Mode) -> bool {
     cx.uni() && mode != Mode::Key && (cx.size() >= Size::M || cx.area.height >= 45)
 }
 
-/// The orbit rings drawn around this device, as (rx, ry): one per hop, at most two,
-/// where the screen has the room. (No halo around this device itself: its label hides
-/// most of so tight a ring, and the fragments read as noise.)
-fn rings(cx: &Cx, p: &Plan) -> Vec<(f32, f32)> {
-    if !ringed(cx, p.mode) || p.ring_k <= 0.0 {
-        return Vec::new();
-    }
-    // (A ring squeezed under three rows tall crowds its dots into solid runs.)
-    (1..=p.hops.min(2))
-        .map(|h| (p.r0 + p.rx * ring(h), p.ry * ring(h) * p.ring_k))
-        .filter(|&(_, ry)| ry >= 3.0)
-        .collect()
-}
-
 fn rows_of(p: &Plan) -> i32 {
     let labs = p
         .nodes
@@ -1892,37 +1803,6 @@ pub(super) fn draw(
         }
         taps.push((screen(bez(a, c, b, 0.5)), e));
     }
-    // Rings: quiet dots that never touch a link or a label.
-    if cx.uni() && p.mode != Mode::Key {
-        let mut rc = Canvas::new(band, p.a);
-        rc.mask.clone_from(&cv.mask);
-        let faint = cx.ink(Tok::Faint, if cx.dark() { 0.75 } else { 0.9 });
-        let c = (p.ax(), p.cy());
-        let ellipses = rings(cx, &p);
-        // A ring shows whole or not at all (never cut by the band's edge).
-        let whole = |rx: f32, ry: f32| {
-            c.1 - ry >= f32::from(band.y)
-                && c.1 + ry < f32::from(band.bottom())
-                && c.0 - rx >= f32::from(band.x)
-                && c.0 + rx < f32::from(band.right())
-        };
-        for (ri, (rx, ry)) in ellipses
-            .into_iter()
-            .filter(|&(rx, ry)| whole(rx, ry))
-            .enumerate()
-        {
-            let pts = half_ellipse(c, rx, ry);
-            // Drifting while the ambient life plays: a step every few seconds, the
-            // inner orbits faster, alternate ones the other way round.
-            let period = 24.0 + 8.0 * ri as f32;
-            let turn = (mo.phase() as f32 % period) / period;
-            let drift = if ri % 2 == 0 { turn } else { 1.0 - turn };
-            for side in [1, -1] {
-                rc.ring(&pts, side, faint, drift);
-            }
-        }
-        cv.merge_clear(&rc);
-    }
     // Packets: along each busy link's own dots, from the device toward its parent.
     for (dots, st, i) in &packets {
         let n = dots.len();
@@ -1934,6 +1814,43 @@ pub(super) fn draw(
         if let Some(&(x, y)) = dots.get(n.saturating_sub(1 + at)) {
             cv.dot(x, y, *st, 8);
         }
+    }
+    // Pings: a ripple leaves a device where something just happened (a session asks
+    // for you or finishes its work; it comes back or drops), with a fainter echo
+    // behind it, and fades. Only in empty sky: it never smudges a link or a label.
+    if cx.uni() {
+        let mut rc = Canvas::new(band, p.a);
+        rc.mask.clone_from(&cv.mask);
+        for ping in mo.pings.iter().flatten() {
+            let Some(dev) = s.devices.get(usize::from(ping.dev)) else {
+                continue;
+            };
+            let Some(c) = items
+                .iter()
+                .find(|x| x.d.is_some_and(|d| d.id == dev.id))
+                .or_else(|| {
+                    let n = p.nodes.iter().find(|n| n.d.id == dev.id)?;
+                    let k = format!("cl:{}", p.cls[n.cl].key);
+                    items.iter().find(|x| x.key == k)
+                })
+                .map(|x| x.dot)
+            else {
+                continue;
+            };
+            let tok = match ping.tone {
+                PingTone::Calls => Tok::Warn,
+                PingTone::Done | PingTone::Back => Tok::Ok,
+                PingTone::Lost => Tok::Err,
+            };
+            let t = f32::from(ping.t) / 1000.0;
+            let r = 1.5 + 8.5 * super::ease_out(t);
+            let fade = (1.0 - t).powf(1.4);
+            rc.ripple(c, r, cx.ink(tok, fade.max(0.15)));
+            if t > 0.18 {
+                rc.ripple(c, r * 0.62, cx.ink(tok, (fade * 0.5).max(0.12)));
+            }
+        }
+        cv.fill_empty(&rc);
     }
     // The highlight's glide: a short bright run along the way between the two.
     if let (Some(f), true) = (from, t < 1.0) {
@@ -1958,33 +1875,7 @@ pub(super) fn draw(
             }
         }
     }
-    // Stars: a sparse fixed field in the map's empty sky (never beside a dot or a
-    // label), one now and then brighter while the ambient life plays.
-    let stars: Vec<(u16, u16, bool)> = if cx.uni() && p.mode != Mode::Key {
-        let mut v = Vec::new();
-        for y in band.y..band.bottom() {
-            for x in band.x..band.right() {
-                let h = star_hash(x - band.x, y - band.y);
-                if h % 53 != 0 || !cv.clear_around(i32::from(x), i32::from(y)) {
-                    continue;
-                }
-                let lit = mo.alive() && (mo.phase() + h / 53) % 40 < 3;
-                v.push((x, y, lit));
-            }
-        }
-        v
-    } else {
-        Vec::new()
-    };
     cv.flush(cx, buf);
-    for (x, y, lit) in stars {
-        let st = if lit {
-            cx.ink(Tok::Fg, 0.75)
-        } else {
-            cx.ink(Tok::Faint, if cx.dark() { 0.55 } else { 0.7 })
-        };
-        cx.put(buf, x, y, 1, if lit { "✦" } else { "·" }, st);
-    }
     for (spots, g, st) in arrows {
         let gw = i32::from(super::width(g, cx.uni()));
         if let Some(q) = spots.iter().find(|q| {
@@ -2073,14 +1964,6 @@ pub(super) fn draw(
 }
 
 type Packet = (Vec<(i32, i32)>, Style, usize);
-
-/// A cell's fixed pseudo-random number (the star field: the same sky every frame).
-fn star_hash(x: u16, y: u16) -> u32 {
-    let mut h = u32::from(x).wrapping_mul(0x9e37_79b1) ^ u32::from(y).wrapping_mul(0x85eb_ca77);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x2c1b_3c6d);
-    h ^ (h >> 12)
-}
 
 /// `base` toward `to` by `k` (0..1): a blend in truecolor, else a switch past half.
 fn faded_to(cx: &Cx, base: Style, to: Tok, k: f32) -> Style {
@@ -2438,65 +2321,6 @@ fn brief(cx: &Cx, buf: &mut Buffer, p: &Plan, it: &It) {
 mod tests {
     use super::*;
 
-    /// An orbit's dots sit an even distance from their neighbours all the way round
-    /// (flanks, top, bottom and where the two halves meet): one even loop.
-    #[test]
-    fn ring_dots_are_evenly_spaced_all_the_way_round() {
-        let mut still = Vec::new();
-        for drift in [0.0, 0.37, 0.81] {
-            for (rx, ry) in [(30.0, 10.0), (22.0, 6.0), (40.0, 13.0)] {
-                let dots = ring_even(rx, ry, drift);
-                if drift == 0.0 {
-                    still.push(dots);
-                } else {
-                    assert_ne!(still.remove(0), dots, "a drift moves the dots");
-                    still.push(dots);
-                }
-            }
-        }
-    }
-
-    /// One ring drifted by `drift`, checked even all the way round; its dots.
-    fn ring_even(rx: f32, ry: f32, drift: f32) -> Vec<(i32, i32)> {
-        {
-            // (`a` is twice the mirror axis: x mirrors to a - 1 - x.)
-            let mut cv = Canvas::new(Rect::new(0, 0, 100, 32), 100);
-            let pts = half_ellipse((50.0, 16.0), rx, ry);
-            for side in [1, -1] {
-                cv.ring(&pts, side, Style::default(), drift);
-            }
-            const B: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
-            let mut dots = Vec::new();
-            for (i, bits) in cv.bits.iter().enumerate() {
-                let (x, y) = ((i % 100) as i32, (i / 100) as i32);
-                for (dx, col) in B.iter().enumerate() {
-                    for (dy, b) in col.iter().enumerate() {
-                        if bits & b != 0 {
-                            dots.push((x * 2 + dx as i32, y * 4 + dy as i32));
-                        }
-                    }
-                }
-            }
-            // Round the loop in angle order: each step to the next dot.
-            let gap = Pat::Ring.gap();
-            let ang = |&(x, y): &(i32, i32)| (y as f32 + 0.5 - 64.0).atan2(x as f32 + 0.5 - 100.0);
-            dots.sort_by(|a, b| ang(a).total_cmp(&ang(b)));
-            let steps: Vec<f32> = dots
-                .iter()
-                .zip(dots.iter().cycle().skip(1))
-                .map(|(a, b)| ((b.0 - a.0) as f32).hypot((b.1 - a.1) as f32))
-                .collect();
-            let (lo, hi) = steps
-                .iter()
-                .fold((f32::MAX, 0.0f32), |(lo, hi), &d| (lo.min(d), hi.max(d)));
-            assert!(
-                lo >= gap * 0.7 && hi <= gap * 1.3,
-                "ring {rx}x{ry} drift {drift}: steps from {lo} to {hi} (gap {gap})"
-            );
-            dots
-        }
-    }
-
     /// Every dot on `cv`, in sub-cell coordinates.
     fn dots_of(cv: &Canvas) -> Vec<(i32, i32)> {
         let w = i32::from(cv.r.width);
@@ -2591,7 +2415,7 @@ mod tests {
 #[cfg(test)]
 mod link_tests {
     use super::*;
-    use crate::ui::views::{LabCaps, LabState, LabView, Motion};
+    use crate::ui::views::{LabCaps, LabState, LabView, Motion, Ping};
 
     /// How far a link's control point sits off its chord's middle, by the chord's length
     /// (on screen): 0 is straight.
@@ -2883,9 +2707,50 @@ mod link_tests {
         assert!(glided > 4, "the glide shows part-way ({glided})");
     }
 
-    /// The ambient life: each tick moves something (rings, packets, the halo, a star)
-    /// while the map's targets stay put; at rest the frame is the same whatever the
-    /// time, so a resting cx draws nothing. Packets ride only links to devices at work.
+    /// A ping draws a ripple round its device in empty sky only: it moves no target,
+    /// covers no label or link (every cell the still map draws stays as it was).
+    #[test]
+    fn a_ping_ripples_round_its_device_and_covers_nothing() {
+        let s = LabState::fixture("typical").unwrap();
+        let view = LabView::DeviceFocus(s.viewer.clone());
+        let (still, targets) = frame(&view, &s, Motion::default(), 140, 42);
+        let dev = s.devices.iter().position(|d| d.id != s.viewer).unwrap() as u16;
+        for t in [100, 400, 800] {
+            let m = Motion {
+                pings: [
+                    Some(Ping {
+                        dev,
+                        t,
+                        tone: PingTone::Done,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
+                ..Motion::default()
+            };
+            let (f, tg) = frame(&view, &s, m, 140, 42);
+            assert_eq!(tg, targets, "t {t}: targets moved");
+            let mut added = 0;
+            for (a, b) in still.content.iter().zip(&f.content) {
+                if a == b {
+                    continue;
+                }
+                assert_eq!(
+                    a.symbol(),
+                    " ",
+                    "t {t}: a ripple drew over {:?}",
+                    a.symbol()
+                );
+                added += 1;
+            }
+            assert!(added >= 6, "t {t}: no ripple ({added} cells)");
+        }
+    }
+
+    /// The ambient life: each tick moves something (packets, the halo) while the
+    /// map's targets stay put; at rest the frame is the same whatever the time, so a
+    /// resting cx draws nothing. Packets ride only links to devices at work.
     #[test]
     fn ambient_ticks_move_the_sky_but_never_the_targets() {
         let s = LabState::fixture("typical").unwrap();

@@ -104,9 +104,40 @@ fn lab_capture() {
                     ..Default::default()
                 };
             }
-            // CX_LAB_AMBIENT=<tick>: the ambient life at that tick (rings drifted,
-            // packets placed, the halo's pulse).
+            // CX_LAB_AMBIENT=<tick>: the ambient life at that tick (packets placed,
+            // the halo's pulse).
             caps.motion.ambient = env::var("CX_LAB_AMBIENT").ok().and_then(|v| v.parse().ok());
+            // CX_LAB_PING=<device id>:<calls|done|back|lost>:<thousandths>[,...]: pings
+            // part-way.
+            for (slot, spec) in caps.motion.pings.iter_mut().zip(
+                env::var("CX_LAB_PING")
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+            ) {
+                let mut it = spec.rsplitn(3, ':');
+                let (Some(t), Some(tone), Some(id)) = (it.next(), it.next(), it.next()) else {
+                    continue;
+                };
+                let tone = match tone {
+                    "calls" => crate::ui::views::PingTone::Calls,
+                    "back" => crate::ui::views::PingTone::Back,
+                    "lost" => crate::ui::views::PingTone::Lost,
+                    _ => crate::ui::views::PingTone::Done,
+                };
+                *slot = state
+                    .devices
+                    .iter()
+                    .position(|d| d.id == id)
+                    .zip(t.parse().ok())
+                    .map(|(dev, t)| crate::ui::views::Ping {
+                        dev: dev as u16,
+                        t,
+                        tone,
+                    });
+            }
             // CX_LAB_ROOT_MOTION=<device id>:<thousandths>: a device switch part-way,
             // the map gliding from that device's.
             if let Some((from, t)) = env::var("CX_LAB_ROOT_MOTION").ok().and_then(|v| {

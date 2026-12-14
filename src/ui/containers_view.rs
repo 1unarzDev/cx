@@ -104,6 +104,8 @@ impl App {
             resume: false,
             resume_pick: false,
             claude_account: None,
+            model: None,
+            effort: None,
         };
         self.creating = self.send(
             d,

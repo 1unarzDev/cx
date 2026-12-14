@@ -9,6 +9,7 @@ use crate::model::{Device, Operation, Session, TerminalIdentity};
 use crate::{store, transport};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const OWNED: &str = "agent-sessions.json";
@@ -20,7 +21,14 @@ const CHUNK: usize = 4096;
 const TEXT_MAX: usize = 64 * 1024;
 /// Between text and its Enter, so an agent's paste detection cannot swallow the Enter.
 const ENTER_DELAY: Duration = Duration::from_millis(250);
-const POLL: Duration = Duration::from_millis(500);
+/// Between polls: a local observe is a few tmux calls, a remote one an SSH round trip.
+fn poll(d: &Device) -> Duration {
+    if d.target.is_none() {
+        Duration::from_millis(150)
+    } else {
+        Duration::from_millis(300)
+    }
+}
 
 /// A session started by `--detach`, as it was when it started.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +45,73 @@ pub struct Owned {
     pub process: Option<(u32, String)>,
     /// Who may write to it: the starting tmux pane, or `None` from outside tmux.
     pub owner: Option<String>,
+    /// How it was launched, so `cx move` can start the same thing elsewhere and the
+    /// owner can address it by name.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default)]
+    pub yolo: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+/// The launch settings `own` records with a session.
+#[derive(Clone, Debug, Default)]
+pub struct Launch {
+    pub yolo: bool,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// A device by the id an owned record holds.
+fn device_by_id(id: &str) -> Result<Device> {
+    let local = store::local_device();
+    if local.id == id {
+        return Ok(local);
+    }
+    crate::device(Some(id.to_string()))
+}
+
+/// What a command's ID argument names: an exact session id (on `-d DEVICE`, else this
+/// device, unless this terminal owns it elsewhere), or the name of a session this
+/// terminal started with `--detach`. Names select only among those, and only when
+/// exactly one has it; a name never picks anyone else's session.
+pub fn target(arg: &str, device: Option<String>) -> Result<(Device, String)> {
+    let me = caller();
+    let mine: Vec<Owned> = owned_list()?
+        .into_iter()
+        .filter(|o| o.owner == me)
+        .collect();
+    let wanted_device = match &device {
+        Some(_) => Some(crate::device(device.clone())?),
+        None => None,
+    };
+    let on_device = |o: &Owned| wanted_device.as_ref().is_none_or(|d| d.id == o.device);
+    if let Some(o) = mine.iter().find(|o| o.id == arg && on_device(o)) {
+        return Ok((device_by_id(&o.device)?, o.id.clone()));
+    }
+    if !arg.starts_with("cx-") {
+        let named: Vec<&Owned> = mine
+            .iter()
+            .filter(|o| !o.name.is_empty() && o.name == arg && on_device(o))
+            .collect();
+        match named.as_slice() {
+            [o] => return Ok((device_by_id(&o.device)?, o.id.clone())),
+            [] => {}
+            _ => bail!(
+                "{arg} names {} sessions you started: use its id (`cx sessions`)",
+                named.len()
+            ),
+        }
+    }
+    Ok((
+        wanted_device.unwrap_or_else(store::local_device),
+        arg.to_string(),
+    ))
 }
 
 fn owned_list() -> Result<Vec<Owned>> {
@@ -127,8 +202,15 @@ fn sessions(d: &Device) -> Result<Vec<Session>> {
         Operation::Sessions,
     )?)?)
 }
-/// The managed session with exactly this id (names never select).
+/// The managed session with exactly this id (names never select): observed alone where
+/// the helper can (`session-observe-v1`), else picked from the full listing.
 fn find(d: &Device, id: &str) -> Result<Option<Session>> {
+    if d.target.is_none() || capabilities(d)?.iter().any(|c| c == "session-observe-v1") {
+        return Ok(serde_json::from_value(transport::request(
+            d,
+            Operation::SessionObserve { id: id.into() },
+        )?)?);
+    }
     Ok(sessions(d)?.into_iter().find(|s| s.id == id))
 }
 fn label(s: &Session) -> String {
@@ -176,16 +258,67 @@ fn checked(d: &Device, id: &str) -> Result<Session> {
     Ok(s)
 }
 
+/// Capabilities a device's helper reported, kept this long so each agent command (its
+/// own process) need not ask again. A feature found missing is asked again before cx
+/// refuses it, so an update is seen at once; a helper that lost a feature fails that
+/// request explicitly (old helpers refuse unknown operations).
+const CAPS_TTL: u64 = 600;
+const CAPS_FILE: &str = "helper-capabilities.json";
+type CapsCache = HashMap<String, (String, u64, Vec<String>)>;
+
+fn fresh_capabilities(d: &Device) -> Result<Vec<String>> {
+    let info = transport::request(d, Operation::Info)?;
+    let caps: Vec<String> = info["capabilities"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .filter_map(|c| c.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let target = d.target.clone().unwrap_or_default();
+    let mut cache: CapsCache = store::read_state(CAPS_FILE, 64 * 1024)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let now = transport::now();
+    cache.retain(|_, (_, at, _)| now.saturating_sub(*at) < CAPS_TTL);
+    cache.insert(d.id.clone(), (target, now, caps.clone()));
+    let _ = store::write_state(CAPS_FILE, &cache, 64 * 1024);
+    Ok(caps)
+}
+
+/// The helper capabilities of a remote device: the recent record for this device and
+/// target, else asked now.
+pub fn capabilities(d: &Device) -> Result<Vec<String>> {
+    let cache: CapsCache = store::read_state(CAPS_FILE, 64 * 1024)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if let Some((target, at, caps)) = cache.get(&d.id) {
+        if Some(target) == d.target.as_ref() && transport::now().saturating_sub(*at) < CAPS_TTL {
+            return Ok(caps.clone());
+        }
+    }
+    fresh_capabilities(d)
+}
+
 pub fn require_capability(d: &Device) -> Result<()> {
+    require_named_capability(d, "session-preview-v1", "reading or driving sessions")
+}
+
+/// Refuse a feature a remote helper doesn't have (a local device always has it): an
+/// older helper would ignore the new fields and do something else.
+pub fn require_named_capability(d: &Device, cap: &str, what: &str) -> Result<()> {
     if d.target.is_none() {
         return Ok(());
     }
-    let info = transport::request(d, Operation::Info)?;
+    if capabilities(d)?.iter().any(|c| c == cap) {
+        return Ok(());
+    }
     anyhow::ensure!(
-        info["capabilities"]
-            .as_array()
-            .is_some_and(|c| c.iter().any(|c| c == "session-preview-v1")),
-        "{} needs a newer cx to read or drive sessions (`cx update --device {}`)",
+        fresh_capabilities(d)?.iter().any(|c| c == cap),
+        "{} needs a newer cx for {what} (`cx update --device {}`)",
         d.name,
         d.name
     );
@@ -287,7 +420,11 @@ struct Input {
     text: Option<String>,
     keys: Vec<String>,
     enter: bool,
+    /// Type even though a person typed into it in the last `TYPING` seconds.
+    force: bool,
 }
+/// Someone who typed into a session this recently may still be writing there.
+const TYPING: u64 = 5;
 
 /// Deliver input to a checked session. Returns the bytes sent (for `--dry-run`, the
 /// bytes it would send).
@@ -302,6 +439,14 @@ fn deliver(d: &Device, s: &Session, input: &Input, dry_run: bool) -> Result<Vec<
         "{} is this terminal itself; nothing sent",
         s.id
     );
+    if let Some(age) = view["typed_seconds"].as_u64().filter(|a| *a < TYPING) {
+        anyhow::ensure!(
+            input.force || dry_run,
+            "someone typed into {} {age} s ago and may still be writing: retry shortly, \
+             or --force; nothing sent",
+            s.id
+        );
+    }
     let mut parts: Vec<Vec<u8>> = Vec::new();
     if let Some(text) = &input.text {
         anyhow::ensure!(
@@ -347,7 +492,8 @@ fn show_bytes(b: &[u8]) -> String {
     String::from_utf8_lossy(b).escape_debug().to_string()
 }
 
-/// `cx send ID [TEXT] [--file F] [--key K]… [--no-enter] [--dry-run]`
+/// `cx send ID [TEXT] [--file F] [--key K]… [--no-enter] [--dry-run] [--force]`
+#[allow(clippy::too_many_arguments)]
 pub fn send(
     id: &str,
     text: Option<String>,
@@ -356,8 +502,10 @@ pub fn send(
     no_enter: bool,
     device: Option<String>,
     dry_run: bool,
+    force: bool,
 ) -> Result<()> {
-    let d = crate::device(device)?;
+    let (d, id) = target(id, device)?;
+    let id = id.as_str();
     require_capability(&d)?;
     let text = match (text, file) {
         (Some(_), Some(_)) => bail!("give TEXT or --file, not both"),
@@ -373,7 +521,17 @@ pub fn send(
     };
     let enter = text.is_some() && !no_enter;
     let s = checked(&d, id)?;
-    let sent = deliver(&d, &s, &Input { text, keys, enter }, dry_run)?;
+    let sent = deliver(
+        &d,
+        &s,
+        &Input {
+            text,
+            keys,
+            enter,
+            force,
+        },
+        dry_run,
+    )?;
     if dry_run {
         println!("would send to {}: {}", label(&s), show_bytes(&sent));
     } else {
@@ -389,7 +547,8 @@ pub fn read(
     scrollback: bool,
     device: Option<String>,
 ) -> Result<()> {
-    let d = crate::device(device)?;
+    let (d, id) = target(id, device)?;
+    let id = id.as_str();
     require_capability(&d)?;
     let s = find(&d, id)?.with_context(|| format!("no session {id} (exact ids: `cx sessions`)"))?;
     for line in screen_text(&lines_of(&preview(&d, &s, scrollback)?), lines) {
@@ -399,16 +558,18 @@ pub fn read(
 }
 
 /// Whether a session has settled: not running, and no output for `quiet` seconds
-/// (or, from a helper without output ages, idle or waiting by its own evidence).
+/// (or, from a helper without output ages, idle or waiting by its own evidence). An
+/// agent that reports itself idle or waiting needs only 1 s without output (its report
+/// may lag the start of a turn by a moment); one that reports nothing needs `quiet`.
 pub fn settled(s: &Session, quiet: u64) -> Option<&'static str> {
     let activity = s.activity.as_deref();
     if activity == Some("running") {
         return None;
     }
-    let state = match activity {
-        Some("idle") => "idle",
-        Some("waiting") => "waiting",
-        _ => "quiet",
+    let (state, quiet) = match activity {
+        Some("idle") => ("idle", quiet.min(1)),
+        Some("waiting") => ("waiting", quiet.min(1)),
+        _ => ("quiet", quiet),
     };
     match s.idle_seconds {
         Some(age) => (age >= quiet).then_some(state),
@@ -421,7 +582,8 @@ pub enum Waited {
     Gone,
     Timeout(Option<Session>),
 }
-/// Poll until the session settles on two polls in a row.
+/// Poll until the session settles: at once on the agent's own idle or waiting report,
+/// on two polls in a row when only output ages say so.
 fn wait_settled(d: &Device, id: &str, quiet: u64, timeout: Duration) -> Result<Waited> {
     let start = Instant::now();
     let mut streak = 0;
@@ -430,14 +592,28 @@ fn wait_settled(d: &Device, id: &str, quiet: u64, timeout: Duration) -> Result<W
             return Ok(Waited::Gone);
         };
         match settled(&s, quiet) {
-            Some(state) if streak >= 1 => return Ok(Waited::Done(s, state)),
+            Some(state) if state != "quiet" || streak >= 1 => return Ok(Waited::Done(s, state)),
             Some(_) => streak += 1,
             None => streak = 0,
         }
         if start.elapsed() >= timeout {
             return Ok(Waited::Timeout(Some(s)));
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(poll(d));
+    }
+}
+
+/// After typing a command that starts work: wait (at most 3 s) until the agent reports it
+/// running, so the settle that follows is the end of that work, not the moment before it.
+fn wait_started(d: &Device, id: &str) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        match find(d, id) {
+            Ok(Some(s)) if s.activity.as_deref() == Some("running") => return,
+            Ok(Some(_)) => {}
+            _ => return,
+        }
+        std::thread::sleep(poll(d));
     }
 }
 fn report(state: &str, s: Option<&Session>) -> String {
@@ -449,51 +625,160 @@ fn report(state: &str, s: Option<&Session>) -> String {
     .to_string()
 }
 
-/// `cx wait ID [--quiet S] [--timeout S] [--for TEXT]`: exit 0 settled (or TEXT shown),
-/// 2 on timeout, 3 when the session is gone.
+/// How one wait ended.
+#[derive(Debug)]
+pub struct Outcome {
+    pub id: String,
+    pub name: Option<String>,
+    /// idle, waiting, quiet, matched, gone, timeout, or error.
+    pub state: String,
+    pub matched: Option<String>,
+    pub session: Option<Session>,
+    pub error: Option<String>,
+}
+impl Outcome {
+    fn json(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "id": self.id,
+            "name": self.name,
+            "state": self.state,
+            "activity": self.session.as_ref().and_then(|s| s.activity.clone()),
+            "idle_seconds": self.session.as_ref().and_then(|s| s.idle_seconds),
+        });
+        if let Some(m) = &self.matched {
+            v["matched"] = serde_json::json!(m);
+        }
+        if let Some(e) = &self.error {
+            v["error"] = serde_json::json!(e);
+        }
+        v
+    }
+    fn code(&self) -> i32 {
+        match self.state.as_str() {
+            "timeout" => 2,
+            "gone" => 3,
+            "error" => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// Wait for one session: until it settles, or until TEXT is on its screen.
+fn wait_one(d: &Device, id: &str, quiet: u64, timeout: Duration, text: Option<&str>) -> Outcome {
+    let mut out = Outcome {
+        id: id.to_string(),
+        name: None,
+        state: String::new(),
+        matched: None,
+        session: None,
+        error: None,
+    };
+    let result = (|| -> Result<()> {
+        let Some(text) = text else {
+            match wait_settled(d, id, quiet, timeout)? {
+                Waited::Done(s, state) => {
+                    out.state = state.into();
+                    out.session = Some(s);
+                }
+                Waited::Gone => out.state = "gone".into(),
+                Waited::Timeout(s) => {
+                    out.state = "timeout".into();
+                    out.session = s;
+                }
+            }
+            return Ok(());
+        };
+        require_capability(d)?;
+        let start = Instant::now();
+        loop {
+            let Some(s) = find(d, id)? else {
+                out.state = "gone".into();
+                return Ok(());
+            };
+            let screen = screen_text(&lines_of(&preview(d, &s, false)?), None);
+            if let Some(line) = screen.iter().find(|l| l.contains(text)) {
+                out.state = "matched".into();
+                out.matched = Some(line.clone());
+                out.session = Some(s);
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                out.state = "timeout".into();
+                out.session = Some(s);
+                return Ok(());
+            }
+            std::thread::sleep(poll(d));
+        }
+    })();
+    if let Err(e) = result {
+        out.state = "error".into();
+        out.error = Some(format!("{e:#}"));
+    }
+    out.name = out.session.as_ref().map(|s| s.name.clone());
+    out
+}
+
+/// `cx wait ID… [--all] [--quiet S] [--timeout S] [--for TEXT]`. One session: its state
+/// as JSON (or, with --for, the matching line), exit 0 settled or matched, 2 on timeout,
+/// 3 when the session is gone. Several: one waiter each, on any device; prints the first
+/// to settle, match or end (with --all, every one as a JSON array once all are done).
 pub fn wait(
-    id: &str,
+    ids: Vec<String>,
+    all: bool,
     quiet: u64,
     timeout: u64,
     text: Option<String>,
     device: Option<String>,
 ) -> Result<()> {
-    let d = crate::device(device)?;
     let timeout = Duration::from_secs(timeout);
-    if let Some(text) = text {
-        require_capability(&d)?;
-        let start = Instant::now();
-        loop {
-            let Some(s) = find(&d, id)? else {
-                println!("{}", report("gone", None));
-                std::process::exit(3);
-            };
-            let screen = screen_text(&lines_of(&preview(&d, &s, false)?), None);
-            if let Some(line) = screen.iter().find(|l| l.contains(&text)) {
-                println!("{line}");
-                return Ok(());
-            }
-            if start.elapsed() >= timeout {
-                println!("{}", report("timeout", Some(&s)));
-                std::process::exit(2);
-            }
-            std::thread::sleep(POLL);
-        }
+    let mut targets = Vec::new();
+    for arg in &ids {
+        targets.push(target(arg, device.clone())?);
     }
-    match wait_settled(&d, id, quiet, timeout)? {
-        Waited::Done(s, state) => {
-            println!("{}", report(state, Some(&s)));
-            Ok(())
+    if targets.len() == 1 {
+        let (d, id) = &targets[0];
+        let out = wait_one(d, id, quiet, timeout, text.as_deref());
+        match (&out.matched, out.state.as_str()) {
+            (Some(line), _) => println!("{line}"),
+            (None, "error") => bail!("{}", out.error.unwrap_or_default()),
+            _ => println!("{}", out.json()),
         }
-        Waited::Gone => {
-            println!("{}", report("gone", None));
-            std::process::exit(3)
+        if out.code() != 0 {
+            std::process::exit(out.code());
         }
-        Waited::Timeout(s) => {
-            println!("{}", report("timeout", s.as_ref()));
-            std::process::exit(2)
-        }
+        return Ok(());
     }
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (d, id) in targets.clone() {
+        let tx = tx.clone();
+        let text = text.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(wait_one(&d, &id, quiet, timeout, text.as_deref()));
+        });
+    }
+    drop(tx);
+    if !all {
+        let out = rx.recv().context("no waiter answered")?;
+        println!("{}", out.json());
+        if out.code() != 0 {
+            std::process::exit(out.code());
+        }
+        return Ok(());
+    }
+    let mut outs: Vec<Outcome> = rx.iter().collect();
+    outs.sort_by_key(|o| {
+        ids.iter()
+            .position(|i| *i == o.id || o.name.as_deref() == Some(i))
+    });
+    println!(
+        "{}",
+        serde_json::Value::Array(outs.iter().map(Outcome::json).collect())
+    );
+    let code = outs.iter().map(Outcome::code).max().unwrap_or(0);
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 /// Idle or waiting by the session's own evidence: the only state a context change is
@@ -545,6 +830,85 @@ pub fn device_file(d: &Device, path: &str) -> Result<(String, u64)> {
     };
     Ok((info["path"].as_str().unwrap_or(&path).to_string(), size))
 }
+/// Copy a small local file (a handoff, notes) to a remote device's `/tmp`, private to its
+/// user, and return the path there. Sent in chunks over the helper and checked by SHA-256
+/// on arrival; the same content always lands at the same name.
+pub fn push_file(d: &Device, local: &std::path::Path) -> Result<String> {
+    const MAX: u64 = 16 * 1024 * 1024;
+    let meta = std::fs::metadata(local).with_context(|| format!("{}", local.display()))?;
+    anyhow::ensure!(meta.is_file(), "{} is not a file", local.display());
+    anyhow::ensure!(
+        meta.len() <= MAX,
+        "{} is over 16 MiB: use `cx copy`",
+        local.display()
+    );
+    let bytes = std::fs::read(local)?;
+    push_bytes(d, &local.display().to_string(), &bytes)
+}
+
+/// `push_file` for bytes already read; `name` gives the landed file its name.
+pub fn push_bytes(d: &Device, name: &str, bytes: &[u8]) -> Result<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+    let local = std::path::Path::new(name);
+    let sha: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let name: String = local
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let dest = format!("/tmp/cx-in-{}-{name}", &sha[..12]);
+    let key: String = Sha256::digest(format!("{sha}\0{dest}"))
+        .iter()
+        .take(20)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let key = format!("cx-push-{key}");
+    let prepared = transport::request(
+        d,
+        Operation::ReceivePrepare {
+            path: crate::files::encode_path(std::path::Path::new(&dest)),
+            key: key.clone(),
+            source_identity: format!("cx-push:{sha}"),
+            total: bytes.len() as u64,
+            conflict: "overwrite".into(),
+            mode: 0o600,
+        },
+    )?;
+    let mut offset = prepared["bytes"].as_u64().unwrap_or(0) as usize;
+    if prepared["status"] == "receiving" {
+        while offset < bytes.len() {
+            let end = (offset + 96 * 1024).min(bytes.len());
+            transport::request(
+                d,
+                Operation::ReceiveChunk {
+                    key: key.clone(),
+                    offset: offset as u64,
+                    data: STANDARD.encode(&bytes[offset..end]),
+                },
+            )?;
+            offset = end;
+        }
+    }
+    let done = transport::request(d, Operation::ReceiveFinalize { key, sha256: sha })?;
+    let path = done["path"]
+        .as_str()
+        .context("the device reported no path")?;
+    Ok(crate::files::decode_path(path)?.display().to_string())
+}
+
 pub fn handoff_prompt(path: &str) -> String {
     format!("Read {path} and continue from it.")
 }
@@ -563,7 +927,8 @@ pub fn clear(
         handoff.is_some() != discard,
         "give --handoff FILE (what it continues from) or --discard (lose its context)"
     );
-    let d = crate::device(device)?;
+    let (d, id) = target(id, device)?;
+    let id = id.as_str();
     require_capability(&d)?;
     let s = checked(&d, id)?;
     let agent = agent_of(&s)?;
@@ -583,6 +948,7 @@ pub fn clear(
         text: Some(text),
         keys: Vec::new(),
         enter: true,
+        force: false,
     };
     if dry_run {
         let sent = deliver(&d, &s, &input(command.into()), true)?;
@@ -631,7 +997,8 @@ pub fn compact(
     device: Option<String>,
     dry_run: bool,
 ) -> Result<()> {
-    let d = crate::device(device)?;
+    let (d, id) = target(id, device)?;
+    let id = id.as_str();
     require_capability(&d)?;
     let s = checked(&d, id)?;
     let agent = agent_of(&s)?;
@@ -649,6 +1016,7 @@ pub fn compact(
         text: Some(text),
         keys: Vec::new(),
         enter: true,
+        force: false,
     };
     let sent = deliver(&d, &s, &input, dry_run)?;
     if dry_run {
@@ -656,7 +1024,7 @@ pub fn compact(
         return Ok(());
     }
     // It starts work: wait for that, then for the end.
-    std::thread::sleep(Duration::from_secs(1));
+    wait_started(&d, id);
     match wait_settled(&d, id, 3, Duration::from_secs(timeout))? {
         Waited::Done(s, state) => println!("{}", report(state, Some(&s))),
         Waited::Gone => bail!("{id} ended while compacting"),
@@ -677,9 +1045,36 @@ pub fn handoff(
     device: Option<String>,
     dry_run: bool,
 ) -> Result<()> {
-    let d = crate::device(device)?;
-    require_capability(&d)?;
-    let s = checked(&d, id)?;
+    let (d, id) = target(id, device)?;
+    match write_handoff(&d, &id, out, Duration::from_secs(timeout), dry_run)? {
+        Handoff::Written(path) => println!("{path}"),
+        Handoff::DryRun => {}
+        Handoff::Timeout(path) => {
+            println!("{}", report("timeout", None));
+            eprintln!("cx: {path} not written yet; check `cx read {id}`");
+            std::process::exit(2)
+        }
+    }
+    Ok(())
+}
+
+pub enum Handoff {
+    Written(String),
+    DryRun,
+    Timeout(String),
+}
+
+/// Have an idle owned agent write its handoff to `out` (default: a new file in the
+/// device's temp folder); wait until the file holds something and the agent settles.
+pub fn write_handoff(
+    d: &Device,
+    id: &str,
+    out: Option<String>,
+    timeout: Duration,
+    dry_run: bool,
+) -> Result<Handoff> {
+    require_capability(d)?;
+    let s = checked(d, id)?;
     agent_of(&s)?;
     require_idle(&s, "a handoff")?;
     let out = out.unwrap_or_else(|| {
@@ -691,7 +1086,7 @@ pub fn handoff(
         let short: String = id.trim_start_matches("cx-").chars().take(8).collect();
         format!("{dir}/cx-handoff-{short}-{}.md", transport::now())
     });
-    let (path, size) = device_file(&d, &out)?;
+    let (path, size) = device_file(d, &out)?;
     let path = crate::files::decode_path(&path)?.display().to_string();
     anyhow::ensure!(size == 0, "{path} exists already: choose another --out");
     let text = format!(
@@ -704,72 +1099,328 @@ pub fn handoff(
         text: Some(text),
         keys: Vec::new(),
         enter: true,
+        force: false,
     };
-    let sent = deliver(&d, &s, &input, dry_run)?;
+    let sent = deliver(d, &s, &input, dry_run)?;
     if dry_run {
         println!("would send to {}: {}", label(&s), show_bytes(&sent));
-        return Ok(());
+        return Ok(Handoff::DryRun);
     }
-    std::thread::sleep(Duration::from_secs(1));
+    wait_started(d, id);
     let start = Instant::now();
     loop {
-        let remaining = Duration::from_secs(timeout).saturating_sub(start.elapsed());
-        match wait_settled(&d, id, 3, remaining)? {
-            Waited::Done(..) if device_file(&d, &path)?.1 > 0 => {
-                println!("{path}");
-                return Ok(());
-            }
-            Waited::Done(..) if start.elapsed() < Duration::from_secs(timeout) => {
-                std::thread::sleep(Duration::from_secs(2));
+        let remaining = timeout.saturating_sub(start.elapsed());
+        match wait_settled(d, id, 3, remaining)? {
+            Waited::Done(..) if device_file(d, &path)?.1 > 0 => return Ok(Handoff::Written(path)),
+            Waited::Done(..) if start.elapsed() < timeout => {
+                std::thread::sleep(poll(d) * 3);
             }
             Waited::Gone => bail!("{id} ended before writing {path}"),
-            _ => {
-                println!("{}", report("timeout", None));
-                eprintln!("cx: {path} not written yet; check `cx read {id}`");
-                std::process::exit(2)
-            }
+            _ => return Ok(Handoff::Timeout(path)),
         }
     }
 }
 
-/// Screen text that means an agent is asking a question of its own at startup (folder
-/// trust, a permissions-mode warning, sign-in): a first prompt is never typed into it.
-const DIALOGS: &[&str] = &[
-    "do you trust",
-    "trust the files",
-    "trust this folder",
-    "trust the contents",
-    "yes, i trust",
-    "yes, i accept",
-    "bypass permissions mode",
-    "select login method",
-    "choose the text style",
-    "press enter to continue",
-    "allow codex to work",
-    "update now",
-    "skip until next version",
-    "sign in with chatgpt",
+/// A small file's bytes from a device (16 MiB at most), read in checked chunks.
+pub fn fetch_file(d: &Device, path: &str) -> Result<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    if d.target.is_none() {
+        return std::fs::read(path).with_context(|| path.to_string());
+    }
+    let encoded = crate::files::encode_path(std::path::Path::new(path));
+    let info = transport::request(
+        d,
+        Operation::FileInfo {
+            path: encoded.clone(),
+            follow: false,
+        },
+    )?;
+    anyhow::ensure!(info["kind"] == "file", "{path} is not a file on {}", d.name);
+    let size = info["size"].as_u64().unwrap_or(0);
+    anyhow::ensure!(size <= 16 * 1024 * 1024, "{path} is over 16 MiB");
+    let identity = info["identity"]
+        .as_str()
+        .context("no file identity")?
+        .to_string();
+    let mut bytes = Vec::with_capacity(size as usize);
+    while (bytes.len() as u64) < size {
+        let chunk = transport::request(
+            d,
+            Operation::ReadChunk {
+                path: encoded.clone(),
+                offset: bytes.len() as u64,
+                limit: 96 * 1024,
+                identity: identity.clone(),
+            },
+        )?;
+        let data = STANDARD.decode(chunk["data"].as_str().context("no chunk data")?)?;
+        anyhow::ensure!(!data.is_empty(), "{path} ended early");
+        bytes.extend(data);
+    }
+    Ok(bytes)
+}
+
+/// A device's path as another device should see it: under the local home it becomes
+/// `~/…` (another device's user may have another home); anything else stays.
+pub fn portable_path(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match path.strip_prefix(&home) {
+        Some("") if !home.is_empty() => "~".into(),
+        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+/// `cx move ID -d DEVICE [--dir DIR] [--sync PATH]…`: continue an owned agent on another
+/// device. Each step prints one JSON line; a failed step stops the move and the old
+/// session keeps running. The old one is stopped only after the new one has its prompt.
+pub fn move_session(
+    id: &str,
+    to: String,
+    dir: Option<String>,
+    sync: Vec<String>,
+    from: Option<String>,
+    timeout: u64,
+) -> Result<()> {
+    let step = |name: &str, extra: serde_json::Value| {
+        let mut v = serde_json::json!({"step": name});
+        if let (Some(m), serde_json::Value::Object(e)) = (v.as_object_mut(), extra) {
+            m.extend(e);
+        }
+        println!("{v}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    };
+    let (src, id) = target(id, from)?;
+    let dest = crate::device(Some(to))?;
+    anyhow::ensure!(src.id != dest.id, "{id} already runs on {}", dest.name);
+    anyhow::ensure!(
+        src.target.is_none() || dest.target.is_none() || sync.is_empty(),
+        "--sync runs between this device and one other: run the move on {} or {}",
+        src.name,
+        dest.name
+    );
+    let s = checked(&src, &id)?;
+    let agent = agent_of(&s)?;
+    require_idle(&s, "moving")?;
+    let owned = owned_list()?
+        .into_iter()
+        .find(|o| o.device == src.id && o.id == id)
+        .context("not owned")?;
+    let source_dir = if owned.directory.is_empty() {
+        crate::files::decode_path(&s.directory)?
+            .display()
+            .to_string()
+    } else {
+        owned.directory.clone()
+    };
+    let there = dir.unwrap_or_else(|| {
+        if src.target.is_none() {
+            portable_path(&source_dir)
+        } else {
+            source_dir.clone()
+        }
+    });
+    // 1. Files first: nothing changes for the agent if a sync fails.
+    for p in &sync {
+        let local = if src.target.is_none() {
+            let p = std::path::Path::new(p);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::path::Path::new(&source_dir).join(p)
+            }
+        } else {
+            std::path::PathBuf::from(p)
+        };
+        let local_s = local.display().to_string();
+        let remote = if src.target.is_none() {
+            portable_path(&local_s)
+        } else {
+            local_s.clone()
+        };
+        let (from_arg, to_arg) = if src.target.is_none() {
+            (local_s.clone(), format!("{}:{remote}", dest.name))
+        } else {
+            (format!("{}:{local_s}", src.name), portable_path(&local_s))
+        };
+        crate::sync::run(
+            &from_arg,
+            &to_arg,
+            crate::sync::Options {
+                delete: false,
+                exclude: Vec::new(),
+                dry_run: false,
+            },
+        )?;
+        step("sync", serde_json::json!({"from": from_arg, "to": to_arg}));
+    }
+    // An absolute folder is checked now; `~/…` resolves on the device at launch (a
+    // missing one fails the launch, and the old session keeps running).
+    if there.starts_with('/') {
+        let info = transport::request(
+            &dest,
+            Operation::FileInfo {
+                path: there.clone(),
+                follow: true,
+            },
+        )?;
+        anyhow::ensure!(
+            info["kind"] == "directory",
+            "{there} is not a folder on {}: --sync it, clone it there, or give --dir",
+            dest.name
+        );
+    }
+    // 2. The handoff, written where the agent runs, then copied to the new device.
+    let path = match write_handoff(&src, &id, None, Duration::from_secs(timeout), false)? {
+        Handoff::Written(p) => p,
+        Handoff::Timeout(p) => bail!("{id} did not write {p} in time; nothing moved"),
+        Handoff::DryRun => unreachable!(),
+    };
+    step("handoff", serde_json::json!({"path": path}));
+    let bytes = fetch_file(&src, &path)?;
+    let landed = if dest.target.is_none() {
+        let local = std::env::temp_dir().join(format!(
+            "cx-in-{}",
+            std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("handoff.md")
+        ));
+        std::fs::write(&local, &bytes)?;
+        local.display().to_string()
+    } else {
+        push_bytes(&dest, &path, &bytes)?
+    };
+    step(
+        "copied",
+        serde_json::json!({"path": landed, "device": dest.name}),
+    );
+    // 3. The same agent, name, model and permissions there.
+    let launched = crate::cli::start_detached(
+        agent.id,
+        crate::cli::LaunchArgs {
+            dir: Some(there.clone()),
+            device: Some(dest.id.clone()),
+            yolo: owned.yolo,
+            normal: !owned.yolo,
+            detach: true,
+            prompt: Some(handoff_prompt(&landed)),
+            name: (!owned.name.is_empty()).then(|| owned.name.clone()),
+            model: owned.model.clone(),
+            effort: owned.effort.clone(),
+            ..Default::default()
+        },
+    )?;
+    step("started", launched.clone());
+    if launched.get("error").is_some() || launched["id"].as_str().is_none() {
+        bail!(
+            "the new session did not take its handoff ({}); {id} keeps running on {}",
+            launched["error"].as_str().unwrap_or("no id"),
+            src.name
+        );
+    }
+    // 4. Only now the old one stops.
+    crate::cli::kill(&id, Some(src.id.clone()), true)?;
+    step("stopped", serde_json::json!({"id": id, "device": src.name}));
+    Ok(())
+}
+
+/// What cx does about a startup question an agent asks before its first prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Move the menu cursor to the option holding this text, then Enter.
+    Choose(&'static str),
+    /// Enter, accepting what the screen offers (a theme, a notice).
+    Enter,
+    /// Escape, declining (an update menu whose Enter would install).
+    Escape,
+    /// Never answered by cx: a person signs in.
+    Never,
+}
+pub struct Dialog {
+    pub name: &'static str,
+    /// Any of these (lower case) on screen means this dialog.
+    pub seen: &'static [&'static str],
+    pub answer: Answer,
+}
+/// Startup questions, first match wins: sign-in first (never answered), then the
+/// permission and trust prompts, then notices. A detached worker answers these itself;
+/// anything else on screen is not a dialog and gets no keys.
+pub const DIALOGS: &[Dialog] = &[
+    Dialog {
+        name: "login",
+        seen: &["select login method", "sign in with chatgpt"],
+        answer: Answer::Never,
+    },
+    Dialog {
+        name: "update",
+        seen: &["update now", "skip until next version"],
+        answer: Answer::Escape,
+    },
+    Dialog {
+        name: "bypass",
+        seen: &["bypass permissions mode", "yes, i accept"],
+        answer: Answer::Choose("yes, i accept"),
+    },
+    Dialog {
+        name: "trust",
+        seen: &[
+            "quick safety check",
+            "do you trust",
+            "trust the files",
+            "trust this folder",
+            "trust the contents",
+            "yes, i trust",
+        ],
+        answer: Answer::Choose("yes, i trust"),
+    },
+    Dialog {
+        name: "codex-trust",
+        seen: &["allow codex to work"],
+        answer: Answer::Choose("yes"),
+    },
+    Dialog {
+        name: "theme",
+        seen: &["choose the text style"],
+        answer: Answer::Enter,
+    },
+    Dialog {
+        name: "notice",
+        seen: &["press enter to continue"],
+        answer: Answer::Enter,
+    },
 ];
-pub fn startup_dialog(screen: &[String]) -> bool {
-    screen.iter().any(|l| {
-        let l = l.to_lowercase();
-        DIALOGS.iter().any(|d| l.contains(d))
+pub fn startup_dialog(screen: &[String]) -> Option<&'static Dialog> {
+    let lower: Vec<String> = screen.iter().map(|l| l.to_lowercase()).collect();
+    DIALOGS
+        .iter()
+        .find(|d| lower.iter().any(|l| d.seen.iter().any(|w| l.contains(w))))
+}
+/// The menu line under the cursor (`❯`, `›` or `>` starting the line), lower case.
+pub fn selected_option(screen: &[String]) -> Option<String> {
+    screen.iter().find_map(|l| {
+        let t = l.trim_start();
+        ['❯', '›', '>']
+            .iter()
+            .find_map(|m| t.strip_prefix(*m))
+            .filter(|rest| rest.starts_with(' ') && !rest.trim().is_empty())
+            .map(|rest| rest.trim().to_lowercase())
     })
 }
 
 /// Ready for a first prompt: idle by its own report; or, from an agent that reports
-/// nothing yet (a fresh Codex has no thread), quiet for 4 s with something on screen.
+/// nothing yet (a fresh Codex has no thread), quiet for 2 s with something on screen.
 /// Never while running or waiting, never into a startup question (checked first).
 pub fn ready(s: &Session, screen: &[String]) -> bool {
     match s.activity.as_deref() {
         Some("idle") => true,
         Some("running" | "waiting") => false,
-        _ => s.idle_seconds.is_some_and(|a| a >= 4) && !screen.is_empty(),
+        _ => s.idle_seconds.is_some_and(|a| a >= 2) && !screen.is_empty(),
     }
 }
 
 /// Record a session just started with `--detach` as owned by this caller.
-pub fn own(d: &Device, s: &Session) -> Result<Owned> {
+pub fn own(d: &Device, s: &Session, launch: &Launch) -> Result<Owned> {
     let terminal = s
         .terminal
         .clone()
@@ -784,6 +1435,13 @@ pub fn own(d: &Device, s: &Session) -> Result<Owned> {
         terminal,
         process: s.process.as_ref().map(|p| (p.pid, p.start_ticks.clone())),
         owner: caller(),
+        name: s.name.clone(),
+        directory: crate::files::decode_path(&s.directory)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| s.directory.clone()),
+        yolo: launch.yolo,
+        model: launch.model.clone(),
+        effort: launch.effort.clone(),
     };
     let live: Vec<String> = sessions(d)?.into_iter().map(|s| s.id).collect();
     let record = owned.clone();
@@ -800,28 +1458,41 @@ pub fn own(d: &Device, s: &Session) -> Result<Owned> {
     Ok(owned)
 }
 
-/// After a `--detach` launch: wait until the agent is ready for its first prompt, then
-/// type it. Never into a startup question; says so instead.
-pub fn first_prompt(d: &Device, s: &Session, text: &str) -> Result<()> {
+/// After a `--detach` launch: answer the agent's startup questions (`DIALOGS`), wait until
+/// it is ready for its first prompt, then type it (when there is one). Returns the dialogs
+/// it answered. Keys go only to a screen that held still for one poll, and only for a
+/// dialog in the table; the bypass prompt is accepted only for a launch that asked for it.
+pub fn first_prompt(
+    d: &Device,
+    s: &Session,
+    text: Option<&str>,
+    yolo: bool,
+) -> Result<Vec<&'static str>> {
     let start = Instant::now();
     let timeout = Duration::from_secs(90);
+    let mut answered: Vec<&'static str> = Vec::new();
+    let mut last: Option<Vec<String>> = None;
     loop {
         let Some(live) = find(d, &s.id)? else {
             bail!("{} ended before its first prompt", s.id);
         };
-        let quiet = live.idle_seconds.is_some_and(|a| a >= 2);
-        if quiet {
-            let screen = screen_text(&lines_of(&preview(d, &live, false)?), None);
-            if startup_dialog(&screen) {
-                bail!(
-                    "{} is asking a startup question (`cx read {}`); answer it with \
-                     `cx send {} --key …`, then send the prompt with `cx send`",
-                    s.id,
+        let screen = screen_text(&lines_of(&preview(d, &live, false)?), None);
+        let still = last.as_ref() == Some(&screen);
+        last = Some(screen.clone());
+        if let Some(dialog) = startup_dialog(&screen) {
+            if still {
+                anyhow::ensure!(
+                    answered.len() < 8,
+                    "{} keeps asking startup questions (`cx read {}`)",
                     s.id,
                     s.id
                 );
+                answer(d, &s.id, dialog, yolo)?;
+                answered.push(dialog.name);
+                last = None;
             }
-            if ready(&live, &screen) {
+        } else if still && ready(&live, &screen) {
+            if let Some(text) = text {
                 let live = checked(d, &s.id)?;
                 deliver(
                     d,
@@ -830,11 +1501,12 @@ pub fn first_prompt(d: &Device, s: &Session, text: &str) -> Result<()> {
                         text: Some(text.to_string()),
                         keys: Vec::new(),
                         enter: true,
+                        force: false,
                     },
                     false,
                 )?;
-                return Ok(());
             }
+            return Ok(answered);
         }
         if start.elapsed() >= timeout {
             bail!(
@@ -845,7 +1517,68 @@ pub fn first_prompt(d: &Device, s: &Session, text: &str) -> Result<()> {
                 s.id
             );
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(poll(d));
+    }
+}
+
+fn keys(d: &Device, id: &str, names: &[&str]) -> Result<()> {
+    let live = checked(d, id)?;
+    deliver(
+        d,
+        &live,
+        &Input {
+            text: None,
+            keys: names.iter().map(|k| k.to_string()).collect(),
+            enter: false,
+            force: false,
+        },
+        false,
+    )?;
+    Ok(())
+}
+
+/// Answer one startup dialog. A menu choice moves the cursor one step at a time and
+/// checks the screen after each, so Enter lands only on the named option.
+fn answer(d: &Device, id: &str, dialog: &Dialog, yolo: bool) -> Result<()> {
+    match dialog.answer {
+        Answer::Never => bail!(
+            "{id} needs a sign-in on {} (`cx read {id}`): log in there once, then start it again",
+            d.name
+        ),
+        Answer::Enter => keys(d, id, &["enter"]),
+        Answer::Escape => keys(d, id, &["escape"]),
+        Answer::Choose(option) => {
+            anyhow::ensure!(
+                dialog.name != "bypass" || yolo,
+                "{id} asks to accept bypass mode, which this launch did not ask for"
+            );
+            let mut direction = "down";
+            let mut previous: Option<String> = None;
+            for _ in 0..12 {
+                let live = find(d, id)?.with_context(|| format!("{id} has ended"))?;
+                let screen = screen_text(&lines_of(&preview(d, &live, false)?), None);
+                let Some(selected) = selected_option(&screen) else {
+                    bail!(
+                        "{id}: the {} question shows no menu cursor (`cx read {id}`)",
+                        dialog.name
+                    );
+                };
+                if selected.contains(option) {
+                    return keys(d, id, &["enter"]);
+                }
+                // At the end of the list the cursor stops: go the other way.
+                if previous.as_ref() == Some(&selected) {
+                    direction = if direction == "down" { "up" } else { "down" };
+                }
+                previous = Some(selected);
+                keys(d, id, &[direction])?;
+                std::thread::sleep(poll(d));
+            }
+            bail!(
+                "{id}: could not find {option:?} in the {} question (`cx read {id}`)",
+                dialog.name
+            )
+        }
     }
 }
 
@@ -901,13 +1634,18 @@ mod tests {
             terminal: s.terminal.clone().unwrap(),
             process: Some((20, "5".into())),
             owner: None,
+            name: "w".into(),
+            directory: "/p".into(),
+            yolo: true,
+            model: None,
+            effort: None,
         }
     }
 
     #[test]
     fn settled_needs_quiet_output_and_never_running() {
         assert_eq!(settled(&session(Some("running"), Some(99)), 3), None);
-        assert_eq!(settled(&session(Some("idle"), Some(1)), 3), None);
+        assert_eq!(settled(&session(Some("idle"), Some(0)), 3), None);
         assert_eq!(settled(&session(Some("idle"), Some(3)), 3), Some("idle"));
         assert_eq!(
             settled(&session(Some("waiting"), Some(5)), 3),
@@ -998,14 +1736,83 @@ mod tests {
     #[test]
     fn startup_questions_are_recognised() {
         let screen = |s: &str| vec![s.to_string()];
-        assert!(startup_dialog(&screen(
-            " Do you trust the files in this folder?"
-        )));
-        assert!(startup_dialog(&screen("❯ 1. Yes, I trust this folder")));
-        assert!(startup_dialog(&screen(
-            "WARNING: Claude Code running in Bypass Permissions mode"
-        )));
-        assert!(!startup_dialog(&screen("> Try \"refactor ui.rs\"")));
+        let name = |s: &str| startup_dialog(&screen(s)).map(|d| d.name);
+        assert_eq!(
+            name(" Do you trust the files in this folder?"),
+            Some("trust")
+        );
+        assert_eq!(name("❯ 1. Yes, I trust this folder"), Some("trust"));
+        assert_eq!(
+            name("WARNING: Claude Code running in Bypass Permissions mode"),
+            Some("bypass")
+        );
+        assert_eq!(name("> Try \"refactor ui.rs\""), None);
+        // The status line of a session already in bypass mode is not a question.
+        assert_eq!(
+            name("  ⏵⏵ bypass permissions on (shift+tab to cycle)"),
+            None
+        );
+        assert_eq!(name(" Select login method:"), Some("login"));
+        assert_eq!(name(" Press Enter to continue"), Some("notice"));
+        assert_eq!(name("  1. Update now (runs `npm install`)"), Some("update"));
+    }
+
+    /// The trust screen as Claude Code 2.1 draws it (crane, 2026-12-14): the cursor starts
+    /// on "No, exit", so a bare Enter would end the session.
+    #[test]
+    fn the_trust_answer_is_the_option_not_the_cursor() {
+        let screen: Vec<String> = [
+            " Quick safety check: Is this a project you created or one you trust? (Like your",
+            " Saying yes trusts that whole repository, including anything added there later,",
+            " ❯ No, exit",
+            "   Yes, I trust this folder and its repository",
+            " Enter to confirm · Esc to cancel",
+        ]
+        .map(String::from)
+        .to_vec();
+        let d = startup_dialog(&screen).unwrap();
+        assert_eq!(d.name, "trust");
+        assert_eq!(d.answer, Answer::Choose("yes, i trust"));
+        assert_eq!(selected_option(&screen).as_deref(), Some("no, exit"));
+        let moved: Vec<String> = screen
+            .iter()
+            .map(|l| match l.trim() {
+                "❯ No, exit" => "   No, exit".to_string(),
+                "Yes, I trust this folder and its repository" => {
+                    " ❯ Yes, I trust this folder and its repository".to_string()
+                }
+                _ => l.clone(),
+            })
+            .collect();
+        assert!(selected_option(&moved).unwrap().contains("yes, i trust"));
+        // A prompt box is no menu line without text after the cursor.
+        assert_eq!(selected_option(&["❯ ".to_string()]), None);
+        assert_eq!(
+            selected_option(&["› 1. Yes, continue".to_string()]).as_deref(),
+            Some("1. yes, continue")
+        );
+    }
+
+    #[test]
+    fn an_agents_own_report_settles_after_a_second() {
+        assert_eq!(settled(&session(Some("idle"), Some(1)), 3), Some("idle"));
+        assert_eq!(settled(&session(Some("idle"), Some(0)), 3), None);
+        assert_eq!(
+            settled(&session(Some("waiting"), Some(1)), 3),
+            Some("waiting")
+        );
+        // Without a report the full quiet still applies.
+        assert_eq!(settled(&session(None, Some(2)), 3), None);
+        assert_eq!(settled(&session(Some("output"), Some(2)), 3), None);
+    }
+
+    #[test]
+    fn paths_under_home_travel_as_home_relative() {
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(portable_path(&format!("{home}/crane/repo")), "~/crane/repo");
+        assert_eq!(portable_path(&home), "~");
+        assert_eq!(portable_path("/data/crane"), "/data/crane");
+        assert_eq!(portable_path(&format!("{home}x/y")), format!("{home}x/y"));
     }
 
     #[test]
@@ -1015,13 +1822,10 @@ mod tests {
         assert!(!ready(&session(Some("running"), Some(60)), &screen));
         assert!(!ready(&session(Some("waiting"), Some(60)), &screen));
         // Nothing reported: only a quiet screen with something on it.
-        assert!(!ready(&session(None, Some(3)), &screen));
-        assert!(ready(&session(None, Some(4)), &screen));
+        assert!(!ready(&session(None, Some(1)), &screen));
+        assert!(ready(&session(None, Some(2)), &screen));
         assert!(!ready(&session(None, Some(9)), &[]));
         assert!(!ready(&session(None, None), &screen));
-        assert!(startup_dialog(&[
-            "  1. Update now (runs `npm install`)".to_string()
-        ]));
     }
 
     #[test]

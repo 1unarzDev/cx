@@ -188,10 +188,28 @@ pub(super) fn preview_with(
     .filter(|s| {
         s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
     });
+    // Seconds since a person last typed into this session through an attached client
+    // that may write (read-only observers excluded): `cx send` holds back while it is
+    // recent, so a script never types into what someone is writing.
+    let typed_seconds = run(&[
+        "list-clients",
+        "-t",
+        &terminal.session_id,
+        "-F",
+        "#{client_activity} #{client_readonly}",
+    ])
+    .ok()
+    .and_then(|out| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        typed_age(&out, now)
+    });
     let after = observe(run, &terminal.session_id)?;
     verify_attach_generation(&request, after.server_pid, &after.id, &after.created)?;
     anyhow::ensure!(before.pane_id == after.pane_id, "preview pane changed");
     Ok(serde_json::json!({
+        "typed_seconds": typed_seconds,
         "lines": clean_screen(&screen), "styled_lines": styled,
         "pane_id": before.pane_id, "cols": dims[0], "rows": dims[1],
         "cursor_x": dims[2], "cursor_y": dims[3], "cursor_visible": dims[4] != 0,
@@ -199,6 +217,19 @@ pub(super) fn preview_with(
         "palette8": palette8, "live": true, "history_rows": history,
         "history_total": history_total, "line_start": line_start, "alternate": dims[8] != 0, "mouse_tracking": dims[9] != 0, "mouse_sgr": dims[10] != 0
     }))
+}
+
+/// The age in seconds of the newest activity among writable clients (`list-clients`
+/// lines of `activity readonly`), if any is attached.
+pub(crate) fn typed_age(list: &str, now: u64) -> Option<u64> {
+    list.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let at: u64 = w.next()?.parse().ok()?;
+            (w.next()? == "0").then_some(at)
+        })
+        .max()
+        .map(|at| now.saturating_sub(at))
 }
 
 /// Input is guarded on the same tmux command queue as send-keys, preventing
@@ -443,6 +474,16 @@ mod tests {
 }
 #[cfg(test)]
 mod input_tests {
+    #[test]
+    fn typing_age_counts_only_writable_clients() {
+        use super::typed_age;
+        assert_eq!(typed_age("100 0\n140 1\n", 150), Some(50));
+        assert_eq!(typed_age("100 0\n148 0\n", 150), Some(2));
+        assert_eq!(typed_age("140 1\n", 150), None);
+        assert_eq!(typed_age("", 150), None);
+        assert_eq!(typed_age("garbage\n", 150), None);
+    }
+
     use super::*;
     #[test]
     fn legacy_tmux_input_uses_codepoint_key_names() {

@@ -111,6 +111,14 @@ pub struct CreateSession {
     /// Claude, so the viewer and CLI refuse instead of sending it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_account: Option<String>,
+    /// Claude and Codex: the model for this session only (`claude --model`, `codex -m`),
+    /// never written to the agent's settings. Sent only to a helper with `launch-model-v1`;
+    /// an older helper would drop it and start the default model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Claude and Codex: the reasoning effort for this session only. Same gate as `model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", content = "args", rename_all = "snake_case")]
@@ -192,6 +200,11 @@ pub enum Operation {
         shell: String,
     },
     Sessions,
+    /// One managed session by exact id, observed alone (the agent-control poll); `null`
+    /// when it is gone. Gated by `session-observe-v1`.
+    SessionObserve {
+        id: String,
+    },
     /// Read-only current-screen snapshot for one verified terminal.
     SessionPreview {
         session: Session,

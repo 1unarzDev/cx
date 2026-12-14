@@ -42,6 +42,21 @@ pub struct LaunchArgs {
     /// device's plain `claude`); remembered for that folder on that device.
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
+    /// Name the session, e.g. crane-architect: shown in `cx sessions` and the UI, accepted by
+    /// `cx kill`, and for Claude also its own session name (prompt box, /resume, terminal title).
+    #[arg(short = 'n', long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Claude and Codex: the model for this session only, e.g. claude-sonnet-5-5 or opus
+    /// (the agent's settings are not changed).
+    #[arg(short = 'm', long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Claude and Codex: the reasoning effort for this session only (low, medium, high, …).
+    #[arg(short = 'e', long, value_name = "LEVEL")]
+    pub effort: Option<String>,
+    /// With -d, --detach and a prompt: copy this local file to that device too and tell the
+    /// agent where it is (repeatable; small files; use `cx sync` for folders).
+    #[arg(long, value_name = "FILE", requires = "detach")]
+    pub with: Vec<String>,
 }
 
 /// `cx claude …`: lend/revoke/list stay the gateway lending commands (docs/claude.md);
@@ -50,7 +65,7 @@ pub struct LaunchArgs {
 #[command(
     name = "cx claude",
     about = "Start Claude in this folder (or DIR, or on --device) and attach",
-    after_help = "Lend your Claude Code gateway: cx claude lend|revoke|list (docs/claude.md); a folder with one of those names is ./list"
+    after_help = "Lend your Claude Code gateway: cx claude lend|revoke|list (docs/claude.md); route Fable (or another model family) to one account for a while: cx claude route; a folder with one of those names is ./list"
 )]
 struct ClaudeCli {
     #[command(flatten)]
@@ -60,7 +75,7 @@ struct ClaudeCli {
 pub fn claude(args: Vec<String>) -> Result<()> {
     if matches!(
         args.first().map(String::as_str),
-        Some("lend" | "revoke" | "list")
+        Some("lend" | "revoke" | "list" | "route")
     ) {
         return crate::mesh::run_claude(&args);
     }
@@ -72,8 +87,32 @@ pub fn claude(args: Vec<String>) -> Result<()> {
 }
 
 /// Create a session on the device and attach to it. A remote attach whose connection
-/// drops reattaches the same session (Ctrl+C gives up), as the viewer does.
+/// drops reattaches the same session (Ctrl+C gives up), as the viewer does. With
+/// `--detach` every outcome is one JSON line on stdout, failures included.
 pub fn launch(provider: &str, a: LaunchArgs) -> Result<()> {
+    let detach = a.detach;
+    let out = match launch_inner(provider, a) {
+        Ok(None) => return Ok(()),
+        Ok(Some(out)) => out,
+        Err(e) if detach => serde_json::json!({"error": format!("{e:#}")}),
+        Err(e) => return Err(e),
+    };
+    println!("{out}");
+    std::io::stdout().flush()?;
+    if out.get("error").is_some() {
+        return Err(DetachFailed.into());
+    }
+    Ok(())
+}
+
+/// A detached start, as `cx move` uses it: the launch's JSON (with `error` when the
+/// session started but its first prompt failed), or the error that kept it from starting.
+pub fn start_detached(provider: &str, a: LaunchArgs) -> Result<serde_json::Value> {
+    anyhow::ensure!(a.detach, "start_detached needs --detach");
+    launch_inner(provider, a).map(|o| o.unwrap_or_default())
+}
+
+fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Value>> {
     let d = crate::device(a.device.clone())?;
     let agent = crate::model::agent(provider).is_some();
     anyhow::ensure!(
@@ -88,15 +127,24 @@ pub fn launch(provider: &str, a: LaunchArgs) -> Result<()> {
             bail!("{hint}");
         }
     }
+    // A detached worker has nobody at its keyboard to approve tools, so it bypasses
+    // approvals unless --normal says otherwise. Only an explicit flag is remembered.
     let yolo = if a.yolo || a.normal {
         let _ = store::set_launch_yolo(&d.id, provider, a.yolo);
         a.yolo
+    } else if a.detach && agent {
+        true
     } else {
         agent
             && store::launch_yolo()
                 .unwrap_or_default()
                 .contains(&(d.id.clone(), provider.to_string()))
     };
+    let name = a.name.clone().unwrap_or_default();
+    anyhow::ensure!(
+        name.is_empty() || crate::sessions::valid_session_name(&name),
+        "--name takes 1-64 characters without control characters or quotes"
+    );
     let folder = directory(&d, a.dir.as_deref())?;
     let claude_account = if provider == crate::model::CLAUDE.id {
         claude_account(&d, &folder, a.account.as_deref())?
@@ -108,45 +156,114 @@ pub fn launch(provider: &str, a: LaunchArgs) -> Result<()> {
         key: format!("{}-{}", std::process::id(), transport::now()),
         directory: folder,
         provider: provider.into(),
-        name: String::new(),
+        name,
         resume: a.resume || a.pick,
         resume_pick: a.pick,
         claude_account,
+        model: a.model.clone(),
+        effort: a.effort.clone(),
     };
+    if spec.model.is_some() || spec.effort.is_some() {
+        for w in spec.model.iter().chain(spec.effort.iter()) {
+            anyhow::ensure!(
+                sessions::valid_model_word(w),
+                "--model/--effort take a plain word such as claude-sonnet-5-5 or high, not {w:?}"
+            );
+        }
+        anyhow::ensure!(
+            provider == crate::model::CLAUDE.id || provider == "codex",
+            "--model and --effort apply only to Claude and Codex"
+        );
+        if d.target.is_some() {
+            crate::agent_control::require_named_capability(
+                &d,
+                "launch-model-v1",
+                "--model/--effort",
+            )?;
+        }
+    }
     let op = if yolo {
         Operation::CreateYolo(spec)
     } else {
         Operation::Create(spec)
     };
-    let first = match (&a.prompt, &a.handoff) {
+    if a.detach {
+        crate::agent_control::require_capability(&d)?;
+    }
+    let mut first = match (&a.prompt, &a.handoff) {
         (Some(p), _) => Some(p.clone()),
         (None, Some(f)) => Some(handoff_prompt(&d, f)?),
         _ => None,
     };
-    if a.detach {
-        crate::agent_control::require_capability(&d)?;
+    if let Some(text) = &mut first {
+        for extra in &a.with {
+            anyhow::ensure!(
+                d.target.is_some(),
+                "--with copies files to another device (-d)"
+            );
+            let there = crate::agent_control::push_file(&d, std::path::Path::new(extra))?;
+            text.push_str(&format!("\n(Copied here for you: {extra} is at {there}.)"));
+        }
+    } else {
+        anyhow::ensure!(a.with.is_empty(), "--with goes with --prompt or --handoff");
     }
     let session: Session = serde_json::from_value(transport::request(&d, op)?)?;
     if !a.detach {
-        return attach(&d, &session, !a.no_ui);
+        return attach(&d, &session, !a.no_ui).map(|()| None);
     }
-    crate::agent_control::own(&d, &session)?;
-    println!(
-        "{}",
-        serde_json::json!({"id": session.id, "name": session.name, "provider": session.provider,
-            "device": d.name, "directory": crate::files::decode_path(&session.directory)
-                .map(|p| p.display().to_string()).unwrap_or(session.directory.clone())})
-    );
-    std::io::stdout().flush()?;
-    match first {
-        Some(text) => crate::agent_control::first_prompt(&d, &session, &text),
-        None => Ok(()),
+    crate::agent_control::own(
+        &d,
+        &session,
+        &crate::agent_control::Launch {
+            yolo,
+            model: a.model.clone(),
+            effort: a.effort.clone(),
+        },
+    )?;
+    let mut out = serde_json::json!({"id": session.id, "name": session.name,
+        "provider": session.provider, "device": d.name, "yolo": yolo,
+        "model": a.model, "effort": a.effort,
+        "directory": crate::files::decode_path(&session.directory)
+            .map(|p| p.display().to_string()).unwrap_or(session.directory.clone())});
+    // An agent answers its startup questions before anything is typed; with no prompt
+    // it is still made ready, so `cx send` reaches its prompt box.
+    let started = if agent || first.is_some() {
+        crate::agent_control::first_prompt(&d, &session, first.as_deref(), yolo)
+    } else {
+        Ok(Vec::new())
+    };
+    match started {
+        Ok(answered) => {
+            out["answered"] = serde_json::json!(answered);
+            out["prompted"] = serde_json::json!(first.is_some());
+        }
+        Err(e) => out["error"] = serde_json::json!(format!("{e:#}")),
     }
+    Ok(Some(out))
 }
 
-/// The first prompt for `--handoff FILE`, checked before anything starts: the file
-/// must exist and hold something.
+/// A `--detach` failure already printed as JSON: exits 1 without repeating it.
+#[derive(Debug)]
+pub struct DetachFailed;
+impl std::fmt::Display for DetachFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the detached launch failed (see its JSON)")
+    }
+}
+impl std::error::Error for DetachFailed {}
+
+/// The first prompt for `--handoff FILE`, checked before anything starts. A local file
+/// for another device is copied there first (`push_file`); a path on that device is
+/// used as it is. Either way it must exist and hold something.
 fn handoff_prompt(d: &Device, file: &str) -> Result<String> {
+    if d.target.is_some() && std::path::Path::new(file).is_file() {
+        let there = crate::agent_control::push_file(d, std::path::Path::new(file))?;
+        return Ok(crate::agent_control::handoff_prompt(&there));
+    }
+    handoff_prompt_on(d, file)
+}
+
+fn handoff_prompt_on(d: &Device, file: &str) -> Result<String> {
     let (path, size) = crate::agent_control::device_file(d, file)?;
     anyhow::ensure!(size > 0, "{file} is missing or empty");
     Ok(crate::agent_control::handoff_prompt(

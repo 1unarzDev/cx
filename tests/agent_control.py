@@ -31,20 +31,45 @@ tmp = pathlib.Path(tempfile.mkdtemp(prefix='cx-ag-', dir='/tmp'))  # short: sun_
 home, fake, proj, logs = tmp / 'home', tmp / 'bin', tmp / 'home/proj', tmp / 'logs'
 for d in (home, fake, proj, logs, tmp / 'tmux'):
     d.mkdir(parents=True, exist_ok=True)
-shutil.copy2(shutil.which('bash'), fake / 'claude')
+# `claude` takes Claude's own flags: a wrapper records its argv (so a test sees --model,
+# --effort, --name, --dangerously-skip-permissions) and runs bash copied as `claude`.
+(tmp / 'agent').mkdir()
+shutil.copy2(shutil.which('bash'), tmp / 'agent/claude')
+(fake / 'claude').write_text(f'''#!/bin/sh
+[ "$1" = --version ] && {{ echo "2.1.0 (fake)"; exit 0; }}
+printf '%s\\n' "$@" > "$HOME/claude-argv"
+case " $* " in *" --dangerously-skip-permissions "*) touch "$HOME/.bypass-run";; *) rm -f "$HOME/.bypass-run";; esac
+exec {tmp}/agent/claude -i
+''')
+(fake / 'claude').chmod(0o755)
 # The fake agent: native record (pid, procStart, sessionId, status), a "> " prompt, and
-# replies to the lines cx types. FAKE_TRUST shows a startup question first.
+# replies to the lines cx types. Marker files in HOME show Claude's startup questions
+# first, drawn as Claude draws them: an arrow menu whose cursor starts on "No, exit".
 (home / '.bashrc').write_text(r'''
 case "$0" in *claude) ;; *) return ;; esac
+menu() { # menu QUESTION YES-OPTION: exits unless the cursor is on YES when Enter comes
+  sel=0
+  draw() { printf '\033[2J\033[H %s\n' "$1"
+    if [ $sel = 0 ]; then printf ' ❯ No, exit\n   %s\n' "$2"; else printf '   No, exit\n ❯ %s\n' "$2"; fi
+    printf ' Enter to confirm · Esc to cancel\n'; }
+  draw "$1" "$2"
+  while IFS= read -rsn1 k; do
+    case "$k" in
+      $'\e') read -rsn2 r; case "$r" in '[B') sel=1;; '[A') sel=0;; esac; draw "$1" "$2";;
+      '') break;;
+    esac
+  done
+  [ $sel = 1 ] || { echo "exited at $1"; exit 1; }
+  printf '\033[2J\033[H'
+}
+if [ -e "$HOME/login-question" ]; then echo " Select login method:"; echo " ❯ 1. Claude account"; sleep 600; fi
+[ -e "$HOME/trust-question" ] && { menu "Quick safety check: Is this a project you created or one you trust?" "Yes, I trust this folder and its repository"; echo trusted; }
+[ -e "$HOME/bypass-question" ] && [ -e "$HOME/.bypass-run" ] && { menu "WARNING: Claude Code running in Bypass Permissions mode" "Yes, I accept"; echo accepted; }
 REC=$HOME/.claude/sessions/$$.json; mkdir -p "$HOME/.claude/sessions"
 START=$(cut -d' ' -f22 /proc/$$/stat)
 SID=$(cat /proc/sys/kernel/random/uuid)
 rec() { printf '{"pid":%d,"procStart":"%s","sessionId":"%s","cwd":"%s","status":"%s"}' \
   $$ "$START" "$SID" "$PWD" "$1" > "$REC.tmp" && mv "$REC.tmp" "$REC"; }
-if [ -e "$HOME/trust-question" ]; then
-  echo "Do you trust the files in this folder?"; echo " 1. Yes, I trust this folder"
-  IFS= read -r answer; echo "trusted"
-fi
 rec idle; printf '> '
 while IFS= read -r line; do
   rec busy
@@ -136,7 +161,7 @@ def refused(name, args, says, marker, extra=None):
 
 def local():
     # --- start and drive a shell ---
-    w = detach('shell', '--detach')
+    w = detach('shell', '--detach', '-n', 'worker-w')
     wid = w['id']
     check('detach prints the id as JSON', wid.startswith('cx-') and w['provider'] == 'shell')
     owned = json.loads(REGISTRY.read_text())
@@ -176,7 +201,12 @@ def local():
     refused('an unowned session (same name)', ['send', decoy['id'], 'echo MARK-1'],
             'not started with --detach', 'MARK-1')
     refused('an unowned agent', ['send', decoy2['id'], 'MARK-2'], 'not started with --detach', 'MARK-2')
-    refused('a name instead of the id', ['send', w['name'], 'echo MARK-3'],
+    # A name selects only among sessions this caller started: the decoy shares it.
+    r = cx('send', w['name'], 'echo BYNAME-$((3+4))')
+    check('a name reaches the owned session', r.returncode == 0
+          and until(lambda: 'BYNAME-7' in screen(wid)), r.stderr + screen(wid))
+    check('never the unowned one with that name', 'BYNAME-7' not in screen(decoy['id']))
+    refused('the name of an unowned session', ['send', 'user-orchestrator', 'echo MARK-3'],
             'not started with --detach', 'MARK-3')
     refused('another terminal than the starter', ['send', wid, 'echo MARK-4'], 'only that terminal',
             'MARK-4', extra={'TMUX': f'{SOCKET},1,9', 'TMUX_PANE': '%99'})
@@ -248,20 +278,70 @@ def local():
     cx('kill', inner, '--yes')
     cx('kill', orch, '--yes')
 
-    # --- a fake Claude: first prompt, clear, compact, handoff ---
+    # --- a fake Claude: startup questions, model flags, first prompt, context ---
+    # Trust and bypass, both with the cursor on "No, exit": cx selects the option by its
+    # text (a bare Enter would exit), then types the prompt.
     (home / 'trust-question').write_text('')
-    r = cx('claude', '--detach', '--prompt', 'hello MARK-10', timeout=120)
+    (home / 'bypass-question').write_text('')
+    t0 = time.monotonic()
+    r = cx('claude', '--detach', '-n', 'w-model', '-m', 'claude-sonnet-5-5', '-e', 'low',
+           '--prompt', 'hello MARK-10', timeout=120)
+    took = time.monotonic() - t0
     t = json.loads(r.stdout.splitlines()[0]) if r.stdout else {}
-    check('a startup question stops the first prompt', r.returncode != 0
-          and 'startup question' in r.stderr, r.stderr)
-    pipe_all()
-    check('nothing typed into the question', nowhere('MARK-10'))
-    (home / 'trust-question').unlink()
+    check('detach answers trust and bypass itself', r.returncode == 0
+          and t.get('answered') == ['trust', 'bypass'] and t.get('prompted') is True
+          and t.get('yolo') is True, r.stdout + r.stderr)
+    check('then types the first prompt', t and until(lambda: 'GOT: hello MARK-10' in screen(t['id'])),
+          screen(t['id']) if t else '')
+    print(f'     (detach through two questions to the prompt: {took:.1f} s)')
+    argv = (home / 'claude-argv').read_text().split('\n')
+    check('model, effort and name are per-session flags', all(
+        f in argv for f in ('--model', 'claude-sonnet-5-5', '--effort', 'low', '--name', 'w-model',
+                            '--dangerously-skip-permissions')), str(argv))
+    check('no settings were written', not (home / '.claude/settings.json').exists())
+    check('the launch is recorded for move', any(
+        o['id'] == t.get('id') and o['model'] == 'claude-sonnet-5-5' and o['yolo']
+        for o in json.loads(REGISTRY.read_text())))
     if t:
-        r = cx('send', t['id'], '--key', 'enter')
-        check('answer it with a key', r.returncode == 0 and until(lambda: 'trusted' in screen(t['id'])),
-              r.stderr)
         cx('kill', t['id'], '--yes')
+    # --normal: trust is still answered, nothing about bypass appears.
+    r = cx('claude', '--detach', '--normal', timeout=120)
+    t = json.loads(r.stdout.splitlines()[0]) if r.stdout else {}
+    check('--normal: trust answered, no bypass flag', r.returncode == 0 and t.get('answered') == ['trust']
+          and '--dangerously-skip-permissions' not in (home / 'claude-argv').read_text(), r.stdout + r.stderr)
+    if t:
+        cx('kill', t['id'], '--yes')
+    (home / 'trust-question').unlink()
+    (home / 'bypass-question').unlink()
+    # A sign-in is never answered: one JSON line with the error, nothing typed.
+    (home / 'login-question').write_text('')
+    r = cx('claude', '--detach', '--prompt', 'hello MARK-11', timeout=120)
+    t = json.loads(r.stdout.splitlines()[0]) if r.stdout else {}
+    check('a sign-in stops the launch, as JSON', r.returncode != 0 and 'sign-in' in t.get('error', '')
+          and t.get('id'), r.stdout + r.stderr)
+    pipe_all()
+    check('nothing typed into the sign-in', nowhere('MARK-11'))
+    (home / 'login-question').unlink()
+    if t.get('id'):
+        cx('kill', t['id'], '--yes')
+    r = cx('claude', '--detach', '-m', 'opus; touch /tmp/pwned')
+    check('a model that is not a plain word is refused, as JSON', r.returncode != 0
+          and 'error' in json.loads(r.stdout or '{}'), r.stdout + r.stderr)
+
+    # Several workers: the first to settle answers; --all waits for each.
+    a = detach('shell', '--detach', '-n', 'wa')['id']
+    b = detach('shell', '--detach', '-n', 'wb')['id']
+    cx('send', b, 'sleep 4; echo B-DONE')
+    r = cx('wait', 'wa', 'wb', '--quiet', '1', '--timeout', '30')
+    first = json.loads(r.stdout or '{}')
+    check('wait on several returns the first settled', r.returncode == 0 and first.get('id') == a
+          and first.get('name') == 'wa', r.stdout + r.stderr)
+    r = cx('wait', a, b, '--all', '--for', 'B-DONE', '--timeout', '10')
+    both = json.loads(r.stdout or '[]')
+    check('--all reports each', len(both) == 2 and both[1].get('state') == 'matched'
+          and both[0].get('state') == 'timeout', r.stdout + r.stderr)
+    cx('kill', a, '--yes')
+    cx('kill', b, '--yes')
 
     handoff = tmp / 'handoff.md'
     handoff.write_text('# task\ndo the thing\n')
@@ -426,8 +506,9 @@ def remote():
     check('read over ssh', until(lambda: 'rx-42' in cx('read', wid, *D).stdout), cx('read', wid, *D).stdout)
     r = cx('wait', wid, '--quiet', '1', '--timeout', '20', *D)
     check('wait over ssh', r.returncode == 0, r.stdout + r.stderr)
-    r = cx('send', wid, 'echo RMARK-1')
-    check('the same id without -d is not owned here', r.returncode != 0 and 'not started' in r.stderr, r.stderr)
+    r = cx('send', wid, 'echo RX-OWNED-$((1+1))')
+    check('an owned id finds its device without -d', r.returncode == 0 and until(
+        lambda: 'RX-OWNED-2' in cx('read', wid, *D).stdout), r.stderr)
     decoy = json.loads(cx('new', '--directory', str(proj), '--name', 'remote-user', '--device', 'fixture').stdout)
     pipe_all()
     refused('an unowned session on the device', ['send', decoy['id'], 'echo RMARK-2', *D],
@@ -437,8 +518,9 @@ def remote():
     r = cx('claude', '--detach', '--handoff', str(handoff), *D, timeout=120)
     check('detach --handoff on a device', r.returncode == 0, r.stderr)
     cid = json.loads(r.stdout.splitlines()[0])['id']
-    check('it reads the handoff', until(lambda: f'READING {handoff}' in cx('read', cid, *D).stdout, 30),
-          cx('read', cid, *D).stdout)
+    # The file exists here, so it is copied there (this fixture's device shares the disk).
+    check('it reads the handoff', until(lambda: 'READING /tmp/cx-in-' in cx('read', cid, *D).stdout
+          and 'rh.md' in cx('read', cid, *D).stdout, 30), cx('read', cid, *D).stdout)
     cx('wait', cid, '--timeout', '20', *D)
     out = tmp / 'rh2.md'
     r = cx('handoff', cid, '--out', str(out), *D, timeout=120)
@@ -451,8 +533,55 @@ def remote():
     r = cx('kill', cid, '--yes', *D)
     check('kill over ssh forgets it', r.returncode == 0
           and all(o['id'] != cid for o in json.loads(REGISTRY.read_text())), r.stderr)
-    check('the device decoy is untouched', nowhere('RMARK-1') and nowhere('RMARK-2'))
+    check('the device decoy is untouched', nowhere('RMARK-2'))
     cx('kill', wid, '--yes', *D)
+    if not newer:
+        return
+
+    # A local handoff goes to the device by itself, and --with files too.
+    local_h = tmp / 'local-handoff.md'
+    local_h.write_text('# from here\n')
+    notes = tmp / 'notes.txt'
+    notes.write_text('notes\n')
+    r = cx('claude', '--detach', '--handoff', str(local_h), '--with', str(notes), *D, timeout=120)
+    res = json.loads(r.stdout.splitlines()[0]) if r.stdout else {}
+    check('a local handoff is copied to the device', r.returncode == 0 and until(
+        lambda: 'READING /tmp/cx-in-' in cx('read', res['id'], *D).stdout, 30), r.stdout + r.stderr)
+    landed = [p for p in pathlib.Path('/tmp').glob('cx-in-*-notes.txt')]
+    check('--with lands next to it, checked', landed and landed[0].read_text() == 'notes\n', str(landed))
+    cx('kill', res['id'], '--yes', *D)
+
+    # cx sync: a folder's contents, then only what changed.
+    src = tmp / 'sync-src'
+    (src / 'sub').mkdir(parents=True)
+    (src / 'a.txt').write_text('one')
+    (src / 'sub/b.txt').write_text('two')
+    dst = tmp / 'sync-dst'
+    r = cx('sync', str(src), f'fixture:{dst}', timeout=60)
+    check('sync to a device', r.returncode == 0 and (dst / 'sub/b.txt').read_text() == 'two',
+          r.stdout[-300:] + r.stderr)
+    (src / 'a.txt').write_text('changed')
+    (dst / 'extra').write_text('x')
+    r = cx('sync', str(src), f'fixture:{dst}', '--delete', timeout=60)
+    check('sync again sends the change and --delete prunes', r.returncode == 0
+          and (dst / 'a.txt').read_text() == 'changed' and not (dst / 'extra').exists(), r.stderr)
+    r = cx('sync', str(src), str(dst))
+    check('sync needs one side on a device', r.returncode != 0 and 'DEVICE:PATH' in r.stderr, r.stderr)
+
+    # cx move: a local worker continues on the device; the old one stops only after.
+    m = detach('claude', '--detach', '-n', 'mover', '--prompt', 'start MOVE-1')
+    cx('wait', m['id'], '--timeout', '20')
+    r = cx('move', 'mover', '--to', 'fixture', '--dir', str(proj), timeout=300)
+    steps = [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
+    names = [s.get('step') for s in steps]
+    check('move runs handoff, copy, start, stop', r.returncode == 0
+          and names == ['handoff', 'copied', 'started', 'stopped'], r.stdout + r.stderr)
+    new = next((s for s in steps if s.get('step') == 'started'), {})
+    check('the new one keeps the name and reads the handoff', new.get('name') == 'mover' and until(
+        lambda: 'READING /tmp/cx-in-' in cx('read', new['id'], *D).stdout, 30), str(new))
+    check('the old one is stopped', session(m['id']) is None)
+    if new.get('id'):
+        cx('kill', new['id'], '--yes', *D)
 
 
 try:

@@ -1000,6 +1000,14 @@ fn render_command_panel(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let inner_h = (body_rows + 1).min(area.height.saturating_sub(4));
     let rect = popup(area, inner_w + 4, inner_h + 2);
     frame.render_widget(Clear, rect);
+    // A narrow panel shortens the command, never its state (running, done, exited N).
+    // The chip (title plus a space each side) must stay within the frame's title cap
+    // (block width - 4 = inner_w), or `fit_titles` cuts the state off again.
+    let title = fit_title(
+        &safe_label(&panel.label),
+        &state,
+        (inner_w as usize).saturating_sub(2),
+    );
     let outer = block(title, true).padding(Padding::horizontal(1));
     let inner = outer.inner(rect);
     frame.render_widget(outer, rect);
@@ -1462,4 +1470,40 @@ fn destination_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ])),
         row,
     );
+}
+
+/// `label` then `state` in at most `width` columns: the label gives way (ending in
+/// `…`) so the state always shows whole.
+fn fit_title(label: &str, state: &str, width: usize) -> String {
+    let state_w = visible_width(state);
+    if visible_width(label) + state_w <= width {
+        return format!("{label}{state}");
+    }
+    let room = width.saturating_sub(state_w + visible_width("…"));
+    let mut out = String::new();
+    let mut used = 0;
+    for c in label.chars() {
+        let w = visible_width(c.encode_utf8(&mut [0; 4]));
+        if used + w > room {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    format!("{out}…{state}")
+}
+
+#[cfg(test)]
+mod fit_title_tests {
+    #[test]
+    fn a_long_command_gives_way_to_its_state() {
+        assert_eq!(super::fit_title("ls", " · done", 20), "ls · done");
+        let t = super::fit_title("printf 'READY%s\\n' NOW; sleep 30", " · done", 20);
+        assert!(t.ends_with("… · done"), "{t}");
+        assert!(super::visible_width(&t) <= 20, "{t}");
+        assert_eq!(
+            super::fit_title("abc", " · exited 130", 5),
+            "… · exited 130"
+        );
+    }
 }

@@ -2,6 +2,35 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## Unreleased
+
+### Features
+- **Name a session when you start it.** `cx claude|codex|agy|opencode|shell --name NAME` (`-n`) names the session in `cx sessions`, the UI and `cx kill`; Claude also takes it as its own session name (prompt box, `/resume`, terminal title). Sessions you started with `--detach` can be addressed by that name in every agent command.
+- **Detached workers start without approvals.** `--detach` launches bypass approvals unless `--normal` is given, and cx answers the agent's startup questions itself: folder trust and the bypass confirmation (by the option's text, never a blind Enter: Claude's cursor starts on "No, exit"), theme and notices. A sign-in is never answered.
+- **Model and effort per session.** `-m MODEL` and `-e EFFORT` on `cx claude|codex` set them for that session only; settings files are not touched.
+- **Wait on several workers.** `cx wait A B C` returns the first to settle, match `--for TEXT` or end, on any device; `--all` waits for each.
+- **Move a worker to another device.** `cx move ID --to DEVICE [--sync PATH]` writes a handoff, copies it (and the synced folders) there, starts the same agent with the same name, model and permissions, and stops the old one only after.
+- **Sync folders between devices.** `cx sync SRC DEVICE:DST` sends only what changed (rsync over cx's own SSH connection).
+- **Handoffs travel.** With `-d DEVICE`, a local `--handoff` file is copied there first; `--with FILE` brings more.
+- **Route a model family to one account.** `cx claude route fable --to ACCOUNT --for 5h` (or `--until-reset`) sends that family's gateway traffic to one account for a while; it ends by itself on the gateway host ([docs](docs/claude.md)).
+
+### Fixes
+- **Faster agent commands.** A poll observes only that session (`session-observe-v1`), every 150 ms here and 300 ms on another device; an agent that reports itself idle settles after 1 s without output. Helper capabilities are kept for 10 minutes. Overhead around a fake 1 s turn: `send` + `wait` 4.4 s → 1.6 s, `--detach --prompt` 4.5 s → 2.5 s.
+- **`--detach` failures are JSON.** Every outcome is one JSON line, so a script parsing it never breaks on plain text.
+- **`cx send` doesn't type over a person.** If someone typed into the session in the last 5 s, it refuses (`--force` sends anyway).
+- **"not launchable" on a device whose login PATH lacks `~/.local/bin`.** The agent is found there and started by its path; the error names the shell that was searched.
+
+### Known
+- `cx move` and `--with` copy files of up to 16 MiB; use `cx sync` or `cx copy` for more. Codex context commands were not validated against a live Codex.
+
+## v0.8.8
+
+v0.8.7's features, released: its tag never published because two release checks failed.
+
+### Fixes
+- **A command panel keeps its state in view.** A long command shortens in the panel's title (ending in `…`) instead of cutting off `· running`, `· done` or `· exited N`.
+- **Stopping the last session no longer errs on tmux 3.4.** The emptied server exits while cx lists sessions, which tmux reports as "server exited unexpectedly"; cx asks once more instead of failing the stop.
+
 ## v0.8.7
 
 New or continue in the folder list, and Claude accounts per folder.

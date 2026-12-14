@@ -1151,6 +1151,8 @@ impl App {
             resume,
             resume_pick: pick,
             claude_account: claude_account.clone(),
+            model: None,
+            effort: None,
         };
         self.creating = self.send(
             d,

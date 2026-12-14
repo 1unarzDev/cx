@@ -202,11 +202,23 @@ fn idle_seconds(activity: Option<u64>) -> Option<u64> {
     activity.map(|t| now.saturating_sub(t))
 }
 fn snapshot(managed: bool) -> Result<Vec<SessionSnapshot>> {
-    let mut c = tmux(managed)?;
-    c.args(["list-sessions", "-F", SNAPSHOT_FORMAT]);
-    let out = c.output().context(
-        "Persistent sessions require tmux on the execution device; use SSH terminal or Files",
-    )?;
+    let list = || -> Result<std::process::Output> {
+        let mut c = tmux(managed)?;
+        c.args(["list-sessions", "-F", SNAPSHOT_FORMAT]);
+        c.output().context(
+            "Persistent sessions require tmux on the execution device; use SSH terminal or Files",
+        )
+    };
+    let mut out = list()?;
+    // A server whose last session just ended exits while a client is connecting
+    // (tmux 3.4 says "server exited unexpectedly"): ask once more, when it is either
+    // gone (no sessions) or a new one answers. A server that keeps failing still errs.
+    if !out.status.success()
+        && String::from_utf8_lossy(&out.stderr).trim() == "server exited unexpectedly"
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        out = list()?;
+    }
     if !out.status.success() {
         let e = String::from_utf8_lossy(&out.stderr);
         let e = e.trim();
@@ -1775,6 +1787,64 @@ pub fn external_list() -> Result<Vec<Session>> {
     Ok(rows)
 }
 
+/// One managed session by exact id, without listing the others: the session's own row
+/// (`display-message -t =ID:`), inspected as `list` would. Anything `list` treats
+/// specially (a container scope) is answered from the full listing instead.
+pub fn observe(id: &str) -> Result<Option<Session>> {
+    let managed_id =
+        id.len() == 67 && id.starts_with("cx-") && id[3..].bytes().all(|b| b.is_ascii_hexdigit());
+    let full = || -> Result<Option<Session>> { Ok(list()?.into_iter().find(|s| s.id == id)) };
+    if !managed_id {
+        return full();
+    }
+    let mut c = tmux(true)?;
+    c.args([
+        "display-message",
+        "-p",
+        "-t",
+        &format!("={id}:"),
+        SNAPSHOT_FORMAT,
+    ]);
+    let out = c
+        .output()
+        .context("Persistent sessions require tmux on the execution device")?;
+    if !out.status.success() {
+        let e = String::from_utf8_lossy(&out.stderr);
+        let e = e.trim();
+        if e.starts_with("can't find session")
+            || e.starts_with("no server running on ")
+            || (e.starts_with("error connecting to ")
+                && (e.ends_with("(No such file or directory)")
+                    || e.ends_with("(Connection refused)")))
+        {
+            return Ok(None);
+        }
+        bail!("cannot observe tmux session: {e}");
+    }
+    // tmux 3.8 answers a missing target with empty fields rather than an error.
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.trim().is_empty() || text.starts_with('\t') {
+        return Ok(None);
+    }
+    let mut rows = parse_snapshot(&text)?;
+    let Some(observed) = rows.first_mut() else {
+        return Ok(None);
+    };
+    observed.server_start = process_start_ticks(observed.server_pid);
+    let observed = &*observed;
+    if observed.ended() {
+        return Ok(None);
+    }
+    let s = inspect_observed(true, observed, &identity())?;
+    if s.id != id {
+        return Ok(None);
+    }
+    if s.container.is_some() || foreground_container(s.pid).is_some() {
+        return full();
+    }
+    Ok(Some(s))
+}
+
 pub fn list() -> Result<Vec<Session>> {
     let mut result = vec![];
     let host_identity = identity();
@@ -2500,6 +2570,10 @@ struct ProviderProbe {
     available: std::collections::BTreeMap<String, Option<ProbedBinary>>,
     /// Codex's executable has `--no-daemon` (it is then always a known file).
     codex_no_daemon: bool,
+    /// Agents the login shell could not find but that are installed in a usual place
+    /// (`~/.local/bin` missing from a login PATH): launched by that absolute path.
+    #[serde(default)]
+    direct: std::collections::BTreeMap<String, String>,
 }
 /// An executable's identity for change detection (an update or downgrade).
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug)]
@@ -2589,7 +2663,7 @@ fn launch_probe(shell: &str, id: &str) -> ProviderProbe {
         let no_daemon = (id == "codex").then(|| codex_supports_no_daemon(shell));
         (found.join().ok().flatten(), no_daemon)
     });
-    let probe = probe.with_agent(id, found, no_daemon);
+    let probe = with_direct(probe.with_agent(id, found, no_daemon));
     let _ = crate::store::write_state(PROBE_FILE, &probe, PROBE_LIMIT);
     probe
 }
@@ -2614,12 +2688,13 @@ fn probe_providers(shell: &str) -> ProviderProbe {
             .collect();
         (found, no_daemon)
     });
-    let probe = ProviderProbe {
+    let probe = with_direct(ProviderProbe {
         shell: shell.into(),
         at: now_secs(),
         codex_no_daemon: no_daemon && matches!(found.get("codex"), Some(Some(_))),
         available: found,
-    };
+        direct: Default::default(),
+    });
     let _ = crate::store::write_state(PROBE_FILE, &probe, PROBE_LIMIT);
     probe
 }
@@ -2652,6 +2727,41 @@ fn agent_executable(shell: &str, exe: &str) -> Option<Option<ProbedBinary>> {
         &format!("{exe} --version >/dev/null 2>&1 && echo {MARK} && command -v {exe}"),
     )?;
     Some(marked_path(&out, MARK).and_then(|path| ProbedBinary::of(&path)))
+}
+/// Where agents install themselves when the login shell's PATH lacks the folder: the
+/// first executable file among the usual places under HOME (never a directory search).
+fn installed_outside_path(exe: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    [".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin"]
+        .iter()
+        .map(|dir| home.join(dir).join(exe))
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .map(|p| p.display().to_string())
+}
+/// `probe` with every agent the login shell missed but that is installed in a usual
+/// place recorded as available there, launched by that path.
+fn with_direct(mut probe: ProviderProbe) -> ProviderProbe {
+    for agent in crate::model::AGENTS {
+        if probe.available.contains_key(agent.id) {
+            probe.direct.remove(agent.id);
+            continue;
+        }
+        // Found there, and it runs: the same `--version` check the login shell's had.
+        let runs = |path: &String| {
+            provider_available(
+                &probe.shell,
+                &format!("{} --version >/dev/null 2>&1", quote(path)),
+            )
+        };
+        if let Some(path) = installed_outside_path(agent.exe).filter(runs) {
+            probe
+                .available
+                .insert(agent.id.to_string(), ProbedBinary::of(&path));
+            probe.direct.insert(agent.id.to_string(), path);
+        }
+    }
+    probe
 }
 /// The line after the last `mark` (startup files may print too).
 fn marked_path(out: &[u8], mark: &str) -> Option<String> {
@@ -3508,6 +3618,18 @@ fn create_with_permissions(
     if let Some(account) = &request.claude_account {
         agent_command = with_claude_account(&agent_command, &request.provider, container, account)?;
     }
+    if !request.name.is_empty() {
+        anyhow::ensure!(valid_session_name(&request.name), "invalid session name");
+        if request.provider == crate::model::CLAUDE.id {
+            // Claude's own name for the session: its prompt box, /resume picker and terminal title.
+            agent_command.push_str(&format!(" --name {}", quote(&request.name)));
+        }
+    }
+    agent_command.push_str(&model_flags(
+        &request.provider,
+        request.model.as_deref(),
+        request.effort.as_deref(),
+    )?);
     if request.key.is_empty() || request.key.len() > 1024 {
         bail!("creation key must be 1–1024 bytes");
     }
@@ -3597,9 +3719,23 @@ fn create_with_permissions(
         let probe = launch_probe(&shell, &request.provider);
         if !probe.available(&request.provider) {
             bail!(
-                "{} is not launchable on this execution device; choose an available profile",
-                request.provider
+                "{} is not launchable on this execution device: `{}` was not found by its \
+                 login shell ({shell}) nor in ~/.local/bin; install it, or add its folder to \
+                 that shell's login PATH",
+                request.provider,
+                crate::model::agent(&request.provider).map_or("?", |a| a.exe)
             );
+        }
+        // Installed outside the login PATH: run that file, not the bare name.
+        if let (Some(path), Some(agent)) = (
+            probe.direct.get(&request.provider),
+            crate::model::agent(&request.provider),
+        ) {
+            if let Some(rest) = agent_command.strip_prefix(agent.exe) {
+                if rest.is_empty() || rest.starts_with(' ') {
+                    agent_command = format!("{}{rest}", quote(path));
+                }
+            }
         }
         if request.provider == "codex" && probe.codex_no_daemon {
             agent_command.push_str(" --no-daemon --config 'tui.terminal_title=[\"thread-name\"]'");
@@ -4178,6 +4314,59 @@ fn refresh_managed_status_as(id: &str, ascii: bool) -> Result<()> {
     set_managed_status(&session, ascii)
 }
 
+/// A model id or effort level as a plain shell word: `claude-opus-5-5`, `opus`,
+/// `claude-sonnet-5-5[1m]`, `gpt-5.5-codex`, `high`. Anything else is refused, not quoted.
+pub fn valid_model_word(word: &str) -> bool {
+    (1..=80).contains(&word.len())
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:[]/".contains(&b))
+}
+
+/// The per-session model and effort flags for an agent's launch line (empty when neither is
+/// given). Only Claude and Codex take them; a session's own flags never touch its settings.
+fn model_flags(provider: &str, model: Option<&str>, effort: Option<&str>) -> Result<String> {
+    if model.is_none() && effort.is_none() {
+        return Ok(String::new());
+    }
+    for word in model.iter().chain(effort.iter()) {
+        anyhow::ensure!(valid_model_word(word), "invalid model or effort: {word:?}");
+    }
+    let mut flags = String::new();
+    match provider {
+        "claude" => {
+            if let Some(m) = model {
+                flags.push_str(&format!(" --model {}", quote(m)));
+            }
+            if let Some(e) = effort {
+                flags.push_str(&format!(" --effort {}", quote(e)));
+            }
+        }
+        "codex" => {
+            if let Some(m) = model {
+                flags.push_str(&format!(" -m {}", quote(m)));
+            }
+            if let Some(e) = effort {
+                flags.push_str(&format!(
+                    " -c {}",
+                    quote(&format!("model_reasoning_effort={e}"))
+                ));
+            }
+        }
+        _ => bail!("--model and --effort apply only to Claude and Codex"),
+    }
+    Ok(flags)
+}
+
+/// A session name a person or agent gave (`cx claude --name`): 1-64 characters, no control
+/// characters or quotes, so it reads the same in every list and passes through a shell word.
+pub fn valid_session_name(name: &str) -> bool {
+    let n = name.chars().count();
+    (1..=64).contains(&n)
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c == '\'' || c == '"' || c == '`')
+}
 pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -5274,6 +5463,32 @@ fn stopped_command_choice(fd: i32, pid: libc::pid_t) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_and_effort_become_per_session_flags() {
+        use super::model_flags;
+        assert_eq!(model_flags("claude", None, None).unwrap(), "");
+        assert_eq!(
+            model_flags("claude", Some("claude-sonnet-5-5[1m]"), Some("low")).unwrap(),
+            " --model 'claude-sonnet-5-5[1m]' --effort 'low'"
+        );
+        assert_eq!(
+            model_flags("codex", Some("gpt-5.5"), Some("high")).unwrap(),
+            " -m 'gpt-5.5' -c 'model_reasoning_effort=high'"
+        );
+        assert!(model_flags("shell", Some("x"), None).is_err());
+        assert!(model_flags("claude", Some("opus; rm -rf ~"), None).is_err());
+        assert!(model_flags("claude", None, Some("$(id)")).is_err());
+    }
+    #[test]
+    fn session_names_are_short_plain_words() {
+        assert!(super::valid_session_name("crane-architect"));
+        assert!(super::valid_session_name("W2 boot · admission"));
+        assert!(!super::valid_session_name(""));
+        assert!(!super::valid_session_name(&"x".repeat(65)));
+        assert!(!super::valid_session_name("a'b"));
+        assert!(!super::valid_session_name("a\nb"));
+        assert_eq!(super::quote("W2 boot"), "'W2 boot'");
+    }
     /// A server started before v0.7.2 ran its sessions at systemd's 200: they are
     /// lowered to 100 in place, the whole tree, and nothing below 100 is raised.
     #[test]
@@ -5375,6 +5590,8 @@ mod tests {
             resume: true,
             resume_pick: true,
             claude_account: None,
+            model: None,
+            effort: None,
         };
         let value: serde_json::Value = serde_json::from_slice(
             &base64::engine::general_purpose::STANDARD
@@ -5494,6 +5711,8 @@ esac
                     resume: false,
                     resume_pick: false,
                     claude_account: None,
+                    model: None,
+                    effort: None,
                 };
                 assert!(
                     create(&request).is_err(),
@@ -7076,6 +7295,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
                 at,
                 available: [("claude".to_string(), None)].into(),
                 codex_no_daemon: false,
+                direct: Default::default(),
             };
             crate::store::write_state(PROBE_FILE, &probe, PROBE_LIMIT).unwrap();
         };
@@ -7119,6 +7339,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             ]
             .into(),
             codex_no_daemon: true,
+            direct: Default::default(),
         };
         assert!(probe.current_for("claude") && probe.current_for("codex"));
         fs::write(&claude, "updated").unwrap();
@@ -7176,6 +7397,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             ]
             .into(),
             codex_no_daemon: true,
+            direct: Default::default(),
         };
         fs::write(&agy, "v2, updated").unwrap();
         for id in ["claude", "codex", "opencode"] {

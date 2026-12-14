@@ -92,13 +92,21 @@ Moving a terminal into CX (Enter on an `outside cx` tile) opens the moved sessio
 
 ### Driving sessions from scripts and agents
 
-`--detach` on `cx claude|codex|agy|opencode|shell` starts the session without attaching and prints `{"id", "name", "provider", "device", "directory"}`. With `--prompt TEXT` or `--handoff FILE` (agents) it waits until the agent is ready, then types that prompt (for a handoff: `Read FILE and continue from it.`). The agent counts as ready when it reports itself idle, or, if it reports nothing yet, after 4 s without output. A shell takes `--prompt CMD`. If the agent is asking a startup question (folder trust, a permissions-mode warning, an update menu, sign-in), cx types nothing and says so.
+`--detach` on `cx claude|codex|agy|opencode|shell` starts the session without attaching and prints one JSON line: `{"id", "name", "provider", "device", "directory", "yolo", "model", "effort", "answered", "prompted"}`, or with `"error"` (and a non-zero exit) when something failed; `id` is there whenever the session started.
+
+- **Permissions:** a detached agent runs with approvals bypassed (`--yolo`) unless `--normal` is given; only an explicit flag is remembered as the device's mode.
+- **Startup questions:** cx answers the agent's own, for a detached launch only: folder trust and the bypass confirmation (it moves the menu cursor to the yes option by its text, checking the screen after each key, then Enter), the theme picker and notices (Enter), and update menus (Escape, never install). A sign-in is never answered: the launch stops with an error naming the device. `answered` lists what it answered.
+- **Model and effort:** `-m MODEL` and `-e EFFORT` (Claude, Codex) apply to that session only (`claude --model … --effort …`, `codex -m … -c model_reasoning_effort=…`); settings files are not changed. A remote device needs `launch-model-v1`.
+- **First prompt:** with `--prompt TEXT` or `--handoff FILE` (agents) it waits until the agent is ready, then types that prompt (for a handoff: `Read FILE and continue from it.`). The agent counts as ready when it reports itself idle, or, if it reports nothing yet, after 2 s without output. A shell takes `--prompt CMD`.
+- **Files for another device:** with `-d DEVICE`, a `--handoff` file that exists here is copied to that device's `/tmp` first (checked by SHA-256), and `--with FILE` (repeatable) copies more small files and names them in the prompt.
 
 | Command | What it does |
 | --- | --- |
 | `cx send ID TEXT` (or `--file F`) | Types the text, then Enter. Several lines go as one bracketed paste. `--key enter\|escape\|tab\|c-c\|up\|down` sends keys, `--no-enter` holds the Enter, `--dry-run` prints the target and bytes. |
 | `cx read ID [-n N] [--scrollback]` | The screen as plain text. |
-| `cx wait ID [--quiet S] [--timeout S] [--for TEXT]` | Waits until the session settles: not running, and no output for `--quiet` seconds. Prints `{"state": "idle"\|"waiting"\|"quiet", …}`. Exits 2 on timeout, 3 when the session is gone. |
+| `cx wait ID… [--all] [--quiet S] [--timeout S] [--for TEXT]` | Waits until the session settles: not running, and 1 s without output when the agent reports itself idle or waiting, else `--quiet` seconds. Prints `{"id", "name", "state": "idle"\|"waiting"\|"quiet"\|"matched"\|"gone"\|"timeout", …}`. With several sessions (on any devices) it returns the first that settles, matches or ends; `--all` waits for each and prints an array. Exits 2 on timeout, 3 when the session is gone. |
+| `cx move ID --to DEVICE [--dir DIR] [--sync PATH]…` | Continues an idle agent on another device: it writes a handoff; the `--sync` paths and the handoff go there; the same agent starts there with the same name, model, effort and permissions; only then the old one stops. One JSON line per step; a failed step leaves the old one running. |
+| `cx sync SRC DST [--delete] [--exclude PAT]… [--dry-run]` | Makes DST a copy of SRC's contents, sending only what changed: rsync over cx's own SSH connection to that device (both ends need rsync). One side is `DEVICE:PATH`. |
 | `cx handoff ID [--out PATH]` | Asks an idle agent to write a handoff document, waits for the file, prints its path. |
 | `cx clear ID --handoff FILE` (or `--discard`) | Starts a fresh conversation (Claude `/clear`, Codex `/new`), then has the agent read the handoff. |
 | `cx compact ID [FOCUS…]` | Compacts the conversation and waits. |
@@ -106,12 +114,13 @@ Moving a terminal into CX (Enter on an `outside cx` tile) opens the moved sessio
 `cx read` and `cx wait` take any managed session by exact id. The commands that type (`send`, `clear`, `compact`, `handoff`) only reach a session that you started with `--detach` from the same terminal: the same tmux pane, or outside tmux. Its ownership is recorded in `~/.local/state/cx/agent-sessions.json`, together with its terminal, process and boot identity. The typing commands refuse, and send nothing, when:
 
 - the target is the user's own session, another orchestrator's, or this terminal itself;
-- a name is given instead of an id;
-- the session changed since it started (a server restart, a split or respawned pane, a replaced agent process).
+- a name matches no session this terminal started, or more than one (names select only among those);
+- the session changed since it started (a server restart, a split or respawned pane, a replaced agent process);
+- someone typed into it through an attached terminal in the last 5 s (`--force` sends anyway).
 
 Input is never retried: check with `cx read`. `clear`, `compact` and `handoff` need the agent to report itself idle; unknown activity counts as busy. `clear` needs `--handoff` with a non-empty file, or an explicit `--discard`. It is confirmed by the agent's own conversation id changing. If the id did not change, cx sends nothing more; if the helper does not report one, cx says the clear is unconfirmed.
 
-All of these take `-d DEVICE`. The device's cx needs session previews (0.1.86 or later). `cx kill` of a started session also forgets it.
+All of these take `-d DEVICE`; a session you started is found on its device by its id or name alone. The device's cx needs session previews (0.1.86 or later). `cx kill` of a started session also forgets it. An agent the device's login shell can't find but that is installed in `~/.local/bin` (or `~/.claude/local`, `~/.npm-global/bin`, `~/.bun/bin`), and answers `--version` there, starts by that path.
 
 `cx skill install` writes the `cx-orchestrate` skill for Claude Code to `~/.claude/skills`. It teaches an agent these commands and their rules: use only ids you captured, never pick by position, read before clearing. Use `--force` to replace an edited copy, and `cx skill show` to print it.
 ### Claude accounts

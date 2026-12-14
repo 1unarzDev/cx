@@ -21,6 +21,7 @@ mod session_titles;
 mod sessions;
 mod sharing_lan;
 mod store;
+mod sync;
 mod syntax_preview;
 mod terminal_preview;
 mod transfers;
@@ -186,6 +187,9 @@ enum Cmd {
         /// With --detach: once its prompt shows, type this command.
         #[arg(long, requires = "detach")]
         prompt: Option<String>,
+        /// Name the session (shown in `cx sessions`; `cx send NAME` etc. for ones you start).
+        #[arg(short = 'n', long, value_name = "NAME")]
+        name: Option<String>,
     },
     /// Type into a session started here with --detach (exact id): TEXT then Enter, or keys.
     Send {
@@ -204,6 +208,9 @@ enum Cmd {
         /// Print what would be sent, and where, without sending.
         #[arg(long)]
         dry_run: bool,
+        /// Send even though someone typed into it in the last few seconds.
+        #[arg(long)]
+        force: bool,
         #[arg(short, long)]
         device: Option<String>,
     },
@@ -222,7 +229,13 @@ enum Cmd {
     /// Wait until a session settles (idle, or waiting on a question): exit 0; 2 on
     /// timeout; 3 when it is gone. Prints its state as JSON.
     Wait {
-        id: String,
+        /// One or more sessions (ids, or names of sessions you started); with several it
+        /// returns when the first one settles, matches or ends (--all: every one).
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// With several sessions: wait for all of them, not the first.
+        #[arg(long)]
+        all: bool,
         /// Seconds without output that count as settled.
         #[arg(long, default_value_t = 3)]
         quiet: u64,
@@ -272,6 +285,42 @@ enum Cmd {
         dry_run: bool,
         #[arg(short, long)]
         device: Option<String>,
+    },
+    /// Continue an idle agent you started with --detach on another device: it writes a
+    /// handoff, the handoff (and any --sync folders) go there, the same agent starts
+    /// there from it, and only then the old one stops. Prints one JSON line per step.
+    Move {
+        id: String,
+        /// The device to continue on.
+        #[arg(short = 't', long = "to")]
+        to: String,
+        /// Its folder there (default: the same path, `~/…` when it is under your home).
+        #[arg(long)]
+        dir: Option<String>,
+        /// Also sync this folder or file there first (repeatable; relative to its folder).
+        #[arg(long)]
+        sync: Vec<String>,
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+        /// The device it runs on now, when not this one.
+        #[arg(short, long)]
+        device: Option<String>,
+    },
+    /// Make a folder on one device a copy of a folder on another, sending only what
+    /// changed (rsync over cx's SSH connection; both ends need rsync). One side is
+    /// DEVICE:PATH, e.g. `cx sync ~/crane/Library odyssey:~/crane/Library`.
+    Sync {
+        src: String,
+        dst: String,
+        /// Delete files in DST that are not in SRC.
+        #[arg(long)]
+        delete: bool,
+        /// Leave out paths matching this rsync pattern (repeatable), e.g. Temp/.
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Show what would change without changing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// The cx-orchestrate skill for Claude Code: `install` writes it to ~/.claude/skills.
     Skill {
@@ -609,6 +658,8 @@ fn info() -> Result<serde_json::Value> {
     caps.push("symlink-v1");
     caps.push("agent-history-v1");
     caps.push("claude-accounts-v1");
+    caps.push("launch-model-v1");
+    caps.push("session-observe-v1");
     let (claude_accounts, claude_account_default) = sessions::claude_accounts();
     // A relay that needs sudo can only move a terminal where a password prompt reaches
     // it: a viewer on this device. A helper reached over SSH has none, so a remote
@@ -727,6 +778,7 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
             ref hex,
         } => sessions::session_pane_input(session, pane_id, hex),
         Operation::Sessions => Ok(serde_json::to_value(sessions::list()?)?),
+        Operation::SessionObserve { id } => Ok(serde_json::to_value(sessions::observe(&id)?)?),
         // In-process (this host): events go straight to the viewer's sink.
         Operation::Watch { sessions, pane } => sessions::watch(
             sessions,
@@ -1623,6 +1675,8 @@ fn run() -> Result<()> {
                 resume,
                 resume_pick: resume,
                 claude_account: None,
+                model: None,
+                effort: None,
             };
             println!(
                 "{}",
@@ -1923,6 +1977,7 @@ fn run() -> Result<()> {
             no_ui,
             detach,
             prompt,
+            name,
         }) => cli::launch(
             "shell",
             cli::LaunchArgs {
@@ -1930,6 +1985,7 @@ fn run() -> Result<()> {
                 device,
                 no_ui,
                 detach,
+                name,
                 prompt,
                 ..Default::default()
             },
@@ -1941,8 +1997,9 @@ fn run() -> Result<()> {
             keys,
             no_enter,
             dry_run,
+            force,
             device,
-        }) => agent_control::send(&id, text, file, keys, no_enter, device, dry_run),
+        }) => agent_control::send(&id, text, file, keys, no_enter, device, dry_run, force),
         Some(Cmd::Read {
             id,
             lines,
@@ -1950,12 +2007,13 @@ fn run() -> Result<()> {
             device,
         }) => agent_control::read(&id, lines, scrollback, device),
         Some(Cmd::Wait {
-            id,
+            ids,
+            all,
             quiet,
             timeout,
             text,
             device,
-        }) => agent_control::wait(&id, quiet, timeout, text, device),
+        }) => agent_control::wait(ids, all, quiet, timeout, text, device),
         Some(Cmd::Clear {
             id,
             handoff,
@@ -1977,6 +2035,29 @@ fn run() -> Result<()> {
             dry_run,
             device,
         }) => agent_control::handoff(&id, out, timeout, device, dry_run),
+        Some(Cmd::Move {
+            id,
+            to,
+            dir,
+            sync,
+            timeout,
+            device,
+        }) => agent_control::move_session(&id, to, dir, sync, device, timeout),
+        Some(Cmd::Sync {
+            src,
+            dst,
+            delete,
+            exclude,
+            dry_run,
+        }) => sync::run(
+            &src,
+            &dst,
+            sync::Options {
+                delete,
+                exclude,
+                dry_run,
+            },
+        ),
         Some(Cmd::Skill {
             command: SkillCmd::Install { force },
         }) => agent_control::install_skill(force),
@@ -2136,6 +2217,8 @@ fn run() -> Result<()> {
                 resume: false,
                 resume_pick: false,
                 claude_account: None,
+                model: None,
+                effort: None,
             };
             let op = if yolo {
                 Operation::CreateYolo(spec)
@@ -2212,7 +2295,9 @@ fn main() {
         std::process::exit(if auth::askpass_client().is_ok() { 0 } else { 1 });
     }
     if let Err(e) = run() {
-        eprintln!("cx: {e:#}");
+        if !e.is::<cli::DetachFailed>() {
+            eprintln!("cx: {e:#}");
+        }
         std::process::exit(1)
     }
 }

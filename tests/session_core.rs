@@ -59,6 +59,8 @@ fn persistent_idempotent_hostile_directory() {
         resume: false,
         resume_pick: false,
         claude_account: None,
+        model: None,
+        effort: None,
     };
     let result = std::panic::catch_unwind(|| {
         let first = sessions::create(&request).unwrap();

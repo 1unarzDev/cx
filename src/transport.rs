@@ -785,6 +785,7 @@ fn reconnectable_observation(op: &Operation) -> bool {
         op,
         Operation::Info
             | Operation::Sessions
+            | Operation::SessionObserve { .. }
             | Operation::ExternalSessions
             | Operation::RecentFolders
     )
@@ -1339,7 +1340,9 @@ fn request_attempt(d: &Device, op: Operation, hover: bool) -> Result<serde_json:
         };
         *slot = Some(Connection::open_waiting(target, wait)?);
     }
-    let response_timeout = if channel_class(&op) == Channel::Interactive {
+    let response_timeout = if matches!(&op, Operation::SessionObserve { .. }) {
+        15
+    } else if channel_class(&op) == Channel::Interactive {
         3
     } else if matches!(
         &op,
@@ -1426,7 +1429,9 @@ pub(crate) enum Channel {
 /// the same SSH master) carries `op`.
 pub(crate) fn channel_class(op: &Operation) -> Channel {
     match op {
-        Operation::SessionPreview { .. }
+        // The agent-control poll shares the channel its preview and input use.
+        Operation::SessionObserve { .. }
+        | Operation::SessionPreview { .. }
         | Operation::SessionPaneInput { .. }
         | Operation::Watch { .. }
         | Operation::CapturePane { .. }
@@ -2216,6 +2221,8 @@ mod tests {
                 resume: false,
                 resume_pick: false,
                 claude_account: None,
+                model: None,
+                effort: None,
             }),
             Operation::StopSession {
                 id: "fixture".into(),

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """The mesh util offline (mesh/mesh.py, docs/mesh.md): profile excludes, the config template, the device scripts'
 syntax and placeholders, and a dry-run join that changes nothing. No Cloudflare account is touched."""
+import contextlib
+import datetime as dt
 import io
 import ipaddress
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -331,6 +335,304 @@ class ClaudeLend(unittest.TestCase):
             w.lends["old"]["expires"] = "2020-01-01T00:00:00+00:00"
             self.assertEqual([r["name"] for r in L.expired()], ["old"])
             self.assertEqual(w.keys, {"cc-lend-old": "Disabled", "cc-lend-new": "Active"})
+
+
+class FakeCcflare:
+    """better-ccflare's admin API as the route agent sees it: accounts, combos and slots, families, the switches."""
+
+    def __init__(self):
+        self.accounts = [{"id": "a-own", "name": "own", "provider": "anthropic"},
+                         {"id": "a-mate", "name": "mate", "provider": "anthropic",
+                          "usageData": {"five_hour": {"utilization": 3, "resets_at": "2030-03-17T20:46:40Z"}}}]
+        self.combos, self.n, self.calls, self.fail = {}, 0, [], None
+        self.fams = {f: {"family": f, "combo_id": None, "enabled": False} for f in claude.FAMILIES}
+        self.cfg = {"combos": False, "fallback": False, "force": False}
+
+    def mutations(self):
+        return [c for c in self.calls if c[0] != "GET"]
+
+    def __call__(self, method, path, body=None):
+        self.calls.append((method, path, body))
+        if self.fail and self.fail == (method, path.split("/")[-1]):
+            raise mesh.MeshError(f"gateway {method} {path}: 500 boom")
+        parts = path.split("/")
+        if path == "/api/accounts":
+            return self.accounts
+        if path == "/api/families":
+            return {"success": True, "data": list(self.fams.values())}
+        if parts[:3] == ["", "api", "families"] and method == "PUT":
+            self.fams[parts[3]] = {"family": parts[3], "combo_id": body["combo_id"], "enabled": body["enabled"]}
+            return {"success": True}
+        for name, key in (("combos-enabled", "combos"), ("combo-session-fallback", "fallback"), ("force-account-model", "force")):
+            if path == f"/api/config/{name}":
+                if method == "POST":
+                    self.cfg[key] = body["enabled"]
+                    return {"success": True, "enabled": body["enabled"], "source": "file", "effective": body["enabled"]}
+                return {"enabled": self.cfg[key], "source": "default"}
+        if path == "/api/combos" and method == "GET":
+            return {"success": True, "data": [{k: v for k, v in c.items() if k != "slots"} | {"slot_count": len(c["slots"])} for c in self.combos.values()]}
+        if path == "/api/combos" and method == "POST":
+            assert body["name"] not in [c["name"] for c in self.combos.values()], "combo names are unique"
+            self.n += 1
+            c = self.combos[f"c{self.n}"] = {"id": f"c{self.n}", "name": body["name"], "description": body.get("description"), "enabled": True, "slots": []}
+            return {"success": True, "data": {k: v for k, v in c.items() if k != "slots"}}
+        cid = parts[3]
+        if len(parts) == 4 and method == "GET":
+            return {"success": True, "data": self.combos[cid]}
+        if len(parts) == 4 and method == "PUT":
+            self.combos[cid].update(body)
+            return {"success": True}
+        if len(parts) == 4 and method == "DELETE":
+            self.combos.pop(cid)
+            for f in self.fams.values():  # ON DELETE SET NULL
+                if f["combo_id"] == cid:
+                    f["combo_id"] = None
+            return {"success": True}
+        if parts[4:] == ["slots"] and method == "POST":
+            self.n += 1
+            self.combos[cid]["slots"].append({"id": f"s{self.n}", "combo_id": cid, "account_id": body["account_id"], "model": "", "priority": 0, "enabled": True})
+            return {"success": True}
+        if len(parts) == 6 and method == "DELETE":
+            self.combos[cid]["slots"] = [s for s in self.combos[cid]["slots"] if s["id"] != parts[5]]
+            return {"success": True}
+        raise AssertionError(f"unexpected {method} {path}")
+
+
+class FakeHost:
+    """systemctl --user, systemd-run and docker printenv on the gateway host."""
+
+    def __init__(self):
+        self.armed, self.calls, self.allowlist = {}, [], ""
+
+    def __call__(self, argv, **kw):
+        self.calls.append(argv)
+        out = ""
+        if argv[:2] == ["systemd-run", "--user"]:
+            unit = argv[2].split("=", 1)[1]
+            assert unit + ".timer" not in self.armed, "a unit name still in use"
+            self.armed[unit + ".timer"] = argv
+        elif argv[:3] == ["systemctl", "--user", "stop"]:
+            for u in argv[3:]:
+                self.armed.pop(u, None)
+        elif argv[:3] == ["systemctl", "--user", "is-active"]:
+            out = "active\n" if argv[3] in self.armed else "inactive\n"
+        elif argv[:2] == ["docker", "exec"] and argv[-1] == "CCFLARE_API_KEY_ACCOUNT_ALLOWLIST":
+            return subprocess.CompletedProcess(argv, 0 if self.allowlist else 1, self.allowlist, "")
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+
+class ClaudeRoute(unittest.TestCase):
+    T0 = 1_900_000_000.0
+
+    def agent(self, d, gw=None, host=None, t=None):
+        self.gw, self.host = gw or FakeCcflare(), host or FakeHost()
+        clock = (lambda: t[0]) if t else (lambda: self.T0)
+        return claude.RouteAgent(self.gw, Path(d), "better-ccflare", sh=self.host, clock=clock, script="/s/claude.py")
+
+    def test_apply_snapshots_then_restore_puts_back_exactly_the_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            ag = self.agent(d)
+            self.gw.fams["fable"] = {"family": "fable", "combo_id": None, "enabled": False}
+            r = ag.apply("fable", "mate", until=self.T0 + 7200)
+            self.assertEqual((r["account"], r["seconds"], r["fallback"], r["replaced"]), ("mate", 7200, "pool", False))
+            (cid, combo), = self.gw.combos.items()
+            self.assertEqual(combo["name"], "cx-route-fable")
+            self.assertEqual([(s["account_id"], s["model"]) for s in combo["slots"]], [("a-mate", "")])
+            self.assertEqual(self.gw.fams["fable"], {"family": "fable", "combo_id": cid, "enabled": True})
+            self.assertEqual(self.gw.cfg, {"combos": True, "fallback": True, "force": False})
+            self.assertEqual(json.loads((Path(d) / "globals.json").read_text())["combos_enabled"], False)
+            self.assertEqual(json.loads((Path(d) / "fable.json").read_text())["prior"], {"combo_id": None, "enabled": False})
+            timer = self.host.armed["cx-route-fable.timer"]
+            self.assertIn("--on-active=7200s", timer)
+            self.assertEqual(timer[-7:], ["/s/claude.py", "route-agent", "restore", "fable", "--container", "better-ccflare", "--by-timer"])
+            self.assertEqual(ag.status()["routes"], [{"family": "fable", "account": "mate", "until": r["until"], "strict": False, "timer": "active", "expired": False}])
+            out = ag.restore("fable", by_timer=True)
+            self.assertEqual(out["restored"], ["family", "combo", "switches"])
+            self.assertEqual((self.gw.combos, self.gw.fams["fable"]["combo_id"], self.gw.fams["fable"]["enabled"]), ({}, None, False))
+            self.assertEqual(self.gw.cfg, {"combos": False, "fallback": False, "force": False})
+            self.assertEqual(sorted(p.name for p in Path(d).glob("*.json")), [])
+            self.assertNotIn(["systemctl", "--user", "stop", "cx-route-fable.timer", "cx-route-fable.service"], self.host.calls[-2:],
+                             "the timer's own restore does not stop its own service")
+
+    def test_restore_puts_back_a_prior_combo_assignment(self):
+        with tempfile.TemporaryDirectory() as d:
+            ag = self.agent(d)
+            self.gw.combos["mine"] = {"id": "mine", "name": "my fable combo", "enabled": False, "slots": []}
+            self.gw.fams["fable"] = {"family": "fable", "combo_id": "mine", "enabled": True}
+            ag.apply("fable", "mate", until=self.T0 + 600)
+            ag.restore("fable")
+            self.assertEqual(self.gw.fams["fable"], {"family": "fable", "combo_id": "mine", "enabled": True})
+            self.assertEqual(list(self.gw.combos), ["mine"])
+
+    def test_unknown_and_ambiguous_accounts_are_refused_without_a_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            ag = self.agent(d)
+            self.gw.accounts += [{"id": "a-x", "name": "Evan"}, {"id": "a-y", "name": "EVAN"}]
+            with self.assertRaisesRegex(mesh.MeshError, "2 gateway accounts match 'evan'"):
+                ag.apply("fable", "evan", until=self.T0 + 3600)
+            with self.assertRaisesRegex(mesh.MeshError, "no gateway account named 'nobody'"):
+                ag.apply("fable", "nobody", until=self.T0 + 3600)
+            self.assertEqual((self.gw.mutations(), list(Path(d).glob("*.json")), self.host.armed), ([], [], {}))
+            self.assertEqual(ag.apply("fable", "Evan", until=self.T0 + 3600)["account"], "Evan", "an exact name wins")
+
+    def test_other_families_with_combos_are_not_switched_on_silently(self):
+        with tempfile.TemporaryDirectory() as d:
+            ag = self.agent(d)
+            self.gw.combos["x"] = {"id": "x", "name": "opus pair", "enabled": True, "slots": []}
+            self.gw.fams["opus"] = {"family": "opus", "combo_id": "x", "enabled": True}
+            with self.assertRaisesRegex(mesh.MeshError, "combos are off but opus has a combo assigned"):
+                ag.apply("fable", "mate", until=self.T0 + 3600)
+            self.assertEqual((self.gw.mutations(), list(Path(d).glob("*.json")), self.host.armed), ([], [], {}))
+            self.gw.cfg.update(combos=True, fallback=True)  # combos already on: fable joins, opus is untouched
+            ag.apply("fable", "mate", until=self.T0 + 3600)
+            with self.assertRaisesRegex(mesh.MeshError, "fallback switch is global and opus uses a combo"):
+                ag.apply("fable", "mate", until=self.T0 + 3600, strict=True)
+            ag.restore("fable")
+            self.assertEqual((self.gw.cfg["combos"], self.gw.fams["opus"]), (True, {"family": "opus", "combo_id": "x", "enabled": True}))
+
+    def test_a_rerun_replaces_the_timer_and_keeps_the_original_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            ag = self.agent(d)
+            ag.apply("fable", "mate", until=self.T0 + 3600)
+            first = json.loads((Path(d) / "fable.json").read_text())["prior"]
+            r = ag.apply("fable", "own", until=self.T0 + 600)
+            self.assertTrue(r["replaced"])
+            self.assertEqual(r["prior"], first, "the routed state is never the snapshot")
+            self.assertFalse(r["saved"]["combos_enabled"])
+            (combo,) = self.gw.combos.values()
+            self.assertEqual([s["account_id"] for s in combo["slots"]], ["a-own"])
+            self.assertIn("--on-active=600s", self.host.armed["cx-route-fable.timer"])
+            self.assertEqual(sum(c[:2] == ["systemd-run", "--user"] for c in self.host.calls), 2)
+            ag.restore("fable")
+            self.assertEqual((self.gw.cfg["combos"], self.gw.fams["fable"]["combo_id"], self.gw.combos), (False, None, {}))
+
+    def test_off_stops_the_timer_and_restores_now(self):
+        with tempfile.TemporaryDirectory() as d:
+            ag = self.agent(d)
+            ag.apply("haiku", "mate", until=self.T0 + 3600, strict=True)
+            self.assertFalse(self.gw.cfg["fallback"])
+            out = ag.restore("haiku")
+            self.assertIn(["systemctl", "--user", "stop", "cx-route-haiku.timer", "cx-route-haiku.service"], self.host.calls)
+            self.assertEqual((self.host.armed, out["restored"]), ({}, ["family", "combo", "switches"]))
+            self.assertEqual(ag.restore("haiku"), {"family": "haiku", "restored": [], "note": "no route"})
+
+    def test_the_last_route_puts_the_global_switches_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            ag = self.agent(d)
+            ag.apply("fable", "mate", until=self.T0 + 3600)
+            ag.apply("opus", "mate", until=self.T0 + 3600)
+            with self.assertRaisesRegex(mesh.MeshError, "fallback switch is global"):
+                ag.apply("sonnet", "mate", until=self.T0 + 3600, strict=True)
+            self.assertEqual(ag.restore("fable")["restored"], ["family", "combo"])
+            self.assertTrue(self.gw.cfg["combos"], "opus is still routed")
+            self.assertEqual(ag.restore("opus")["restored"], ["family", "combo", "switches"])
+            self.assertEqual(self.gw.cfg, {"combos": False, "fallback": False, "force": False})
+
+    def test_until_reset_reads_the_five_hour_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            ag = self.agent(d)
+            self.assertEqual(ag.apply("fable", "mate", until_reset=True)["seconds"], 3 * 3600)
+            with self.assertRaisesRegex(mesh.MeshError, "no 5-hour reset for own"):
+                ag.apply("fable", "own", until_reset=True)
+
+    def test_strict_refuses_when_scoped_keys_could_not_use_the_account(self):
+        with tempfile.TemporaryDirectory() as d:
+            ag = self.agent(d)
+            self.host.allowlist = json.dumps({"key-1": ["a-own"], "key-2": ["a-own", "a-mate"]})
+            with self.assertRaisesRegex(mesh.MeshError, "1 scoped gateway key"):
+                ag.apply("fable", "mate", until=self.T0 + 3600, strict=True)
+            self.assertEqual(self.gw.mutations(), [])
+            r = ag.apply("fable", "mate", until=self.T0 + 3600)
+            self.assertIn("keep the normal pool", r["warnings"][0])
+
+    def test_force_account_model_and_short_routes_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            ag = self.agent(d)
+            with self.assertRaisesRegex(mesh.MeshError, "within a minute"):
+                ag.apply("fable", "mate", until=self.T0 + 30)
+            self.gw.cfg["force"] = True
+            with self.assertRaisesRegex(mesh.MeshError, "force account model"):
+                ag.apply("fable", "mate", until=self.T0 + 3600)
+            self.assertEqual(self.gw.mutations(), [])
+
+    def test_a_failed_apply_undoes_itself(self):
+        with tempfile.TemporaryDirectory() as d:
+            ag = self.agent(d)
+            self.gw.fail = ("POST", "slots")
+            with self.assertRaisesRegex(mesh.MeshError, "^gateway POST /api/combos/c1/slots: 500 boom$"):
+                ag.apply("fable", "mate", until=self.T0 + 3600)
+            self.assertEqual((self.gw.combos, self.gw.fams["fable"]["combo_id"], list(Path(d).glob("*.json")), self.host.armed), ({}, None, [], {}))
+            self.assertEqual(self.gw.cfg, {"combos": False, "fallback": False, "force": False})
+            self.gw.fail = ("POST", "combos-enabled")  # the undo needs it too: it says so and keeps the snapshot
+            with self.assertRaisesRegex(mesh.MeshError, "undo is incomplete .*route fable --off"):
+                ag.apply("fable", "mate", until=self.T0 + 3600)
+            self.assertTrue((Path(d) / "globals.json").exists())
+
+    def test_the_laptop_ships_the_agent_and_runs_it_on_the_gateway_host(self):
+        world = FakeCcflare()
+        host = FakeHost()
+        seen = []
+
+        def run(argv, **kw):
+            seen.append((argv, kw))
+            remote = shlex.split(argv[-1].split("exec ", 1)[1])
+            args = remote[remote.index("route-agent") + 1:]
+            buf = io.StringIO()
+            with tempfile.TemporaryDirectory() as d, unittest.mock.patch("sys.stdout", buf):
+                @contextlib.contextmanager
+                def bridge(container):
+                    self.assertEqual(container, "better-ccflare")
+                    yield world
+                rc = claude.agent_main([*args, "--state-dir", d], bridge=bridge, sh=host)
+            return subprocess.CompletedProcess(argv, rc, "noise\n" + buf.getvalue(), "")
+        R = claude.Routes({"gateway": ["ssh", "gw", "docker", "exec", "-u", "ccflare", "better-ccflare", "better-ccflare"]}, run=run, script="#agent")
+        self.assertEqual((R.host, R.container), (["ssh", "gw"], "better-ccflare"))
+        d = R.on("fable", "mate", until=time.time() + 3600)
+        self.assertEqual((d["account"], d["combo"]), ("mate", "cx-route-fable"))
+        argv, kw = seen[0]
+        self.assertEqual((argv[:2], kw["input"]), (["ssh", "gw"], "#agent"))
+        self.assertIn('mv "$d/.claude.py.new" "$d/claude.py" && exec python3 -I "$d/claude.py" route-agent apply fable --to mate --until-epoch', argv[2])
+        self.assertTrue(argv[2].endswith("--container better-ccflare"))
+        with self.assertRaisesRegex(mesh.MeshError, "no gateway account named"):
+            R.on("fable", "nobody", until=time.time() + 3600)
+        self.assertEqual(claude.Routes({"gateway": ["docker", "exec", "bcf", "better-ccflare"]}, run=run).host, [])
+
+    def test_durations(self):
+        self.assertEqual([claude.parse_duration(s) for s in ("90m", "2h", "1h30m", "1d")], [5400, 7200, 5400, 86400])
+        for bad in ("", "2x", "h"):
+            with self.assertRaises(mesh.MeshError):
+                claude.parse_duration(bad)
+        n = dt.datetime(2030, 1, 1, 22, 0, tzinfo=dt.timezone.utc)
+        self.assertEqual(claude.until_clock("23:30", n) - n.timestamp(), 5400)
+        self.assertEqual(claude.until_clock("06:00", n) - n.timestamp(), 8 * 3600, "a past time is tomorrow")
+
+    def test_bridge_keeps_the_admin_key_inside_and_deletes_it(self):
+        """BRIDGE against a fake better-ccflare CLI and curl: the key only in a mode-600 curl config, deleted on exit."""
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "log"
+            (Path(d) / "better-ccflare").write_text(f'#!/bin/sh\necho "$*" >> {log}\n'
+                                                    'case "$1" in --generate-api-key) printf "API Key Generated Successfully!\\n\\nName: %s\\nKey: btr-SECRETKEY  Save this key now\\n  x-api-key: btr-SECRETKEY\\n" "$2";; esac\n')
+            (Path(d) / "curl").write_text(f"#!{sys.executable}\n" + r'''
+import json, os, stat, sys
+a = sys.argv[1:]
+assert not any("SECRETKEY" in x for x in a), "key in argv"
+cfg = a[a.index("-K") + 1]
+assert stat.S_IMODE(os.stat(cfg).st_mode) == 0o600
+ok = 'header = "x-api-key: btr-SECRETKEY"' in open(cfg).read()
+body = open(a[a.index("--data-binary") + 1][1:]).read() if "--data-binary" in a else None
+open(a[a.index("-o") + 1], "w").write(json.dumps({"method": a[a.index("-X") + 1], "url": a[-1], "body": body, "key": ok}))
+sys.stdout.write("404" if a[-1].endswith("/missing") else "200")
+''')
+            for f in ("better-ccflare", "curl"):
+                (Path(d) / f).chmod(0o755)
+            argv = ["env", f"PATH={d}:/usr/bin:/bin", "CX_OP=cx-route-op", "PORT=8080", "sh", "-c", claude.BRIDGE]
+            with claude.Bridge("unused", argv=argv) as api:
+                r = api("POST", "/api/combos", {"name": "cx-route-fable"})
+                self.assertEqual(r, {"method": "POST", "url": "http://127.0.0.1:8080/api/combos", "body": '{"name":"cx-route-fable"}', "key": True})
+                self.assertEqual(api("GET", "/api/families")["body"], None)
+                with self.assertRaisesRegex(mesh.MeshError, "GET /api/missing: 404"):
+                    api("GET", "/api/missing")
+            self.assertEqual(log.read_text().split("\n")[:3], ["--delete-api-key cx-route-op", "--generate-api-key cx-route-op --admin", "--delete-api-key cx-route-op"])
 
 
 class ClaudeScript(unittest.TestCase):

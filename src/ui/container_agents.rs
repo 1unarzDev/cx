@@ -247,6 +247,8 @@ impl App {
             resume,
             resume_pick: resume,
             claude_account: None,
+            model: None,
+            effort: None,
         };
         self.creating = self.send_explicit(
             d,

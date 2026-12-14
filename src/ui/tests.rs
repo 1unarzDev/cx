@@ -5642,6 +5642,8 @@ fn terminal_startup_loader_animates_in_files_and_sessions_and_clears_on_failure(
             resume: false,
             resume_pick: false,
             claude_account: None,
+            model: None,
+            effort: None,
         }),
         generation: a.generation,
         result: Err(anyhow::anyhow!("terminal exited during startup")),
@@ -7717,6 +7719,8 @@ fn starting_or_stopping_a_session_runs_next_on_its_lane() {
         resume: false,
         resume_pick: false,
         claude_account: None,
+        model: None,
+        effort: None,
     };
     let mut tasks: VecDeque<Task> = [
         task(0, Operation::Sessions),

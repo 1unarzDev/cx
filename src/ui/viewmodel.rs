@@ -529,6 +529,37 @@ fn managed_age(s: &Session) -> Option<u32> {
     let now = transport::now();
     (created <= now + 300).then(|| now.saturating_sub(created).min(u64::from(u32::MAX)) as u32)
 }
+/// Each device's pulse for the map's pings (keyed like the view model's devices):
+/// whether it answers, and its cx sessions waiting on you or working.
+pub(super) fn pulses(app: &App) -> Vec<(String, super::motion::Pulse)> {
+    (0..app.work.len().min(app.devices.len()))
+        .map(|d| {
+            let up = match status(app, d).0 {
+                DeviceStatus::Local | DeviceStatus::Online => Some(true),
+                DeviceStatus::Down => Some(false),
+                DeviceStatus::Stale | DeviceStatus::Unknown => None,
+            };
+            let mut p = super::motion::Pulse {
+                up,
+                ..Default::default()
+            };
+            for s in app.work[d]
+                .sessions
+                .iter()
+                .filter(|s| !super::is_discovered_external(s))
+            {
+                p.sessions += 1;
+                match session_state(app, d, s) {
+                    SessionState::AwaitingInput => p.waiting += 1,
+                    SessionState::Working => p.working += 1,
+                    _ => {}
+                }
+            }
+            (dev_id(d), p)
+        })
+        .collect()
+}
+
 fn session_state(app: &App, d: usize, s: &Session) -> SessionState {
     match app.session_status(d, s) {
         // A fresh listing without it: ended.

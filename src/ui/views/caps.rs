@@ -104,10 +104,34 @@ pub struct Motion {
     /// That glide's progress in thousandths (1000 or no `from_root`: settled).
     pub root_t: u16,
     /// The ambient clock: ticks of [`AMBIENT_TICK`] while the map's quiet life plays
-    /// (rings drifting, stars twinkling, packets on busy links, the halo's pulse, the
-    /// corner satellite); None when it rests (reduced motion, or no key for a while):
+    /// (packets on busy links, the halo's pulse, the corner satellite); None when it rests (reduced motion, or no key for a while):
     /// the scene then draws still, as one frame of it.
     pub ambient: Option<u32>,
+    /// Ripples leaving devices where something just happened (a session asks for
+    /// you, finishes its work; the device comes back or drops). Event-driven: a quiet
+    /// fleet draws none.
+    pub pings: [Option<Ping>; 4],
+}
+
+/// One ripple: the device (index into `LabState::devices`), its progress in
+/// thousandths and what happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ping {
+    pub dev: u16,
+    pub t: u16,
+    pub tone: PingTone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PingTone {
+    /// A session started waiting on you.
+    Calls,
+    /// A session finished its work.
+    Done,
+    /// The device answers again.
+    Back,
+    /// The device stopped answering.
+    Lost,
 }
 
 /// One step of the ambient clock (8 frames a second: a few cells change per step,

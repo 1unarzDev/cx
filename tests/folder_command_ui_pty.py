@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Integrated colon command and current-folder session selection in a real PTY."""
 import fcntl, json, os, pathlib, pty, select, struct, subprocess, sys, tempfile, termios, time
+import pyte
 binary = str(pathlib.Path(sys.argv[1]).resolve())
 results = []
 for shell in sys.argv[2:] or ['/bin/bash']:
@@ -26,10 +27,20 @@ for shell in sys.argv[2:] or ['/bin/bash']:
             os.setsid(); fcntl.ioctl(slave,termios.TIOCSCTTY,0)
         process = subprocess.Popen([binary,'restart',name],stdin=slave,stdout=slave,stderr=slave,env=env,preexec_fn=tty)
         output = bytearray()
+        # Status text is checked on an emulated screen: a redraw sends only the
+        # cells that changed, so it may never appear contiguously in the bytes.
+        screen = pyte.Screen(80,24); stream = pyte.ByteStream(screen)
         def read():
             if select.select([master],[],[],.1)[0]:
-                try: output.extend(os.read(master,65536))
-                except OSError: pass
+                try: chunk = os.read(master,65536)
+                except OSError: return
+                output.extend(chunk); stream.feed(chunk)
+        def shown(text,seconds=10):
+            deadline=time.monotonic()+seconds
+            while not any(text in line for line in screen.display):
+                read()
+                assert process.poll() is None, '\n'.join(screen.display)
+                assert time.monotonic()<deadline, 'missing '+text+'\n'+'\n'.join(screen.display)
         def wait(text,seconds=10):
             deadline=time.monotonic()+seconds
             while text.encode() not in output:
@@ -54,8 +65,8 @@ for shell in sys.argv[2:] or ['/bin/bash']:
             wait('MARKDONE')
             assert os.tcgetpgrp(master)==process.pid, 'CX was suspended for the command'
             # Input typed while the panel is focused reaches the command; the
-            # finish notice (rendered as a block) reports the exit status.
-            send(b'world\r'); wait('Command')
+            # panel's title reports the exit status.
+            send(b'world\r'); shown('\xb7 exited 4')
             assert (folder/'proof.txt').read_text() == 'GOTworld\n'
             for code in (b'\x1b]4;', b'\x1b]104', b'\x1b]110', b'\x1b]111'):
                 assert code not in output, 'command panel changed viewer palette: '+repr(code)
@@ -67,10 +78,8 @@ for shell in sys.argv[2:] or ['/bin/bash']:
             send(b':'); wait('RUN COMMAND')
             os.write(master,b"printf 'READY%s\\n' NOW; sleep 30\r")
             wait('READYNOW'); time.sleep(.3); send(b'\x03')
-            # Ctrl+C ends the command (its panel says done; the finish notice may
-            # redraw only the cells that differ from the last one, which a reduced-
-            # motion viewer does not slide in again), and CX survived.
-            wait('\xb7 done'); assert process.poll() is None, 'Ctrl+C killed viewer'
+            # Ctrl+C ends the command (its panel says done) and CX survived.
+            shown('\xb7 done'); assert process.poll() is None, 'Ctrl+C killed viewer'
             send(b'\x1b'); time.sleep(.3); read(); assert process.poll() is None
             send(b'\x03'); process.wait(timeout=5)
             assert process.returncode==0

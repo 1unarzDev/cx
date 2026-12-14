@@ -202,11 +202,23 @@ fn idle_seconds(activity: Option<u64>) -> Option<u64> {
     activity.map(|t| now.saturating_sub(t))
 }
 fn snapshot(managed: bool) -> Result<Vec<SessionSnapshot>> {
-    let mut c = tmux(managed)?;
-    c.args(["list-sessions", "-F", SNAPSHOT_FORMAT]);
-    let out = c.output().context(
-        "Persistent sessions require tmux on the execution device; use SSH terminal or Files",
-    )?;
+    let list = || -> Result<std::process::Output> {
+        let mut c = tmux(managed)?;
+        c.args(["list-sessions", "-F", SNAPSHOT_FORMAT]);
+        c.output().context(
+            "Persistent sessions require tmux on the execution device; use SSH terminal or Files",
+        )
+    };
+    let mut out = list()?;
+    // A server whose last session just ended exits while a client is connecting
+    // (tmux 3.4 says "server exited unexpectedly"): ask once more, when it is either
+    // gone (no sessions) or a new one answers. A server that keeps failing still errs.
+    if !out.status.success()
+        && String::from_utf8_lossy(&out.stderr).trim() == "server exited unexpectedly"
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        out = list()?;
+    }
     if !out.status.success() {
         let e = String::from_utf8_lossy(&out.stderr);
         let e = e.trim();

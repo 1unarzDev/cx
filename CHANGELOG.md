@@ -2,6 +2,14 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.8
+
+v0.8.7's features, released: its tag never published because two release checks failed.
+
+### Fixes
+- **A command panel keeps its state in view.** A long command shortens in the panel's title (ending in `…`) instead of cutting off `· running`, `· done` or `· exited N`.
+- **Stopping the last session no longer errs on tmux 3.4.** The emptied server exits while cx lists sessions, which tmux reports as "server exited unexpectedly"; cx asks once more instead of failing the stop.
+
 ## v0.8.7
 
 New or continue in the folder list, and Claude accounts per folder.

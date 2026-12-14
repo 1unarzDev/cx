@@ -246,6 +246,7 @@ impl App {
             name: String::new(),
             resume,
             resume_pick: resume,
+            claude_account: None,
         };
         self.creating = self.send_explicit(
             d,

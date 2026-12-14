@@ -215,6 +215,7 @@ impl App {
                     | Operation::Sessions
                     | Operation::RecentFolders
                     | Operation::Volumes
+                    | Operation::AgentHistory { .. }
             );
         if matches!(reply.op, Operation::Mount { .. }) && reply.result.is_err() {
             self.mount_failed();
@@ -470,6 +471,7 @@ impl App {
                 | Operation::Sessions
                 | Operation::ExternalSessions
                 | Operation::RecentFolders
+                | Operation::AgentHistory { .. }
                 | Operation::AdoptSession { .. }
                 | Operation::Create(_)
                 | Operation::CreateYolo(_)

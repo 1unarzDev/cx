@@ -103,6 +103,7 @@ impl App {
             name: String::new(),
             resume: false,
             resume_pick: false,
+            claude_account: None,
         };
         self.creating = self.send(
             d,

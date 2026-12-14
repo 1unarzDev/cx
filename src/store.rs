@@ -133,6 +133,7 @@ fn private_state_name(name: &str) -> Result<()> {
                 | "providers.json"
                 | "launch-modes.json"
                 | "agent-sessions.json"
+                | "launch-accounts.json"
         ),
         "invalid private state name"
     );
@@ -292,6 +293,77 @@ pub fn set_launch_yolo(device: &str, provider: &str, yolo: bool) -> Result<()> {
     write_state_at(&dir, "launch-modes.json", &modes, 64 * 1024)
 }
 
+/// Claude's account per (device id, folder): `Some(name)` starts through `cdesign @name`,
+/// `None` (an explicit choice of the device's plain `claude`) is kept as "". Shared by
+/// every viewer and the CLI, like the launch modes. Folders are keyed by
+/// `account_folder_key`.
+pub fn launch_accounts() -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(read_state("launch-accounts.json", 128 * 1024)?.unwrap_or_default())
+}
+/// The key for a launch folder: `~` for the home however it was spelled, else the
+/// folder as sent (`~/…`, or an encoded absolute path).
+pub fn account_folder_key(device: &str, folder: &str) -> String {
+    let home = std::env::var("HOME").ok();
+    let plain = crate::files::decode_path(folder)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let folder = match (plain.as_deref(), home.as_deref()) {
+        (Some(p), Some(h)) if p.trim_end_matches('/') == h.trim_end_matches('/') => "~",
+        _ => folder,
+    };
+    format!("{device}\n{folder}")
+}
+/// Record Claude's account for a folder under a private lock (`None`: plain Claude).
+pub fn set_launch_account(device: &str, folder: &str, account: Option<&str>) -> Result<()> {
+    let dir = ensure()?;
+    let _lock = private_lock(&dir, "launch-accounts.lock", true)?;
+    let mut accounts = launch_accounts()?;
+    let key = account_folder_key(device, folder);
+    let value = account.unwrap_or_default().to_string();
+    if accounts.get(&key) == Some(&value) {
+        return Ok(());
+    }
+    if !accounts.contains_key(&key) && accounts.len() >= 512 {
+        // The oldest choices are not tracked; forget an arbitrary one rather than refuse.
+        let first = accounts.keys().next().cloned();
+        if let Some(first) = first {
+            accounts.remove(&first);
+        }
+    }
+    accounts.insert(key, value);
+    write_state_at(&dir, "launch-accounts.json", &accounts, 128 * 1024)
+}
+/// Which account Claude starts with in `folder` on `device`: the remembered choice when
+/// that account is still logged in there; otherwise, on this device, the default design
+/// account for a folder with `design/artifacts.json` (a site set up for Claude Design);
+/// otherwise plain Claude (`None`).
+pub fn resolve_launch_account(
+    device: &str,
+    folder: &str,
+    local: bool,
+    accounts: &[String],
+    default: Option<&str>,
+) -> Option<String> {
+    let remembered = launch_accounts()
+        .unwrap_or_default()
+        .remove(&account_folder_key(device, folder));
+    match remembered {
+        Some(name) if name.is_empty() => None,
+        Some(name) => accounts.contains(&name).then_some(name),
+        None if local => {
+            let path = if folder == "~" {
+                std::env::var_os("HOME").map(std::path::PathBuf::from)
+            } else {
+                crate::files::decode_path(folder).ok()
+            }?;
+            let design = std::fs::symlink_metadata(path.join("design/artifacts.json"))
+                .is_ok_and(|m| m.is_file());
+            design.then(|| default.map(str::to_owned)).flatten()
+        }
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod ui_state_tests {
     use super::*;
@@ -328,6 +400,33 @@ mod ui_state_tests {
             read_state_at::<serde_json::Value>(dir.path(), "edges.json", 1024).unwrap(),
             Some(value)
         );
+    }
+
+    #[test]
+    fn launch_accounts_are_per_device_and_folder_and_fall_back_safely() {
+        isolate_test_state();
+        let site = tempfile::tempdir().unwrap();
+        let folder = crate::files::encode_path(site.path());
+        let accounts = vec!["studio".to_string()];
+        let resolve = |device: &str, local| {
+            resolve_launch_account(device, &folder, local, &accounts, Some("studio"))
+        };
+        assert_eq!(resolve("t", true), None);
+        std::fs::create_dir_all(site.path().join("design")).unwrap();
+        std::fs::write(site.path().join("design/artifacts.json"), "{}").unwrap();
+        // A design site defaults to the design account, but only on this device.
+        assert_eq!(resolve("t", true).as_deref(), Some("studio"));
+        assert_eq!(resolve("r", false), None);
+        set_launch_account("t", &folder, None).unwrap();
+        assert_eq!(resolve("t", true), None);
+        set_launch_account("r", &folder, Some("studio")).unwrap();
+        assert_eq!(resolve("r", false).as_deref(), Some("studio"));
+        // An account no longer logged in there starts plain Claude.
+        assert_eq!(resolve_launch_account("r", &folder, false, &[], None), None);
+        set_launch_account("t", "~", Some("studio")).unwrap();
+        let home = crate::files::encode_path(std::path::Path::new(&std::env::var("HOME").unwrap()));
+        assert_eq!(account_folder_key("t", &home), account_folder_key("t", "~"));
+        assert_eq!(launch_accounts().unwrap().len(), 3);
     }
 
     #[test]

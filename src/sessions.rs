@@ -3185,6 +3185,159 @@ pub fn create(request: &CreateSession) -> Result<Session> {
 pub fn create_yolo(request: &CreateSession) -> Result<Session> {
     create_with_permissions(request, true, None)
 }
+/// A design-account name as `cdesign` accepts it (`[a-z0-9][a-z0-9_-]*`, at most 32).
+pub fn valid_account_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
+/// The `cdesign` wrapper on this device: the helper's PATH, then the usual user places.
+fn cdesign_path(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .chain([home.join(".local/bin"), home.join("bin")])
+        .map(|d| d.join("cdesign"))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+/// Claude design accounts on this device (`cdesign`'s logged-in config dirs,
+/// `~/.claude-design/<name>/.credentials.json`), sorted, and the one `cdesign` uses by
+/// default: the one named in `~/.config/claude/design-account` when it is among them,
+/// else the only one when there is exactly one.
+/// Empty when `cdesign` isn't installed. Names only; credentials are never read.
+pub fn claude_accounts() -> (Vec<String>, Option<String>) {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return (Vec::new(), None);
+    };
+    claude_accounts_in(&home, cdesign_path(&home).is_some())
+}
+fn claude_accounts_in(home: &std::path::Path, installed: bool) -> (Vec<String>, Option<String>) {
+    if !installed {
+        return (Vec::new(), None);
+    }
+    let mut names: Vec<String> = fs::read_dir(home.join(".claude-design"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| valid_account_name(n))
+        .filter(|n| {
+            fs::symlink_metadata(
+                home.join(".claude-design")
+                    .join(n)
+                    .join(".credentials.json"),
+            )
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
+        .collect();
+    names.sort();
+    names.truncate(16);
+    let named = fs::read_to_string(home.join(".config/claude/design-account"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let default = match named {
+        Some(name) => names.contains(&name).then_some(name),
+        None if names.len() == 1 => names.first().cloned(),
+        None => None,
+    };
+    (names, default)
+}
+/// `AgentHistory`: when each folder last had a conversation of `provider` (seconds
+/// since the epoch). Claude only for now: the newest modification time of a
+/// `*.jsonl` in the folder's `~/.claude/projects/<folder with every non-alphanumeric
+/// character as '-'>`; nothing inside the files is read. `cdesign` accounts share that
+/// directory, so one answer covers every account.
+pub fn agent_history(
+    provider: &str,
+    dirs: &[String],
+) -> Result<std::collections::BTreeMap<String, u64>> {
+    anyhow::ensure!(dirs.len() <= 256, "too many folders");
+    let mut out = std::collections::BTreeMap::new();
+    if provider != crate::model::CLAUDE.id {
+        return Ok(out);
+    }
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return Ok(out);
+    };
+    let projects = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"))
+        .join("projects");
+    for dir in dirs {
+        let path = if dir == "~" {
+            home.clone()
+        } else {
+            match crate::files::decode_path(dir) {
+                Ok(p) => p,
+                Err(_) => continue,
+            }
+        };
+        let path = fs::canonicalize(&path).unwrap_or(path);
+        if let Some(at) = claude_history_at(&projects, &path) {
+            out.insert(dir.clone(), at);
+        }
+    }
+    Ok(out)
+}
+fn claude_project_name(path: &std::path::Path) -> Option<String> {
+    let name: String = path
+        .to_str()?
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    // Claude shortens long names with a hash cx doesn't reproduce: unknown, not absent.
+    (name.len() <= 200).then_some(name)
+}
+fn claude_history_at(projects: &std::path::Path, folder: &std::path::Path) -> Option<u64> {
+    let dir = projects.join(claude_project_name(folder)?);
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .take(4096)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file() && m.len() > 0)
+        .filter_map(|m| m.modified().ok())
+        .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .max()
+}
+/// Claude's launch line through `cdesign @account` (it clears the gateway credentials
+/// and runs `claude` with that account's claude.ai login). Refused, never downgraded to
+/// plain Claude, when the account isn't logged in here.
+fn with_claude_account(
+    command: &str,
+    provider: &str,
+    container: Option<&crate::model::ContainerScope>,
+    account: &str,
+) -> Result<String> {
+    anyhow::ensure!(
+        provider == crate::model::CLAUDE.id,
+        "a design account applies only to Claude"
+    );
+    anyhow::ensure!(
+        container.is_none(),
+        "design accounts aren't available inside containers"
+    );
+    anyhow::ensure!(valid_account_name(account), "invalid design account name");
+    anyhow::ensure!(
+        claude_accounts().0.iter().any(|a| a == account),
+        "design account {account} isn't logged in on this device (run: cdesign @{account} auth login)"
+    );
+    let rest = command
+        .strip_prefix(crate::model::CLAUDE.new[0])
+        .context("unexpected Claude launch line")?;
+    Ok(format!("cdesign @{account}{rest}"))
+}
 fn provider_command(provider: &str, yolo: bool, resume: bool, pick: bool) -> Result<String> {
     if !resume && pick {
         bail!("a session picker applies only when resuming");
@@ -3277,6 +3430,8 @@ struct LaunchIntent {
     yolo: bool,
     directory: String,
     container: Option<crate::model::ContainerScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_account: Option<String>,
 }
 fn read_launch_record<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
     use std::io::Read;
@@ -3323,6 +3478,7 @@ fn validate_launch_intent(
                 yolo: expected.yolo,
                 directory: original.directory,
                 container: original.container,
+                claude_account: None,
             }
         }
         Err(error) => return Err(error),
@@ -3349,6 +3505,9 @@ fn create_with_permissions(
     };
     let mut agent_command =
         provider_command(&request.provider, yolo, request.resume, request.resume_pick)?;
+    if let Some(account) = &request.claude_account {
+        agent_command = with_claude_account(&agent_command, &request.provider, container, account)?;
+    }
     if request.key.is_empty() || request.key.len() > 1024 {
         bail!("creation key must be 1–1024 bytes");
     }
@@ -3369,7 +3528,11 @@ fn create_with_permissions(
         if let Some(scope) = container {
             format!("{} · {}", scope.name, request.provider)
         } else {
-            default_session_name(&request.provider, &directory.to_string_lossy())
+            let name = default_session_name(&request.provider, &directory.to_string_lossy());
+            match &request.claude_account {
+                Some(account) => format!("{name} · {account}"),
+                None => name,
+            }
         }
     } else {
         request.name.clone()
@@ -3400,6 +3563,7 @@ fn create_with_permissions(
             .map(|c| c.folder.clone())
             .unwrap_or_else(|| directory.to_string_lossy().into_owned()),
         container: container.cloned(),
+        claude_account: request.claude_account.clone(),
     };
     let mut exists = tmux(true)?;
     exists.args(["has-session", "-t", &format!("={name}")]);
@@ -5210,6 +5374,7 @@ mod tests {
             name: String::new(),
             resume: true,
             resume_pick: true,
+            claude_account: None,
         };
         let value: serde_json::Value = serde_json::from_slice(
             &base64::engine::general_purpose::STANDARD
@@ -5328,6 +5493,7 @@ esac
                     name: String::new(),
                     resume: false,
                     resume_pick: false,
+                    claude_account: None,
                 };
                 assert!(
                     create(&request).is_err(),
@@ -5620,6 +5786,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             yolo: false,
             directory: "/work".into(),
             container: None,
+            claude_account: None,
         };
         fs::write(
             fixture.path().join("fixture.launch"),
@@ -5634,10 +5801,12 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             "yolo",
             "directory",
             "container",
+            "claude_account",
         ] {
             let mut value = serde_json::to_value(&original).unwrap();
             value[field] = match field {
                 "provider" => serde_json::json!("claude"),
+                "claude_account" => serde_json::json!("studio"),
                 "directory" => serde_json::json!("/elsewhere"),
                 "container" => {
                     serde_json::json!({"engine":"fixture","id":"a".repeat(64),"name":"fixture","user":"tester","started_at":"now","folder":"/work"})
@@ -5650,6 +5819,87 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn design_accounts_are_logged_in_dirs_with_cdesign_installed() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".claude-design");
+        for (name, creds) in [
+            ("studio", "{}"),
+            ("alex", "{}"),
+            ("empty", ""),
+            ("Bad Name", "{}"),
+        ] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join(".credentials.json"), creds).unwrap();
+        }
+        fs::create_dir_all(root.join("nologin")).unwrap();
+        assert_eq!(claude_accounts_in(home.path(), false), (vec![], None));
+        // Two accounts and no choice on file: no default.
+        assert_eq!(
+            claude_accounts_in(home.path(), true),
+            (vec!["alex".into(), "studio".into()], None)
+        );
+        fs::create_dir_all(home.path().join(".config/claude")).unwrap();
+        fs::write(home.path().join(".config/claude/design-account"), "alex\n").unwrap();
+        assert_eq!(
+            claude_accounts_in(home.path(), true).1.as_deref(),
+            Some("alex")
+        );
+        fs::write(home.path().join(".config/claude/design-account"), "gone").unwrap();
+        assert_eq!(claude_accounts_in(home.path(), true).1, None);
+        // One account and no choice on file: that one.
+        fs::remove_file(home.path().join(".config/claude/design-account")).unwrap();
+        fs::remove_file(root.join("alex").join(".credentials.json")).unwrap();
+        assert_eq!(
+            claude_accounts_in(home.path(), true),
+            (vec!["studio".into()], Some("studio".into()))
+        );
+        for bad in ["", "-x", "A", "a b", "a/b", "@a", &"a".repeat(33)] {
+            assert!(!valid_account_name(bad), "{bad}");
+        }
+        assert!(valid_account_name("studio_2-b"));
+    }
+
+    #[test]
+    fn claude_history_dates_folders_by_file_times_only() {
+        let projects = tempfile::tempdir().unwrap();
+        let folder = std::path::Path::new("/home/u/my_site.v2");
+        assert_eq!(
+            claude_project_name(folder).as_deref(),
+            Some("-home-u-my-site-v2")
+        );
+        assert_eq!(claude_history_at(projects.path(), folder), None);
+        let dir = projects.path().join("-home-u-my-site-v2");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("notes.txt"), "x").unwrap();
+        fs::write(dir.join("empty.jsonl"), "").unwrap();
+        assert_eq!(claude_history_at(projects.path(), folder), None);
+        fs::write(dir.join("a.jsonl"), "{}").unwrap();
+        assert!(claude_history_at(projects.path(), folder).is_some());
+        let long = std::path::PathBuf::from(format!("/{}", "a".repeat(240)));
+        assert_eq!(claude_project_name(&long), None);
+    }
+
+    #[test]
+    fn a_design_account_rewrites_only_claude_and_never_in_containers() {
+        let err = |r: Result<String>| r.unwrap_err().to_string();
+        assert!(
+            err(with_claude_account("codex", "codex", None, "studio")).contains("only to Claude")
+        );
+        assert!(err(with_claude_account("claude", "claude", None, "Bad")).contains("invalid"));
+        let scope: crate::model::ContainerScope = serde_json::from_value(serde_json::json!(
+            {"engine":"fixture","id":"a".repeat(64),"name":"fixture","user":"tester","started_at":"now","folder":"/work"}
+        ))
+        .unwrap();
+        assert!(err(with_claude_account(
+            "claude",
+            "claude",
+            Some(&scope),
+            "studio"
+        ))
+        .contains("containers"));
     }
 
     #[test]

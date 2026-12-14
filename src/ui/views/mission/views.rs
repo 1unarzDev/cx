@@ -2894,6 +2894,12 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str, cursor: usize
         let path = crate::ui::launch::where_path_query(q, "~").is_some()
             || !crate::ui::launch::where_word_dirs(q, "~").is_empty();
         chips.insert(2, ("tab", if path { "complete" } else { "files" }, ""));
+        if cx.s.palette_pick {
+            chips.insert(2, ("^R", "pick", ""));
+        }
+        if cx.s.palette_account {
+            chips.insert(2, ("^A", "account", ""));
+        }
     }
     cx.chips(buf, inner.x, hint_y, inner.right(), &chips);
     // One breathing row between the last result and the hint chips.

@@ -58,6 +58,20 @@ impl App {
                 }
                 self.palette_selected = 0;
             }
+            KeyCode::Char('a')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && mode == Input::Palette
+                    && self.launch_where.is_some() =>
+            {
+                self.where_cycle_account()
+            }
+            KeyCode::Char('r')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && mode == Input::Palette
+                    && self.launch_where.is_some() =>
+            {
+                self.where_pick()
+            }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.text.clear();
                 self.rename_cursor = 0;

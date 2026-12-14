@@ -888,6 +888,8 @@ pub fn typical() -> LabState {
         ended: Vec::new(),
         palette: None,
         palette_prompt: None,
+        palette_pick: false,
+        palette_account: false,
     };
     assign_keys(&mut s);
     s
@@ -932,6 +934,8 @@ pub fn small() -> LabState {
         ended: Vec::new(),
         palette: None,
         palette_prompt: None,
+        palette_pick: false,
+        palette_account: false,
     };
     for d in &mut s.devices {
         d.meshes.retain(|m| m == "cloudflare-warp");

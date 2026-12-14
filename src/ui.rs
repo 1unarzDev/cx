@@ -579,6 +579,9 @@ enum Dialog {
     Reset,
 }
 
+/// Folder → when it last had a conversation (seconds since the epoch).
+type HistoryDates = BTreeMap<String, u64>;
+
 /// Live view of a command running in a managed pane, shown in a floating panel.
 struct CommandPanel {
     device: usize,
@@ -770,6 +773,12 @@ struct App {
     /// Folders a path typed where an agent starts lists: (device, folder as asked) →
     /// its listing, asked for once per folder while the palette is open (`where_paths`).
     where_listings: BTreeMap<(usize, String), launch::WhereListing>,
+    /// Each device's Claude design accounts (`cdesign` logins) and its default one, from
+    /// its last Info with `claude-accounts-v1`.
+    claude_accounts: BTreeMap<usize, (Vec<String>, Option<String>)>,
+    /// When each folder last had a conversation of an agent, per (device, agent), as
+    /// the device answered `AgentHistory` (seconds since the epoch), and when it was asked.
+    agent_history: BTreeMap<(usize, &'static str), (HistoryDates, u64)>,
     /// A device's LINKS zone has focus, on the neighbour (view-model id) it selects.
     device_link: Option<String>,
     hub_order: std::cell::RefCell<Vec<String>>,
@@ -999,6 +1008,8 @@ impl App {
             volumes: BTreeMap::new(),
             mounting: None,
             where_listings: BTreeMap::new(),
+            claude_accounts: BTreeMap::new(),
+            agent_history: BTreeMap::new(),
             device_link: None,
             hub_order: Default::default(),
             nav: Default::default(),

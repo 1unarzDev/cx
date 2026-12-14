@@ -5641,6 +5641,7 @@ fn terminal_startup_loader_animates_in_files_and_sessions_and_clears_on_failure(
             name: String::new(),
             resume: false,
             resume_pick: false,
+            claude_account: None,
         }),
         generation: a.generation,
         result: Err(anyhow::anyhow!("terminal exited during startup")),
@@ -7715,6 +7716,7 @@ fn starting_or_stopping_a_session_runs_next_on_its_lane() {
         name: String::new(),
         resume: false,
         resume_pick: false,
+        claude_account: None,
     };
     let mut tasks: VecDeque<Task> = [
         task(0, Operation::Sessions),
@@ -8362,4 +8364,141 @@ fn links_preview_and_open_as_their_target() {
     );
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(a.browser.as_ref().unwrap().path, "/files/alpha.txt");
+}
+
+/// The folder list offers new or continue for each folder, and Claude's account per
+/// folder: a folder with a past conversation (one cx saw end there, or the device's
+/// dated history) gets a `↻ continue last` row under it; ⏎ on the folder starts new,
+/// on the continue row resumes, Ctrl+R opens the agent's picker. Claude starts with the
+/// folder's account (Ctrl+A cycles and remembers it); a device that never reported
+/// accounts is never sent one.
+#[test]
+fn folder_list_offers_new_continue_pick_and_claude_accounts() {
+    let (mut a, rx) = queued_app();
+    a.here = Some("/work/proj".into());
+    let mut ended = disposable_shell();
+    ended.provider = "claude".into();
+    ended.directory = "/work/proj".into();
+    let id = a.devices[0].id.clone();
+    a.ended
+        .insert(0, (id.clone(), ended, transport::now() - 7200));
+    a.go_home();
+    let _ = rx.try_iter().count();
+    press(&mut a, 'c');
+    let rows: Vec<(String, String, crate::ui::actions::PaletteTarget)> = a
+        .palette_view()
+        .into_iter()
+        .map(|i| (i.label, i.detail, i.target))
+        .collect();
+    assert_eq!(
+        rows[0].2,
+        crate::ui::actions::PaletteTarget::Launch(0, "/work/proj".into())
+    );
+    assert_eq!(
+        rows[1].2,
+        crate::ui::actions::PaletteTarget::LaunchResume(0, "/work/proj".into())
+    );
+    assert!(
+        rows[1].1.contains("continue last · 2h ago"),
+        "{:?}",
+        rows[1]
+    );
+    let text = draw_h(&a, 120, 40);
+    assert!(
+        text.contains("continue last") && text.contains("pick"),
+        "{text}"
+    );
+    assert!(!text.contains("account"), "no accounts reported: {text}");
+    // ↓ ⏎ continues, with no account (none reported).
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let (_, _, c) = launched(&rx);
+    assert!(c.resume && !c.resume_pick && c.claude_account.is_none());
+    a.creating = false;
+    // Ctrl+R: the picker there.
+    press(&mut a, 'c');
+    a.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    let (_, _, c) = launched(&rx);
+    assert!(c.resume && c.resume_pick);
+    a.creating = false;
+    // `C` resumes from every row already: no continue rows.
+    press(&mut a, 'C');
+    assert!(a
+        .palette_view()
+        .iter()
+        .all(|i| matches!(i.target, crate::ui::actions::PaletteTarget::Launch(..))));
+    a.input = None;
+    a.launch_where = None;
+    // Ctrl+A with no accounts on the device: says how to get one, remembers nothing.
+    press(&mut a, 'c');
+    a.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert!(a.notice.contains("cdesign"), "{}", a.notice);
+    assert!(store::launch_accounts().unwrap().is_empty());
+    // Accounts reported: Ctrl+A moves this folder to studio; ⏎ starts as studio.
+    a.claude_accounts.insert(
+        0,
+        (vec!["alex".into(), "studio".into()], Some("studio".into())),
+    );
+    a.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert!(a.notice.contains("as alex"), "{}", a.notice);
+    a.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert!(a.notice.contains("as studio"), "{}", a.notice);
+    let text = draw_h(&a, 120, 40);
+    if std::env::var_os("CX_PRINT").is_some() {
+        println!("{text}");
+    }
+    assert!(
+        text.contains("as studio") && text.contains("account"),
+        "{text}"
+    );
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let (_, _, c) = launched(&rx);
+    assert_eq!(c.claude_account.as_deref(), Some("studio"));
+    assert!(!c.resume);
+    a.creating = false;
+    // Codex never carries one; Ctrl+A says accounts are Claude's.
+    press(&mut a, 'x');
+    a.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert!(a.notice.contains("Claude only"), "{}", a.notice);
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(launched(&rx).2.claude_account.is_none());
+    a.creating = false;
+    // The device stops reporting accounts (an older cx): plain Claude, never an account.
+    info_reply(&mut a, 0, serde_json::json!(["claude", "codex"]));
+    assert!(!a.claude_accounts.contains_key(&0));
+    launch_key(&mut a, 'c');
+    assert!(launched(&rx).2.claude_account.is_none());
+    a.creating = false;
+    // An Info with accounts restores them, and Ctrl+A cycles back to plain.
+    a.apply(Reply {
+        device_id: None,
+        execution_target: None,
+        device: 0,
+        generation: a.generation,
+        preview: None,
+        op: Operation::Info,
+        result: Ok(serde_json::json!({
+            "capabilities": ["claude", "claude-accounts-v1", "agent-history-v1"],
+            "claude_accounts": ["studio", "Bad Name"],
+            "claude_account_default": "studio",
+        })),
+    });
+    assert_eq!(
+        a.claude_accounts[&0],
+        (vec!["studio".to_string()], Some("studio".into()))
+    );
+    press(&mut a, 'c');
+    let asked = rx
+        .try_iter()
+        .find_map(|t| match t.op {
+            Operation::AgentHistory { provider, dirs } => Some((provider, dirs)),
+            _ => None,
+        })
+        .expect("history asked");
+    assert_eq!(asked.0, "claude");
+    assert!(asked.1.contains(&"/work/proj".to_string()));
+    a.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert!(a.notice.contains("default login"), "{}", a.notice);
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(launched(&rx).2.claude_account.is_none());
 }

@@ -2,14 +2,23 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.6
+
+A calmer map: motion only when something happens.
+
+### Features
+- **Pings.** When a session asks for you or finishes its work, or a device comes back or drops, a ripple leaves that device on the map and fades in about a second. An idle fleet draws nothing.
+
+### Changes
+- The map's stars and orbit rings are gone: devices and links only.
+
 ## v0.8.5
 
 The fleet at a glance, a sky that moves, and Files that can reach your drives.
 
 ### Features
 - **Fleet hub.** `H` shows every device's sessions side by side, with what needs you first; quiet devices share one line.
-- **Pings.** When a session asks for you or finishes its work, or a device comes back or drops, a ripple leaves that device on the map and fades in about a second. Packets ride links to devices with working sessions. Motion rests after a minute without input and stays off with reduced motion, over SSH, or with `CX_AMBIENT=0`.
-- The map loses its orbit rings: devices and links only.
+- **Ambient motion.** Stars, slowly turning orbit rings, and packets riding links with working sessions. It rests after a minute without input and stays off with reduced motion, over SSH, or with `CX_AMBIENT=0`.
 - **Files places and drives.** A PLACES rail with free-space gauges; `M` lists drives, mounts unmounted ones (udisks) and unmounts removable ones; `_` makes a relative link.
 - **Paste conflicts ask.** Replace all, rename, or cancel, in a cx popup.
 - **Start cards** on a device with no sessions, and a reconnect card with a loading animation instead of the text popup.

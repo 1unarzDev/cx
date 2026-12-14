@@ -58,6 +58,7 @@ fn persistent_idempotent_hostile_directory() {
         name: "disposable fixture".into(),
         resume: false,
         resume_pick: false,
+        claude_account: None,
     };
     let result = std::panic::catch_unwind(|| {
         let first = sessions::create(&request).unwrap();

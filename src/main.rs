@@ -607,6 +607,9 @@ fn info() -> Result<serde_json::Value> {
     caps.push("session-rename-v1");
     caps.push("volumes-v1");
     caps.push("symlink-v1");
+    caps.push("agent-history-v1");
+    caps.push("claude-accounts-v1");
+    let (claude_accounts, claude_account_default) = sessions::claude_accounts();
     // A relay that needs sudo can only move a terminal where a password prompt reaches
     // it: a viewer on this device. A helper reached over SSH has none, so a remote
     // viewer is offered the one-time cap_sys_ptrace install instead.
@@ -629,7 +632,7 @@ fn info() -> Result<serde_json::Value> {
         Err(e) => (false, Some(e.as_str())),
     };
     Ok(
-        serde_json::json!({"host":d.host,"account":d.account,"machine_id":machine.trim(),"capabilities":caps,"protocol":1,"persistent_channel":true,"version":env!("CARGO_PKG_VERSION"),"adoption_unavailable":unavailable,"adoption_needs_password":needs_sudo}),
+        serde_json::json!({"host":d.host,"account":d.account,"machine_id":machine.trim(),"capabilities":caps,"protocol":1,"persistent_channel":true,"version":env!("CARGO_PKG_VERSION"),"adoption_unavailable":unavailable,"adoption_needs_password":needs_sudo,"claude_accounts":claude_accounts,"claude_account_default":claude_account_default}),
     )
 }
 pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
@@ -735,6 +738,9 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
         ),
         Operation::ExternalSessions => Ok(serde_json::to_value(sessions::external_list()?)?),
         Operation::RecentFolders => Ok(serde_json::to_value(files::recent_folders())?),
+        Operation::AgentHistory { provider, dirs } => Ok(serde_json::to_value(
+            sessions::agent_history(&provider, &dirs)?,
+        )?),
         Operation::AdoptSession {
             ref id,
             ref origin,
@@ -1616,6 +1622,7 @@ fn run() -> Result<()> {
                 name: String::new(),
                 resume,
                 resume_pick: resume,
+                claude_account: None,
             };
             println!(
                 "{}",
@@ -2128,6 +2135,7 @@ fn run() -> Result<()> {
                 name,
                 resume: false,
                 resume_pick: false,
+                claude_account: None,
             };
             let op = if yolo {
                 Operation::CreateYolo(spec)

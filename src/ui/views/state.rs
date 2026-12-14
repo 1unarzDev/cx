@@ -367,6 +367,11 @@ pub struct LabState {
     /// The palette's prompt when it asks where an agent starts (`claude in`); `/`
     /// otherwise.
     pub palette_prompt: Option<String>,
+    /// Where an agent starts: Ctrl+R opens its own picker there (`^R pick`).
+    pub palette_pick: bool,
+    /// Where Claude starts on a device with design accounts: Ctrl+A changes the
+    /// folder's account (`^A account`).
+    pub palette_account: bool,
 }
 
 /// One palette row the app supplies: its group, label, quiet detail, the keys that

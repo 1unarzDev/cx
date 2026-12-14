@@ -2,6 +2,14 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.7
+
+New or continue in the folder list, and Claude accounts per folder.
+
+### Features
+- **New or continue, right in the folder list.** After `c x a o`, a folder where that agent has a past conversation gets a `↻ continue last · 2h ago` row under it: Enter on the folder starts new, ↓ Enter continues, and Ctrl+R opens the agent's own picker of older conversations there. cx knows a folder has history when it saw a session of that agent end there, or, for Claude, from the device's history files (their modification times only; `agent-history-v1`). `C X A O` still resume straight away.
+- **Claude accounts per folder.** A device with `cdesign` logins (claude.ai accounts in `~/.claude-design/<name>`, used for Claude Design and artifacts) can start Claude as one of them instead of its plain `claude`. The folder list shows the account a folder uses (`as studio`); Ctrl+A cycles it and remembers it for that folder on that device, shared with every viewer and `cx claude`. On this device a folder with `design/artifacts.json` starts with the default design account until you choose otherwise. `cx claude --account NAME` (or `--account default`) chooses from a terminal. The tile's name ends with the account. A device whose cx doesn't know accounts (`claude-accounts-v1`) is never sent one, and an account that isn't logged in there is refused rather than started as plain Claude.
+
 ## v0.8.6
 
 A calmer map: motion only when something happens.

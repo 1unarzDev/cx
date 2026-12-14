@@ -55,6 +55,26 @@ impl App {
                         self.adoption_unavailable.remove(&reply.device);
                     }
                 }
+                if available.iter().any(|c| c == "claude-accounts-v1") {
+                    let names: Vec<String> = value["claude_accounts"]
+                        .as_array()
+                        .map(|v| {
+                            v.iter()
+                                .filter_map(Value::as_str)
+                                .filter(|n| crate::sessions::valid_account_name(n))
+                                .take(16)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let default = value["claude_account_default"]
+                        .as_str()
+                        .filter(|n| names.iter().any(|x| x == n))
+                        .map(str::to_owned);
+                    self.claude_accounts.insert(reply.device, (names, default));
+                } else {
+                    self.claude_accounts.remove(&reply.device);
+                }
                 self.providers
                     .insert(reply.device, (available, transport::now()));
                 self.resume_pending_launch(reply.device, true);
@@ -250,6 +270,18 @@ impl App {
                     .map_or_else(transport::now, |(_, at)| *at);
                 let dirs = dirs.into_iter().take(200).collect();
                 self.recent_folders.insert(reply.device, (dirs, asked));
+            }
+            Operation::AgentHistory { provider, .. } => {
+                if let Some(agent) = crate::model::agent(&provider) {
+                    let dates: BTreeMap<String, u64> =
+                        serde_json::from_value(value).unwrap_or_default();
+                    let key = (reply.device, agent.id);
+                    let asked = self
+                        .agent_history
+                        .get(&key)
+                        .map_or_else(transport::now, |(_, at)| *at);
+                    self.agent_history.insert(key, (dates, asked));
+                }
             }
             Operation::ExternalSessions => {
                 if let Ok(mut external) = serde_json::from_value::<Vec<Session>>(value) {

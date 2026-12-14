@@ -2215,6 +2215,7 @@ mod tests {
                 name: "fixture".into(),
                 resume: false,
                 resume_pick: false,
+                claude_account: None,
             }),
             Operation::StopSession {
                 id: "fixture".into(),

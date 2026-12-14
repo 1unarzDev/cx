@@ -38,6 +38,10 @@ pub struct LaunchArgs {
     /// With --detach: once it is ready, have it read this handoff file and continue.
     #[arg(long, requires = "detach")]
     pub handoff: Option<String>,
+    /// Claude only: start with this claude.ai account through `cdesign` (`default`: the
+    /// device's plain `claude`); remembered for that folder on that device.
+    #[arg(long, value_name = "NAME")]
+    pub account: Option<String>,
 }
 
 /// `cx claude …`: lend/revoke/list stay the gateway lending commands (docs/claude.md);
@@ -93,13 +97,21 @@ pub fn launch(provider: &str, a: LaunchArgs) -> Result<()> {
                 .unwrap_or_default()
                 .contains(&(d.id.clone(), provider.to_string()))
     };
+    let folder = directory(&d, a.dir.as_deref())?;
+    let claude_account = if provider == crate::model::CLAUDE.id {
+        claude_account(&d, &folder, a.account.as_deref())?
+    } else {
+        anyhow::ensure!(a.account.is_none(), "--account applies only to Claude");
+        None
+    };
     let spec = CreateSession {
         key: format!("{}-{}", std::process::id(), transport::now()),
-        directory: directory(&d, a.dir.as_deref())?,
+        directory: folder,
         provider: provider.into(),
         name: String::new(),
         resume: a.resume || a.pick,
         resume_pick: a.pick,
+        claude_account,
     };
     let op = if yolo {
         Operation::CreateYolo(spec)
@@ -139,6 +151,71 @@ fn handoff_prompt(d: &Device, file: &str) -> Result<String> {
     anyhow::ensure!(size > 0, "{file} is missing or empty");
     Ok(crate::agent_control::handoff_prompt(
         &crate::files::decode_path(&path)?.display().to_string(),
+    ))
+}
+
+/// The account Claude starts with: `--account` (checked against the device and
+/// remembered for the folder), else what the hub would use there
+/// (`store::resolve_launch_account`). A remote device is asked only when an account
+/// could apply, and one whose helper predates accounts is refused rather than started
+/// plain.
+fn claude_account(d: &Device, folder: &str, wanted: Option<&str>) -> Result<Option<String>> {
+    let wanted = wanted.map(|w| if w == "default" { "" } else { w });
+    let remembered = store::launch_accounts()
+        .unwrap_or_default()
+        .get(&store::account_folder_key(&d.id, folder))
+        .cloned();
+    let local = d.target.is_none();
+    if wanted == Some("") {
+        store::set_launch_account(&d.id, folder, None)?;
+        return Ok(None);
+    }
+    if !local && wanted.is_none() && remembered.as_deref().unwrap_or_default().is_empty() {
+        return Ok(None);
+    }
+    let (accounts, default) = if local {
+        sessions::claude_accounts()
+    } else {
+        let info = transport::request(d, Operation::Info)?;
+        let caps = info["capabilities"].as_array().cloned().unwrap_or_default();
+        anyhow::ensure!(
+            caps.iter().any(|c| c == "claude-accounts-v1"),
+            "{} needs an updated cx for Claude accounts (or pass --account default)",
+            d.name
+        );
+        let names = info["claude_accounts"]
+            .as_array()
+            .map(|v| {
+                v.iter()
+                    .filter_map(|n| n.as_str())
+                    .filter(|n| sessions::valid_account_name(n))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let default = info["claude_account_default"].as_str().map(str::to_owned);
+        (names, default)
+    };
+    if let Some(name) = wanted {
+        anyhow::ensure!(
+            accounts.iter().any(|a| a == name),
+            "account {name} isn't logged in on {} (there: cdesign @{name} auth login){}",
+            d.name,
+            if accounts.is_empty() {
+                String::new()
+            } else {
+                format!("; logged in: {}", accounts.join(", "))
+            }
+        );
+        store::set_launch_account(&d.id, folder, Some(name))?;
+        return Ok(Some(name.to_owned()));
+    }
+    Ok(store::resolve_launch_account(
+        &d.id,
+        folder,
+        local,
+        &accounts,
+        default.as_deref(),
     ))
 }
 

@@ -433,6 +433,143 @@ impl App {
         // (Typed paths list afresh each time the palette asks.)
         self.where_listings.clear();
         self.request_recent_folders(d);
+        self.request_agent_history(d, agent);
+    }
+    /// Ask a device when its listed folders last had a conversation of `agent` (for the
+    /// folder list's continue rows), at most once every 20 s, when its helper can.
+    pub(super) fn request_agent_history(&mut self, d: usize, agent: &'static str) {
+        let supported = self
+            .providers
+            .get(&d)
+            .is_some_and(|(caps, _)| caps.iter().any(|c| c == "agent-history-v1"));
+        let key = (d, agent);
+        let asked = self.agent_history.get(&key).map_or(0, |(_, at)| *at);
+        let now = transport::now();
+        if !supported || agent != crate::model::CLAUDE.id || now.saturating_sub(asked) < 20 {
+            return;
+        }
+        let dirs: Vec<String> = self
+            .where_folders(d)
+            .into_iter()
+            .map(|(dir, _, _)| dir)
+            .take(128)
+            .collect();
+        let op = Operation::AgentHistory {
+            provider: agent.into(),
+            dirs,
+        };
+        if self.send(d, op) {
+            let dates = self
+                .agent_history
+                .remove(&key)
+                .map(|(v, _)| v)
+                .unwrap_or_default();
+            self.agent_history.insert(key, (dates, now));
+        }
+    }
+    /// When `dir` on `d` last had a conversation of `agent`, as far as cx knows: the
+    /// device's history dates (`AgentHistory`) or a session of it cx saw end there.
+    pub(super) fn last_conversation(&self, d: usize, agent: &str, dir: &str) -> Option<u64> {
+        let id = &self.devices[d].id;
+        let dated = crate::model::agent(agent)
+            .and_then(|a| self.agent_history.get(&(d, a.id)))
+            .and_then(|(dates, _)| dates.get(dir).copied());
+        let ended = self
+            .ended
+            .iter()
+            .filter(|(x, s, _)| {
+                x == id && s.container.is_none() && s.provider == agent && s.directory == dir
+            })
+            .map(|(_, _, at)| *at)
+            .max();
+        dated.max(ended)
+    }
+    /// The Claude account a launch in `dir` on `d` uses (`store::resolve_launch_account`
+    /// over the accounts the device last reported). None: its plain `claude`.
+    pub(super) fn launch_account(&self, d: usize, dir: &str) -> Option<String> {
+        let (accounts, default) = self.claude_accounts.get(&d)?;
+        store::resolve_launch_account(
+            &self.devices[d].id,
+            dir,
+            self.devices[d].target.is_none(),
+            accounts,
+            default.as_deref(),
+        )
+    }
+    /// Ctrl+A while the folder list asks where Claude starts: the selected folder's next
+    /// account (plain, then each design account), remembered for that folder.
+    pub(super) fn where_cycle_account(&mut self) {
+        let Some((d, agent, _)) = self.launch_where else {
+            return;
+        };
+        let name = safe_label(&self.devices[d].name);
+        if agent != crate::model::CLAUDE.id {
+            self.set_notice("Accounts apply to Claude only".into());
+            return;
+        }
+        let accounts = match self.claude_accounts.get(&d) {
+            Some((a, _)) if !a.is_empty() => a.clone(),
+            _ => {
+                self.set_notice(format!(
+                    "No Claude design accounts on {name} · log one in there with cdesign"
+                ));
+                return;
+            }
+        };
+        let Some(dir) = self.where_selected_dir() else {
+            return;
+        };
+        let current = self.launch_account(d, &dir);
+        let mut choices: Vec<Option<String>> = vec![None];
+        choices.extend(accounts.into_iter().map(Some));
+        let at = choices.iter().position(|c| *c == current).unwrap_or(0);
+        let next = choices[(at + 1) % choices.len()].clone();
+        match store::set_launch_account(&self.devices[d].id, &dir, next.as_deref()) {
+            Ok(()) => self.set_notice(match &next {
+                Some(a) => format!("Claude here starts as {a} (claude.ai) · Ctrl+A changes"),
+                None => {
+                    "Claude here starts with this device's default login · Ctrl+A changes".into()
+                }
+            }),
+            Err(e) => {
+                let e = safe_text(&format!("{e:#}"));
+                self.set_notice_as(NoticeKind::Warning, format!("Account not remembered: {e}"));
+            }
+        }
+    }
+    /// The folder of the folder list's selected row (a folder or its continue row).
+    fn where_selected_dir(&self) -> Option<String> {
+        match self
+            .palette_view()
+            .into_iter()
+            .nth(self.palette_selected)?
+            .target
+        {
+            super::actions::PaletteTarget::Launch(_, dir)
+            | super::actions::PaletteTarget::LaunchResume(_, dir) => Some(dir),
+            _ => None,
+        }
+    }
+    /// Ctrl+R while the folder list asks where: the agent's own picker of past
+    /// conversations in the selected folder (agy and opencode say where theirs is).
+    pub(super) fn where_pick(&mut self) {
+        let Some((d, agent, _)) = self.launch_where else {
+            return;
+        };
+        let Some(dir) = self.where_selected_dir() else {
+            return;
+        };
+        if let Some(hint) = crate::model::agent(agent)
+            .filter(|a| a.resume_pick.is_none())
+            .and_then(|a| a.pick_hint)
+        {
+            self.set_notice(hint.into());
+            return;
+        }
+        self.launch_where = None;
+        self.input = None;
+        self.text.clear();
+        self.quick_launch_with(d, dir, agent, true, true);
     }
     /// Ask a device for its zoxide folders, at most once a minute, when its helper can.
     fn request_recent_folders(&mut self, d: usize) {
@@ -499,7 +636,10 @@ impl App {
     }
     /// Tab while the palette asks where: browse the selected folder in Files instead.
     pub(super) fn where_browse(&mut self) {
-        let Some(super::actions::PaletteTarget::Launch(d, dir)) = self
+        let Some(
+            super::actions::PaletteTarget::Launch(d, dir)
+            | super::actions::PaletteTarget::LaunchResume(d, dir),
+        ) = self
             .palette_view()
             .into_iter()
             .nth(self.palette_selected)
@@ -837,6 +977,17 @@ impl App {
         provider: &str,
         resume: bool,
     ) {
+        self.quick_launch_with(d, directory, provider, resume, false);
+    }
+    /// `quick_launch`, optionally through the agent's own picker (`pick`, with `resume`).
+    pub(super) fn quick_launch_with(
+        &mut self,
+        d: usize,
+        directory: String,
+        provider: &str,
+        resume: bool,
+        pick: bool,
+    ) {
         if self.launch_blocked(d) || self.agent_missing(d, provider) {
             return;
         }
@@ -846,13 +997,13 @@ impl App {
             directory,
             provider: provider.into(),
             resume,
-            pick: false,
+            pick,
         };
         if yolo && !self.yolo_ready(then.clone()) {
             return;
         }
         self.launch_provider = None;
-        self.create_permission_session(d, then.directory, then.provider, yolo, resume, false);
+        self.create_permission_session(d, then.directory, then.provider, yolo, resume, pick);
     }
     /// The device's Info from the last minute says the agent is missing: nothing starts
     /// (it would only fail in its pane) and a notice says so. Older or no Info: the
@@ -986,6 +1137,12 @@ impl App {
         let key = unique_key();
         // Execution helper generates the label after resolving the directory.
         let name = String::new();
+        // Claude's account for this folder (remembered, or a design site's default). It
+        // comes only from an Info that listed `claude-accounts-v1`, so an older helper is
+        // never sent one it would ignore.
+        let claude_account = (provider == crate::model::CLAUDE.id)
+            .then(|| self.launch_account(d, &directory))
+            .flatten();
         let spec = CreateSession {
             key: key.clone(),
             directory,
@@ -993,6 +1150,7 @@ impl App {
             name,
             resume,
             resume_pick: pick,
+            claude_account: claude_account.clone(),
         };
         self.creating = self.send(
             d,
@@ -1005,7 +1163,13 @@ impl App {
         self.set_notice_as(
             NoticeKind::Warning,
             if self.creating {
-                format!("Creating {provider} on {}…", identity(&self.devices[d]))
+                match &claude_account {
+                    Some(a) => format!(
+                        "Creating {provider} as {a} on {}…",
+                        identity(&self.devices[d])
+                    ),
+                    None => format!("Creating {provider} on {}…", identity(&self.devices[d])),
+                }
             } else {
                 "Request queue busy · retry shortly".into()
             },

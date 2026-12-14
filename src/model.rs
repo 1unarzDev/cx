@@ -105,6 +105,12 @@ pub struct CreateSession {
     /// most recent session. Ignored unless `resume` is set.
     #[serde(default)]
     pub resume_pick: bool,
+    /// Claude only: start through `cdesign @<account>` (a claude.ai login kept in
+    /// `~/.claude-design/<account>`) instead of the device's plain `claude`. Sent only to a
+    /// helper with `claude-accounts-v1`; an older helper would ignore it and start plain
+    /// Claude, so the viewer and CLI refuse instead of sending it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_account: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", content = "args", rename_all = "snake_case")]
@@ -218,6 +224,14 @@ pub enum Operation {
     /// absolute paths: the launch folder list's candidates. Helper capability
     /// `recent-folders-v1`; empty when zoxide is missing. Older helpers reject it.
     RecentFolders,
+    /// When each folder last had a conversation of `provider`, in seconds since the
+    /// epoch (file modification times only; transcripts are never read). Folders with
+    /// none, or agents whose history cx can't date, are left out. Helper capability
+    /// `agent-history-v1`.
+    AgentHistory {
+        provider: String,
+        dirs: Vec<String>,
+    },
     /// Move a terminal started outside CX into the managed tmux server.
     AdoptSession {
         id: String,

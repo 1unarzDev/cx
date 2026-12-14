@@ -69,6 +69,16 @@ impl From<&App> for ViewModel {
                         format!("{verb}{agent} on {} in", safe_label(&app.devices[d].name))
                     }
                 }),
+            palette_pick: app.launch_where.is_some_and(|(_, agent, _)| {
+                crate::model::agent(agent).is_some_and(|a| a.resume_pick.is_some())
+            }),
+            palette_account: app.launch_where.is_some_and(|(d, agent, _)| {
+                agent == crate::model::CLAUDE.id
+                    && app
+                        .claude_accounts
+                        .get(&d)
+                        .is_some_and(|(a, _)| !a.is_empty())
+            }),
         };
         let view = screen(app, &state, &mut caps);
         let motion = app.motion.motion(std::time::Instant::now(), |id| {

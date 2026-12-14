@@ -427,6 +427,8 @@ pub(super) enum PaletteTarget {
     /// Start the agent the palette asks for (`launch_where`) in this folder (as
     /// `launch_dir` spells it: `~` or an encoded path).
     Launch(usize, String),
+    /// Continue that agent's latest conversation in this folder (the row under it).
+    LaunchResume(usize, String),
 }
 #[derive(Clone, Debug)]
 pub(super) struct PaletteItem {
@@ -455,19 +457,57 @@ impl App {
     /// Every palette source: sessions on all devices, valid actions, goto,
     /// devices and recently used folders. Unranked.
     pub(super) fn palette_sources(&self) -> Vec<PaletteItem> {
-        if let Some((d, _, _)) = self.launch_where {
-            return self
-                .where_folders(d)
+        if let Some((d, agent, resume)) = self.launch_where {
+            let now = transport::now();
+            let accounts = agent == crate::model::CLAUDE.id
+                && self
+                    .claude_accounts
+                    .get(&d)
+                    .is_some_and(|(a, _)| !a.is_empty());
+            let mut rows = Vec::new();
+            for (dir, label, why) in self.where_folders(d) {
+                let account = accounts.then(|| self.launch_account(d, &dir)).flatten();
+                let as_account = account.map(|a| format!("as {a}"));
+                let detail = [
+                    Some(why.to_string()).filter(|w| !w.is_empty()),
+                    as_account.clone(),
+                ]
                 .into_iter()
-                .map(|(dir, label, detail)| PaletteItem {
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+                let last = (!resume)
+                    .then(|| self.last_conversation(d, agent, &dir))
+                    .flatten();
+                rows.push(PaletteItem {
                     section: "Start in",
                     id: format!("where:{}:{dir}", self.devices[d].id),
-                    label,
-                    detail: detail.into(),
+                    label: label.clone(),
+                    detail,
                     key: "Enter".into(),
-                    target: PaletteTarget::Launch(d, dir),
-                })
-                .collect();
+                    target: PaletteTarget::Launch(d, dir.clone()),
+                });
+                // The same label keeps it beside its folder however the list is filtered.
+                if let Some(at) = last {
+                    let detail = [
+                        Some(format!("continue last · {}", ago(now.saturating_sub(at)))),
+                        as_account,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                    rows.push(PaletteItem {
+                        section: "Start in",
+                        id: format!("where-resume:{}:{dir}", self.devices[d].id),
+                        label,
+                        detail,
+                        key: "↻".into(),
+                        target: PaletteTarget::LaunchResume(d, dir),
+                    });
+                }
+            }
+            return rows;
         }
         let mut items = self.palette_pins();
         let mut folders: Vec<(usize, String)> = Vec::new();
@@ -798,6 +838,13 @@ impl App {
                     self.quick_launch(d, dir, agent, resume);
                 }
             }
+            PaletteTarget::LaunchResume(d, dir) => {
+                self.input = None;
+                self.text.clear();
+                if let Some((_, agent, _)) = self.launch_where.take() {
+                    self.quick_launch(d, dir, agent, true);
+                }
+            }
             PaletteTarget::Run => {}
         }
     }
@@ -936,5 +983,15 @@ impl App {
             id: "run".into(),
             target: PaletteTarget::Run,
         }
+    }
+}
+
+/// A short age for continue rows: `just now`, `5m ago`, `3h ago`, `2d ago`.
+fn ago(secs: u64) -> String {
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
     }
 }

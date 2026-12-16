@@ -2579,6 +2579,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
         let sel = app.map_selection();
         app.motion.track(sel.as_deref(), now);
         app.motion.track_root(app.map_root().as_deref(), now);
+        app.motion.track_pop(app.outside_focused(), now);
         dirty |= app.motion.animating(now);
         // The map's ambient life: a frame per tick while it plays.
         dirty |= app.motion.ambient_due(now);

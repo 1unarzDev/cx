@@ -416,9 +416,11 @@ impl App {
             }
         }
     }
-    /// Focus SESSIONS on its last tile (else its first; nothing when none runs).
+    /// Focus SESSIONS on its last tile (else its first; nothing when none runs). The
+    /// OUTSIDE CX popup closes.
     pub(super) fn focus_sessions(&mut self, d: usize) {
         self.device_link = None;
+        self.outside_open = None;
         let tiles: Vec<String> = self
             .slot_sessions(d)
             .iter()
@@ -464,17 +466,16 @@ impl App {
             return false;
         };
         self.leave_sessions();
+        self.outside_open = None;
         self.device_link = Some(n);
         true
     }
-    /// `U`: open OUTSIDE CX with the focus on its first row, or fold it back into its
-    /// rule, the focus back on the tiles.
+    /// `U`: open the OUTSIDE CX popup on its first row, or close it, the focus back
+    /// on the tile it left. (Only `U`, its chip, or a tap opens it: the panels never
+    /// step into it.)
     pub(super) fn toggle_outside(&mut self, d: usize) {
-        if self.outside_open == Some(d) && self.panel() != Panel::Sessions {
-            self.outside_open = None;
+        if self.outside_open == Some(d) && self.panel() == Panel::Outside {
             self.focus_sessions(d);
-        } else if self.outside_open == Some(d) {
-            self.focus_outside(d, false);
         } else if !self.focus_outside(d, false) {
             self.set_notice(format!(
                 "Nothing runs outside cx on {}",
@@ -483,12 +484,13 @@ impl App {
         }
     }
     /// Ctrl+j / Tab (`step` 1) or Ctrl+k / Shift+Tab (-1): the next panel the screen
-    /// has, SESSIONS, OUTSIDE CX, LINKS, round.
+    /// has, SESSIONS then LINKS, round. (OUTSIDE CX is a popup `U` opens, never a
+    /// panel on the way: from it, these close it.)
     pub(super) fn cycle_panel(&mut self, d: usize, step: isize) {
-        let mut order = vec![Panel::Sessions];
-        if !self.outside_rows(d).is_empty() {
-            order.push(Panel::Outside);
+        if self.panel() == Panel::Outside {
+            return self.focus_sessions(d);
         }
+        let mut order = vec![Panel::Sessions];
         let own = format!("device:{}", dev_id(d));
         if self
             .nav
@@ -527,7 +529,7 @@ impl App {
             .selected_session()
             .and_then(|(_, s)| rows.iter().position(|k| *k == workspaces::runtime_key(&s)))
             .unwrap_or(0);
-        // (Its ends stay put: Ctrl+k or Esc goes back to the tiles, Ctrl+j on to LINKS.)
+        // (Its ends stay put: Esc, `U` or Tab closes it.)
         if (dy < 0 && at == 0) || (dy > 0 && at + 1 >= rows.len()) {
         } else if dy != 0 {
             let next = if dy < 0 { at - 1 } else { at + 1 };
@@ -1569,10 +1571,7 @@ impl App {
             // another device's screen for this one's. (This device's own screen is the
             // top: Esc stays.)
             KeyCode::Esc => {
-                if self.panel() == Panel::Outside {
-                    self.outside_open = None;
-                    self.focus_sessions(d);
-                } else if self.device_link.is_some() {
+                if self.panel() == Panel::Outside || self.device_link.is_some() {
                     self.focus_sessions(d);
                 } else if d != self.local_index() {
                     self.go_home();

@@ -423,11 +423,27 @@ struct Input {
 }
 /// Someone who typed into a session this recently may still be writing there.
 const TYPING: u64 = 5;
+/// How long `cx send` waits for a person's typing or draft to clear.
+const DRAFT_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether Claude's input box holds text someone wrote: the live input row (`❯` and a
+/// no-break space; echoed prompts above use a plain space) has text after it, and the
+/// cursor is past the prompt (a dim placeholder leaves it at the prompt).
+pub fn has_draft(view: &serde_json::Value) -> bool {
+    let lines = lines_of(view);
+    let Some(row) = lines.iter().rposition(|l| l.starts_with("❯\u{a0}")) else {
+        return false;
+    };
+    let text = lines[row]["❯\u{a0}".len()..].trim();
+    let (x, y) = (view["cursor_x"].as_u64(), view["cursor_y"].as_u64());
+    let cursor_at_prompt = y == Some(row as u64) && x.is_some_and(|x| x <= 2);
+    !text.is_empty() && !cursor_at_prompt
+}
 
 /// Deliver input to a checked session. Returns the bytes sent (for `--dry-run`, the
 /// bytes it would send).
 fn deliver(d: &Device, s: &Session, input: &Input, dry_run: bool) -> Result<Vec<u8>> {
-    let view = preview(d, s, false)?;
+    let mut view = preview(d, s, false)?;
     let pane = view["pane_id"]
         .as_str()
         .context("the session shows no pane")?
@@ -437,13 +453,32 @@ fn deliver(d: &Device, s: &Session, input: &Input, dry_run: bool) -> Result<Vec<
         "{} is this terminal itself; nothing sent",
         s.id
     );
-    if let Some(age) = view["typed_seconds"].as_u64().filter(|a| *a < TYPING) {
-        anyhow::ensure!(
-            input.force || dry_run,
-            "someone typed into {} {age} s ago and may still be writing: retry shortly, \
-             or --force; nothing sent",
-            s.id
-        );
+    // A person typing, or a draft they left in Claude's input box: wait (bounded) for
+    // it to clear rather than typing into or submitting what they wrote.
+    let busy = |view: &serde_json::Value| -> Option<String> {
+        if let Some(age) = view["typed_seconds"].as_u64().filter(|a| *a < TYPING) {
+            return Some(format!("someone typed into {} {age} s ago", s.id));
+        }
+        (s.provider == "claude" && s.activity.as_deref() != Some("waiting") && has_draft(view))
+            .then(|| format!("{} has a draft in its input box", s.id))
+    };
+    if !input.force && !dry_run {
+        let start = Instant::now();
+        while let Some(why) = busy(&view) {
+            anyhow::ensure!(
+                start.elapsed() < DRAFT_WAIT,
+                "{why} (waited {} s): the person there may still be writing; retry later, \
+                 or --force; nothing sent",
+                DRAFT_WAIT.as_secs()
+            );
+            std::thread::sleep(Duration::from_secs(1));
+            view = preview(d, s, false)?;
+            anyhow::ensure!(
+                view["pane_id"].as_str() == Some(pane.as_str()),
+                "{}: its pane changed; nothing sent",
+                s.id
+            );
+        }
     }
     let mut parts: Vec<Vec<u8>> = Vec::new();
     if let Some(text) = &input.text {
@@ -538,18 +573,203 @@ pub fn send(
     Ok(())
 }
 
-/// `cx read ID [--lines N] [--scrollback]`: any managed session, by exact id.
+/// Whether this terminal started `id` on `d` with `--detach` (it may read its log).
+fn owns(d: &Device, id: &str) -> bool {
+    let me = caller();
+    owned_list().is_ok_and(|l| {
+        l.iter()
+            .any(|o| o.device == d.id && o.id == id && o.owner == me)
+    })
+}
+
+/// The digest of an owned agent's own log, or why there is none (then the screen is
+/// read instead).
+fn session_log(
+    d: &Device,
+    s: &Session,
+    since: Option<String>,
+    limit: Option<usize>,
+) -> std::result::Result<serde_json::Value, String> {
+    if !owns(d, &s.id) {
+        return Err("not started here with --detach".into());
+    }
+    if !matches!(s.provider.as_str(), "claude" | "codex") {
+        return Err(format!("{} keeps no log", s.provider));
+    }
+    if d.target.is_some() {
+        let has = |caps: Vec<String>| caps.iter().any(|c| c == "session-log-v1");
+        if !capabilities(d).is_ok_and(has) && !fresh_capabilities(d).is_ok_and(has) {
+            return Err(format!("{} needs a newer cx to read logs", d.name));
+        }
+    }
+    transport::request(
+        d,
+        Operation::SessionLog {
+            id: s.id.clone(),
+            since,
+            limit,
+        },
+    )
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// How long ago an RFC 3339 time was, when it parses and is recent.
+fn age(at: Option<&str>) -> Option<u64> {
+    let then = crate::session_log::epoch(at?)?;
+    let age = transport::now().checked_sub(then)?;
+    (age < 86_400).then_some(age)
+}
+fn ago(seconds: u64) -> String {
+    match seconds {
+        s if s < 120 => format!("{s}s"),
+        s if s < 7200 => format!("{}m", s / 60),
+        s => format!("{}h", s / 3600),
+    }
+}
+
+/// The digest as text: a header (state, and the call still running), one line per
+/// entry, the last thing said in full, and the cursor for `--since`.
+pub fn log_text(name: &str, s: &Session, log: &serde_json::Value) -> Vec<String> {
+    use crate::session_log::one_line;
+    let entries = log["entries"].as_array().cloned().unwrap_or_default();
+    let text = |e: &serde_json::Value| e["text"].as_str().unwrap_or("").to_owned();
+    let mut header = format!(
+        "{name} · {} · {}",
+        s.provider,
+        s.activity.as_deref().unwrap_or("unknown")
+    );
+    if let Some(p) = entries.iter().rev().find(|e| e["pending"] == true) {
+        header += &format!(
+            " · {}: {}",
+            p["tool"].as_str().unwrap_or("tool"),
+            one_line(&text(p), 80)
+        );
+        if let Some(a) = age(p["at"].as_str()) {
+            header += &format!(" ({})", ago(a));
+        }
+    }
+    let mut out = vec![header];
+    if log["reset"] == true {
+        out.push("(a new conversation started since that cursor)".into());
+    }
+    if log["truncated"] == true {
+        out.push("(older entries left out)".into());
+    }
+    if entries.is_empty() {
+        out.push("(nothing new)".into());
+    }
+    let last_said = entries.iter().rposition(|e| e["kind"] == "said");
+    for (i, e) in entries.iter().enumerate() {
+        let t = text(e);
+        let tool = e["tool"].as_str().unwrap_or("tool");
+        match e["kind"].as_str().unwrap_or("") {
+            "prompt" => out.push(format!("> {}", one_line(&t, 200))),
+            "said" if Some(i) == last_said => {
+                out.extend(
+                    t.lines()
+                        .enumerate()
+                        .map(|(n, l)| format!("{}{l}", if n == 0 { "• " } else { "  " })),
+                );
+            }
+            "said" => out.push(format!("• {}", one_line(&t, 200))),
+            "tool" => out.push(format!(
+                "$ {tool}: {}{}",
+                one_line(&t, 160),
+                if e["pending"] == true {
+                    "  (running)"
+                } else {
+                    ""
+                }
+            )),
+            "result" => {
+                let mark = match e["ok"].as_bool() {
+                    Some(true) => "ok",
+                    Some(false) => "error",
+                    None => "done",
+                };
+                let body = t.replace('\n', " ⏎ ");
+                out.push(format!(
+                    "  {mark}{}{}",
+                    if body.is_empty() { "" } else { ": " },
+                    one_line(&body, 160)
+                ));
+            }
+            _ => {}
+        }
+    }
+    out.push(format!("cursor {}", log["cursor"].as_str().unwrap_or("")));
+    out
+}
+
+/// `cx read ID [-n N] [--screen [--scrollback]] [--json] [--since CURSOR]`: a session
+/// this terminal started, from its agent's own log; any other managed session (or with
+/// --screen) its screen, by exact id.
+#[allow(clippy::too_many_arguments)]
 pub fn read(
     id: &str,
     lines: Option<usize>,
     scrollback: bool,
+    screen: bool,
+    json: bool,
+    since: Option<String>,
     device: Option<String>,
 ) -> Result<()> {
     let (d, id) = target(id, device)?;
     let id = id.as_str();
-    require_capability(&d)?;
     let s = find(&d, id)?.with_context(|| format!("no session {id} (exact ids: `cx sessions`)"))?;
-    for line in screen_text(&lines_of(&preview(&d, &s, scrollback)?), lines) {
+    let name = if s.name.is_empty() {
+        s.id.clone()
+    } else {
+        crate::ui::safe_label(&s.name)
+    };
+    let why = if screen || scrollback {
+        "--screen".to_owned()
+    } else {
+        match session_log(&d, &s, since.clone(), lines) {
+            Ok(log) => {
+                if json {
+                    let mut v = log;
+                    v["id"] = serde_json::json!(s.id);
+                    v["name"] = serde_json::json!(s.name);
+                    v["activity"] = serde_json::json!(s.activity);
+                    v["source"] = serde_json::json!("log");
+                    println!("{v}");
+                } else {
+                    for line in log_text(&name, &s, &log) {
+                        println!("{line}");
+                    }
+                }
+                return Ok(());
+            }
+            Err(why) => why,
+        }
+    };
+    anyhow::ensure!(
+        since.is_none() || screen,
+        "--since reads a log, and {id} has none here ({why})"
+    );
+    require_capability(&d)?;
+    let screen_lines = screen_text(&lines_of(&preview(&d, &s, scrollback)?), lines);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "id": s.id, "name": s.name, "activity": s.activity,
+                "source": "screen", "why": why, "lines": screen_lines,
+            })
+        );
+        return Ok(());
+    }
+    // Only an agent that keeps a log says why its screen came instead; a shell's
+    // screen is what it is.
+    if !screen && !scrollback && matches!(s.provider.as_str(), "claude" | "codex") {
+        println!(
+            "{name} · {} · {} (screen: {why})",
+            s.provider,
+            s.activity.as_deref().unwrap_or("unknown")
+        );
+    }
+    for line in screen_lines {
         println!("{line}");
     }
     Ok(())
@@ -633,6 +853,8 @@ pub struct Outcome {
     pub matched: Option<String>,
     pub session: Option<Session>,
     pub error: Option<String>,
+    /// The last thing the agent said, from its own log (sessions started here).
+    pub last: Option<String>,
 }
 impl Outcome {
     fn json(&self) -> serde_json::Value {
@@ -649,6 +871,9 @@ impl Outcome {
         if let Some(e) = &self.error {
             v["error"] = serde_json::json!(e);
         }
+        if let Some(l) = &self.last {
+            v["last"] = serde_json::json!(l);
+        }
         v
     }
     fn code(&self) -> i32 {
@@ -657,6 +882,57 @@ impl Outcome {
             "gone" => 3,
             "error" => 1,
             _ => 0,
+        }
+    }
+}
+
+/// How long an agent reporting idle may still be finishing its turn in its log.
+const TURN_GRACE: Duration = Duration::from_secs(5);
+
+/// Whether a log digest ends a turn: its last entry is something the agent said.
+/// None when it holds no entries.
+pub fn turn_ended(log: &serde_json::Value) -> Option<bool> {
+    let last = log["entries"].as_array()?.last()?;
+    Some(last["kind"] == "said")
+}
+
+/// [`wait_settled`], and for an agent this caller started, a turn its own log shows
+/// ended. Claude can report idle for a moment around a tool's result, before its
+/// next step is written: an idle whose log still ends in a tool call or result gets
+/// [`TURN_GRACE`] to finish, and waits again if the agent reports running.
+fn settled_turn(
+    d: &Device,
+    id: &str,
+    quiet: u64,
+    timeout: Duration,
+    start: Instant,
+) -> Result<Waited> {
+    loop {
+        let left = timeout.saturating_sub(start.elapsed());
+        let (s, state) = match wait_settled(d, id, quiet, left)? {
+            Waited::Done(s, state) => (s, state),
+            other => return Ok(other),
+        };
+        if state != "idle" {
+            return Ok(Waited::Done(s, state));
+        }
+        let grace = Instant::now();
+        loop {
+            let ended = session_log(d, &s, None, Some(1))
+                .ok()
+                .and_then(|log| turn_ended(&log));
+            if ended != Some(false) || grace.elapsed() >= TURN_GRACE {
+                return Ok(Waited::Done(s, state));
+            }
+            std::thread::sleep(poll(d));
+            match find(d, id)? {
+                None => return Ok(Waited::Gone),
+                Some(now) if now.activity.as_deref() == Some("running") => break,
+                Some(_) => {}
+            }
+            if start.elapsed() >= timeout {
+                return Ok(Waited::Timeout(Some(s)));
+            }
         }
     }
 }
@@ -670,12 +946,17 @@ fn wait_one(d: &Device, id: &str, quiet: u64, timeout: Duration, text: Option<&s
         matched: None,
         session: None,
         error: None,
+        last: None,
     };
     let result = (|| -> Result<()> {
         let Some(text) = text else {
-            match wait_settled(d, id, quiet, timeout)? {
+            let start = Instant::now();
+            match settled_turn(d, id, quiet, timeout, start)? {
                 Waited::Done(s, state) => {
                     out.state = state.into();
+                    out.last = session_log(d, &s, None, Some(50))
+                        .ok()
+                        .and_then(|log| log["last_said"].as_str().map(str::to_owned));
                     out.session = Some(s);
                 }
                 Waited::Gone => out.state = "gone".into(),
@@ -1710,6 +1991,65 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_is_text_in_the_input_row_with_the_cursor_past_the_prompt() {
+        let view = |row: &str, x: u64| {
+            serde_json::json!({
+                "lines": ["❯ Run the tests (an echoed prompt)", "", "─────", row, "─────"],
+                "cursor_x": x, "cursor_y": 3,
+            })
+        };
+        assert!(has_draft(&view("❯\u{a0}DRAFT typed by a person   ", 25)));
+        assert!(!has_draft(&view("❯\u{a0}                ", 2)));
+        // A dim placeholder: text, but the cursor waits at the prompt.
+        assert!(!has_draft(&view("❯\u{a0}Try \"fix the tests\"", 2)));
+        // A screen without Claude's input row (a shell, a menu).
+        assert!(!has_draft(
+            &serde_json::json!({"lines": ["$ ls"], "cursor_x": 4, "cursor_y": 0})
+        ));
+    }
+
+    #[test]
+    fn a_log_digest_reads_as_short_lines_with_the_running_call_up_top() {
+        let mut s = session(Some("running"), Some(0));
+        s.provider = "claude".into();
+        let log = serde_json::json!({
+            "cursor": "c:10",
+            "entries": [
+                {"kind": "prompt", "text": "Fix it"},
+                {"kind": "said", "text": "Looking."},
+                {"kind": "tool", "tool": "Bash", "text": "cargo test", "pending": false},
+                {"kind": "result", "tool": "Bash", "ok": false, "text": "a\n… 3 lines …\nb"},
+                {"kind": "said", "text": "Two lines\nof answer"},
+                {"kind": "tool", "tool": "Edit", "text": "/r/a.rs", "pending": true},
+            ],
+        });
+        let out = log_text("W1", &s, &log);
+        assert_eq!(
+            out,
+            [
+                "W1 · claude · running · Edit: /r/a.rs",
+                "> Fix it",
+                "• Looking.",
+                "$ Bash: cargo test",
+                "  error: a ⏎ … 3 lines … ⏎ b",
+                "• Two lines",
+                "  of answer",
+                "$ Edit: /r/a.rs  (running)",
+                "cursor c:10",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turn_ends_with_what_the_agent_said_not_a_tool_result() {
+        let log = |kinds: &[&str]| serde_json::json!({"entries": kinds.iter().map(|k| serde_json::json!({"kind": k})).collect::<Vec<_>>()});
+        assert_eq!(turn_ended(&log(&["tool", "result", "said"])), Some(true));
+        assert_eq!(turn_ended(&log(&["said", "tool", "result"])), Some(false));
+        assert_eq!(turn_ended(&log(&["said", "tool"])), Some(false));
+        assert_eq!(turn_ended(&log(&[])), None);
+    }
+
+    #[test]
     fn keys_are_a_fixed_set() {
         assert_eq!(key_bytes("Enter").unwrap(), b"\r");
         assert_eq!(key_bytes("esc").unwrap(), b"\x1b");
@@ -1855,6 +2195,9 @@ mod tests {
             "cx compact",
             "cx handoff",
             "cx kill",
+            "--since",
+            "--screen",
+            "SendMessage",
         ] {
             assert!(SKILL.contains(verb), "{verb}");
         }

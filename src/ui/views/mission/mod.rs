@@ -41,6 +41,9 @@ pub struct Drawn {
     /// SESSIONS' scroll after this frame (None: no device's tiles drawn); the app
     /// hands it back as `LabCaps::scroll` on the next.
     pub scroll: Option<super::TileScroll>,
+    /// A device's LINKS as drawn: (`TileScroll::id` of the device, the list rather
+    /// than the map); the app's clock hands it back as `Motion::links`.
+    pub links: Option<(u64, bool)>,
 }
 
 /// The production entry point: one draw that also returns the frame's targets.
@@ -60,6 +63,7 @@ pub fn render(
         moves: cx.moves.into_inner(),
         tile_cols: cx.tile_cols.get(),
         scroll: cx.scroll.get(),
+        links: cx.links.get(),
     }
 }
 
@@ -309,6 +313,8 @@ pub(super) struct Cx<'a> {
     pub tile_cols: std::cell::Cell<usize>,
     /// See `Drawn::scroll`.
     pub scroll: std::cell::Cell<Option<super::TileScroll>>,
+    /// See `Drawn::links`.
+    pub links: std::cell::Cell<Option<(u64, bool)>>,
 }
 
 impl<'a> Cx<'a> {
@@ -324,6 +330,7 @@ impl<'a> Cx<'a> {
             on_device: std::cell::Cell::new(false),
             tile_cols: std::cell::Cell::new(0),
             scroll: std::cell::Cell::new(None),
+            links: std::cell::Cell::new(None),
         }
     }
 

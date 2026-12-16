@@ -2586,9 +2586,9 @@ fn backspace_stops_an_outside_agent_through_stop_external() {
     a.providers
         .insert(1, (vec!["stop-agent-session-v1".into()], transport::now()));
     a.open_device(1);
-    // Outside-cx terminals are OUTSIDE CX rows, never tiles: Ctrl+j opens it on its row.
+    // Outside-cx terminals are OUTSIDE CX rows, never tiles: `U` opens it on its row.
     assert!(a.slot_sessions(1).is_empty());
-    a.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+    press(&mut a, 'U');
     assert!(a.outside_focused());
     assert!(a.slot_sessions(1).is_empty());
     assert!(a
@@ -2659,10 +2659,10 @@ fn cx_starts_on_this_device_and_a_picker_handoff_lands_there_too() {
     assert_eq!((a.view, a.device), (View::Work, a.local_index() + 1));
 }
 
-/// Outside-cx terminals never take a tile or a key: they are OUTSIDE CX's rows, under
-/// the tiles, folded to a `U N outside` chip at the SESSIONS rule's end (no row of
-/// their own) until `U` (or Down, or Tab) opens it on its first row;
-/// Esc folds it and gives the tiles the focus back, on the tile it left.
+/// Outside-cx terminals never take a tile or a key, nor a panel of their own: a
+/// `U N outside` chip at the SESSIONS rule's end until `U` opens them as a popup over
+/// the screen, on its first row; Esc (or `U` again) closes it, the tiles' focus back
+/// on the tile it left; leaving the device closes it.
 #[test]
 fn outside_terminals_list_in_their_own_panel_never_tiles() {
     let (mut a, _rx) = queued_app();
@@ -2682,13 +2682,9 @@ fn outside_terminals_list_in_their_own_panel_never_tiles() {
     let text = draw(&a, 120, 40);
     let rule = text.lines().find(|l| l.contains("SESSIONS")).unwrap_or("");
     assert!(rule.contains("U 1 outside"), "{text}");
-    assert!(
-        !text.contains("OUTSIDE CX"),
-        "folded: no row of its own\n{text}"
-    );
+    assert!(!text.contains("outside cx on"), "closed: no popup\n{text}");
     assert!(!text.contains("/home/bob/api"), "{text}");
-    // `U` opens it on its row (the keys of the tiles unchanged); one-row entries carry
-    // no bar (the picked one is washed and bold), nor does their title.
+    // `U` opens it on its row (the keys of the tiles unchanged).
     press(&mut a, 'd');
     a.pending_attach = None;
     a.attach_check = None;
@@ -2696,23 +2692,21 @@ fn outside_terminals_list_in_their_own_panel_never_tiles() {
     press(&mut a, 'U');
     assert!(a.outside_focused());
     assert_eq!(keys(&a), managed, "an outside terminal took a key");
-    let text = draw(&a, 120, 40);
+    let text = settled(&a, 120, 40);
     let row = text.lines().find(|l| l.contains("~/api")).unwrap_or("");
-    assert!(!row.contains("▌") && row.contains("claude"), "{text}");
+    assert!(row.contains("claude"), "{text}");
     assert!(
         text.lines()
-            .any(|l| l.contains("OUTSIDE CX") && l.contains("hide") && !l.contains("▌")),
+            .any(|l| l.contains("outside cx on") && l.contains("1 terminal")),
         "{text}"
     );
+    assert!(text.contains("esc close"), "{text}");
     if std::env::var_os("CX_PRINT").is_some() {
         for (w, h) in [(120, 40), (80, 24), (40, 30)] {
-            println!("{w}x{h}\n{}\n", draw(&a, w, h));
+            println!("{w}x{h}\n{}\n", settled(&a, w, h));
         }
     }
-    // Its rows sit under the start row, never among the tiles.
-    let at = |needle: &str| text.lines().position(|l| l.contains(needle)).unwrap();
-    assert!(at("~/api") > at("start"), "{text}");
-    // Esc folds it, the focus back on the tile it left; `U` twice opens and folds.
+    // Esc closes it, the focus back on the tile it left; `U` twice opens and closes.
     a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(!a.outside_focused());
     assert_eq!(a.selected_session().map(|(_, s)| s.id), tile);
@@ -2721,7 +2715,7 @@ fn outside_terminals_list_in_their_own_panel_never_tiles() {
     press(&mut a, 'U');
     assert!(!a.outside_focused());
     assert_eq!(a.selected_session().map(|(_, s)| s.id), tile);
-    // Leaving the device folds it.
+    // Leaving the device closes it.
     press(&mut a, 'U');
     a.open_picker();
     a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -2742,12 +2736,19 @@ fn tab_cycles_panels_and_the_focus_is_never_lost() {
     let _ = draw(&a, 120, 40);
     let tile = a.selected_session().map(|(_, s)| s.id);
     assert_eq!(a.panel(), Panel::Sessions);
-    a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    // OUTSIDE CX is never a panel on the way (only `U` opens it): Tab and Shift+Tab
+    // go round SESSIONS and LINKS.
+    for _ in 0..3 {
+        a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_ne!(a.panel(), Panel::Outside, "Tab stepped into OUTSIDE CX");
+    }
+    a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    press(&mut a, 'U');
     assert_eq!(a.panel(), Panel::Outside);
     a.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
     assert!(!a.peek, "a plain terminal has no screen to peek");
     a.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
-    assert_eq!(a.panel(), Panel::Sessions);
+    assert_eq!(a.panel(), Panel::Sessions, "Shift+Tab closes it");
     assert_eq!(a.selected_session().map(|(_, s)| s.id), tile);
     let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
     for _ in 0..4 {
@@ -2766,8 +2767,8 @@ fn tab_cycles_panels_and_the_focus_is_never_lost() {
     // (Chords are the keymap's: Ctrl+s is not the session on `s`.)
     a.key(ctrl('s'));
     assert!(a.pending_attach.is_none() && a.view == View::Work);
-    a.key(ctrl('j'));
-    assert_eq!(a.panel(), Panel::Outside, "Ctrl+j: the next panel");
+    press(&mut a, 'U');
+    assert_eq!(a.panel(), Panel::Outside, "U: the popup");
     for key in [
         KeyCode::Up,
         KeyCode::Down,
@@ -2778,7 +2779,7 @@ fn tab_cycles_panels_and_the_focus_is_never_lost() {
         assert_eq!(a.panel(), Panel::Outside, "{key:?} stays in OUTSIDE CX");
     }
     a.key(ctrl('k'));
-    assert_eq!(a.panel(), Panel::Sessions, "Ctrl+k: the panel before");
+    assert_eq!(a.panel(), Panel::Sessions, "Ctrl+k closes it");
     assert_eq!(
         a.selected_session().map(|(_, s)| s.id),
         tile,
@@ -3132,22 +3133,33 @@ fn a_typed_path_lists_its_folders_fuzzy_and_asks_once() {
         ]),
     );
     let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
-    assert_eq!(rows.len(), 3, "{rows:?}");
-    assert!(rows.contains(&"/srv/robot-arm".into()) && rows.contains(&"/srv/robin-link".into()));
-    assert_eq!(rows[2], "/srv");
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(
+        rows[..2].contains(&"/srv/robot-arm".into())
+            && rows[..2].contains(&"/srv/robin-link".into())
+    );
+    // Dot-folders are listed too, after the others.
+    assert_eq!(rows[2], "/srv/.robots");
+    assert_eq!(rows[3], "/srv");
     // A dot typed after the `/` shows the dot-folders.
     a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
     type_text(&mut a, "/srv/.r");
     assert!(where_asked(&rx).is_empty(), "the listing is kept");
     let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
     assert_eq!(rows[0], "/srv/.robots");
-    // Nothing after the `/`: the folder itself first, then its folders.
+    // Nothing after the `/`: the folder itself first, then its folders, dot-folders last.
     a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
     a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
     let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
     assert_eq!(
         rows,
-        ["/srv", "/srv/nebula", "/srv/robot-arm", "/srv/robin-link"]
+        [
+            "/srv",
+            "/srv/nebula",
+            "/srv/robot-arm",
+            "/srv/robin-link",
+            "/srv/.robots"
+        ]
     );
     let text = draw(&a, 120, 40);
     assert!(text.contains("tab complete"), "{text}");
@@ -3213,12 +3225,10 @@ fn a_bare_word_finds_folders_in_the_launch_folder_and_the_home() {
         ["/home/me/cx", "/work/proj/cx-notes"],
         "{rows:?}"
     );
-    assert!(
-        !rows
-            .iter()
-            .any(|r| r.ends_with(".cx") || r.ends_with(".txt")),
-        "{rows:?}"
-    );
+    assert!(!rows.iter().any(|r| r.ends_with(".txt")), "{rows:?}");
+    // Dot-folders are listed too, after the others.
+    let at = |name: &str| rows.iter().position(|r| r == name);
+    assert!(at("/home/me/.cx") > at("/home/me/docs-xc"), "{rows:?}");
     let text = draw(&a, 120, 40);
     assert!(text.contains("tab complete"), "{text}");
     a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
@@ -3316,6 +3326,32 @@ fn a_typed_home_path_lists_the_devices_home_and_tab_completes() {
     assert_eq!(a.text, "~/proj/cx/");
 }
 
+/// Dot-folders are offered too (a `.config`, a `.claude`): after the others, and first
+/// once the fragment starts with `.`.
+#[test]
+fn a_typed_path_lists_dot_folders_after_the_others() {
+    let (mut a, rx) = queued_app();
+    a.open_where(1, "claude", false);
+    let _ = rx.try_iter().count();
+    type_text(&mut a, "~/");
+    assert_eq!(where_asked(&rx), [(1, "~".to_string())]);
+    where_reply(
+        &mut a,
+        1,
+        "~",
+        "/home/bob",
+        serde_json::json!([
+            folder("/home/bob", ".config", "directory"),
+            folder("/home/bob", "proj", "directory"),
+        ]),
+    );
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(rows[..3], ["~", "~/proj", "~/.config"]);
+    type_text(&mut a, ".c");
+    let rows: Vec<String> = a.palette_view().into_iter().map(|i| i.label).collect();
+    assert_eq!(rows[0], "~/.config");
+}
+
 /// The palette and the device screen's start keys name agy as people do: `antigravity`.
 #[test]
 fn where_prompt_names_agy_antigravity() {
@@ -3397,7 +3433,7 @@ fn footer_matches_panel() {
     press(&mut a, 'U');
     let f = foot(&a);
     assert!(
-        f.contains("move in") && !f.contains("attach") && f.contains("sessions"),
+        f.contains("move in") && !f.contains("attach") && f.contains("close"),
         "{f}"
     );
 }
@@ -3684,13 +3720,13 @@ fn another_panel_keeps_the_tiles_in_view() {
     let last = a.selected_session().map(|(_, s)| s.name).unwrap();
     let before = settled(&a, 120, 40);
     assert!(before.contains(&last), "{before}");
-    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
-    assert_eq!(a.panel(), Panel::Outside, "Ctrl+Down: the next panel");
+    press(&mut a, 'U');
+    assert_eq!(a.panel(), Panel::Outside, "U: the OUTSIDE CX popup");
     let after = settled(&a, 120, 40);
     assert!(after.contains(&last), "the tiles scrolled away\n{after}");
     assert!(!after.contains("nav 0 00"), "back at the top\n{after}");
-    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
-    assert_eq!(a.panel(), Panel::Sessions, "Ctrl+Up: back");
+    a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(a.panel(), Panel::Sessions, "Esc: back");
     assert_eq!(a.selected_session().map(|(_, s)| s.name), Some(last));
 }
 

@@ -111,6 +111,22 @@ pub struct Motion {
     /// you, finishes its work; the device comes back or drops). Event-driven: a quiet
     /// fleet draws none.
     pub pings: [Option<Ping>; 4],
+    /// A device's LINKS as the last frame drew it, with how far it has come in
+    /// (thousandths, 1000 settled): a frame drawing the other form (the map where the
+    /// list was, or the list where the map was) brings it in from nothing. None: no
+    /// LINKS drawn last frame, or reduced motion.
+    pub links: Option<LinksShown>,
+    /// A popup rising into place (thousandths), None once settled.
+    pub pop: Option<u16>,
+}
+
+/// LINKS' form on a device's screen: the device (`TileScroll::id`), and whether it
+/// is the list (else the map).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinksShown {
+    pub device: u64,
+    pub list: bool,
+    pub t: u16,
 }
 
 /// One ripple: the device (index into `LabState::devices`), its progress in

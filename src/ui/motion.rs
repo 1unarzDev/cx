@@ -23,6 +23,15 @@ use super::views::{Motion, Ping, PingTone, AMBIENT_TICK};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// How long a popup takes to rise into place (its rows unrolling as it comes).
+pub(super) const POP: Duration = Duration::from_millis(180);
+
+/// How long LINKS takes to come in when it changes form (the map to its list or back).
+pub(super) const FORM: Duration = Duration::from_millis(260);
+
+/// LINKS' form as drawn (device, list) and when it began to come in (None: settled).
+type LinksSeen = ((u64, bool), Option<Instant>);
+
 /// How long a ping's ripple plays.
 pub(super) const PING: Duration = Duration::from_millis(1100);
 
@@ -158,6 +167,12 @@ pub(super) struct Clock {
     pings: Vec<(String, PingTone, Instant)>,
     /// Whether the last frame drew a ping (one more frame clears it).
     ping_drawn: bool,
+    /// LINKS' form the last frame drew (device, list) and when it began to come in
+    /// (None: settled). Written by the frame itself (`links_drawn`).
+    links: std::cell::Cell<Option<LinksSeen>>,
+    /// The OUTSIDE CX popup: whether it is open, and since when it rises (None:
+    /// settled, or closed).
+    pop: (bool, Option<Instant>),
 }
 
 /// Whether this terminal gets reduced motion (see the module comment). Over SSH a
@@ -194,7 +209,43 @@ impl Clock {
             seen: HashMap::new(),
             pings: Vec::new(),
             ping_drawn: false,
+            links: std::cell::Cell::new(None),
+            pop: (false, None),
         }
+    }
+
+    /// Whether the OUTSIDE CX popup is open this frame: opening, it rises into place
+    /// (unless motion is reduced); closing is at once.
+    pub(super) fn track_pop(&mut self, open: bool, now: Instant) {
+        if open != self.pop.0 {
+            self.pop = (open, (open && !self.reduced).then_some(now));
+        }
+    }
+
+    /// The popup rising: its progress 0..1, None once settled (or closed).
+    fn pop_progress(&self, now: Instant) -> Option<f32> {
+        let at = self.pop.1.filter(|_| self.pop.0)?;
+        let t = now.saturating_duration_since(at).as_secs_f32() / POP.as_secs_f32();
+        (t < 1.0).then_some(t.max(0.0))
+    }
+
+    /// The form of LINKS this frame drew (None: none drawn). A change of form (not of
+    /// device alone) starts it coming in from now; the frame that first drew it drew
+    /// it at the start (`views::Motion::links`), so the two meet without a flash.
+    pub(super) fn links_drawn(&self, form: Option<(u64, bool)>, now: Instant) {
+        let next = form.map(|f| match self.links.get() {
+            Some((was, at)) if was == f => (f, at),
+            Some((was, _)) if was.1 != f.1 && !self.reduced => (f, Some(now)),
+            _ => (f, None),
+        });
+        self.links.set(next);
+    }
+
+    /// LINKS coming in: its progress 0..1, None once settled.
+    fn links_progress(&self, now: Instant) -> Option<f32> {
+        let (_, at) = self.links.get()?;
+        let t = now.saturating_duration_since(at?).as_secs_f32() / FORM.as_secs_f32();
+        (t < 1.0).then_some(t.max(0.0))
     }
 
     /// Each device's pulse now (device id, pulse): a change worth it starts a ping.
@@ -344,7 +395,10 @@ impl Clock {
 
     /// True while a transition is in flight (the loop keeps drawing until it settles).
     pub(super) fn animating(&self, now: Instant) -> bool {
-        self.progress(now).is_some() || self.root_progress(now).is_some()
+        self.progress(now).is_some()
+            || self.root_progress(now).is_some()
+            || self.links_progress(now).is_some()
+            || self.pop_progress(now).is_some()
     }
 
     /// How long the loop may sleep before the next frame is due (None: settled).
@@ -373,6 +427,19 @@ impl Clock {
             m.root_t = (t * 1000.0) as u16;
         }
         m.ambient = self.ambient(now);
+        m.pop = self.pop_progress(now).map(|t| (t * 1000.0) as u16);
+        if !self.reduced {
+            m.links = self
+                .links
+                .get()
+                .map(|((device, list), _)| super::views::LinksShown {
+                    device,
+                    list,
+                    t: self
+                        .links_progress(now)
+                        .map_or(1000, |t| (t * 1000.0) as u16),
+                });
+        }
         if self.on_map {
             let live = self.pings.iter().filter_map(|(id, tone, at)| {
                 let t = now.saturating_duration_since(*at).as_secs_f32() / PING.as_secs_f32();
@@ -462,6 +529,69 @@ mod tests {
         r.track_root(Some("0"), t0);
         at(&mut r, t0, up(1, 0, 0));
         assert!(!at(&mut r, t0, up(1, 1, 0)), "reduced motion: no ripple");
+    }
+
+    /// LINKS changing form (the map to its list or back) comes in over `FORM`, from
+    /// the frame that drew it; the same form on another device, a first sight, or no
+    /// LINKS at all is no transition; reduced motion never has one.
+    #[test]
+    fn links_come_in_when_they_change_form() {
+        let t0 = Instant::now();
+        let c = Clock::new(false);
+        c.links_drawn(Some((1, false)), t0);
+        assert!(!c.animating(t0), "first sight: settled");
+        c.links_drawn(Some((1, false)), t0);
+        assert!(!c.animating(t0));
+        c.links_drawn(Some((1, true)), t0);
+        assert!(c.animating(t0), "the map became the list");
+        let m = c.motion(t0 + FORM / 2, |_| None).links.unwrap();
+        assert!(
+            m.list && m.device == 1 && (400..600).contains(&m.t),
+            "{m:?}"
+        );
+        // (Drawn again mid-way: it keeps coming in, not restarting.)
+        c.links_drawn(Some((1, true)), t0 + FORM / 2);
+        assert!(c.animating(t0 + FORM / 2));
+        assert!(!c.animating(t0 + FORM));
+        assert_eq!(c.motion(t0 + FORM, |_| None).links.unwrap().t, 1000);
+        c.links_drawn(Some((2, true)), t0 + FORM);
+        assert!(
+            !c.animating(t0 + FORM),
+            "another device's list: no change of form"
+        );
+        c.links_drawn(None, t0 + FORM);
+        c.links_drawn(Some((2, false)), t0 + FORM);
+        assert!(!c.animating(t0 + FORM), "back from another view: settled");
+
+        let r = Clock::new(true);
+        r.links_drawn(Some((1, false)), t0);
+        r.links_drawn(Some((1, true)), t0);
+        assert!(!r.animating(t0));
+        assert_eq!(r.motion(t0, |_| None).links, None);
+    }
+
+    /// The OUTSIDE CX popup rises into place over `POP` as it opens, then settles;
+    /// closing is at once; with reduced motion it is simply there.
+    #[test]
+    fn a_popup_rises_as_it_opens_and_closes_at_once() {
+        let t0 = Instant::now();
+        let mut c = Clock::new(false);
+        c.track_pop(false, t0);
+        assert!(!c.animating(t0));
+        c.track_pop(true, t0);
+        assert!(c.animating(t0));
+        assert_eq!(c.motion(t0, |_| None).pop, Some(0));
+        c.track_pop(true, t0 + POP / 2);
+        let mid = c.motion(t0 + POP / 2, |_| None).pop.unwrap();
+        assert!((400..600).contains(&mid), "{mid}");
+        assert_eq!(c.motion(t0 + POP, |_| None).pop, None);
+        assert!(!c.animating(t0 + POP));
+        c.track_pop(false, t0 + POP);
+        assert_eq!(c.motion(t0 + POP, |_| None).pop, None);
+        let mut r = Clock::new(true);
+        r.track_pop(true, t0);
+        assert!(!r.animating(t0));
+        assert_eq!(r.motion(t0, |_| None).pop, None);
     }
 
     #[test]

@@ -6,6 +6,10 @@ checks=[]
 with tempfile.TemporaryDirectory(prefix='cx-reconnect-') as tmp:
  root=pathlib.Path(tmp); state=root/'state/cx';state.mkdir(parents=True); tools=root/'bin';tools.mkdir()
  (state/'devices.json').write_text(json.dumps([dict(id='fixture',name='fixture',target='fixture',account='test',host='fixture',status='unknown',observed_at=0)]))
+ # A route search was just made: its own background probes are not this command's
+ # connections, and would land in the next mode's count.
+ import time
+ (state/'addresses.json').write_text(json.dumps({'fixture':{'searched_at':int(time.time())}}));(state/'addresses.json').chmod(0o600)
  script=tools/'ssh';script.write_text('''#!/usr/bin/env python3
 import sys,os,pathlib,json
 root=pathlib.Path(os.environ['CX_RECONNECT_FIXTURE']);mode=os.environ['CX_RECONNECT_MODE']

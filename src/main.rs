@@ -17,6 +17,7 @@ mod orphans;
 mod peer_ssh;
 mod peers;
 mod secrets;
+mod session_log;
 mod session_titles;
 mod sessions;
 mod sharing_lan;
@@ -87,6 +88,14 @@ enum Cmd {
     #[command(hide = true)]
     Prewarm {
         device: String,
+    },
+    /// Search for the fastest way to reach an enrolled device now and remember it
+    /// (started in the background by other commands).
+    #[command(hide = true)]
+    RouteSearch {
+        device: String,
+        #[arg(long)]
+        failed: bool,
     },
     Add {
         target: String,
@@ -214,15 +223,26 @@ enum Cmd {
         #[arg(short, long)]
         device: Option<String>,
     },
-    /// Print a session's screen as plain text (exact id).
+    /// What a session is doing. One you started with --detach: a digest of its agent's
+    /// own log (prompts, what it said, tool calls and results; a call still running is
+    /// marked), ending with a cursor. Any other session: its screen as plain text.
     Read {
         id: String,
-        /// Only the last N lines.
+        /// Only the last N entries (screen: lines).
         #[arg(short = 'n', long)]
         lines: Option<usize>,
-        /// Include up to 500 lines of scrollback.
+        /// Read the screen instead of the log.
+        #[arg(long)]
+        screen: bool,
+        /// With --screen: include up to 500 lines of scrollback.
         #[arg(long)]
         scrollback: bool,
+        /// Only what came after this cursor (the last line of an earlier read).
+        #[arg(long)]
+        since: Option<String>,
+        /// Print JSON: entries, cursor and state (or the screen lines).
+        #[arg(long)]
+        json: bool,
         #[arg(short, long)]
         device: Option<String>,
     },
@@ -660,6 +680,7 @@ fn info() -> Result<serde_json::Value> {
     caps.push("claude-accounts-v1");
     caps.push("launch-model-v1");
     caps.push("session-observe-v2");
+    caps.push("session-log-v1");
     let (claude_accounts, claude_account_default) = sessions::claude_accounts();
     // A relay that needs sudo can only move a terminal where a password prompt reaches
     // it: a viewer on this device. A helper reached over SSH has none, so a remote
@@ -782,6 +803,11 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
         Operation::SessionObserve { id } => {
             Ok(serde_json::json!({"session": sessions::observe(&id)?}))
         }
+        Operation::SessionLog {
+            ref id,
+            ref since,
+            limit,
+        } => session_log::read(id, since.as_deref(), limit),
         // In-process (this host): events go straight to the viewer's sink.
         Operation::Watch { sessions, pane } => sessions::watch(
             sessions,
@@ -2006,9 +2032,12 @@ fn run() -> Result<()> {
         Some(Cmd::Read {
             id,
             lines,
+            screen,
             scrollback,
+            since,
+            json,
             device,
-        }) => agent_control::read(&id, lines, scrollback, device),
+        }) => agent_control::read(&id, lines, scrollback, screen, json, since, device),
         Some(Cmd::Wait {
             ids,
             all,
@@ -2181,6 +2210,9 @@ fn run() -> Result<()> {
         Some(Cmd::Devices) => {
             println!("{}", serde_json::to_string_pretty(&store::devices()?)?);
             Ok(())
+        }
+        Some(Cmd::RouteSearch { device: d, failed }) => {
+            transport::route_search(&device(Some(d))?, failed)
         }
         Some(Cmd::Prewarm { device: d }) => {
             let replaced = transport::prewarm_blocking(&device(Some(d))?)?;

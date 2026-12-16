@@ -1,4 +1,5 @@
-//! Native structured metadata: never read transcripts or prompt text.
+//! Native structured metadata: never read transcripts or prompt text (the one
+//! transcript read, owner-scoped and explicit, is `session_log` for `cx read`).
 //! Claude exposes a PID/start-tick record; Codex uses exact open writer IDs (never cwd/recency).
 //! Antigravity (agy) and opencode expose only per-directory SQLite rows, so they
 //! are associated by the process's exact working directory (newest top-level row).

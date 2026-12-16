@@ -9,7 +9,8 @@ pub mod mission;
 pub mod state;
 
 pub use caps::{
-    ColorLevel, LabCaps, Motion, Pane, Ping, PingTone, Theme, TileScroll, Tok, AMBIENT_TICK,
+    ColorLevel, LabCaps, LinksShown, Motion, Pane, Ping, PingTone, Theme, TileScroll, Tok,
+    AMBIENT_TICK,
 };
 pub use state::*;
 

@@ -789,7 +789,7 @@ impl App {
         };
     }
     /// The palette rows while a typed path names a folder: its child folders matching
-    /// the fragment (dot-folders only for a `.` fragment), the folder itself (first when
+    /// the fragment (dot-folders after the others, first for a `.` fragment), the folder itself (first when
     /// nothing follows the last `/`), then the usual folders that match the whole query.
     /// None when the query is no path.
     pub(super) fn where_path_rows(&self) -> Option<Vec<super::actions::PaletteItem>> {
@@ -812,19 +812,19 @@ impl App {
             folders,
         }) = listing
         {
+            // Dot-folders are listed too, after the others unless a `.` asks for them.
             let dots = fragment.starts_with('.');
             let mut matched: Vec<_> = folders
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| dots || !f.3)
-                .filter_map(|(i, f)| Some((fuzzy_score(&fragment, &f.0)?, i, f)))
+                .filter_map(|(i, f)| Some((f.3 && !dots, fuzzy_score(&fragment, &f.0)?, i, f)))
                 .collect();
-            matched.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            matched.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
             rows.extend(
                 matched
                     .into_iter()
                     .take(WHERE_ROWS)
-                    .map(|(_, _, f)| item(&f.1, f.2.clone(), "")),
+                    .map(|(_, _, _, f)| item(&f.1, f.2.clone(), "")),
             );
             let here = item(path, label.clone(), "this folder");
             if fragment.is_empty() {
@@ -882,7 +882,7 @@ impl App {
             else {
                 continue;
             };
-            for (i, f) in folders.iter().enumerate().filter(|(_, f)| dots || !f.3) {
+            for (i, f) in folders.iter().enumerate() {
                 let Some(score) = fuzzy_score(&word, &f.0) else {
                     continue;
                 };
@@ -890,7 +890,16 @@ impl App {
                     continue;
                 }
                 let name = f.0.to_lowercase();
-                let row = (name != lower, at, -score, i, f.1.clone(), f.2.clone());
+                // Dot-folders after the others unless a `.` asks for them.
+                let row = (
+                    f.3 && !dots,
+                    name != lower,
+                    at,
+                    -score,
+                    i,
+                    f.1.clone(),
+                    f.2.clone(),
+                );
                 if name.starts_with(&lower) {
                     strong.push(row);
                 } else {
@@ -899,11 +908,16 @@ impl App {
             }
         }
         strong.sort();
-        weak.sort_by(|a, b| a.2.cmp(&b.2).then(a.1.cmp(&b.1)).then(a.3.cmp(&b.3)));
+        weak.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.3.cmp(&b.3))
+                .then(a.2.cmp(&b.2))
+                .then(a.4.cmp(&b.4))
+        });
         let mut rows: Vec<_> = strong
             .into_iter()
             .take(WHERE_ROWS)
-            .map(|r| item(&r.4, r.5, ""))
+            .map(|r| item(&r.5, r.6, ""))
             .collect();
         let mut others: Vec<_> = self
             .where_folders(d)
@@ -918,9 +932,9 @@ impl App {
         rows.extend(others.into_iter().map(|(_, _, i)| i));
         rows.extend(
             weak.into_iter()
-                .filter(|r| !rows.iter().any(|x| x.label == r.5))
+                .filter(|r| !rows.iter().any(|x| x.label == r.6))
                 .take(WHERE_ROWS)
-                .map(|r| item(&r.4, r.5, ""))
+                .map(|r| item(&r.5, r.6, ""))
                 .collect::<Vec<_>>(),
         );
         Some(rows)

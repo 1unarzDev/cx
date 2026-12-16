@@ -1,6 +1,6 @@
 ---
 name: cx-orchestrate
-description: Start and drive other agent sessions (Claude, Codex, shells) through cx, on this device or others - spawn a worker with a task, model and name, wait on several at once, send it messages, read its screen, rotate its context, move it to another device, sync folders there, stop it. Use when orchestrating parallel workers or handing work to a fresh session.
+description: Start and drive other agent sessions (Claude, Codex, shells) through cx, on this device or others - spawn a worker with a task, model and name, wait on several at once, send it messages, read what it is doing (its own log), rotate its context, move it to another device, sync folders there, stop it. Use when orchestrating parallel workers or handing work to a fresh session.
 ---
 
 # Orchestrating sessions with cx
@@ -40,14 +40,36 @@ cx wait W1                         # until idle or waiting on a question: {"id",
 cx wait W1 W2 W3                   # the first of them to settle, match or end
 cx wait W1 W2 W3 --all             # every one: a JSON array, once all are done
 cx wait W1 W2 --for "W-DONE"       # until that text is on a screen
-cx read W1 -n 40                   # the last 40 lines of its screen, as plain text
 ```
 
-- States are `idle`, `waiting` (on a question or permission: read the screen and decide), `quiet`, `matched`, `gone` and `timeout`.
+- States are `idle`, `waiting` (on a question or permission: `cx read --screen` it and decide), `quiet`, `matched`, `gone` and `timeout`.
+- A settled worker's JSON has `last`: the last thing it said, in full. That is usually its answer, with no read needed.
 - Exit codes are 0 for settled or matched, 2 for a timeout (`--timeout S`, default 600) and 3 for gone.
 - Use one `cx wait` across all workers instead of a polling loop or watcher script. Ask workers to print a done token, such as `W2-DONE`, and wait `--for` it.
 
+## Read what it is doing
+
+```sh
+cx read W1                         # digest of its own log: prompts, what it said, tool calls, results
+cx read W1 --since "$CURSOR"       # only what came after an earlier read (its last line is the cursor)
+cx read W1 --json -n 50            # the same as JSON: entries, cursor, activity
+cx read W1 --screen -n 40          # its screen as plain text (menus, live command output)
+```
+
+- For a Claude or Codex worker you started, `cx read` reads the agent's own conversation log, not the screen.
+  - The first line is its state and the call still running, e.g. `W1 · claude · running · Bash: cargo test (42s)`.
+  - Then one line per entry: `>` a prompt, `•` what it said (the last one in full), `$` a tool call, then `ok`/`error` with its result's first and last lines.
+  - A call with no result yet is marked `(running)`.
+- Read the screen (`--screen`) for what the log doesn't hold: a menu or question it is waiting on, a command's live output, text still being written.
+- Shells, other agents and sessions you didn't start fall back to the screen, and the first line says why.
+
 ## Steer it
+
+**A Claude worker on this device: message it with your `SendMessage` tool**, addressed by its `-n` name (`ListAgents` lists it).
+- The message never touches its input box, so a person typing there is not disturbed. While it works, the message waits for its next step.
+- Its answer shows in `cx read` (the message shows as `> (from <you>) …`) and in `cx wait`'s `last`.
+
+Otherwise (another device, Codex, shells, or keys) type into it:
 
 ```sh
 cx send W1 "Also cover the error path."    # types the text, then Enter
@@ -56,7 +78,7 @@ cx send W1 --key down --key enter          # answer a menu: enter escape tab c-c
 ```
 
 - Text is refused while the agent is waiting on a question. Answer that with `--key` first.
-- If someone typed into the worker in the last few seconds, cx refuses, because the user may be writing there. Retry a little later. Pass `--force` only if the user asked you to.
+- If someone typed into the worker in the last few seconds, or left a draft in Claude's input box, cx waits up to 30 s for it to clear, then refuses: the user may be writing there. Retry later. Pass `--force` only if the user asked you to.
 - Input is never retried. If you're unsure whether something arrived, `cx read` it; don't resend blindly.
 
 ## Context (Claude and Codex)
@@ -73,6 +95,8 @@ cx clear W1 --handoff "$P"                 # fresh conversation that reads P
 ## Other devices
 
 All commands take `-d DEVICE` (an enrolled device) when you start a worker. After that, the worker's id or name finds its device by itself.
+
+Reach other devices only through cx: `-d`, `cx sync` and `cx move`. Never use `ssh`, `scp` or `sftp` yourself, and don't weigh routes. cx picks the fastest way to each device and remembers it, and `cx sync` takes a direct wired link when there is one.
 
 ```sh
 cx claude -d odyssey --detach ~/crane -n W5 --handoff ./h.md --with ./paths.md

@@ -177,9 +177,35 @@ pub struct Addresses {
     pub via: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// When cx last searched for the fastest way to reach it (seconds since the epoch):
+    /// kept here so short-lived commands don't each search again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searched_at: Option<u64>,
+    /// Its own IPv4 addresses with their link kind, as its helper last reported them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links_at: Option<u64>,
 }
+
+/// One of a device's addresses: `wired`, `wireless`, `virtual` or `unknown`, and the
+/// prefix length of its subnet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub addr: String,
+    pub kind: String,
+    #[serde(default)]
+    pub prefix: u8,
+}
+/// At most this many links are kept per device.
+pub const LINKS_MAX: usize = 8;
 type AddressBook = std::collections::BTreeMap<String, Addresses>;
-static ADDRESSES: std::sync::Mutex<Option<(PathBuf, AddressBook)>> = std::sync::Mutex::new(None);
+/// The book as last read, with the state file's modification time then: other cx
+/// processes (a route search, another command) change it, so a changed file is read
+/// again.
+type Cached = (PathBuf, Option<std::time::SystemTime>, AddressBook);
+static ADDRESSES: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None);
+const ADDRESS_FILE: &str = "addresses.json";
 /// A host name or IP literal (or a `[host]:port` key alias) fit for an `-o` value: no
 /// spaces, quotes, `%` or `@`.
 pub fn valid_address(s: &str) -> bool {
@@ -191,15 +217,21 @@ pub fn valid_address(s: &str) -> bool {
 }
 fn with_addresses<T>(f: impl FnOnce(&mut AddressBook) -> T) -> T {
     let dir = state_dir();
+    let modified = fs::metadata(dir.join(ADDRESS_FILE))
+        .and_then(|m| m.modified())
+        .ok();
     let mut cache = ADDRESSES.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.as_ref().is_none_or(|(d, _)| *d != dir) {
-        let book = read_state::<AddressBook>("addresses.json", 64 * 1024)
+    if cache
+        .as_ref()
+        .is_none_or(|(d, at, _)| *d != dir || *at != modified)
+    {
+        let book = read_state::<AddressBook>(ADDRESS_FILE, 64 * 1024)
             .ok()
             .flatten()
             .unwrap_or_default();
-        *cache = Some((dir, book));
+        *cache = Some((dir, modified, book));
     }
-    f(&mut cache.as_mut().expect("loaded").1)
+    f(&mut cache.as_mut().expect("loaded").2)
 }
 /// What cx has seen of `target`'s addresses (empty when nothing).
 pub fn addresses(target: &str) -> Addresses {
@@ -208,6 +240,9 @@ pub fn addresses(target: &str) -> Addresses {
 /// Change `target`'s address record; written only when it changed. Invalid addresses
 /// are dropped, and at most 256 targets are kept.
 pub fn update_addresses(target: &str, f: impl FnOnce(&mut Addresses)) -> Result<()> {
+    // One writer at a time across processes, each on the file as it is now.
+    let dir = ensure()?;
+    let _lock = private_lock(&dir, "addresses.lock", true)?;
     with_addresses(|book| {
         let before = book.get(target).cloned().unwrap_or_default();
         let mut next = before.clone();
@@ -222,6 +257,15 @@ pub fn update_addresses(target: &str, f: impl FnOnce(&mut Addresses)) -> Result<
                 *a = None;
             }
         }
+        next.links.retain(|l| {
+            l.addr.parse::<std::net::Ipv4Addr>().is_ok()
+                && l.prefix <= 32
+                && matches!(
+                    l.kind.as_str(),
+                    "wired" | "wireless" | "virtual" | "unknown"
+                )
+        });
+        next.links.truncate(LINKS_MAX);
         if next.via.is_none() || next.alias.is_none() {
             next.via = None;
             next.alias = None;
@@ -234,8 +278,15 @@ pub fn update_addresses(target: &str, f: impl FnOnce(&mut Addresses)) -> Result<
         } else {
             book.insert(target.to_owned(), next);
         }
-        write_state("addresses.json", &*book, 64 * 1024)
-    })
+        write_state(ADDRESS_FILE, &*book, 64 * 1024)
+    })?;
+    // This process's own write is the file now.
+    if let Some((_, at, _)) = ADDRESSES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        *at = fs::metadata(dir.join(ADDRESS_FILE))
+            .and_then(|m| m.modified())
+            .ok();
+    }
+    Ok(())
 }
 /// The fallback address `target` is reached on now, when its own name failed.
 pub fn via(target: &str) -> Option<String> {
@@ -1057,6 +1108,10 @@ pub(crate) enum SshMode {
     /// `-G`: print the resolved configuration (the expanded master socket path)
     /// without contacting the host.
     Resolve,
+    /// Noninteractive connection of its own: never joins or becomes a master. A route
+    /// probe (it must measure its own address, not the master's) and bulk copies on a
+    /// faster link than the master's.
+    Direct,
 }
 
 /// Idle masters exit this long after their last multiplexed session closes.
@@ -1342,7 +1397,7 @@ pub(crate) fn ssh_mode_via(
     // else (HostName, User, Port, ProxyJump, identities) stays the user's.
     // A master carries authenticated access, never a saved password.
     let enrollment = crate::auth::active();
-    let socket = if multiplex_enabled() || enrollment {
+    let socket = if (multiplex_enabled() || enrollment) && mode != SshMode::Direct {
         control_socket_for(target, &hops, managed.as_deref())?
     } else {
         None
@@ -1353,7 +1408,7 @@ pub(crate) fn ssh_mode_via(
             let master = match mode {
                 SshMode::Master | SshMode::Resolve => true,
                 SshMode::Interactive => enrollment,
-                SshMode::Background | SshMode::Control(_) => false,
+                SshMode::Background | SshMode::Control(_) | SshMode::Direct => false,
             };
             if master {
                 c.args(["-o", "ControlMaster=auto"]);
@@ -1364,9 +1419,15 @@ pub(crate) fn ssh_mode_via(
             }
         }
         None => {
-            anyhow::ensure!(!enrollment, "SSH connection path too long");
             anyhow::ensure!(
-                matches!(mode, SshMode::Background | SshMode::Interactive),
+                !enrollment || mode == SshMode::Direct,
+                "SSH connection path too long"
+            );
+            anyhow::ensure!(
+                matches!(
+                    mode,
+                    SshMode::Background | SshMode::Interactive | SshMode::Direct
+                ),
                 "SSH connection sharing unavailable"
             );
             c.args(["-o", "ControlPath=none", "-o", "ControlMaster=no"]);
@@ -1382,7 +1443,7 @@ pub(crate) fn ssh_mode_via(
         SshMode::Resolve => {
             c.arg("-G");
         }
-        SshMode::Background | SshMode::Interactive => {}
+        SshMode::Background | SshMode::Interactive | SshMode::Direct => {}
     }
     c.arg(target);
     Ok(c)
@@ -1620,6 +1681,48 @@ mod control_tests {
         );
         assert_eq!(args.last().map(String::as_str), Some(t));
         assert!(ssh_mode_via(t, SshMode::Background, Some(("a b", "x"))).is_err());
+    }
+    /// A route probe or bulk copy measures and uses its own address: it never rides
+    /// (or becomes) the device's shared master.
+    #[test]
+    fn a_direct_connection_never_joins_the_master() {
+        isolate_test_state();
+        let args: Vec<String> = ssh_mode_via(
+            "me@direct.example.invalid",
+            SshMode::Direct,
+            Some(("10.42.0.7", "direct.example.invalid")),
+        )
+        .unwrap()
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert!(args.iter().any(|a| a == "ControlPath=none"));
+        assert!(!args.iter().any(|a| a == "ControlMaster=auto"));
+        assert!(args.iter().any(|a| a == "BatchMode=yes"));
+        assert!(args.iter().any(|a| a == "HostName=10.42.0.7"));
+    }
+    /// Another process's change to the address book (a route search) is seen.
+    #[test]
+    fn the_address_book_follows_changes_by_other_processes() {
+        isolate_test_state();
+        let t = "me@book.example.invalid";
+        update_addresses(t, |a| a.overlay = Some("100.96.0.1".into())).unwrap();
+        assert_eq!(addresses(t).overlay.as_deref(), Some("100.96.0.1"));
+        // Written behind this process's cache, as another cx would.
+        let mut book: AddressBook = read_state(ADDRESS_FILE, 64 * 1024).unwrap().unwrap();
+        book.get_mut(t).unwrap().via = Some("10.0.0.9".into());
+        book.get_mut(t).unwrap().alias = Some("book.example.invalid".into());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_state(ADDRESS_FILE, &book, 64 * 1024).unwrap();
+        assert_eq!(via(t).as_deref(), Some("10.0.0.9"));
+        // And an update keeps it rather than writing an old copy back.
+        update_addresses(t, |a| a.searched_at = Some(5)).unwrap();
+        *ADDRESSES.lock().unwrap() = None;
+        let a = addresses(t);
+        assert_eq!(
+            (a.via.as_deref(), a.searched_at),
+            (Some("10.0.0.9"), Some(5))
+        );
     }
     /// Terminals and the master they join tolerate about a minute of silence with
     /// ssh's own keepalive; helper channels keep detecting a dead link in seconds.

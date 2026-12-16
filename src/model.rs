@@ -205,6 +205,17 @@ pub enum Operation {
     SessionObserve {
         id: String,
     },
+    /// What a managed agent session is doing, from its own conversation log: a digest
+    /// (`session_log::Digest`) of prompts, what it said, tool calls and results. The one
+    /// operation that reads a transcript; `cx read` asks for it only for sessions the
+    /// caller started. `since` is a cursor from an earlier reply. Gated by `session-log-v1`.
+    SessionLog {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
     /// Read-only current-screen snapshot for one verified terminal.
     SessionPreview {
         session: Session,

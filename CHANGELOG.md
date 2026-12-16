@@ -2,6 +2,27 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.12
+
+LINKS changes form smoothly.
+
+### Changes
+- When LINKS switches between the map and its list (a session starts, the screen is resized, another device's screen), the list unrolls top to bottom and the map fades up, instead of snapping. Reduced motion switches at once.
+
+### Fixes
+- Near the edge of fitting, LINKS no longer flips between the map and the list as probes change its figures: the list stays until the map has room to spare.
+
+## v0.8.11
+
+A device's LINKS stays clear on smaller screens.
+
+### Features
+- **LINKS as a list where the map has no room.** The orbit map draws only when every device fits with its name and figures. Otherwise LINKS lists the network as a tree (each device under the one it is reached through), with who may reach whom, the network, and activity, cpu and round trip in columns. On a row or two it is a strip of devices and how many more. The same keys and taps work.
+
+### Fixes
+- Selecting a device reached through another in LINKS highlighted the first link instead.
+- At 80x24, LINKS keeps a row instead of disappearing.
+
 ## v0.8.10
 
 Orchestration without approvals: model and effort per worker, waiting on many, moving and syncing across devices.

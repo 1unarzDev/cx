@@ -16,7 +16,7 @@ Checks:
   address (127.0.0.1) is tried, presents the key pinned under the original name
   (HostKeyAlias), and is remembered: the device's screen lists its session, the device
   strip says `via 127.0.0.1`, and the outside agent terminal is counted in the
-  OUTSIDE CX panel (v0.8.0), listed there on `U`, not counted as a managed session;
+  OUTSIDE CX chip (v0.8.0), listed in its popup on `U`, not counted as a managed session;
 - strict keys: the same, with a different key pinned under the name: the fallback is
   refused, never remembered, and the device says its name does not resolve;
 - reasons: an unresolvable name and a refused port each show their reason on the
@@ -179,8 +179,9 @@ try:
     settle(v, lambda: 'U 1 outside' in v.text(), 'the outside agent terminal is not counted', 20)
     assert '1 session listed' in v.text(), v.text()
     v.write(b'U')
-    settle(v, lambda: 'OUTSIDE CX' in v.text()
-           and 'claude' in v.text().split('OUTSIDE CX', 1)[1].split('LINKS', 1)[0],
+    # (A popup card since 0.8.13: its title, then its rows down to its bottom edge.)
+    settle(v, lambda: 'outside cx on' in v.text()
+           and 'claude' in v.text().split('outside cx on', 1)[1].split('╰', 1)[0],
            'U did not list the outside agent terminal', 5)
     results['fallback'] = dict(listed_s=listed_after, via='127.0.0.1', alias=book[target]['alias'],
                                outside_row=True, managed_count=1)

@@ -108,7 +108,24 @@ fn disk() -> Option<f32> {
 
 /// This host's IPv4 interface addresses (loopback excluded, at most 16) as
 /// `{"if", "addr"}`: what a viewer remembers to reach it by when its name fails.
-fn addresses() -> Vec<Value> {
+/// What kind of link an interface is, from sysfs: `wireless`, `virtual` (bridges,
+/// tunnels, VPNs, containers), `wired`, or `unknown` (no sysfs entry).
+fn link_kind(name: &str) -> &'static str {
+    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+        return "unknown";
+    }
+    let dir = std::path::Path::new("/sys/class/net").join(name);
+    if dir.join("wireless").exists() || dir.join("phy80211").exists() {
+        return "wireless";
+    }
+    match std::fs::read_link(&dir) {
+        Ok(target) if target.to_string_lossy().contains("/virtual/") => "virtual",
+        Ok(_) => "wired",
+        Err(_) => "unknown",
+    }
+}
+
+pub fn addresses() -> Vec<Value> {
     let mut out = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills a list freed below; entries are read-only views.
@@ -127,8 +144,18 @@ fn addresses() -> Vec<Value> {
         let sin = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
         let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
         let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) };
+        let prefix = (!entry.ifa_netmask.is_null()).then(|| {
+            let mask = unsafe { &*(entry.ifa_netmask as *const libc::sockaddr_in) };
+            u32::from_be(mask.sin_addr.s_addr).count_ones()
+        });
         if !ip.is_loopback() {
-            out.push(json!({"if": crate::files::display(&name.to_string_lossy()), "addr": ip.to_string()}));
+            let name = name.to_string_lossy();
+            out.push(json!({
+                "if": crate::files::display(&name),
+                "addr": ip.to_string(),
+                "kind": link_kind(&name),
+                "prefix": prefix,
+            }));
         }
     }
     unsafe { libc::freeifaddrs(list) };

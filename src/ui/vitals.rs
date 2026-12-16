@@ -137,10 +137,17 @@ impl App {
             push(&mut v.rtt, sample["rtt_ms"].as_f64().map(|ms| ms as f32));
             if let Some(t) = &target {
                 let (overlay, lan) = own_addresses(&sample["addrs"]);
-                if overlay.is_some() || lan.is_some() {
+                let links = transport::links_of(&sample["addrs"]);
+                if overlay.is_some() || lan.is_some() || !links.is_empty() {
                     let _ = store::update_addresses(t, |a| {
                         a.overlay = overlay.or(a.overlay.take());
                         a.lan = lan.or(a.lan.take());
+                        let now = transport::now();
+                        let stale = a.links_at.is_none_or(|at| now.saturating_sub(at) > 300);
+                        if !links.is_empty() && (a.links != links || stale) {
+                            a.links = links;
+                            a.links_at = Some(now);
+                        }
                     });
                 }
             }

@@ -786,6 +786,7 @@ fn reconnectable_observation(op: &Operation) -> bool {
         Operation::Info
             | Operation::Sessions
             | Operation::SessionObserve { .. }
+            | Operation::SessionLog { .. }
             | Operation::ExternalSessions
             | Operation::RecentFolders
     )
@@ -1118,101 +1119,249 @@ const ROUTE_RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
 /// In the background, the fastest way to reach `d` now: its own address and each one
 /// cx has seen it answer on (the user's ssh config resolution of its name and host,
 /// its last overlay address, its last LAN address, `<host>.local` by mDNS), probed at
-/// once, each a BatchMode `exit 0` that must present the host key pinned for the
-/// original name (`HostKeyAlias`). The quickest that answers is remembered
-/// (`store::Addresses::via`; its own address clears it) and every later connection
-/// uses it. After `failed` (the address in use did not resolve or connect) that
-/// address is forgotten first and not tried again; otherwise (a device that works,
-/// every [`ROUTE_RECHECK`]) a route only changes for one that answered faster. At
-/// most one search per target every 30 s; never changes networking or DNS.
+/// once, each a BatchMode `exit 0` on a connection of its own (never the master, so
+/// each address is measured, not the master's route) that must present the host key
+/// pinned for the original name (`HostKeyAlias`). The quickest that answers is
+/// remembered (`store::Addresses::via`; its own address clears it) and every later
+/// connection uses it. After `failed` (the address in use did not resolve or connect)
+/// that address is forgotten first and not tried again; otherwise (a device that
+/// works, every [`ROUTE_RECHECK`]) a route only changes for one that answered faster.
+/// The time of the last search is kept with the device's addresses, so every cx
+/// process shares it: at most one search per target every 30 s after a failure, else
+/// every [`ROUTE_RECHECK`]. The search runs in a detached `cx route-search`, so a
+/// short command neither waits for it nor leaves its probes behind half done. Never
+/// changes networking or DNS.
 fn pick_route(d: &Device, target: &str, failed: bool) {
-    static SEARCHED: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
-    > = std::sync::LazyLock::new(Default::default);
-    {
-        let Ok(mut searched) = SEARCHED.lock() else {
-            return;
-        };
-        let now = std::time::Instant::now();
-        let window = if failed {
-            std::time::Duration::from_secs(30)
-        } else {
-            ROUTE_RECHECK
-        };
-        if searched
-            .get(target)
-            .is_some_and(|at| now.duration_since(*at) < window)
-        {
-            return;
-        }
-        searched.retain(|_, at| now.duration_since(*at) < ROUTE_RECHECK);
-        if searched.len() >= 64 {
-            return;
-        }
-        searched.insert(target.to_owned(), now);
+    let window = if failed {
+        std::time::Duration::from_secs(30)
+    } else {
+        ROUTE_RECHECK
+    };
+    if !route_search_due(target, window, now()) {
+        return;
     }
-    let (target, name, host) = (target.to_owned(), d.name.clone(), d.host.clone());
-    let _ = std::thread::Builder::new()
-        .name("cx-ssh-route".into())
-        .spawn(move || {
-            let known = crate::store::addresses(&target);
-            let in_use = known.via.clone();
-            if failed && in_use.is_some() {
-                let _ = crate::store::update_addresses(&target, |a| a.via = None);
-            }
-            let own = target.rsplit_once('@').map_or(target.as_str(), |(_, h)| h);
-            let own = own.trim_start_matches('[').trim_end_matches(']').to_owned();
-            // The name its known_hosts entry is under, as OpenSSH writes it.
-            let alias = known
-                .alias
-                .clone()
-                .or_else(|| {
-                    let (host, port) = ssh_config(&target)?;
-                    Some(if port == "22" {
-                        host
-                    } else {
-                        format!("[{host}]:{port}")
-                    })
-                })
-                .unwrap_or_else(|| own.clone());
-            // After a failure the address that failed is no candidate (its own
-            // address too when that was the one in use).
-            let failed_one = failed.then(|| in_use.clone().unwrap_or_else(|| own.clone()));
-            let short = host.split('.').next().unwrap_or("").to_owned();
-            let configured = |n: &str| ssh_config(n).map(|(h, _)| h);
-            let mut candidates: Vec<String> = Vec::new();
-            for address in [
-                Some(own.clone()),
-                configured(&name),
-                configured(&host),
-                known.overlay,
-                known.lan,
-                (!short.is_empty()).then(|| format!("{short}.local")),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if !candidates.contains(&address)
-                    && failed_one.as_ref() != Some(&address)
-                    && (address == own || crate::store::valid_address(&address))
-                {
-                    candidates.push(address);
-                }
-            }
-            let Some((best, _)) = fastest(&candidates, |address| {
-                let t = std::time::Instant::now();
-                fallback_answers(&target, address, &alias).then(|| t.elapsed())
-            }) else {
-                return;
-            };
-            let via = (best != own).then_some(best);
-            if failed || via != in_use {
-                let _ = crate::store::update_addresses(&target, |a| {
-                    a.via = via;
-                    a.alias = Some(alias);
-                });
-            }
-        });
+    if crate::store::update_addresses(target, |a| a.searched_at = Some(now())).is_err() {
+        return;
+    }
+    if cfg!(test) {
+        return;
+    }
+    use std::os::unix::process::CommandExt;
+    let Ok(exe) = crate::self_exe() else {
+        return;
+    };
+    let mut c = Command::new(exe);
+    c.arg("route-search").arg(&d.id);
+    if failed {
+        c.arg("--failed");
+    }
+    let spawned = c
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    // Reaped while this process lives; after that, init does.
+    if let Ok(mut child) = spawned {
+        let _ = std::thread::Builder::new()
+            .name("cx-route-reap".into())
+            .spawn(move || child.wait());
+    }
+}
+
+/// Whether `target`'s last route search is older than `window` (or there was none).
+fn route_search_due(target: &str, window: std::time::Duration, now: u64) -> bool {
+    crate::store::addresses(target)
+        .searched_at
+        .is_none_or(|at| now.saturating_sub(at) >= window.as_secs() || at > now)
+}
+
+/// The name `target`'s known_hosts entry is under, as OpenSSH writes it: what a probe
+/// on another address checks the host key as.
+fn key_alias(target: &str, known: &crate::store::Addresses) -> String {
+    let own = target.rsplit_once('@').map_or(target, |(_, h)| h);
+    let own = own.trim_start_matches('[').trim_end_matches(']').to_owned();
+    known
+        .alias
+        .clone()
+        .or_else(|| {
+            let (host, port) = ssh_config(target)?;
+            Some(if port == "22" {
+                host
+            } else {
+                format!("[{host}]:{port}")
+            })
+        })
+        .unwrap_or(own)
+}
+
+/// `cx route-search DEVICE [--failed]`: the search [`pick_route`] starts (see there).
+pub fn route_search(d: &Device, failed: bool) -> Result<()> {
+    let target = d.target.clone().context("that is this device")?;
+    let (name, host) = (d.name.clone(), d.host.clone());
+    let known = crate::store::addresses(&target);
+    let in_use = known.via.clone();
+    if failed && in_use.is_some() {
+        let _ = crate::store::update_addresses(&target, |a| a.via = None);
+    }
+    let own = target.rsplit_once('@').map_or(target.as_str(), |(_, h)| h);
+    let own = own.trim_start_matches('[').trim_end_matches(']').to_owned();
+    let alias = key_alias(&target, &known);
+    // After a failure the address that failed is no candidate (its own address too
+    // when that was the one in use).
+    let failed_one = failed.then(|| in_use.clone().unwrap_or_else(|| own.clone()));
+    let short = host.split('.').next().unwrap_or("").to_owned();
+    let configured = |n: &str| ssh_config(n).map(|(h, _)| h);
+    let mut candidates: Vec<String> = Vec::new();
+    for address in [
+        Some(own.clone()),
+        configured(&name),
+        configured(&host),
+        known.overlay,
+        known.lan,
+        (!short.is_empty()).then(|| format!("{short}.local")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !candidates.contains(&address)
+            && failed_one.as_ref() != Some(&address)
+            && (address == own || crate::store::valid_address(&address))
+        {
+            candidates.push(address);
+        }
+    }
+    let Some((best, _)) = fastest(&candidates, |address| {
+        let t = std::time::Instant::now();
+        fallback_answers(&target, address, &alias).then(|| t.elapsed())
+    }) else {
+        return Ok(());
+    };
+    let via = (best != own).then_some(best);
+    if failed || via != in_use {
+        crate::store::update_addresses(&target, |a| {
+            a.via = via;
+            a.alias = Some(alias);
+        })?;
+    }
+    Ok(())
+}
+
+/// Links (`store::Link`) from a helper's `addrs` list (`metrics`): IPv4 with a kind.
+pub fn links_of(addrs: &serde_json::Value) -> Vec<crate::store::Link> {
+    addrs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            Some(crate::store::Link {
+                addr: a["addr"].as_str()?.to_owned(),
+                kind: a["kind"].as_str().unwrap_or("unknown").to_owned(),
+                prefix: a["prefix"]
+                    .as_u64()
+                    .and_then(|p| u8::try_from(p).ok())
+                    .unwrap_or(0),
+            })
+        })
+        .filter(|l| l.addr.parse::<std::net::Ipv4Addr>().is_ok())
+        .take(crate::store::LINKS_MAX)
+        .collect()
+}
+
+/// How long a device's reported links are trusted before a bulk copy asks again.
+const LINKS_FRESH: u64 = 600;
+
+/// `d`'s links as its helper reports them, asked again when older than
+/// [`LINKS_FRESH`] (one `metrics` request).
+fn device_links(d: &Device, target: &str) -> Vec<crate::store::Link> {
+    let known = crate::store::addresses(target);
+    if known
+        .links_at
+        .is_some_and(|at| now().saturating_sub(at) < LINKS_FRESH)
+    {
+        return known.links;
+    }
+    let Ok(sample) = request(d, Operation::Metrics) else {
+        return known.links;
+    };
+    let links = links_of(&sample["addrs"]);
+    let _ = crate::store::update_addresses(target, |a| {
+        a.links = links.clone();
+        a.links_at = Some(now());
+    });
+    links
+}
+
+/// Whether `ip` is on `link`'s subnet (a LAN: private or link-local, /8 to /30).
+fn same_subnet(link: &crate::store::Link, ip: std::net::Ipv4Addr) -> bool {
+    let Ok(own) = link.addr.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let lan = |ip: std::net::Ipv4Addr| ip.is_private() || ip.is_link_local();
+    if !(8..=30).contains(&link.prefix) || !lan(own) || !lan(ip) || own == ip {
+        return false;
+    }
+    let mask = u32::MAX << (32 - u32::from(link.prefix));
+    u32::from(own) & mask == u32::from(ip) & mask
+}
+
+/// The device's addresses a bulk copy may take, best first, in tiers: on a subnet a
+/// link of this host shares, wired at both ends, then wired at either end, then the
+/// rest. Virtual links (bridges, VPNs, overlays) never count.
+fn bulk_tiers(local: &[crate::store::Link], remote: &[crate::store::Link]) -> Vec<Vec<String>> {
+    let mut tiers = vec![Vec::new(), Vec::new(), Vec::new()];
+    for r in remote.iter().filter(|r| r.kind != "virtual") {
+        let Ok(ip) = r.addr.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        let Some(l) = local
+            .iter()
+            .filter(|l| l.kind != "virtual" && same_subnet(l, ip))
+            .max_by_key(|l| l.kind == "wired")
+        else {
+            continue;
+        };
+        let tier = match (l.kind == "wired", r.kind == "wired") {
+            (true, true) => 0,
+            (true, false) | (false, true) => 1,
+            _ => 2,
+        };
+        if !tiers[tier].contains(&r.addr) {
+            tiers[tier].push(r.addr.clone());
+        }
+    }
+    tiers.retain(|t| !t.is_empty());
+    tiers
+}
+
+/// An ssh command for a bulk copy to `d` (rsync's `-e`), and the address it takes
+/// when that is not the usual route: a LAN address on a link this host shares,
+/// preferring wired at both ends ([`bulk_tiers`]), that answers with the host key
+/// pinned for the device, on a connection of its own. Otherwise the usual route.
+/// `local` is this host's own links (`links_of` its `metrics::addresses`).
+pub fn bulk_ssh(d: &Device, local: &[crate::store::Link]) -> Result<(Command, Option<String>)> {
+    let target = d.target.clone().context("that is this device")?;
+    crate::edges::guard(d)?;
+    let remote = device_links(d, &target);
+    let known = crate::store::addresses(&target);
+    let alias = key_alias(&target, &known);
+    for tier in bulk_tiers(local, &remote) {
+        if let Some((address, _)) = fastest(&tier, |address| {
+            let t = std::time::Instant::now();
+            fallback_answers(&target, address, &alias).then(|| t.elapsed())
+        }) {
+            let c = crate::store::ssh_mode_via(
+                &target,
+                crate::store::SshMode::Direct,
+                Some((&address, &alias)),
+            )?;
+            return Ok((c, Some(address)));
+        }
+    }
+    Ok((
+        crate::store::ssh_mode(&target, crate::store::SshMode::Background)?,
+        None,
+    ))
 }
 
 /// Of `candidates`, probed all at once, the one whose probe answered quickest (with
@@ -1274,7 +1423,7 @@ fn fallback_answers(target: &str, address: &str, alias: &str) -> bool {
     use std::os::unix::process::CommandExt;
     let Ok(mut command) = crate::store::ssh_mode_via(
         target,
-        crate::store::SshMode::Background,
+        crate::store::SshMode::Direct,
         Some((address, alias)),
     ) else {
         return false;
@@ -1431,6 +1580,7 @@ pub(crate) fn channel_class(op: &Operation) -> Channel {
     match op {
         // The agent-control poll shares the channel its preview and input use.
         Operation::SessionObserve { .. }
+        | Operation::SessionLog { .. }
         | Operation::SessionPreview { .. }
         | Operation::SessionPaneInput { .. }
         | Operation::Watch { .. }
@@ -2036,8 +2186,71 @@ fn run_bounded_update_input(
 mod tests {
     use super::*;
 
-    /// The route kept is the quickest that answered, not the first in the list (a
-    /// mesh name answering slowly no longer wins over the LAN beside it).
+    #[test]
+    fn a_route_search_is_shared_by_every_process_through_the_store() {
+        crate::store::isolate_test_state();
+        let t = "me@search.example.invalid";
+        let hour = std::time::Duration::from_secs(3600);
+        assert!(route_search_due(t, hour, 1000), "never searched");
+        crate::store::update_addresses(t, |a| a.searched_at = Some(1000)).unwrap();
+        assert!(!route_search_due(t, hour, 1500));
+        assert!(route_search_due(t, hour, 1000 + 3600));
+        assert!(route_search_due(
+            t,
+            std::time::Duration::from_secs(30),
+            1031
+        ));
+        // A clock that went backwards does not hold searches off.
+        assert!(route_search_due(t, hour, 10));
+    }
+
+    #[test]
+    fn a_bulk_copy_prefers_a_link_wired_at_both_ends_on_a_shared_subnet() {
+        let link = |addr: &str, kind: &str, prefix| crate::store::Link {
+            addr: addr.into(),
+            kind: kind.into(),
+            prefix,
+        };
+        let local = [
+            link("192.168.1.10", "wireless", 24),
+            link("10.42.0.1", "wired", 24),
+            link("172.17.0.1", "virtual", 16),
+            link("169.254.7.1", "wired", 16),
+        ];
+        let remote = [
+            link("100.96.0.12", "virtual", 32),
+            link("192.168.1.20", "wireless", 24),
+            link("172.17.0.5", "virtual", 16),
+            link("10.42.0.7", "wired", 24),
+            link("169.254.9.9", "wired", 16),
+            link("192.168.1.21", "wired", 24),
+            link("8.8.8.8", "wired", 24),
+        ];
+        assert_eq!(
+            bulk_tiers(&local, &remote),
+            vec![
+                vec!["10.42.0.7".to_string(), "169.254.9.9".into()],
+                vec!["192.168.1.21".into()],
+                vec!["192.168.1.20".into()],
+            ]
+        );
+        assert!(bulk_tiers(&local, &[link("100.96.0.12", "virtual", 32)]).is_empty());
+        assert!(bulk_tiers(&[], &remote).is_empty());
+    }
+
+    #[test]
+    fn links_come_from_a_helper_sample_and_old_helpers_read_as_unknown() {
+        let addrs = serde_json::json!([
+            {"if": "enp5s0", "addr": "192.168.0.185", "kind": "wired", "prefix": 24},
+            {"if": "eth0", "addr": "10.0.0.2"},
+            {"if": "x", "addr": "fe80::1", "kind": "wired", "prefix": 64},
+        ]);
+        let links = links_of(&addrs);
+        assert_eq!(links.len(), 2);
+        assert_eq!((links[0].kind.as_str(), links[0].prefix), ("wired", 24));
+        assert_eq!((links[1].kind.as_str(), links[1].prefix), ("unknown", 0));
+    }
+
     #[test]
     fn restore_key_script_appends_once_and_never_rewrites() {
         let home = tempfile::tempdir().unwrap();
@@ -2083,6 +2296,8 @@ mod tests {
         assert_eq!(mode(&home.path().join(".ssh")), 0o700);
     }
 
+    /// The route kept is the quickest that answered, not the first in the list (a
+    /// mesh name answering slowly no longer wins over the LAN beside it).
     #[test]
     fn the_fastest_answering_route_wins() {
         use std::time::Duration;

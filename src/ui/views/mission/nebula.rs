@@ -1669,8 +1669,20 @@ fn order_ids(cx: &Cx) -> Vec<String> {
 /// evidence, and no cluster folded into a row of letters for want of room (a large
 /// network folds by design: the nebula). When it does not, a device's LINKS lists
 /// its links instead (`roster`).
-pub(super) fn whole(cx: &Cx, band: Rect, root: &str, tall: u16) -> bool {
+///
+/// The list stays until the map fits with columns to spare (`was_list`): a label's
+/// figures change width with every probe, and near the edge the screen would flip
+/// between the two.
+pub(super) fn whole(cx: &Cx, band: Rect, root: &str, tall: u16, was_list: bool) -> bool {
     let band = band.intersection(cx.area);
+    let band = if was_list {
+        Rect {
+            width: band.width.saturating_sub(4),
+            ..band
+        }
+    } else {
+        band
+    };
     if band.width < 12 || band.height < 3 {
         return false;
     }
@@ -1689,6 +1701,19 @@ pub(super) fn roster_rows(cx: &Cx, root: &str, width: u16) -> u16 {
     n.div_ceil(cols)
 }
 
+/// How faded row `k` of `n` still is (thousandths) while a list comes in `come`
+/// (thousandths) of the way: each row fades up over a little over half the time,
+/// starting a step after the row above, so the list unrolls top to bottom.
+pub(super) fn unroll(come: u16, k: u16, n: u16) -> u16 {
+    if come >= 1000 {
+        return 0;
+    }
+    let span = 0.55;
+    let step = (1.0 - span) / f32::from(n.saturating_sub(1).max(1));
+    let p = ((f32::from(come) / 1000.0 - f32::from(k) * step) / span).clamp(0.0, 1.0);
+    ((1.0 - super::ease_out(p)) * 1000.0) as u16
+}
+
 /// Between a list's columns.
 const ROSTER_GAP: u16 = 4;
 
@@ -1699,7 +1724,19 @@ const ROSTER_GAP: u16 = 4;
 /// cpu and round trip (or why it does not answer). Columns as the rows need; the
 /// detail steps down with the width, never the names. A row is that device's node
 /// (arrows, a tap, `⏎`); a tap on its policy opens the link.
-pub(super) fn roster(cx: &Cx, buf: &mut Buffer, r: Rect, root: &str, sel: &str, focus: bool) {
+///
+/// `come` (thousandths) is how far the list has come in: its rows unroll top to
+/// bottom, each fading up a little after the one above.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn roster(
+    cx: &Cx,
+    buf: &mut Buffer,
+    r: Rect,
+    root: &str,
+    sel: &str,
+    focus: bool,
+    come: u16,
+) {
     let r = r.intersection(cx.area);
     if r.width < 12 || r.height == 0 {
         return;
@@ -1816,7 +1853,7 @@ pub(super) fn roster(cx: &Cx, buf: &mut Buffer, r: Rect, root: &str, sel: &str, 
     if r.height <= 2 && n > r.height {
         let col = (r.width.saturating_sub(ROSTER_GAP)) / least.max(1);
         if col * r.height < n {
-            return strip(cx, buf, r, &rows, sel, focus);
+            return strip(cx, buf, r, &rows, sel, focus, come);
         }
     }
     // The fewest columns whose rows fit; else as many as stay readable, and the rest
@@ -1933,6 +1970,7 @@ pub(super) fn roster(cx: &Cx, buf: &mut Buffer, r: Rect, root: &str, sel: &str, 
             cx.put(buf, ex + colw - tw, y, tw, t, *st);
             ex = ex.saturating_sub(1);
         }
+        cx.fade(buf, Rect::new(x, y, cw, 1), unroll(come, k, shown));
     }
     if more {
         let k = shown;
@@ -1946,7 +1984,15 @@ pub(super) fn roster(cx: &Cx, buf: &mut Buffer, r: Rect, root: &str, sel: &str, 
 /// The network on a row or two: each device as its status dot, name (its letter
 /// underlined) and round trip, side by side, in the map's order; past the room, how
 /// many more. Each is that device's node (arrows, a tap, `⏎`).
-fn strip(cx: &Cx, buf: &mut Buffer, r: Rect, rows: &[orbit::TreeRow], sel: &str, focus: bool) {
+fn strip(
+    cx: &Cx,
+    buf: &mut Buffer,
+    r: Rect,
+    rows: &[orbit::TreeRow],
+    sel: &str,
+    focus: bool,
+    come: u16,
+) {
     let item = |t: &orbit::TreeRow| {
         let ev = evidence(cx, t.d, t.edge, t.edge.is_some());
         let tail = ev.last().cloned();
@@ -1995,6 +2041,7 @@ fn strip(cx: &Cx, buf: &mut Buffer, r: Rect, rows: &[orbit::TreeRow], sel: &str,
         let cell = Rect::new(x, y, w, 1);
         cx.nav(cell, format!("device:{}", d.id));
         cx.hit(cell, format!("device:{}", d.id));
+        cx.fade(buf, cell, unroll(come, i as u16, rows.len() as u16));
         x += w + 3;
     }
 }
@@ -3001,9 +3048,22 @@ mod link_tests {
         w: u16,
         h: u16,
     ) -> (String, Vec<String>) {
+        let (t, ids, _) = links_frame(s, dev, sel, w, h, Motion::default());
+        (t, ids)
+    }
+
+    fn links_frame(
+        s: &LabState,
+        dev: &str,
+        sel: Option<&str>,
+        w: u16,
+        h: u16,
+        motion: Motion,
+    ) -> (String, Vec<String>, Option<bool>) {
         let caps = LabCaps {
             focus: sel.map(|_| crate::ui::views::Pane::Graph),
             selected: sel.map_or(0, |to| s.link_index(dev, to)),
+            motion,
             ..LabCaps::default()
         };
         let area = Rect::new(0, 0, w, h);
@@ -3023,7 +3083,7 @@ mod link_tests {
             .iter()
             .filter_map(|t| t.action.strip_prefix("device:").map(str::to_string))
             .collect();
-        (text, ids)
+        (text, ids, drawn.links.map(|l| l.1))
     }
 
     /// The devices a device's map shows (itself aside): everything its LINKS names.
@@ -3076,6 +3136,99 @@ mod link_tests {
             "no strip at 80x24:\n{t}"
         );
         assert!(ids.iter().any(|id| net.contains(id)), "{t}");
+    }
+
+    /// LINKS changing form comes in: on the frame that first draws the list (the map
+    /// was there), nothing of it shows; part-way, its top rows are up before its last;
+    /// settled, it is the plain frame. Targets are final from the first frame.
+    #[test]
+    fn the_list_unrolls_in_where_the_map_was() {
+        let s = LabState::fixture("typical").unwrap();
+        let dev = s
+            .devices
+            .iter()
+            .find(|d| d.name == "ironbridge")
+            .unwrap()
+            .id
+            .clone();
+        let id = crate::ui::views::TileScroll::id(&dev);
+        let at = |list: bool, t: u16| Motion {
+            links: Some(crate::ui::views::LinksShown {
+                device: id,
+                list,
+                t,
+            }),
+            ..Motion::default()
+        };
+        let (settled, ids, _) = links_frame(&s, &dev, None, 100, 30, Motion::default());
+        let tree = |t: &str| {
+            t.lines()
+                .filter(|l| l.contains("├─") || l.contains("└"))
+                .count()
+        };
+        assert!(tree(&settled) >= 5, "{settled}");
+        // (The map was drawn last frame: the list starts from nothing.)
+        let (first, first_ids, _) = links_frame(&s, &dev, None, 100, 30, at(false, 1000));
+        assert_eq!(tree(&first), 0, "the list flashed in:\n{first}");
+        assert_eq!(first_ids, ids, "targets wait for the fade");
+        let (mid, _, _) = links_frame(&s, &dev, None, 100, 30, at(true, 450));
+        let shown = tree(&mid);
+        assert!(
+            shown > 0 && shown < tree(&settled),
+            "not unrolling ({shown}):\n{mid}"
+        );
+        let lines: Vec<&str> = mid.lines().collect();
+        let first_row = lines.iter().position(|l| l.contains("├─")).unwrap();
+        assert!(
+            lines[first_row].contains("thistledown"),
+            "top first:\n{mid}"
+        );
+        let (done, _, _) = links_frame(&s, &dev, None, 100, 30, at(true, 1000));
+        assert_eq!(done, settled);
+    }
+
+    /// Near the edge the list stays: at the narrowest width the map fits, a screen
+    /// that showed the list keeps it (a probe's figures would flip it back and forth);
+    /// with room to spare the map returns.
+    #[test]
+    fn the_list_stays_until_the_map_has_room_to_spare() {
+        let s = LabState::fixture("typical").unwrap();
+        let dev = s
+            .devices
+            .iter()
+            .find(|d| d.name == "ironbridge")
+            .unwrap()
+            .id
+            .clone();
+        let id = crate::ui::views::TileScroll::id(&dev);
+        let was = |list: bool| Motion {
+            links: Some(crate::ui::views::LinksShown {
+                device: id,
+                list,
+                t: 1000,
+            }),
+            ..Motion::default()
+        };
+        let form = |w: u16, h: u16, list: bool| links_frame(&s, &dev, None, w, h, was(list)).2;
+        // (A height where the width decides: the list when narrow, the map when wide.)
+        let (edge, h) = [30u16, 34, 38]
+            .into_iter()
+            .find_map(|h| {
+                let w = (80..=240).find(|&w| form(w, h, false) == Some(false))?;
+                (form(80, h, false) == Some(true)).then_some((w, h))
+            })
+            .expect("a width where the map starts to fit");
+        assert_eq!(
+            form(edge, h, true),
+            Some(true),
+            "{edge}x{h}: no room to spare"
+        );
+        assert_eq!(
+            form(edge + 4, h, false),
+            Some(false),
+            "the map holds past its edge"
+        );
+        assert_eq!(form(edge + 4, h, true), Some(false), "{}x{h}", edge + 4);
     }
 
     /// LINKS' selection survives the trip through the view model for every device it

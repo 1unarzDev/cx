@@ -125,15 +125,13 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                 items.insert(at, ("U", "outside", ""));
             }
             let arrows = cx.g("←↑↓→", "hjkl");
-            // An OUTSIDE CX row: move it in, stop it, along the rows, the way back.
+            // The OUTSIDE CX popup: move one in, stop it, along the rows, close.
             if cx.c.focus == Some(Pane::Custom("outside")) {
                 items = vec![
                     (cx.ret(), "move in", "attach"),
                     (cx.g("↑↓", "jk"), "move", ""),
                     ("⌫", "stop", "stop"),
-                    ("ctrl+j/k", "panel", ""),
-                    ("U", "hide", ""),
-                    ("esc", "sessions", "back"),
+                    ("esc", "close", "back"),
                 ];
             }
             // Its LINKS focused: the link under the selection, how to move, the way back.
@@ -651,6 +649,10 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     let list: Vec<&LabSession> = all.iter().copied().filter(|x| !x.outside_row).collect();
     let rows: Vec<&LabSession> = all.iter().copied().filter(|x| x.outside_row).collect();
     let links_n = s.edges_of(&d.id).count() as u16;
+    // LINKS as the last frame drew it here: the list, it stays until the map has room
+    // to spare (`nebula::whole`).
+    let dev = TileScroll::id(&d.id);
+    let was_list = matches!(cx.c.motion.links, Some(l) if l.device == dev && l.list);
     // The device's own neighbourhood (same schematic, one hop) under its sessions.
     // The fan is a star (links on both sides), so it needs half the rows of its links.
     let fan_want = if links_n == 0 {
@@ -670,7 +672,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         .max(5);
         let gh = nebula::height(cx, Rect::new(r.x, r.y, r.width, most), &d.id, 0);
         let band = Rect::new(r.x, r.y, r.width, gh.min(most));
-        if nebula::whole(cx, band, &d.id, 0) {
+        if nebula::whole(cx, band, &d.id, 0, was_list) {
             (gh + 4).min(most)
         } else {
             // No room for the map whole: its list, a row per link (as the reserves
@@ -693,20 +695,11 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     };
     let row_sel = on_rows.then(|| cx.c.selected - list.len());
     let sessions_focus = !links_focus && !on_rows;
-    // OUTSIDE CX: folded, a quiet `U N outside` chip at the SESSIONS rule's end (no
-    // row of its own); open (`U`), its rule under the launch keys and a row per
-    // terminal (up to 6, the selection kept in view).
-    let row_cap: u16 = if sz == Size::Xs { 4 } else { 6 };
-    let rows_vis = (rows.len() as u16).min(row_cap);
+    // OUTSIDE CX: a quiet `U N outside` chip at the SESSIONS rule's end (no row of
+    // its own); `U` opens it as a popup over the screen (`outside_popup`).
     let outside_open = d.outside > 0 && d.outside_open && !rows.is_empty();
-    // (Phones keep the folded rule: their tap target, with no `U` to press.)
-    let outside_h: u16 = if outside_open {
-        2 + rows_vis
-    } else if d.outside > 0 && cx.touch() {
-        2
-    } else {
-        0
-    };
+    // (Phones keep a folded rule: their tap target, with no `U` to press.)
+    let outside_h: u16 = if d.outside > 0 && cx.touch() { 2 } else { 0 };
     // The start row is one row under the tiles (`new c claude x codex n shell`), so the
     // sessions take the full width; with none, the launch panel (no card) takes their
     // place, one row under the header, and the links take every row it leaves.
@@ -835,7 +828,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     let keyless = list.iter().filter(|x| x.key.is_none()).count();
     let mut hw = more_chip(cx, buf, right, main.y.saturating_sub(1), keyless);
     // Terminals outside cx, folded: tucked at the rule's end, `U` (or a tap) opens them.
-    if d.outside > 0 && !outside_open && !cx.touch() {
+    if d.outside > 0 && !cx.touch() {
         let act = format!("outside:{}", d.id);
         let label = format!("{} outside", d.outside);
         let chip = [("U", label.as_str(), act.as_str())];
@@ -900,8 +893,8 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         d,
     );
     let mut fy = main.y + used;
-    if (outside_open || (d.outside > 0 && cx.touch())) && fy < r.bottom() {
-        fy += outside_panel(cx, buf, main.x, fy, right, r.bottom(), d, &rows, row_sel);
+    if d.outside > 0 && cx.touch() && fy < r.bottom() {
+        fy += outside_panel(cx, buf, main.x, fy, right, r.bottom(), d, &[], None);
     }
     let edges: Vec<&LabEdge> = s.edges_of(&d.id).collect();
     if cx.touch() && links_n > 0 && fy + 2 <= r.bottom() {
@@ -928,8 +921,21 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         // between the sessions and the picture.
         let tall = if sz >= Size::M { band.height } else { 0 };
         let sel = link_sel.unwrap_or(d.id.as_str());
-        if nebula::whole(cx, band, &d.id, tall) {
+        let list = !nebula::whole(cx, band, &d.id, tall, was_list);
+        // Changing form (a session started, the screen resized, another device's
+        // screen), the new form comes in: from nothing on the frame that first draws
+        // it, then as far as the app's clock says.
+        cx.links.set(Some((dev, list)));
+        let come = match cx.c.motion.links {
+            Some(l) if l.device == dev && l.list == list => l.t,
+            Some(l) if l.list != list => 0,
+            _ => 1000,
+        };
+        if !list {
             nebula::draw(cx, buf, band, &d.id, sel, links_focus, tall);
+            // The map fades up into its place.
+            let e = super::ease_out(f32::from(come) / 1000.0);
+            cx.fade(buf, band, ((1.0 - e) * 1000.0) as u16);
         } else {
             // Too few rows for the map whole: its links as a list, with a row of air
             // above where there is room for it.
@@ -937,8 +943,8 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
             let n = nebula::roster_rows(cx, &d.id, main.width).min(below);
             let top = if below >= n + 2 { fy + 2 } else { fy + 1 };
             let h = r.bottom().saturating_sub(top + u16::from(below >= n + 2));
-            let list = Rect::new(main.x, top, main.width, h.max(1));
-            nebula::roster(cx, buf, list, &d.id, sel, links_focus);
+            let rows_r = Rect::new(main.x, top, main.width, h.max(1));
+            nebula::roster(cx, buf, rows_r, &d.id, sel, links_focus, come);
         }
     } else if links_n == 0 && s.devices.len() == 1 && fy + 2 <= r.bottom() {
         // The only device: its network is itself, at the middle of its quiet orbits
@@ -951,6 +957,164 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
             nebula::welcome(cx, buf, Rect::new(r.x, fy + 2, r.width, h), d);
         }
     }
+    if outside_open {
+        outside_popup(cx, buf, r, d, &rows, row_sel);
+    }
+}
+
+/// OUTSIDE CX, open (`U`): a card over the dimmed screen listing the device's
+/// terminals outside cx that it could move in, newest first: what runs there, where,
+/// and how long ago it was busy; whether `⏎` can move one in (or why not); its keys.
+/// It rises into place as it opens, its rows unrolling (`Motion::pop`). A tap beside
+/// it closes it; a tap on a row selects it, on the selected one moves it in.
+fn outside_popup(
+    cx: &Cx,
+    buf: &mut Buffer,
+    r: Rect,
+    d: &LabDevice,
+    rows: &[&LabSession],
+    sel: Option<usize>,
+) {
+    let act = format!("outside:{}", d.id);
+    cx.dim(buf, r);
+    cx.clear_hits();
+    cx.hit(r, act.clone());
+    let cap = usize::from(r.height.saturating_sub(8)).clamp(1, 8);
+    let shown = rows.len().min(cap);
+    let w = r.width.saturating_sub(4).min(84);
+    let h = (shown as u16 + 6).min(r.height);
+    if w < 24 || h < 5 {
+        return;
+    }
+    // Rising: a couple of rows below its place, coming up as it fades in.
+    let k = cx.c.motion.pop.map_or(1.0, |t| f32::from(t) / 1000.0);
+    let e = super::ease_out(k);
+    let lift = ((1.0 - e) * 2.0).round() as u16;
+    let top = r.y + r.height.saturating_sub(h) * 2 / 5;
+    let card = Rect::new(
+        r.x + (r.width - w) / 2,
+        (top + lift).min(r.bottom().saturating_sub(h)),
+        w,
+        h,
+    );
+    panel(cx, buf, card);
+    let (x, right) = (card.x + 2, card.right().saturating_sub(2));
+    // Title: what this is and where, then (right) how many.
+    let y = card.y + 1;
+    let tx = x + cx.put(
+        buf,
+        x,
+        y,
+        12,
+        "outside cx",
+        cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD),
+    );
+    let on = format!(" on {}", d.name);
+    cx.put(
+        buf,
+        tx,
+        y,
+        right.saturating_sub(tx),
+        &on,
+        cx.ink(Tok::Muted, 0.9),
+    );
+    let n = if rows.len() == 1 {
+        "1 terminal".to_string()
+    } else {
+        format!("{} terminals", rows.len())
+    };
+    cx.put_r(buf, right, y, &n, cx.ink(Tok::Muted, 0.8));
+    // The rows, the selection kept in view.
+    let at = sel.unwrap_or(0);
+    let first = (at + 1).saturating_sub(shown).min(rows.len() - shown);
+    let pw = rows
+        .iter()
+        .map(|r| r.provider.id().len())
+        .max()
+        .unwrap_or(5) as u16;
+    for (k, (i, row)) in rows.iter().enumerate().skip(first).take(shown).enumerate() {
+        let yy = card.y + 3 + k as u16;
+        let line = Rect::new(card.x + 1, yy, card.width.saturating_sub(2), 1);
+        let picked = sel == Some(i);
+        let ink = if picked {
+            cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD)
+        } else {
+            cx.ink(Tok::Muted, 0.95)
+        };
+        // The picked row: a faint accent wash where colours blend, else a `›` mark.
+        if picked && cx.tc() {
+            cx.fill(
+                buf,
+                line,
+                cx.rgb_bg(super::mix(cx.bg0(), cx.rgb(Tok::Accent), 0.16)),
+            );
+        } else if picked {
+            cx.put(buf, line.x, yy, 1, cx.g("›", ">"), cx.st(Tok::Accent));
+        }
+        let (p, tok) = cx.prov(row);
+        let pst = if picked {
+            cx.st(tok).add_modifier(Modifier::BOLD)
+        } else {
+            cx.st(tok)
+        };
+        cx.put(buf, x, yy, pw, p, pst);
+        // The age at the right; the stop question there while `⌫` arms.
+        let tail = if picked && armed(cx) {
+            format!("stop it?  {} again, any key keeps it", cx.g("⌫", "bksp"))
+        } else {
+            fmt::age(row.last_activity_secs)
+        };
+        let tw = super::width(&tail, cx.uni());
+        let tst = if picked && armed(cx) {
+            cx.st(Tok::Warn)
+        } else {
+            cx.ink(Tok::Muted, 0.8)
+        };
+        let tx = right.saturating_sub(tw);
+        cx.put(buf, tx, yy, tw, &tail, tst);
+        let fx = x + pw + 2;
+        let room = tx.saturating_sub(fx + 2);
+        let cwd = super::fit_left(&row.cwd, usize::from(room), cx.uni());
+        cx.put(buf, fx, yy, room, &cwd, ink);
+        cx.fade(
+            buf,
+            line,
+            row.leaving.max(nebula::unroll(
+                cx.c.motion.pop.unwrap_or(1000),
+                k as u16,
+                shown as u16,
+            )),
+        );
+        cx.hit(line, format!("outside-row:{}:{}", d.id, row.id));
+    }
+    if rows.len() > shown {
+        let t = format!("+{} more", rows.len() - shown);
+        cx.put_r(buf, right, card.y + 2, &t, cx.ink(Tok::Muted, 0.7));
+    }
+    // Why `⏎` can't simply move them in (the same for every row of a device), then
+    // keys; a plain `⏎ adopt` says no more than the chip beside it.
+    let fy = card.bottom().saturating_sub(2);
+    let how = rows
+        .first()
+        .and_then(|r| r.note.as_deref())
+        .and_then(|n| n.lines().next())
+        .map(|n| n.trim_start_matches("outside cx · "))
+        .filter(|n| !n.starts_with('⏎') || n.contains("install"))
+        .unwrap_or_default()
+        .to_string();
+    let chips = [
+        (cx.ret(), "move in", ""),
+        ("⌫", "stop", ""),
+        ("esc", "close", act.as_str()),
+    ];
+    let cw = cx.chips_w(&chips);
+    let kx = right.saturating_sub(cw);
+    cx.chips(buf, kx, fy, right, &chips);
+    let room = kx.saturating_sub(x + 2);
+    let how = super::fit(&how, usize::from(room), cx.uni());
+    cx.put(buf, x, fy, room, &how, cx.ink(Tok::Muted, 0.75));
+    // Fading in as it rises (the dimmed screen under it is there at once).
+    cx.fade(buf, card, ((1.0 - e) * 700.0) as u16);
 }
 
 /// Phone links: the far end's name, its policy seen from `d` and the rtt (or why not),
@@ -4577,5 +4741,54 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
             cx.put(buf, x, yy, dx - kx, k, cx.ink(Tok::Muted, 0.75));
             cx.put(buf, x + dx - kx, yy, tw, t, cx.ink(Tok::Muted, 0.95));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{LabCaps, LabState, LabView, Motion};
+    use ratatui::{buffer::Buffer, layout::Rect};
+
+    fn popup_frame(pop: Option<u16>) -> Vec<String> {
+        let s = LabState::fixture("outside-open").unwrap();
+        let caps = LabCaps {
+            focus: Some(crate::ui::views::Pane::Custom("outside")),
+            motion: Motion {
+                pop,
+                ..Motion::default()
+            },
+            ..LabCaps::default()
+        };
+        let (w, h) = (100, 30);
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        let view = LabView::DeviceFocus(s.viewer.clone());
+        super::super::render(&view, &s, &caps, area, &mut buf);
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_outside_popup_rises_in_and_settles_in_place() {
+        let title = |f: &[String]| f.iter().position(|l| l.contains("outside cx on"));
+        let rows = |f: &[String]| f.iter().filter(|l| l.contains("~/work/robot")).count();
+        let settled = popup_frame(None);
+        let at = title(&settled).expect("no popup");
+        assert_eq!(rows(&settled), 1, "{}", settled.join("\n"));
+        // (`⏎ moves it in` would only repeat the `⏎ move in` key beside it.)
+        assert!(!settled.join("\n").contains("moves it in"));
+        let first = popup_frame(Some(0));
+        assert_eq!(title(&first), Some(at + 2), "{}", first.join("\n"));
+        assert_eq!(rows(&first), 0, "rows flashed in:\n{}", first.join("\n"));
+        assert_eq!(
+            popup_frame(Some(1000)),
+            settled,
+            "the end differs from rest"
+        );
     }
 }

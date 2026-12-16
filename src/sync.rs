@@ -45,9 +45,10 @@ pub fn remote_path(path: &str) -> Result<String> {
 
 /// The ssh command line rsync should run (`-e`): cx's own for the device, without the
 /// target, each word quoted for rsync's own splitting.
-fn ssh_command(d: &Device) -> Result<(String, String)> {
+fn ssh_command(d: &Device) -> Result<(String, String, Option<String>)> {
     let target = d.target.clone().context("that is this device")?;
-    let c = crate::store::ssh_mode(&target, crate::store::SshMode::Background)?;
+    let local = crate::transport::links_of(&serde_json::Value::Array(crate::metrics::addresses()));
+    let (c, via) = crate::transport::bulk_ssh(d, &local)?;
     let mut args: Vec<String> = c
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
@@ -60,7 +61,7 @@ fn ssh_command(d: &Device) -> Result<(String, String)> {
     args.pop();
     let mut words = vec!["ssh".to_string()];
     words.extend(args.iter().map(|a| crate::sessions::quote(a)));
-    Ok((words.join(" "), target))
+    Ok((words.join(" "), target, via))
 }
 
 pub struct Options {
@@ -117,7 +118,10 @@ pub fn run(src: &str, dst: &str, o: Options) -> Result<()> {
         which_rsync().is_some(),
         "cx sync needs rsync on this device"
     );
-    let (ssh, target) = ssh_command(&d)?;
+    let (ssh, target, via) = ssh_command(&d)?;
+    if let Some(address) = &via {
+        eprintln!("cx: syncing over {address} (a direct link to {})", d.name);
+    }
     // The device must answer and have rsync itself; a fixed probe, nothing interpolated.
     let probe = crate::store::ssh_mode(&target, crate::store::SshMode::Background)?
         .arg("command -v rsync >/dev/null")

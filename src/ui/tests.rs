@@ -7576,11 +7576,10 @@ fn remote_outside_terminals_are_marked_tiles_not_managed_sessions() {
     assert!(row.external && row.outside_row && row.key.is_none());
     let screen = draw_h(&a, 120, 30);
     assert!(
-        screen.contains("OUTSIDE CX") && screen.contains("hide"),
+        screen.contains("outside cx on") && screen.contains("close"),
         "{screen}"
     );
     assert!(screen.contains("installs cx-reptyr"), "{screen}");
-    assert!(screen.contains("no preview"), "{screen}");
     assert!(screen.contains("0 sessions listed"), "{screen}");
     // A relay in place: Enter adopts.
     a.apply(reply(
@@ -7592,7 +7591,12 @@ fn remote_outside_terminals_are_marked_tiles_not_managed_sessions() {
             None,
         )),
     ));
-    assert!(draw_h(&a, 120, 30).contains("1 · ⏎ adopt"));
+    let screen = draw_h(&a, 120, 30);
+    // (Nothing in the way: the card says no more than its `⏎ move in` key.)
+    assert!(
+        screen.contains("move in") && !screen.contains("cx-reptyr"),
+        "{screen}"
+    );
     // No relay can help (ptrace disabled): exactly why.
     a.apply(reply(
         &a,
@@ -7607,7 +7611,7 @@ fn remote_outside_terminals_are_marked_tiles_not_managed_sessions() {
     // not shown at all (no OUTSIDE CX rule, no `U`).
     let screen = draw_h(&a, 120, 30);
     assert!(
-        !screen.contains("OUTSIDE CX") && !screen.contains("cannot adopt"),
+        !screen.contains("outside cx on") && !screen.contains("cannot adopt"),
         "{screen}"
     );
     assert!(a.outside_rows(1).is_empty());

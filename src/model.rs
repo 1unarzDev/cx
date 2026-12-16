@@ -200,8 +200,8 @@ pub enum Operation {
         shell: String,
     },
     Sessions,
-    /// One managed session by exact id, observed alone (the agent-control poll); `null`
-    /// when it is gone. Gated by `session-observe-v1`.
+    /// One managed session by exact id, observed alone (the agent-control poll):
+    /// `{"session": Session|null}`, null when it is gone. Gated by `session-observe-v2`.
     SessionObserve {
         id: String,
     },

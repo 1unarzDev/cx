@@ -1665,6 +1665,340 @@ fn order_ids(cx: &Cx) -> Vec<String> {
     out
 }
 
+/// Whether the map shows whole in `band`: every device placed with its name and its
+/// evidence, and no cluster folded into a row of letters for want of room (a large
+/// network folds by design: the nebula). When it does not, a device's LINKS lists
+/// its links instead (`roster`).
+pub(super) fn whole(cx: &Cx, band: Rect, root: &str, tall: u16) -> bool {
+    let band = band.intersection(cx.area);
+    if band.width < 12 || band.height < 3 {
+        return false;
+    }
+    let p = plan(cx, band, root, root, tall);
+    matches!(p.mode, Mode::Full | Mode::Line)
+        && p.hidden == 0
+        && (p.nodes.len() > 9 || p.cls.iter().all(|c| c.open))
+        && rows_of(&p) <= i32::from(band.height)
+}
+
+/// The rows LINKS' list takes for `root` at `width`: a row per device the map would
+/// show, in a column per 60 cells.
+pub(super) fn roster_rows(cx: &Cx, root: &str, width: u16) -> u16 {
+    let n = orbit::tree_rows(cx, root).len().saturating_sub(1) as u16;
+    let cols = (width / 60).clamp(1, n.max(1));
+    n.div_ceil(cols)
+}
+
+/// Between a list's columns.
+const ROSTER_GAP: u16 = 4;
+
+/// A device's network as a list, where the map has no room to show whole: the devices
+/// the map would show, as a tree (each reached through the one above it), a row each
+/// with what the map says of it: its link in its network's hue (dashed: a password),
+/// its status, name and letter, who may reach whom, the network, and its activity,
+/// cpu and round trip (or why it does not answer). Columns as the rows need; the
+/// detail steps down with the width, never the names. A row is that device's node
+/// (arrows, a tap, `⏎`); a tap on its policy opens the link.
+pub(super) fn roster(cx: &Cx, buf: &mut Buffer, r: Rect, root: &str, sel: &str, focus: bool) {
+    let r = r.intersection(cx.area);
+    if r.width < 12 || r.height == 0 {
+        return;
+    }
+    let s = cx.s;
+    let rows: Vec<orbit::TreeRow> = orbit::tree_rows(cx, root).into_iter().skip(1).collect();
+    if rows.is_empty() {
+        return;
+    }
+    // The far end of a row's link (the device it is reached through).
+    fn parent<'a>(t: &orbit::TreeRow<'a>) -> Option<&'a str> {
+        let (e, d) = (t.edge?, t.d);
+        Some(if e.from == d.id {
+            e.to.as_str()
+        } else {
+            e.from.as_str()
+        })
+    }
+    let net = |e: &LabEdge| -> String {
+        match &e.kind {
+            EdgeKind::Mesh(m) => s
+                .meshes
+                .iter()
+                .find(|x| x.id == *m)
+                .map_or_else(|| m.clone(), |x| x.name.clone()),
+            EdgeKind::Lan => "lan".into(),
+            EdgeKind::Direct => "direct".into(),
+            EdgeKind::Jump(j) => {
+                let via = s.device(j).map_or(j.as_str(), |d| d.name.as_str());
+                format!("via {via}")
+            }
+        }
+    };
+    let nmax = 18usize;
+    // Guides and connector, then the status dot, then the name.
+    let lead = |t: &orbit::TreeRow| 2 * t.guides.len() as u16 + 3;
+    let nw = rows
+        .iter()
+        .map(|t| lead(t) + 2 + orbit::name_w(cx, t.d, nmax, true))
+        .max()
+        .unwrap_or(0);
+    let pols: Vec<String> = rows
+        .iter()
+        .map(|t| {
+            t.edge.map_or_else(String::new, |e| {
+                orbit::policy(cx, e, parent(t) == Some(e.from.as_str()), false)
+            })
+        })
+        .collect();
+    let pw = pols
+        .iter()
+        .map(|p| super::width(p, cx.uni()))
+        .max()
+        .unwrap_or(0);
+    let nets: Vec<String> = rows
+        .iter()
+        .map(|t| {
+            t.edge
+                .map_or_else(String::new, |e| fit(&net(e), 16, cx.uni()))
+        })
+        .collect();
+    let netw = nets
+        .iter()
+        .map(|n| super::width(n, cx.uni()))
+        .max()
+        .unwrap_or(0);
+    let evs: Vec<Vec<(String, Style)>> = rows
+        .iter()
+        .map(|t| evidence(cx, t.d, t.edge, t.edge.is_some()))
+        .collect();
+    // The round trip alone (or why there is none): the last of the evidence.
+    let short = |v: &[(String, Style)]| v.last().cloned().into_iter().collect::<Vec<_>>();
+    // The evidence aligned in columns: each part as wide as the widest of its kind.
+    let ev_columns = |full: bool| {
+        let mut cols: Vec<u16> = Vec::new();
+        for v in evs.iter().filter(|v| v.len() > 1) {
+            let v = if full { v.clone() } else { short(v) };
+            for (k, (t, _)) in v.iter().rev().enumerate() {
+                let tw = super::width(t, cx.uni());
+                match cols.get_mut(k) {
+                    Some(c) => *c = (*c).max(tw),
+                    None => cols.push(tw),
+                }
+            }
+        }
+        cols
+    };
+    let evw = |full: bool| {
+        let cols = ev_columns(full);
+        let table = cols.iter().sum::<u16>() + (cols.len() as u16).saturating_sub(1);
+        let alone = evs
+            .iter()
+            .filter(|v| v.len() == 1)
+            .map(|v| super::width(&v[0].0, cx.uni()))
+            .max()
+            .unwrap_or(0);
+        table.max(alone)
+    };
+    // A cell: the selection's bar, the tree, the status dot and the name; then the
+    // policy, the network and the evidence, as the width allows.
+    let base = 1 + nw + 2;
+    let tiers = [
+        (true, true, true),
+        (true, false, true),
+        (true, false, false),
+        (false, false, false),
+    ];
+    let need = |(pol, netc, full): (bool, bool, bool)| {
+        base + if pol { pw + 2 } else { 0 } + if netc { netw + 2 } else { 0 } + evw(full)
+    };
+    let least = need((false, false, false));
+    let n = rows.len() as u16;
+    // A row or two for many: the devices side by side instead (`strip`).
+    if r.height <= 2 && n > r.height {
+        let col = (r.width.saturating_sub(ROSTER_GAP)) / least.max(1);
+        if col * r.height < n {
+            return strip(cx, buf, r, &rows, sel, focus);
+        }
+    }
+    // The fewest columns whose rows fit; else as many as stay readable, and the rest
+    // behind a `+N more`.
+    let col_w = |cols: u16| (r.width.saturating_sub(ROSTER_GAP * (cols - 1))) / cols;
+    let most = (1..=n)
+        .take_while(|&c| col_w(c) >= least)
+        .last()
+        .unwrap_or(1);
+    let cols = (1..=most)
+        .find(|&c| n.div_ceil(c) <= r.height)
+        .unwrap_or(most);
+    let per = n.div_ceil(cols).min(r.height);
+    let room = per * cols;
+    let cw = col_w(cols);
+    let tier = tiers
+        .into_iter()
+        .find(|&t| need(t) <= cw)
+        .unwrap_or((false, false, false));
+    let cw = cw.min(need(tier) + 6);
+    // Past what fits: the selection stays in view, the last cell says how many more.
+    let sel_i = rows.iter().position(|t| t.d.id == sel && focus);
+    let more = n > room;
+    let shown = if more { room - 1 } else { room };
+    let first = sel_i.map_or(0, |i| (i as u16 + 1).saturating_sub(shown)) as usize;
+    let faint = cx.ink(Tok::Faint, 0.85);
+    // Each evidence column's width, counted from the right (a row of one part, the
+    // reason it does not answer, takes its own).
+    let ev_cols = ev_columns(tier.2);
+    for (k, i) in (first..rows.len()).take(usize::from(shown)).enumerate() {
+        let t = &rows[i];
+        let d = t.d;
+        let k = k as u16;
+        let (x, y) = (r.x + (k / per) * (cw + ROSTER_GAP), r.y + k % per);
+        let pick = sel_i == Some(i);
+        let up = t.edge.is_some_and(|e| e.up) && cx.up(d);
+        if pick {
+            cx.put(buf, x, y, 1, cx.g("▌", ">"), cx.st(Tok::Accent));
+        }
+        let mut gx = x + 2;
+        for &more in &t.guides {
+            cx.put(
+                buf,
+                gx,
+                y,
+                1,
+                if more { cx.g("│", "|") } else { " " },
+                faint,
+            );
+            gx += 2;
+        }
+        if let Some(e) = t.edge {
+            // The link in its network's hue, dashed where it takes a password; a
+            // down one faint (the device's `✕` is its one red mark).
+            let tok = if e.up {
+                orbit::edge_tok(cx, e)
+            } else {
+                Tok::Faint
+            };
+            let pass = e.up && e.forward != Access::Key && e.reverse != Access::Key;
+            let g = match (t.last, pass) {
+                (false, false) => cx.g("├─", "|-"),
+                (true, false) => cx.g("└─", "`-"),
+                (false, true) => cx.g("├┄", "|."),
+                (true, true) => cx.g("└┄", "`."),
+            };
+            cx.put(buf, gx, y, 2, g, cx.ink(tok, 0.85));
+        }
+        let (g, gst) = cx.status(d.status);
+        cx.put(buf, gx + 3, y, 1, g, gst);
+        let base_ink = if up {
+            (Tok::Fg, 1.0)
+        } else {
+            (Tok::Muted, 0.75)
+        };
+        let mut nst = faded(cx, base_ink.0, base_ink.1, if pick { 1.0 } else { 0.0 });
+        if up || pick {
+            nst = nst.add_modifier(Modifier::BOLD);
+        }
+        orbit::name(cx, buf, gx + 5, y, d, nmax, nst, true);
+        // The row is the device's node; its policy, drawn next, is the link's (the
+        // later target wins).
+        let row = Rect::new(x, y, cw, 1);
+        cx.nav(row, format!("device:{}", d.id));
+        cx.hit(row, format!("device:{}", d.id));
+        let mut xx = x + base;
+        if tier.0 {
+            let pwid = cx.put(buf, xx, y, pw, &pols[i], cx.ink(Tok::Muted, 0.9));
+            if let Some(e) = t.edge.filter(|_| pwid > 0 && !cx.touch()) {
+                cx.hit(Rect::new(xx, y, pwid, 1), format!("edge:{}", e.id));
+            }
+            xx += pw + 2;
+        }
+        if tier.1 {
+            let tok = t.edge.map_or(Tok::Muted, |e| orbit::edge_tok(cx, e));
+            cx.put(buf, xx, y, netw, &nets[i], cx.ink(tok, 0.7));
+        }
+        // The evidence in columns from the right (round trip, cpu, activity), each
+        // right-aligned in the widest of its kind, so the rows read as a table.
+        let ev = if tier.2 {
+            evs[i].clone()
+        } else {
+            short(&evs[i])
+        };
+        let mut ex = x + cw;
+        for (k, (t, st)) in ev.iter().rev().enumerate() {
+            let tw = super::width(t, cx.uni());
+            let colw = if ev.len() == 1 {
+                tw
+            } else {
+                ev_cols.get(k).copied().unwrap_or(tw).max(tw)
+            };
+            ex = ex.saturating_sub(colw);
+            cx.put(buf, ex + colw - tw, y, tw, t, *st);
+            ex = ex.saturating_sub(1);
+        }
+    }
+    if more {
+        let k = shown;
+        let (x, y) = (r.x + (k / per) * (cw + ROSTER_GAP), r.y + k % per);
+        let t = format!("+{} more", n - shown);
+        let w = cx.put(buf, x + 2, y, cw.saturating_sub(2), &t, cx.st(Tok::Muted));
+        cx.hit(Rect::new(x + 2, y, w, 1), "palette:devices");
+    }
+}
+
+/// The network on a row or two: each device as its status dot, name (its letter
+/// underlined) and round trip, side by side, in the map's order; past the room, how
+/// many more. Each is that device's node (arrows, a tap, `⏎`).
+fn strip(cx: &Cx, buf: &mut Buffer, r: Rect, rows: &[orbit::TreeRow], sel: &str, focus: bool) {
+    let item = |t: &orbit::TreeRow| {
+        let ev = evidence(cx, t.d, t.edge, t.edge.is_some());
+        let tail = ev.last().cloned();
+        let w = 2
+            + orbit::name_w(cx, t.d, 14, true)
+            + tail
+                .as_ref()
+                .map_or(0, |(t, _)| 1 + super::width(t, cx.uni()));
+        (w, tail)
+    };
+    let more_w = |k: usize| super::width(&format!("+{k} more"), cx.uni());
+    let (mut x, mut y) = (r.x + 1, r.y);
+    for (i, t) in rows.iter().enumerate() {
+        let (w, tail) = item(t);
+        let left = rows.len() - i - 1;
+        // (Room for this one, and for `+N more` after it unless it is the last.)
+        let need = w + if left > 0 { 3 + more_w(left) } else { 0 };
+        if x + need > r.right() {
+            if y + 1 < r.bottom() {
+                (x, y) = (r.x + 1, y + 1);
+            } else {
+                let t = format!("+{} more", rows.len() - i);
+                let mw = cx.put(buf, x, y, more_w(rows.len() - i), &t, cx.st(Tok::Muted));
+                cx.hit(Rect::new(x, y, mw, 1), "palette:devices");
+                return;
+            }
+        }
+        let d = t.d;
+        let pick = focus && d.id == sel;
+        let up = t.edge.is_some_and(|e| e.up) && cx.up(d);
+        let (g, gst) = cx.status(d.status);
+        cx.put(buf, x, y, 1, g, gst);
+        let base_ink = if up {
+            (Tok::Fg, 1.0)
+        } else {
+            (Tok::Muted, 0.75)
+        };
+        let mut nst = faded(cx, base_ink.0, base_ink.1, if pick { 1.0 } else { 0.0 });
+        if up || pick {
+            nst = nst.add_modifier(Modifier::BOLD);
+        }
+        let nw = orbit::name(cx, buf, x + 2, y, d, 14, nst, true);
+        if let Some((t, st)) = tail {
+            cx.put(buf, x + 3 + nw, y, w, &t, st);
+        }
+        let cell = Rect::new(x, y, w, 1);
+        cx.nav(cell, format!("device:{}", d.id));
+        cx.hit(cell, format!("device:{}", d.id));
+        x += w + 3;
+    }
+}
+
 /// Draw the map seen from `root` (the hub's: the viewer; a device's LINKS: that
 /// device) in `band`, `sel` selected (`focus`: the map has the keys).
 #[allow(clippy::too_many_arguments)]
@@ -2657,6 +2991,142 @@ mod link_tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// A device's screen as text, its LINKS focused on `sel` when given.
+    fn links_text(
+        s: &LabState,
+        dev: &str,
+        sel: Option<&str>,
+        w: u16,
+        h: u16,
+    ) -> (String, Vec<String>) {
+        let caps = LabCaps {
+            focus: sel.map(|_| crate::ui::views::Pane::Graph),
+            selected: sel.map_or(0, |to| s.link_index(dev, to)),
+            ..LabCaps::default()
+        };
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        let view = LabView::DeviceFocus(dev.to_string());
+        let drawn = super::super::render(&view, s, &caps, area, &mut buf);
+        let text = (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ids = drawn
+            .nav
+            .iter()
+            .filter_map(|t| t.action.strip_prefix("device:").map(str::to_string))
+            .collect();
+        (text, ids)
+    }
+
+    /// The devices a device's map shows (itself aside): everything its LINKS names.
+    fn network_of(s: &LabState, dev: &str) -> Vec<String> {
+        let caps = LabCaps::default();
+        let cx = Cx::new(s, &caps, Rect::new(0, 0, 140, 42));
+        orbit::tree_rows(&cx, dev)
+            .iter()
+            .skip(1)
+            .map(|t| t.d.id.clone())
+            .collect()
+    }
+
+    /// Where the map has no room to show whole (a cluster folded into letters), a
+    /// device's LINKS lists its network instead: every device the map would show, a
+    /// target each, as a tree, nothing folded. With room, the map itself; with a row,
+    /// a strip and how many more.
+    #[test]
+    fn links_list_the_network_where_the_map_has_no_room() {
+        let s = LabState::fixture("typical").unwrap();
+        let dev = s
+            .devices
+            .iter()
+            .find(|d| d.name == "ironbridge")
+            .unwrap()
+            .id
+            .clone();
+        let net = network_of(&s, &dev);
+        assert!(net.len() >= 5, "a network to list: {net:?}");
+        for (w, h) in [(100, 30), (120, 34)] {
+            let (t, ids) = links_text(&s, &dev, None, w, h);
+            assert!(t.contains("LINKS"), "{w}x{h}:\n{t}");
+            assert!(!t.contains('◍'), "{w}x{h}: a folded cluster:\n{t}");
+            assert!(
+                t.contains("├─") && t.contains("└"),
+                "{w}x{h}: no tree:\n{t}"
+            );
+            for id in &net {
+                assert!(ids.contains(id), "{w}x{h}: {id} is no target:\n{t}");
+                let name = &s.device(id).unwrap().name;
+                assert!(t.contains(name.as_str()), "{w}x{h}: {name} missing:\n{t}");
+            }
+        }
+        let (t, ids) = links_text(&s, &dev, None, 140, 42);
+        assert!(!t.contains("├─"), "room for the map, a list instead:\n{t}");
+        assert!(net.iter().all(|id| ids.contains(id)), "{t}");
+        let (t, ids) = links_text(&s, &dev, None, 80, 24);
+        assert!(
+            t.contains("LINKS") && t.contains("more"),
+            "no strip at 80x24:\n{t}"
+        );
+        assert!(ids.iter().any(|id| net.contains(id)), "{t}");
+    }
+
+    /// LINKS' selection survives the trip through the view model for every device it
+    /// shows, a device reached through another too (it used to fall back to the first
+    /// link), and the list marks the selected row.
+    #[test]
+    fn links_select_devices_reached_through_another() {
+        let s = LabState::fixture("typical").unwrap();
+        let dev = s
+            .devices
+            .iter()
+            .find(|d| d.name == "ironbridge")
+            .unwrap()
+            .id
+            .clone();
+        let net = network_of(&s, &dev);
+        let direct: Vec<&str> = s
+            .edges_of(&dev)
+            .map(|e| {
+                if e.from == dev {
+                    e.to.as_str()
+                } else {
+                    e.from.as_str()
+                }
+            })
+            .collect();
+        let far: Vec<&String> = net
+            .iter()
+            .filter(|id| !direct.contains(&id.as_str()))
+            .collect();
+        assert!(
+            !far.is_empty(),
+            "the fixture reaches a device through another"
+        );
+        for id in &net {
+            assert_eq!(s.link_at(&dev, s.link_index(&dev, id)), Some(id.as_str()));
+        }
+        for id in far {
+            let name = &s.device(id).unwrap().name;
+            let (t, _) = links_text(&s, &dev, Some(id), 100, 30);
+            let row = t
+                .lines()
+                .find(|l| l.contains(&format!(" {name} ")) || l.ends_with(name.as_str()))
+                .unwrap_or_else(|| panic!("{name} missing:\n{t}"));
+            assert!(row.contains('▌'), "{name} not marked:\n{t}");
+            let marked = t
+                .lines()
+                .filter(|l| (l.contains("├") || l.contains("└")) && l.contains('▌'))
+                .count();
+            assert_eq!(marked, 1, "one row marked:\n{t}");
+        }
     }
 
     fn frame(

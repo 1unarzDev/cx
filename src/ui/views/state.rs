@@ -404,6 +404,26 @@ impl LabState {
             .iter()
             .filter(move |e| e.from == device || e.to == device)
     }
+    /// A device's LINKS selection as `LabCaps::selected`: a neighbour by its link's
+    /// index in `edges_of`; a device reached through another (the map and its list
+    /// show those too) by the link count plus its index in `devices`.
+    pub fn link_index(&self, device: &str, to: &str) -> usize {
+        let n = self.edges_of(device).count();
+        self.edges_of(device)
+            .position(|e| (e.from == device && e.to == to) || (e.to == device && e.from == to))
+            .or_else(|| self.devices.iter().position(|d| d.id == to).map(|i| n + i))
+            .unwrap_or(0)
+    }
+    /// The device `link_index` names.
+    pub fn link_at<'a>(&'a self, device: &'a str, i: usize) -> Option<&'a str> {
+        let n = self.edges_of(device).count();
+        if i < n {
+            let e = self.edges_of(device).nth(i)?;
+            Some(if e.from == device { &e.to } else { &e.from })
+        } else {
+            self.devices.get(i - n).map(|d| d.id.as_str())
+        }
+    }
     pub fn preview(&self) -> Option<&LabPreview> {
         self.files
             .previews

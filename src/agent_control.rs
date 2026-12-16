@@ -203,13 +203,11 @@ fn sessions(d: &Device) -> Result<Vec<Session>> {
     )?)?)
 }
 /// The managed session with exactly this id (names never select): observed alone where
-/// the helper can (`session-observe-v1`), else picked from the full listing.
+/// the helper can (`session-observe-v2`), else picked from the full listing.
 fn find(d: &Device, id: &str) -> Result<Option<Session>> {
-    if d.target.is_none() || capabilities(d)?.iter().any(|c| c == "session-observe-v1") {
-        return Ok(serde_json::from_value(transport::request(
-            d,
-            Operation::SessionObserve { id: id.into() },
-        )?)?);
+    if d.target.is_none() || capabilities(d)?.iter().any(|c| c == "session-observe-v2") {
+        let reply = transport::request(d, Operation::SessionObserve { id: id.into() })?;
+        return Ok(serde_json::from_value(reply["session"].clone())?);
     }
     Ok(sessions(d)?.into_iter().find(|s| s.id == id))
 }

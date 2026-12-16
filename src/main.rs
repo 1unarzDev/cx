@@ -659,7 +659,7 @@ fn info() -> Result<serde_json::Value> {
     caps.push("agent-history-v1");
     caps.push("claude-accounts-v1");
     caps.push("launch-model-v1");
-    caps.push("session-observe-v1");
+    caps.push("session-observe-v2");
     let (claude_accounts, claude_account_default) = sessions::claude_accounts();
     // A relay that needs sudo can only move a terminal where a password prompt reaches
     // it: a viewer on this device. A helper reached over SSH has none, so a remote
@@ -778,7 +778,10 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
             ref hex,
         } => sessions::session_pane_input(session, pane_id, hex),
         Operation::Sessions => Ok(serde_json::to_value(sessions::list()?)?),
-        Operation::SessionObserve { id } => Ok(serde_json::to_value(sessions::observe(&id)?)?),
+        // Wrapped: a bare `null` result reads as an empty response on the wire.
+        Operation::SessionObserve { id } => {
+            Ok(serde_json::json!({"session": sessions::observe(&id)?}))
+        }
         // In-process (this host): events go straight to the viewer's sink.
         Operation::Watch { sessions, pane } => sessions::watch(
             sessions,

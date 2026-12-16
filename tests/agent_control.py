@@ -531,6 +531,8 @@ def remote():
     newer = HELPER == str(CX)
     check('confirmed by a new helper, unconfirmed by an old one', res.get('confirmed') is newer, str(res))
     r = cx('kill', cid, '--yes', *D)
+    gone = cx('wait', cid, '--timeout', '5', *D)
+    check('wait on a gone session over ssh exits 3', gone.returncode == 3, gone.stdout + gone.stderr)
     check('kill over ssh forgets it', r.returncode == 0
           and all(o['id'] != cid for o in json.loads(REGISTRY.read_text())), r.stderr)
     check('the device decoy is untouched', nowhere('RMARK-2'))

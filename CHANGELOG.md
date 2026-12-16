@@ -2,7 +2,9 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
-## Unreleased
+## v0.8.10
+
+Orchestration without approvals: model and effort per worker, waiting on many, moving and syncing across devices.
 
 ### Features
 - **Name a session when you start it.** `cx claude|codex|agy|opencode|shell --name NAME` (`-n`) names the session in `cx sessions`, the UI and `cx kill`; Claude also takes it as its own session name (prompt box, `/resume`, terminal title). Sessions you started with `--detach` can be addressed by that name in every agent command.
@@ -15,7 +17,7 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 - **Route a model family to one account.** `cx claude route fable --to ACCOUNT --for 5h` (or `--until-reset`) sends that family's gateway traffic to one account for a while; it ends by itself on the gateway host ([docs](docs/claude.md)).
 
 ### Fixes
-- **Faster agent commands.** A poll observes only that session (`session-observe-v1`), every 150 ms here and 300 ms on another device; an agent that reports itself idle settles after 1 s without output. Helper capabilities are kept for 10 minutes. Overhead around a fake 1 s turn: `send` + `wait` 4.4 s → 1.6 s, `--detach --prompt` 4.5 s → 2.5 s.
+- **Faster agent commands.** A poll observes only that session (`session-observe-v2`), every 150 ms here and 300 ms on another device; an agent that reports itself idle settles after 1 s without output. Helper capabilities are kept for 10 minutes. Overhead around a fake 1 s turn: `send` + `wait` 4.4 s → 1.6 s, `--detach --prompt` 4.5 s → 2.5 s.
 - **`--detach` failures are JSON.** Every outcome is one JSON line, so a script parsing it never breaks on plain text.
 - **`cx send` doesn't type over a person.** If someone typed into the session in the last 5 s, it refuses (`--force` sends anyway).
 - **"not launchable" on a device whose login PATH lacks `~/.local/bin`.** The agent is found there and started by its path; the error names the shell that was searched.

@@ -173,13 +173,10 @@ fn screen(app: &App, state: &LabState, caps: &mut LabCaps) -> LabView {
             } else if app.outside_focused() {
                 caps.focus = Some(Pane::Custom("outside"));
             }
-            // Its LINKS focused: `selected` is the link, in `edges_of` order.
+            // Its LINKS focused: `selected` is the selected device (`link_index`).
             if let Some(n) = &app.device_link {
                 caps.focus = Some(Pane::Graph);
-                caps.selected = state
-                    .edges_of(&id)
-                    .position(|e| e.from == *n || e.to == *n)
-                    .unwrap_or(0);
+                caps.selected = state.link_index(&id, n);
             }
             LabView::DeviceFocus(id)
         }

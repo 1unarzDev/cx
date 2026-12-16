@@ -669,16 +669,21 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         }
         .max(5);
         let gh = nebula::height(cx, Rect::new(r.x, r.y, r.width, most), &d.id, 0);
-        (gh + 4).min(most)
+        let band = Rect::new(r.x, r.y, r.width, gh.min(most));
+        if nebula::whole(cx, band, &d.id, 0) {
+            (gh + 4).min(most)
+        } else {
+            // No room for the map whole: its list, a row per link (as the reserves
+            // below add its rule and air, four rows, to this).
+            nebula::roster_rows(cx, &d.id, r.width.saturating_sub(4)).max(1)
+        }
     };
     // Its LINKS focused (Tab, or down from the bottom tiles): `selected` is the link,
     // and no tile is picked.
     let links_focus = cx.c.focus == Some(Pane::Graph);
-    let link_sel = s
-        .edges_of(&d.id)
-        .nth(cx.c.selected)
-        .filter(|_| links_focus)
-        .map(|e| if e.from == d.id { &e.to } else { &e.from });
+    let link_sel = links_focus
+        .then(|| s.link_at(&d.id, cx.c.selected))
+        .flatten();
     // The panel with the focus: LINKS, an OUTSIDE CX row, else SESSIONS (its tile).
     let on_rows = !links_focus && (list.len()..all.len()).contains(&cx.c.selected);
     let sel = if links_focus || on_rows {
@@ -759,6 +764,11 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         let mut room = room_less(fan_want + 4);
         if fits(room) < rows_n {
             room = room_less(LINKS_MIN.min(fan_want + 4));
+        }
+        // Still no tile: LINKS keeps its rule and a row (its strip; with the tiles' gap
+        // row, three), else every row goes to the tiles.
+        if fits(room) == 0 && fan_want > 0 {
+            room = free.saturating_sub(3);
         }
         if fits(room) == 0 {
             room = free;
@@ -905,7 +915,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
             r.bottom().saturating_sub(fy + 1),
         );
         link_list(cx, buf, rows, d, &edges);
-    } else if links_n > 0 && fy + 7 <= r.bottom() {
+    } else if links_n > 0 && fy + 2 <= r.bottom() {
         // The map is the screen's picture under its `LINKS` rule (dim until Tab gives
         // it the keys: a panel you can reach is named); the rule is its tap target.
         zone(cx, buf, main.x, fy, right, "LINKS", links_focus);
@@ -917,8 +927,19 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
         // The map grows into the rows it has (its rings are capped), so no void opens
         // between the sessions and the picture.
         let tall = if sz >= Size::M { band.height } else { 0 };
-        let sel = link_sel.unwrap_or(&d.id);
-        nebula::draw(cx, buf, band, &d.id, sel, links_focus, tall);
+        let sel = link_sel.unwrap_or(d.id.as_str());
+        if nebula::whole(cx, band, &d.id, tall) {
+            nebula::draw(cx, buf, band, &d.id, sel, links_focus, tall);
+        } else {
+            // Too few rows for the map whole: its links as a list, with a row of air
+            // above where there is room for it.
+            let below = r.bottom().saturating_sub(fy + 1);
+            let n = nebula::roster_rows(cx, &d.id, main.width).min(below);
+            let top = if below >= n + 2 { fy + 2 } else { fy + 1 };
+            let h = r.bottom().saturating_sub(top + u16::from(below >= n + 2));
+            let list = Rect::new(main.x, top, main.width, h.max(1));
+            nebula::roster(cx, buf, list, &d.id, sel, links_focus);
+        }
     } else if links_n == 0 && s.devices.len() == 1 && fy + 2 <= r.bottom() {
         // The only device: its network is itself, at the middle of its quiet orbits
         // (the welcome page's picture; the panel above offers `+ invite`), so the

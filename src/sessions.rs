@@ -965,8 +965,19 @@ fn inspect_observed(
         );
         current[0].activity.or(expected.activity)
     };
+    // A replacing handoff, by its own tmux options (`succession`): cx's sessions only.
+    let (successor, replaces, generation) = if prior.is_some() {
+        crate::succession::parse_options(
+            &field(managed, target, crate::succession::FORMAT).unwrap_or_default(),
+        )
+    } else {
+        (None, None, None)
+    };
     let terminal = terminal_identity(observed, process_start_ticks(observed.server_pid))?;
     Ok(Session {
+        successor,
+        replaces,
+        generation,
         terminal,
         id: if managed { name } else { observed.id.clone() },
         name: display_name,
@@ -1277,6 +1288,9 @@ fn external_terminal(terminal: &crate::adoption::Terminal) -> Option<Session> {
         idle_seconds: None,
         conversation,
         origin: Some(origin(terminal)),
+        successor: None,
+        replaces: None,
+        generation: None,
     })
 }
 fn origin(terminal: &crate::adoption::Terminal) -> crate::model::ExternalOrigin {
@@ -2200,6 +2214,66 @@ pub fn rename_session(
         }
     }
     Ok(serde_json::json!({"name": record.name, "named": record.named}))
+}
+/// `SessionSucceeds`: mark managed session `id` as the successor of the session with
+/// runtime key `replaces`, after the same runtime check a rename makes.
+pub fn mark_succession(
+    id: &str,
+    pid: u32,
+    started: &str,
+    boot_id: &str,
+    replaces: &str,
+    generation: u32,
+) -> Result<serde_json::Value> {
+    anyhow::ensure!(
+        crate::succession::valid_key(replaces) && (2..=10_000).contains(&generation),
+        "invalid succession"
+    );
+    let (_lock, _root, _record) = owned_record(id, pid, started, boot_id)?;
+    let target = format!("={id}:");
+    let generation = generation.to_string();
+    let mut c = tmux(true)?;
+    c.args([
+        "set-option",
+        "-t",
+        &target,
+        crate::succession::REPLACES,
+        replaces,
+    ])
+    .args([";", "set-option", "-t", &target])
+    .args([crate::succession::GENERATION, &generation]);
+    output(c)?;
+    Ok(serde_json::json!({"replaces": replaces, "generation": generation}))
+}
+/// `--replace` on this device: point `old` (the caller's own managed session) at its
+/// successor, then detach every client of exactly that session, in one tmux command
+/// on its own server once its terminal generation is checked. It runs on.
+pub fn hand_off(old: &Session, successor: &str) -> Result<()> {
+    anyhow::ensure!(
+        crate::succession::parse_successor(successor).is_some(),
+        "invalid successor"
+    );
+    let t = old
+        .terminal
+        .as_ref()
+        .context("this session has no terminal identity; nothing handed off")?;
+    let same = snapshot(true)?.iter().any(|r| {
+        r.server_pid == t.server_pid
+            && r.server_start.as_deref() == Some(t.server_start.as_str())
+            && r.id == t.session_id
+            && r.created == t.created
+            && !r.ended()
+    });
+    anyhow::ensure!(same, "this session changed; nothing handed off");
+    let mut c = tmux(true)?;
+    c.args([
+        "set-option",
+        "-t",
+        &t.session_id,
+        crate::succession::SUCCESSOR,
+    ])
+    .args([successor, ";", "detach-client", "-s", &t.session_id]);
+    output(c).map(|_| ())
 }
 fn stop_managed(
     id: &str,
@@ -3780,6 +3854,9 @@ fn create_with_permissions(
         conversation: None,
         origin: None,
         container: container.cloned(),
+        successor: None,
+        replaces: None,
+        generation: None,
     };
     // Persist intent before starting: an interrupted helper response must never lose the launcher identity.
     // No fsync for these records: they describe a running terminal only, and no terminal outlives
@@ -7134,6 +7211,9 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             conversation: None,
             origin: None,
             container: None,
+            successor: None,
+            replaces: None,
+            generation: None,
         };
         assert_eq!(
             current_session_name(&session, "codex", "/projects/cx"),

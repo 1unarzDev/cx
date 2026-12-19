@@ -6,6 +6,7 @@ mod cli;
 mod containers;
 mod edges;
 mod files;
+mod follow;
 mod markdown_links;
 mod markdown_math;
 mod markdown_tables;
@@ -22,6 +23,7 @@ mod session_titles;
 mod sessions;
 mod sharing_lan;
 mod store;
+mod succession;
 mod sync;
 mod syntax_preview;
 mod terminal_preview;
@@ -199,6 +201,10 @@ enum Cmd {
         /// Name the session (shown in `cx sessions`; `cx send NAME` etc. for ones you start).
         #[arg(short = 'n', long, value_name = "NAME")]
         name: Option<String>,
+        /// With --detach, from inside a cx session: it takes this session's place (see
+        /// `cx claude --help`).
+        #[arg(long, requires = "detach")]
+        replace: bool,
     },
     /// Type into a session started here with --detach (exact id): TEXT then Enter, or keys.
     Send {
@@ -346,6 +352,13 @@ enum Cmd {
     Skill {
         #[command(subcommand)]
         command: SkillCmd,
+    },
+    /// End the cx session this terminal runs in, once it handed off with --replace:
+    /// how an agent ends itself after watching its successor (cx never ends it).
+    Exit {
+        /// (The stop itself, from outside the session's process tree.)
+        #[arg(long, hide = true)]
+        now: bool,
     },
     /// Stop a session by id or name: CX-managed, adopted, or an agent terminal outside CX.
     Kill {
@@ -681,6 +694,7 @@ fn info() -> Result<serde_json::Value> {
     caps.push("launch-model-v1");
     caps.push("session-observe-v2");
     caps.push("session-log-v1");
+    caps.push(succession::CAPABILITY);
     let (claude_accounts, claude_account_default) = sessions::claude_accounts();
     // A relay that needs sudo can only move a terminal where a password prompt reaches
     // it: a viewer on this device. A helper reached over SSH has none, so a remote
@@ -856,6 +870,14 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
             ref boot_id,
             ref name,
         } => sessions::rename_session(id, pid, started, boot_id, name.as_deref()),
+        Operation::SessionSucceeds {
+            ref id,
+            pid,
+            ref started,
+            ref boot_id,
+            ref replaces,
+            generation,
+        } => sessions::mark_succession(id, pid, started, boot_id, replaces, generation),
         Operation::CommandPanel {
             ref request,
             cols,
@@ -2007,6 +2029,7 @@ fn run() -> Result<()> {
             detach,
             prompt,
             name,
+            replace,
         }) => cli::launch(
             "shell",
             cli::LaunchArgs {
@@ -2016,6 +2039,7 @@ fn run() -> Result<()> {
                 detach,
                 name,
                 prompt,
+                replace,
                 ..Default::default()
             },
         ),
@@ -2099,6 +2123,7 @@ fn run() -> Result<()> {
             print!("{}", agent_control::SKILL);
             Ok(())
         }
+        Some(Cmd::Exit { now }) => agent_control::exit_own(now),
         Some(Cmd::Kill {
             session,
             device,
@@ -2277,7 +2302,7 @@ fn run() -> Result<()> {
                 .find(|s| s.id == id || s.name == id)
                 .context("session not found")?;
             if observe {
-                sessions::attach(&d, s, observe)
+                cli::observe(&d, s)
             } else {
                 cli::attach(&d, s, !no_ui)
             }

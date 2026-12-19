@@ -54,6 +54,10 @@ import os,sys
 args=sys.argv[1:]
 if '-F' in args:
  pos=args.index('-F');del args[pos:pos+2]
+# Only the harness's own probes and fixture helper run remotely; never the account's
+# ~/.local/bin/cx: any other remote command runs `true`.
+if '-G' not in args and '-O' not in args and '-N' not in args and len(args)>2 and args[-1]!='fixture':
+ if args[-1] not in ('printf fixture-probe','printf WRONG-HOST',os.environ['CX_FIXTURE_HELPER_COMMAND']):args[-1]='true'
 os.execv({ssh!r},[{ssh!r},'-F',os.environ['CX_FIXTURE_CONFIG'],*args])
 '''); wrapper.chmod(0o700)
     (root/'info-helper.py').write_text('''import json,sys

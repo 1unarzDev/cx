@@ -806,7 +806,11 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
                 cx.fade(
                     buf,
                     tr,
-                    x.leaving.max(if x.stale && i != sel { 330 } else { 0 }),
+                    x.leaving.max(if (x.stale || x.handed_off) && i != sel {
+                        330
+                    } else {
+                        0
+                    }),
                 );
             });
             if ci + 1 < cols && i + 1 < tiles_n as usize {
@@ -1781,7 +1785,11 @@ fn device_sessions_rows(
         cx.fade(
             buf,
             row,
-            x.leaving.max(if x.stale && i != sel { 330 } else { 0 }),
+            x.leaving.max(if (x.stale || x.handed_off) && i != sel {
+                330
+            } else {
+                0
+            }),
         );
         shown += 1;
         y += h + 1;

@@ -70,6 +70,17 @@ pub struct Session {
     /// Terminal evidence for a session started outside CX. Adoption re-verifies it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<ExternalOrigin>,
+    /// Handed off (`--replace`): `<device id>/<runtime key>` of the session that took its
+    /// place (`succession`). Its viewers follow there; it runs on until it exits itself.
+    /// Older helpers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<String>,
+    /// The exact runtime key of the session this one replaced (`--replace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+    /// Its place along a replacing chain: 2 for the first successor, then 3, ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u32>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalOrigin {
@@ -278,6 +289,17 @@ pub enum Operation {
         started: String,
         boot_id: String,
         name: Option<String>,
+    },
+    /// Mark managed session `id` as the successor of the session with runtime key
+    /// `replaces` (`--replace`), after the same runtime check a rename makes. Helper
+    /// capability `succession-v1`; older helpers reject the variant.
+    SessionSucceeds {
+        id: String,
+        pid: u32,
+        started: String,
+        boot_id: String,
+        replaces: String,
+        generation: u32,
     },
     Create(CreateSession),
     CreateYolo(CreateSession),

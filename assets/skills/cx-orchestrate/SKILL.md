@@ -1,6 +1,6 @@
 ---
 name: cx-orchestrate
-description: Start and drive other agent sessions (Claude, Codex, shells) through cx, on this device or others - spawn a worker with a task, model and name, wait on several at once, send it messages, read what it is doing (its own log), rotate its context, move it to another device, sync folders there, stop it. Use when orchestrating parallel workers or handing work to a fresh session.
+description: Start and drive other agent sessions (Claude, Codex, shells) through cx, on this device or others - spawn a worker with a task, model and name, wait on several at once, send it messages, read what it is doing (its own log), rotate its context, move it to another device, sync folders there, stop it, or replace yourself with a fresh session that your viewers follow. Use when orchestrating parallel workers or handing work to a fresh session.
 ---
 
 # Orchestrating sessions with cx
@@ -92,6 +92,24 @@ cx clear W1 --handoff "$P"                 # fresh conversation that reads P
 - These need the agent idle, so run `cx wait W1` first. `cx clear` takes `--handoff FILE`, or `--discard` only when the user wants the context thrown away.
 - If cx refuses because the agent reports no status (a Codex without a thread), tell the user. Don't type `/clear` with `cx send`.
 
+## Replace yourself with a fresh session
+
+When you (an orchestrator in a cx session) should hand your work to a fresh session that takes your place:
+
+```sh
+# 1. Write your handoff yourself (goal, state, next steps, ids of workers you started).
+cx claude --detach DIR --handoff /tmp/h.md --replace       # 2. it starts, reads it, takes your place
+cx wait NEW_ID                                             # 3. optional: watch it get going
+cx exit                                                    # 4. you end yourself
+```
+
+- `--replace` and `cx exit` need a cx that has them (`cx exit --help` works). `--replace` works only from inside a cx session. The successor gets your session's name (unless you pass `-n`), shown with a small generation mark (`orch ²`).
+- Once it is ready, every viewer of your session, on every device, is moved to it at once. The user doesn't have to find it. Your session keeps running, out of sight, drawn faint and last as "handed off → name".
+- The JSON line has `"replaces"` (your id) and `"moved": true`. If it has an `"error"`, the viewers stayed with you. Say so and don't exit.
+- You may watch the successor with `cx wait` and `cx read` (you started it, so it's yours). cx never stops you. When you're satisfied, **end yourself with `cx exit`**. It works only after a `--replace`, and only on your own session.
+- Workers you started are driven only from your terminal. Put their ids in the handoff: the successor can `cx read` and `cx wait` them by id, but it can't `cx send` to them, and after you exit nobody can. Finish or stop (`cx kill`) workers that still need input before you replace yourself, or let the successor start its own.
+- A device whose cx is too old refuses `--replace` before anything starts ("needs a newer cx").
+
 ## Other devices
 
 All commands take `-d DEVICE` (an enrolled device) when you start a worker. After that, the worker's id or name finds its device by itself.
@@ -119,7 +137,7 @@ cx move W5 --to tranquility --sync Library
 
 ## Show it to the user
 
-When the user wants to watch a worker, open a read-only terminal window on it. You still drive the worker:
+When the user wants to watch a worker, open a read-only terminal window on it. You still drive the worker. The window follows the worker if it later replaces itself:
 
 ```sh
 setsid -f env -u TMUX -u TMUX_PANE -u CX_VIEWER_THEME foot SH -ic 'cx attach --observe --no-ui ID' >/dev/null 2>&1
@@ -146,3 +164,4 @@ Each refusal sends nothing. Don't work around one with tmux or a different id:
 - **"needs it idle"**: `cx wait`, then retry.
 - **"someone typed into it"**: the user is there. Wait, then retry.
 - **"needs a newer cx"**: tell the user to run `cx update --device NAME`.
+- **"has not handed off"** (from `cx exit`): only a session that replaced itself with `--replace` ends itself this way. Don't stop yourself otherwise.

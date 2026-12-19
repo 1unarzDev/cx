@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Replacing handoffs (`--replace`): every viewer of the old session lands on the
+successor, and the old session runs on until it ends itself (`cx exit`). In
+tests/isolate.sh with a private HOME, state and tmux dir; only the fixture's own tmux
+server is touched, and it is killed at the end.
+
+  python tests/succession_pty.py [path/to/cx] [--ssh [--helper OLD_CX]]   (needs pyte)
+
+Local: session A (`orch`) gets three viewers, the viewer's TUI (its tile's key),
+`cx attach A --no-ui` and `cx attach A --observe`; `cx shell --detach --replace` runs
+inside A. They must all be on the successor B within 2 s of A's detach, A still running and marked, B named
+`orch` with generation 2. A later detach from B stays on B; attaching A on purpose and
+detaching returns without a bounce. `cx exit` is refused outside a session and in one
+that has not handed off, and ends A (only A) inside it.
+
+--ssh: device `fixture`, a loopback sshd whose helper (this cx, or --helper OLD_CX) runs
+with the same HOME, enrolled under this machine's own id (what `--replace` names it by).
+The TUI and `cx attach` reach A through it, and the successor starts there (`-d fixture`):
+the follow goes over SSH. With an old helper `--replace -d fixture` must be refused
+before anything starts, and the viewers stay on A.
+"""
+import contextlib, json, os, re, pathlib, shutil, socket, subprocess, sys, tempfile, time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import isolation  # noqa: E402
+
+isolation.isolate()
+import pty_lib  # noqa: E402
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+ARGS = sys.argv[1:]
+SSH = '--ssh' in ARGS
+HELPER = ARGS[ARGS.index('--helper') + 1] if '--helper' in ARGS else None
+POS = [a for i, a in enumerate(ARGS) if not a.startswith('--') and (i == 0 or ARGS[i - 1] != '--helper')]
+CX = pathlib.Path(POS[0] if POS else ROOT / 'target/debug/cx').resolve()
+HELPER = str(pathlib.Path(HELPER).resolve()) if HELPER else str(CX)
+OLD = HELPER != str(CX)
+tmp = pathlib.Path(tempfile.mkdtemp(prefix='cx-su-', dir='/tmp'))  # short: sun_path
+home, proj = tmp / 'home', tmp / 'home/proj'
+for d in (home, proj, tmp / 'tmux'):
+    d.mkdir(parents=True, exist_ok=True)
+env = dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(home / '.local/state'),
+           XDG_CONFIG_HOME=str(home / '.config'), XDG_CACHE_HOME=str(home / '.cache'),
+           TMUX_TMPDIR=str(tmp / 'tmux'), SHELL='/bin/sh', TERM='xterm-256color',
+           HISTFILE='/dev/null', CX_THEME='dark')
+for key in ('TMUX', 'TMUX_PANE', 'NO_COLOR', 'CX_ASCII', 'SSH_AUTH_SOCK', 'SSH_AGENT_PID'):
+    env.pop(key, None)
+SOCKET = home / '.local/state/cx/managed.sock'
+failures = []
+viewers = []
+
+
+def check(name, ok, detail=''):
+    print(('ok   ' if ok else 'FAIL ') + name + (f'  ({detail})' if detail and not ok else ''))
+    if not ok:
+        failures.append(name)
+
+
+def cx(*args, timeout=120):
+    return subprocess.run([str(CX), *args], env=env, cwd=proj, capture_output=True, text=True,
+                          timeout=timeout)
+
+
+def tm(*args):
+    assert str(SOCKET).startswith(str(tmp)), 'only the fixture server'
+    return subprocess.run(['tmux', '-S', str(SOCKET), *args], env=env, capture_output=True,
+                          text=True, timeout=10).stdout
+
+
+def sessions():
+    r = cx('sessions')
+    return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+
+
+def session(sid):
+    return next((s for s in sessions() if s['id'] == sid), None)
+
+
+def clients():
+    """The session (by name) each attached terminal client shows; control clients aside."""
+    out = tm('list-clients', '-F', '#{client_control_mode} #{client_session}')
+    return [line.split()[1] for line in out.splitlines() if line.startswith('0 ')]
+
+
+def pump():
+    for v in viewers:
+        v.read(0.01)
+
+
+def until(cond, seconds=20, step=0.05):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        pump()
+        if cond():
+            return True
+        time.sleep(step)
+    return False
+
+
+def units():
+    r = subprocess.run(['systemctl', '--user', 'list-units', '--all', '--no-legend', 'cx-tmux-*'],
+                       capture_output=True, text=True, timeout=10)
+    return sorted(r.stdout.split()) if r.returncode == 0 else None
+
+
+def inside(sid, command, out, via=None):
+    """Run `command` in session `sid`'s own shell (as its agent would), stdout+stderr to `out`:
+    typed through viewer `via` when given (tmux 3.8 drops `send-keys` from outside while a
+    read-only client is attached), else with send-keys."""
+    line = f'{command} > {out} 2>&1; echo DONE-$? >> {out}'
+    if via:
+        via.write(line.encode() + b'\r')
+    else:
+        tm('send-keys', '-t', f'={sid}:', '-l', line)
+        tm('send-keys', '-t', f'={sid}:', 'Enter')
+    until(lambda: out.exists() and 'DONE-' in out.read_text(), 60)
+    return out.read_text() if out.exists() else ''
+
+
+def start_viewers(a, device_args):
+    """The TUI on A (its tile's key), `cx attach A` (through `device_args`) and an observer."""
+    tui = pty_lib.Pty([str(CX)], env, proj, 160, 45)
+    viewers.append(tui)
+    check('the viewer lists A', until(lambda: 'orch' in tui.text(), 20), tui.text())
+    until(lambda: 'idle' in tui.text(), 10)
+    # A device screen shows each tile's key (`s  orch`); the hub attaches its selection.
+    slot = next((m.group(1) for m in (re.search(r'▌\s+(\w)\s+orch\b', line)
+                                      for line in tui.screen.display) if m), None)
+    if slot:
+        tui.write(slot.encode())
+    else:
+        tui.write(b'\t')
+        until(lambda: '▌SESSIONS' in tui.text(), 5)
+        tui.write(b'\r')
+    check('the TUI attached A', until(lambda: clients().count(a) == 1, 15), str(clients()) + tui.text())
+    plain = pty_lib.Pty([str(CX), 'attach', a, '--no-ui', *device_args], env, proj, 120, 40)
+    viewers.append(plain)
+    check('cx attach attached A', until(lambda: clients().count(a) == 2, 20), str(clients()) + plain.text())
+    watcher = pty_lib.Pty([str(CX), 'attach', a, '--observe', '--no-ui'], env, proj, 100, 30)
+    viewers.append(watcher)
+    check('cx attach --observe attached A', until(lambda: clients().count(a) == 3, 20),
+          str(clients()) + watcher.text())
+    return tui, plain, watcher
+
+
+def main():
+    units_before = units()
+    D = ['-d', 'fixture'] if SSH else []
+    r = cx('shell', '--detach', '-n', 'orch')
+    a = json.loads(r.stdout.splitlines()[0])['id']
+    check('A starts', until(lambda: session(a) is not None))
+    until(lambda: '$' in tm('capture-pane', '-p', '-t', f'={a}:'), 10)
+    count = len(sessions())
+
+    # Refused outside a cx session; nothing starts.
+    r = cx('shell', '--detach', '--replace')
+    check('--replace outside a cx session is refused', r.returncode != 0 and '$TMUX' in r.stdout,
+          r.stdout + r.stderr)
+    r = cx('exit')
+    check('cx exit outside a cx session is refused', r.returncode != 0 and '$TMUX' in r.stderr,
+          r.stderr)
+    check('nothing started', len(sessions()) == count)
+
+    tui, plain, watcher = start_viewers(a, ['--device', 'fixture'] if SSH and not OLD else [])
+    if OLD:
+        said = inside(a, f'{CX} shell --detach --replace -d fixture', tmp / 'old.out', plain)
+        check('an old helper refuses --replace', 'needs a newer cx' in said and 'DONE-1' in said, said)
+        check('nothing started there', len(sessions()) == count, str(sessions()))
+        check('the viewers stay on A', clients().count(a) == 3, str(clients()))
+        check('A is not marked', not (session(a) or {}).get('successor'))
+        return units_before
+
+    out = tmp / 'replace.out'
+    # Typed at A's prompt through a viewer (see `inside`).
+    plain.write(f'{CX} shell --detach --replace {" ".join(D)} > {out} 2>{tmp}/replace.err\r'.encode())
+    check('A is detached', until(lambda: a not in clients(), 60),
+          str(clients()) + tm('capture-pane', '-p', '-t', f'={a}:'))
+    detached = time.monotonic()
+    check('the launch reports it', until(lambda: out.exists() and out.read_text().strip().endswith('}'), 10))
+    res = json.loads(out.read_text().splitlines()[0]) if out.exists() and out.read_text().strip() else {}
+    b = res.get('id')
+    check('--replace prints the successor', b and res.get('replaces') == a and res.get('moved') is True,
+          str(res))
+    check('and says the old one keeps running', 'keeps running until it exits'
+          in (tmp / 'replace.err').read_text(), (tmp / 'replace.err').read_text())
+    on_b = until(lambda: clients().count(b) == 3, 2)
+    took = time.monotonic() - detached
+    check('all three viewers are on B within 2 s', on_b, f'{took:.1f}s {clients()}')
+    print(f'     (viewers on the successor {took:.2f} s after the detach)')
+    sa, sb = session(a), session(b)
+    check('A keeps running', sa is not None)
+    key = lambda x: [x['terminal'], x['boot_id'], None]  # noqa: E731  (runtime_key)
+    succ = (sa or {}).get('successor') or ''
+    check('A names its successor by device and runtime key', sb and '/' in succ
+          and json.loads(succ.split('/', 1)[1]) == key(sb), succ)
+    check('B replaces exactly A', sb and sa and json.loads(sb.get('replaces') or 'null') == key(sa),
+          str(sb))
+    check('B has the name and generation 2', sb and sb['name'] == 'orch' and sb.get('generation') == 2,
+          str(sb))
+
+    # A later detach from B: no successor, so it stays (the plain viewer leaves).
+    tm('detach-client', '-s', f'={b}')
+    check('a detach from B ends cx attach --no-ui', until(lambda: plain.proc.poll() is not None
+                                                          and watcher.proc.poll() is not None, 10))
+    check('and the TUI returns to its screen', until(lambda: b not in clients(), 5)
+          and until(lambda: 'orch' in tui.text(), 10), tui.text())
+    # Attaching the handed-off A on purpose (to watch it): a detach returns, no bounce.
+    watch = pty_lib.Pty([str(CX), 'attach', a, '--no-ui'], env, proj, 120, 40)
+    viewers.append(watch)
+    check('A can still be attached', until(lambda: clients().count(a) == 1, 20), str(clients()))
+    tm('detach-client', '-s', f'={a}')
+    check('then returns without following', until(lambda: watch.proc.poll() is not None, 10)
+          and b not in clients(), str(clients()))
+
+    # Ending itself: refused where it has not handed off, A only where it has.
+    said = inside(b, f'{CX} exit', tmp / 'exit-b.out')
+    check('cx exit in a session that has not handed off is refused', 'has not' in said
+          and 'DONE-1' in said, said)
+    tm('send-keys', '-t', f'={a}:', '-l', f'{CX} exit')
+    tm('send-keys', '-t', f'={a}:', 'Enter')
+    check('cx exit ends A', until(lambda: session(a) is None, 20))
+    check('and only A', session(b) is not None)
+    return units_before
+
+
+@contextlib.contextmanager
+def loopback():
+    """Device `fixture`: a private sshd on 127.0.0.1 whose helper runs with this HOME and
+    state, enrolled under this machine's own id (`machine id:account`, as Info reports)."""
+    account = os.environ.get('USER') or subprocess.check_output(['id', '-un'], text=True).strip()
+    sshd = shutil.which('sshd') or '/usr/sbin/sshd'
+    real_ssh = shutil.which('ssh')
+    with socket.socket() as so:
+        so.bind(('127.0.0.1', 0))
+        port = so.getsockname()[1]
+    for name in ('host', 'key'):
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(tmp / name)], check=True,
+                       timeout=10)
+    (tmp / 'authorized').write_text((tmp / 'key.pub').read_text())
+    (tmp / 'sshd.conf').write_text(f"""Port {port}
+ListenAddress 127.0.0.1
+HostKey {tmp}/host
+PidFile {tmp}/sshd.pid
+AuthorizedKeysFile {tmp}/authorized
+StrictModes no
+UsePAM no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AllowUsers {account}
+""")
+    host_key = (tmp / 'host.pub').read_text().split()
+    (tmp / 'known').write_text(f'[127.0.0.1]:{port} {host_key[0]} {host_key[1]}\n')
+    (tmp / 'client.conf').write_text(f"""Host fixture
+ HostName 127.0.0.1
+ Port {port}
+ User {account}
+ IdentityFile {tmp}/key
+ IdentitiesOnly yes
+ IdentityAgent none
+ UserKnownHostsFile {tmp}/known
+ GlobalKnownHostsFile /dev/null
+ StrictHostKeyChecking yes
+""")
+    tools = tmp / 'tools'
+    tools.mkdir()
+    env['PATH'] = f"{tools}{os.pathsep}{env.get('PATH', '/usr/bin:/bin')}"
+    device_env = ' '.join(f'{k}={env[k]}' for k in ('HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME',
+                                                     'XDG_CACHE_HOME', 'TMUX_TMPDIR', 'SHELL', 'PATH'))
+    (tools / 'ssh').write_text(f"""#!{sys.executable}
+import os,sys
+args=sys.argv[1:]
+if '-F' in args:
+ pos=args.index('-F');del args[pos:pos+2]
+# The device's cx is the fixture's (HOME, state and tmux dir private); never the account's
+# own ~/.local/bin/cx: any other remote command runs `true`.
+if '-G' not in args and '-O' not in args and '-N' not in args and len(args)>2:
+ cmd=args[-1]
+ if cmd=='exec ~/.local/bin/cx helper':args[-1]={f'exec env {device_env} {HELPER} helper'!r}
+ elif cmd.startswith('~/.local/bin/cx native-attach'):args[-1]={f'env {device_env} {HELPER}'!r}+cmd[len('~/.local/bin/cx'):]
+ elif cmd!='exit 0':args[-1]='true'
+os.execv({real_ssh!r},[{real_ssh!r},'-F',{str(tmp / 'client.conf')!r},*args])
+""")
+    (tools / 'ssh').chmod(0o700)
+    store = home / '.local/state/cx'
+    store.mkdir(parents=True, exist_ok=True)
+    machine = pathlib.Path('/etc/machine-id').read_text().strip()
+    (store / 'devices.json').write_text(json.dumps([dict(
+        id=f'{machine}:{account}', name='fixture', target='fixture', account=account, host='fixture',
+        status='unknown', observed_at=0)]))
+    (store / 'devices.json').chmod(0o600)
+    daemon = subprocess.Popen([sshd, '-D', '-e', '-f', str(tmp / 'sshd.conf')],
+                              stdout=(tmp / 'sshd.log').open('wb'), stderr=subprocess.STDOUT,
+                              start_new_session=True)
+    try:
+        for _ in range(100):
+            assert daemon.poll() is None, (tmp / 'sshd.log').read_text()[-400:]
+            try:
+                with socket.create_connection(('127.0.0.1', port), timeout=0.1):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        yield
+    finally:
+        for master in (store / 'ssh').glob('*') if (store / 'ssh').exists() else ():
+            if master.is_socket():
+                subprocess.run([real_ssh, '-F', '/dev/null', '-S', str(master), '-O', 'exit', 'cx'],
+                               capture_output=True, timeout=5)
+        daemon.terminate()
+        daemon.wait(timeout=5)
+
+
+units_before = None
+try:
+    if SSH:
+        with loopback():
+            units_before = main()
+    else:
+        units_before = main()
+finally:
+    for v in viewers:
+        v.close()
+    if SOCKET.exists():
+        tm('kill-server')
+    after = units()
+    if units_before is not None and after is not None:
+        check('no cx-tmux user unit was added or removed', after == units_before, f'{units_before} {after}')
+    shutil.rmtree(tmp, ignore_errors=True)
+
+print(f'{len(failures)} failed' if failures else 'all passed')
+sys.exit(1 if failures else 0)

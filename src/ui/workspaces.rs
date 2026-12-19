@@ -11,27 +11,7 @@ pub(super) fn same_scope(a: Option<&ContainerScope>, b: Option<&ContainerScope>)
     }
 }
 pub(super) fn runtime_key(s: &Session) -> String {
-    if let Some(t) = &s.terminal {
-        return serde_json::to_string(&(
-            t,
-            &s.boot_id,
-            s.container
-                .as_ref()
-                .map(|c| (&c.engine, &c.id, &c.started_at, &c.user)),
-        ))
-        .unwrap_or_default();
-    }
-    serde_json::to_string(&(
-        &s.id,
-        &s.socket,
-        s.pid,
-        &s.started,
-        &s.boot_id,
-        s.container
-            .as_ref()
-            .map(|c| (&c.engine, &c.id, &c.started_at, &c.user)),
-    ))
-    .unwrap_or_default()
+    crate::succession::runtime_key(s)
 }
 /// Sessions whose attach is identity-checked on the execution host attach
 /// directly. Legacy rows without terminal identity keep the verification
@@ -160,6 +140,20 @@ impl App {
             ),
         }
         self.refresh_work();
+    }
+    /// The attached session handed off (`--replace`): its successor, on `device`,
+    /// attaches now with a notice. The old one stays listed, faint and last on its
+    /// device. False when `device` is not one of this viewer's.
+    pub(super) fn follow_successor(&mut self, device: &Device, next: Session) -> bool {
+        let Some(d) = self.devices.iter().position(|x| x.id == device.id) else {
+            return false;
+        };
+        self.returned = None;
+        self.returned_from(d, &next);
+        self.set_notice(format!("→ {} (handed off)", session_preview::label(&next)));
+        self.pending_attach = Some((d, next, false));
+        self.refresh_work();
+        true
     }
     /// A terminal its device says no longer exists: its tile goes now (the next
     /// listing reconciles), the selection stays where it was, the screen stays put.

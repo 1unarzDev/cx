@@ -455,7 +455,18 @@ import os,sys
 args=sys.argv[1:]
 if '-F' in args:
  pos=args.index('-F');del args[pos:pos+2]
-if args and args[-1]=='exec ~/.local/bin/cx helper':args[-1]={f'exec env {device_env} {HELPER} helper'!r}
+# The device's cx is the fixture's (HOME, state and tmux dir private); never the account's
+# own ~/.local/bin/cx: any other remote command runs `true`.
+HOSTS=('fixture',)
+if '-G' not in args and '-O' not in args and '-N' not in args:
+ at=max((i for i,a in enumerate(args) if a in HOSTS),default=len(args))
+ cmd=' '.join(args[at+1:]);new=None
+ if not cmd:pass
+ elif cmd=='exec ~/.local/bin/cx helper':new={f'exec env {device_env} {HELPER} helper'!r}
+ elif cmd.startswith('~/.local/bin/cx native-attach'):new={f'env {device_env} {HELPER}'!r}+cmd[len('~/.local/bin/cx'):]
+ elif cmd in ('exit 0','command -v rsync >/dev/null') or args[at+1:at+3]==['rsync','--server']:pass
+ else:new='true'
+ if new is not None:args[at+1:]=[new]
 os.execv({real_ssh!r},[{real_ssh!r},'-F',{str(tmp / 'client.conf')!r},*args])
 """)
     (tools / 'ssh').chmod(0o700)

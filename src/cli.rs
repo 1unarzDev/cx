@@ -57,6 +57,12 @@ pub struct LaunchArgs {
     /// agent where it is (repeatable; small files; use `cx sync` for folders).
     #[arg(long, value_name = "FILE", requires = "detach")]
     pub with: Vec<String>,
+    /// With --detach, from inside a cx session: the new session takes this one's place.
+    /// It gets this session's name; once it is ready every viewer of this session, on
+    /// any device, moves to it. This session keeps running until it exits itself
+    /// (`cx exit`).
+    #[arg(long, requires = "detach")]
+    pub replace: bool,
 }
 
 /// `cx claude …`: lend/revoke/list stay the gateway lending commands (docs/claude.md);
@@ -114,6 +120,12 @@ pub fn start_detached(provider: &str, a: LaunchArgs) -> Result<serde_json::Value
 
 fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Value>> {
     let d = crate::device(a.device.clone())?;
+    // Refused before anything starts: outside a cx session, or a helper that predates it.
+    let replacing = if a.replace {
+        Some(crate::follow::Replacing::begin(&d)?)
+    } else {
+        None
+    };
     let agent = crate::model::agent(provider).is_some();
     anyhow::ensure!(
         agent || !(a.yolo || a.normal || a.resume || a.pick),
@@ -140,7 +152,11 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
                 .unwrap_or_default()
                 .contains(&(d.id.clone(), provider.to_string()))
     };
-    let name = a.name.clone().unwrap_or_default();
+    let name = a
+        .name
+        .clone()
+        .or_else(|| replacing.as_ref().and_then(|r| r.name()))
+        .unwrap_or_default();
     anyhow::ensure!(
         name.is_empty() || crate::sessions::valid_session_name(&name),
         "--name takes 1-64 characters without control characters or quotes"
@@ -211,6 +227,7 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
     if !a.detach {
         return attach(&d, &session, !a.no_ui).map(|()| None);
     }
+    let marked = replacing.as_ref().map(|r| r.mark(&d, &session));
     crate::agent_control::own(
         &d,
         &session,
@@ -238,6 +255,31 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
             out["prompted"] = serde_json::json!(first.is_some());
         }
         Err(e) => out["error"] = serde_json::json!(format!("{e:#}")),
+    }
+    // Only a ready successor takes the viewers; otherwise they stay here.
+    if let (Some(r), Some(marked)) = (&replacing, marked) {
+        out["replaces"] = serde_json::json!(r.old.id);
+        let moved = match (&out.get("error"), marked) {
+            (Some(e), _) => Err(anyhow::anyhow!(
+                "{}",
+                e.as_str().unwrap_or("it is not ready")
+            )),
+            (None, Err(e)) => Err(e),
+            (None, Ok(())) => r.hand_off(&d, &session.id),
+        };
+        match moved {
+            Ok(()) => {
+                out["moved"] = serde_json::json!(true);
+                eprintln!(
+                    "{}: viewers moved; this session keeps running until it exits (`cx exit`)",
+                    session.id
+                );
+            }
+            Err(e) => {
+                out["moved"] = serde_json::json!(false);
+                out["error"] = serde_json::json!(format!("viewers stayed here: {e:#}"));
+            }
+        }
     }
     Ok(Some(out))
 }
@@ -366,16 +408,55 @@ fn home() -> Result<std::path::PathBuf> {
 /// Attach, and once the session ends or you detach, open cx on its device (`ui`, on
 /// a terminal), as if the attach had started there: the tile selected, or saying it
 /// ended. `--no-ui` (or no terminal) returns to the shell, as before.
+/// A session that handed off while attached (`--replace`) is followed to its successor
+/// at once, on whichever device it runs.
 pub fn attach(d: &Device, s: &Session, ui: bool) -> Result<()> {
-    let result = attach_retrying(d, s);
+    let (d, s, result) = following(d, s, attach_retrying);
     if ui && result.is_ok() && opens_ui() {
         return crate::ui::run_after(crate::ui::Returned {
             device: d.id.clone(),
-            session: s.clone(),
+            session: s,
             result,
         });
     }
     result
+}
+/// `cx attach --observe`: read-only, and following a handoff the same way.
+pub fn observe(d: &Device, s: &Session) -> Result<()> {
+    following(d, s, |d, s| sessions::attach(d, s, true)).2
+}
+/// Attach, and while the session attached hands off, its successor next: where it
+/// ended and how.
+fn following(
+    d: &Device,
+    s: &Session,
+    attach: impl Fn(&Device, &Session) -> Result<()>,
+) -> (Device, Session, Result<()>) {
+    use crate::follow::Follow;
+    let (mut d, mut s) = (d.clone(), s.clone());
+    let mut seen = vec![crate::succession::runtime_key(&s)];
+    loop {
+        let result = attach(&d, &s);
+        if result.is_err() {
+            return (d, s, result);
+        }
+        match crate::follow::follow(&d, &s) {
+            Follow::To(next_d, next) if !seen.contains(&crate::succession::runtime_key(&next)) => {
+                eprintln!("cx: → {} (handed off)", crate::ui::safe_label(&next.name));
+                seen.push(crate::succession::runtime_key(&next));
+                (d, s) = (next_d, *next);
+            }
+            Follow::To(..) => {
+                eprintln!("cx: successor (a loop) not found");
+                return (d, s, result);
+            }
+            Follow::Missing(what) => {
+                eprintln!("cx: successor {what} not found");
+                return (d, s, result);
+            }
+            Follow::Stay => return (d, s, result),
+        }
+    }
 }
 /// cx's screen needs a terminal both ways, and never inside tmux (`$TMUX`: an attach
 /// from there is refused anyway).

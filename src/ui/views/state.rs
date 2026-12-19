@@ -224,6 +224,8 @@ pub struct LabSession {
     /// Idle for days, not pinned, not working or waiting on you: likely forgotten, a
     /// candidate for cleanup (`viewmodel::STALE_SECS`).
     pub stale: bool,
+    /// Handed off to a successor (`--replace`) and still running: sits back, last.
+    pub handed_off: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

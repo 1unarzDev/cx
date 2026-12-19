@@ -162,9 +162,15 @@ impl App {
             k.and_then(|k| pool.iter().position(|c| *c == k))
                 .unwrap_or(usize::MAX)
         });
-        // Pinned sessions first, in the order they were pinned (each keeps its key).
+        // Pinned sessions first, in the order they were pinned (each keeps its key);
+        // a session that handed off (`--replace`) last.
         drop(memo);
-        out.sort_by_key(|(s, _)| self.pinned_at(d, s).map_or((1, 0), |at| (0, at)));
+        out.sort_by_key(|(s, _)| {
+            (
+                s.successor.is_some(),
+                self.pinned_at(d, s).map_or((1, 0), |at| (0, at)),
+            )
+        });
         out
     }
     /// Start the attach expand from the session's tile (when it is on screen), or the

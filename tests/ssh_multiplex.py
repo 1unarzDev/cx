@@ -94,8 +94,16 @@ if '-F' in args:
  pos=args.index('-F');del args[pos:pos+2]
 with open(os.environ['CX_MX_LOG'],'a') as log:log.write(json.dumps(args)+chr(10))
 if '-N' in args and os.environ.get('CX_MX_MASTER_DELAY'):time.sleep(float(os.environ['CX_MX_MASTER_DELAY']))
-if args and args[-1]=='exec ~/.local/bin/cx helper':args[-1]=os.environ['CX_MX_HELPER']
-elif args and args[-1].startswith('~/.local/bin/cx native-attach'):args[-1]='true'
+# Never the account's own ~/.local/bin/cx: any other remote command runs `true`.
+HOSTS=('fixture','fixture-routed')
+if '-G' not in args and '-O' not in args and '-N' not in args:
+ at=max((i for i,a in enumerate(args) if a in HOSTS),default=len(args))
+ cmd=' '.join(args[at+1:]);new=None
+ if not cmd:pass
+ elif cmd=='exec ~/.local/bin/cx helper':new=os.environ['CX_MX_HELPER']
+ elif cmd in ('exit 0','command -v rsync >/dev/null') or args[at+1:at+3]==['rsync','--server']:pass
+ else:new='true'
+ if new is not None:args[at+1:]=[new]
 os.execv({ssh!r},[{ssh!r},'-F',os.environ['CX_MX_CONFIG'],*args])
 """)
     wrapper.chmod(0o700)

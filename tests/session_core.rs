@@ -19,6 +19,9 @@ mod sessions;
 #[allow(dead_code)]
 #[path = "../src/store.rs"]
 mod store;
+#[allow(dead_code)]
+#[path = "../src/succession.rs"]
+mod succession;
 #[path = "../src/wm.rs"]
 mod wm;
 /// These sessions are local, which the edge guard always allows.

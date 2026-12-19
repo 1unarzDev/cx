@@ -1821,5 +1821,8 @@ fn command_panel_session(panel: &CommandPanel) -> Session {
         conversation: None,
         origin: None,
         terminal: None,
+        successor: None,
+        replaces: None,
+        generation: None,
     }
 }

@@ -1872,6 +1872,8 @@ pub fn run() -> Result<()> {
     run_restored(None)
 }
 pub fn run_restored(restore: Option<&str>) -> Result<()> {
+    // The viewer lives long enough to search routes itself.
+    transport::search_routes_in_process();
     run_with(restore, None)
 }
 /// An attach made outside the viewer (`cx claude`, `cx attach`, a moved terminal's new
@@ -2502,11 +2504,28 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
             };
             screen.resume()?;
             last_interaction = Instant::now();
-            let running = result
-                .as_ref()
-                .ok()
-                .and_then(|_| sessions::still_running(&app.devices[d], &session));
-            app.attach_returned(d, &session, result, left, running);
+            // Handed off while attached (`--replace`): straight on to its successor.
+            let follow = match (&result, &left) {
+                (Ok(()), None) => crate::follow::follow(&app.devices[d], &session),
+                _ => crate::follow::Follow::Stay,
+            };
+            let missing = match follow {
+                crate::follow::Follow::To(device, next) => {
+                    (!app.follow_successor(&device, *next)).then(|| device.name.clone())
+                }
+                crate::follow::Follow::Missing(what) => Some(what),
+                crate::follow::Follow::Stay => None,
+            };
+            if app.pending_attach.is_none() {
+                let running = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|_| sessions::still_running(&app.devices[d], &session));
+                app.attach_returned(d, &session, result, left, running);
+            }
+            if let Some(what) = missing {
+                app.set_notice_as(NoticeKind::Warning, format!("successor {what} not found"));
+            }
             // The vitals fell due while attached: a sample now would redraw the frame
             // just painted on return (a new rtt point) a round trip later.
             last_vitals = Instant::now();

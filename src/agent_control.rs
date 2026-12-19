@@ -174,6 +174,69 @@ fn is_caller(s: &Session, pane: &str) -> bool {
     here && (own_pane || own_session)
 }
 
+/// The cx session the caller runs in, on this device: the managed session of `$TMUX`
+/// (its socket and session number, this boot), by runtime identity alone.
+pub fn own_session() -> Result<Session> {
+    let (socket, _, number) =
+        tmux_env().context("--replace runs inside a cx session; $TMUX is not set here")?;
+    let boot = crate::sessions::boot_id();
+    let mine: Vec<Session> = crate::sessions::list()?
+        .into_iter()
+        .filter(|s| {
+            !s.external
+                && s.boot_id == boot
+                && s.socket
+                    .as_deref()
+                    .is_some_and(|sock| same_path(sock, &socket))
+                && s.terminal
+                    .as_ref()
+                    .is_some_and(|t| t.session_id == format!("${number}"))
+        })
+        .collect();
+    match <[Session; 1]>::try_from(mine) {
+        Ok([s]) => Ok(s),
+        Err(_) => bail!("this terminal is not a cx session (its tmux is not cx's own)"),
+    }
+}
+
+/// `cx exit`: end the caller's own cx session, only once it handed off (`--replace`).
+/// The stop runs in a process outside the session's tree (`--now`, started in its own
+/// session once this one has gone), so the hang-up it sends never cuts it short.
+pub fn exit_own(now: bool) -> Result<()> {
+    let s = own_session()?;
+    anyhow::ensure!(
+        s.successor.is_some(),
+        "cx exit ends a session that handed off with --replace; this one has not (`cx kill` \
+         stops others you started)"
+    );
+    if !now {
+        use std::os::unix::process::CommandExt;
+        let mut c = std::process::Command::new(crate::self_exe()?);
+        c.args(["exit", "--now"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: setsid is async-signal-safe and touches no memory of this process.
+        unsafe {
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        c.spawn().context("cannot start the stop")?;
+        eprintln!("ending {} (handed off)", label(&s));
+        return Ok(());
+    }
+    // Wait for the starting cx to exit, so the stop's process tree no longer holds this.
+    let parent = std::os::unix::process::parent_id();
+    let until = Instant::now() + Duration::from_secs(2);
+    while std::os::unix::process::parent_id() == parent && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (op, _) = crate::sessions::stop_operation(&s)?;
+    transport::request(&store::local_device(), op).map(|_| ())
+}
+
 /// What changed between the session as owned and as it is now, if anything.
 fn changed(o: &Owned, s: &Session) -> Option<&'static str> {
     if s.provider != o.provider {
@@ -204,7 +267,7 @@ fn sessions(d: &Device) -> Result<Vec<Session>> {
 }
 /// The managed session with exactly this id (names never select): observed alone where
 /// the helper can (`session-observe-v2`), else picked from the full listing.
-fn find(d: &Device, id: &str) -> Result<Option<Session>> {
+pub(crate) fn find(d: &Device, id: &str) -> Result<Option<Session>> {
     if d.target.is_none() || capabilities(d)?.iter().any(|c| c == "session-observe-v2") {
         let reply = transport::request(d, Operation::SessionObserve { id: id.into() })?;
         return Ok(serde_json::from_value(reply["session"].clone())?);
@@ -2198,6 +2261,8 @@ mod tests {
             "--since",
             "--screen",
             "SendMessage",
+            "--replace",
+            "cx exit",
         ] {
             assert!(SKILL.contains(verb), "{verb}");
         }

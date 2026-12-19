@@ -1128,8 +1128,9 @@ const ROUTE_RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
 /// works, every [`ROUTE_RECHECK`]) a route only changes for one that answered faster.
 /// The time of the last search is kept with the device's addresses, so every cx
 /// process shares it: at most one search per target every 30 s after a failure, else
-/// every [`ROUTE_RECHECK`]. The search runs in a detached `cx route-search`, so a
-/// short command neither waits for it nor leaves its probes behind half done. Never
+/// every [`ROUTE_RECHECK`]. From a short command the search runs in a detached
+/// `cx route-search`, so the command neither waits for it nor leaves its probes
+/// behind half done; the viewer runs it in a thread of its own. Never
 /// changes networking or DNS.
 fn pick_route(d: &Device, target: &str, failed: bool) {
     let window = if failed {
@@ -1144,6 +1145,13 @@ fn pick_route(d: &Device, target: &str, failed: bool) {
         return;
     }
     if cfg!(test) {
+        return;
+    }
+    if IN_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
+        let d = d.clone();
+        let _ = std::thread::Builder::new()
+            .name("cx-ssh-route".into())
+            .spawn(move || route_search(&d, failed));
         return;
     }
     use std::os::unix::process::CommandExt;
@@ -1167,6 +1175,13 @@ fn pick_route(d: &Device, target: &str, failed: bool) {
             .name("cx-route-reap".into())
             .spawn(move || child.wait());
     }
+}
+
+static IN_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// This process lives on (the viewer): route searches run in a thread of it, ending
+/// with it, rather than in a detached `cx route-search` meant for short commands.
+pub fn search_routes_in_process() {
+    IN_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether `target`'s last route search is older than `window` (or there was none).

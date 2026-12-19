@@ -312,6 +312,7 @@ fn session(
         outside_row: false,
         pinned: false,
         stale: false,
+        handed_off: false,
         leaving: 0,
     }
 }
@@ -1515,6 +1516,7 @@ pub fn outside_open() -> LabState {
             key: None,
             pinned: false,
             stale: false,
+            handed_off: false,
             note: Some("outside cx · ⏎ moves it in".into()),
             ..base.clone()
         });

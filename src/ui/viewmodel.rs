@@ -636,6 +636,15 @@ fn sessions(app: &App) -> Vec<LabSession> {
             if s.container.is_some() && s.provider == "shell" {
                 title = format!("{title} · {}", menus::session_label(app, d, s));
             }
+            // A replacing handoff: the old one says where it went, the new one its place.
+            if let Some(next) = &s.successor {
+                title = match successor_label(app, next) {
+                    Some(name) => format!("handed off → {name}"),
+                    None => "handed off".into(),
+                };
+            } else {
+                title.push_str(&crate::succession::mark(s.generation, ascii()));
+            }
             let external = outside_tmux(s);
             let note = if app.work[d].error.is_some() {
                 Some(status(app, d).1)
@@ -688,6 +697,7 @@ fn sessions(app: &App) -> Vec<LabSession> {
                 outside_row,
                 pinned: app.pinned(d, s),
                 stale: is_stale(app, d, s),
+                handed_off: s.successor.is_some(),
                 leaving: app
                     .leaving
                     .as_ref()
@@ -698,6 +708,17 @@ fn sessions(app: &App) -> Vec<LabSession> {
         }
     }
     out
+}
+
+/// The name of the successor a handoff value names, among the sessions listed.
+fn successor_label(app: &App, value: &str) -> Option<String> {
+    let (_, key) = crate::succession::parse_successor(value)?;
+    let s = app
+        .work
+        .iter()
+        .flat_map(|w| &w.sessions)
+        .find(|s| workspaces::runtime_key(s) == key)?;
+    Some(session_preview::label(s) + &crate::succession::mark(s.generation, ascii()))
 }
 
 /// What an outside terminal's tile says: how Enter adopts it into cx (or exactly why it
@@ -783,6 +804,7 @@ fn ended(app: &App) -> Vec<LabSession> {
                 outside_row: false,
                 pinned: app.pinned(d, s),
                 stale: false,
+                handed_off: false,
                 leaving: 0,
             })
         })

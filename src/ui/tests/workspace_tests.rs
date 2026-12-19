@@ -1316,3 +1316,45 @@ fn drawn_tiles_keep_their_screens_past_the_frame_cap() {
         assert!(text.contains(&screen(i)), "tile {i} lost its screen");
     }
 }
+
+/// A replacing handoff (`--replace`): the old tile sits back, last on its device, and
+/// says where it went; the successor carries the old name with its generation. A
+/// viewer whose attach returned from the old one attaches the successor at once.
+#[test]
+fn a_handed_off_session_points_at_its_successor_and_its_viewer_follows() {
+    let (mut a, _rx) = queued_app();
+    let mut old = identified_shell();
+    old.name = "orch".into();
+    let mut new = identified_shell();
+    new.id = "cx-successor".into();
+    new.name = "orch".into();
+    new.terminal.as_mut().unwrap().session_id = "$2".into();
+    new.generation = Some(2);
+    new.replaces = Some(workspaces::runtime_key(&old));
+    old.successor = Some(crate::succession::successor_value(
+        "m:a",
+        &workspaces::runtime_key(&new),
+    ));
+    a.work[0].sessions = vec![old.clone(), new.clone()];
+    a.work[0].fetched = transport::now();
+    let keys: Vec<String> = a.slot_sessions(0).iter().map(|s| s.id.clone()).collect();
+    assert_eq!(keys, ["cx-successor", "cx-disposable"], "handed off: last");
+    let vm = viewmodel::ViewModel::from(&a);
+    let id = viewmodel::dev_id(0);
+    let tiles: Vec<_> = vm.state.sessions_on(&id).collect();
+    assert!(tiles[0].title.starts_with("orch") && tiles[0].title.ends_with(" ²"));
+    assert!(!tiles[0].handed_off);
+    assert_eq!(tiles[1].title, format!("handed off → {}", tiles[0].title));
+    assert!(tiles[1].handed_off);
+    // Its viewer follows: the successor attaches with a notice.
+    let device = a.devices[0].clone();
+    assert!(a.follow_successor(&device, new.clone()));
+    assert!(matches!(&a.pending_attach, Some((0, s, false)) if s.id == "cx-successor"));
+    assert!(a.notice.contains("(handed off)"), "{}", a.notice);
+    // A device this viewer does not have: nothing to attach.
+    a.pending_attach = None;
+    let mut elsewhere = device;
+    elsewhere.id = "unknown:device".into();
+    assert!(!a.follow_successor(&elsewhere, new));
+    assert!(a.pending_attach.is_none());
+}

@@ -2,6 +2,27 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.13
+
+Reading what a worker is doing, messaging it without colliding with a person, and faster routes.
+
+### Features
+- **`cx read` reads the agent's own log.** For a Claude or Codex worker you started with `--detach`, `cx read` prints a digest of its conversation log instead of its screen: its state and the call still running on the first line, then one line per prompt, answer, tool call and result, and a cursor. `--since CURSOR` prints only what is new, `--json` gives the same as JSON, `--screen` reads the screen as before. Other sessions are read from the screen.
+- **`cx wait` returns the answer.** A settled worker's JSON carries `last`, the last thing it said.
+- **`cx sync` takes a direct wired link.** When this device and the other share a LAN with a wired link, the copy goes over it, checked against the device's pinned host key.
+
+### Changes
+- OUTSIDE CX opens as a `U` popup card (rising, fading in); it is no longer a panel in the Tab cycle. The card only notes when ⏎ can't simply adopt.
+- `cx send` waits up to 30 s while someone is typing into the worker or has left a draft in Claude's input box, then refuses, instead of typing into what they wrote.
+- The search for the fastest way to reach a device is shared by every cx command and runs at most once every 10 minutes, in the background.
+- The "Start in" folder list shows dot-folders too, after the others (first once you type `.`).
+- The cx-orchestrate skill messages local Claude workers with `SendMessage` and leaves routes to cx.
+
+### Fixes
+- `cx wait` no longer reports a Claude worker idle between a tool's result and its next step.
+- Route probes measured the shared connection rather than the address being tried; each now uses its own connection.
+- A route found by another cx process is seen by a running UI instead of being overwritten.
+
 ## v0.8.12
 
 LINKS changes form smoothly.

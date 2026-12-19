@@ -200,8 +200,16 @@ if '-F' in args:
  pos=args.index('-F');del args[pos:pos+2]
 held=any(m in v for v in os.environb.values() for m in {MARKS!r})
 with open({str(calls)!r},'a') as f:f.write(json.dumps(dict(argv=args,env_holds_value=held))+chr(10))
-if args and args[-1]=='exec ~/.local/bin/cx helper':args[-1]={f'exec env {device_env} {BINARY} helper'!r}
-elif args and args[-1].startswith('~/.local/bin/cx native-attach'):args[-1]='true'
+# Never the account's own ~/.local/bin/cx: any other remote command runs `true`.
+HOSTS=('fixture',)
+if '-G' not in args and '-O' not in args and '-N' not in args:
+ at=max((i for i,a in enumerate(args) if a in HOSTS),default=len(args))
+ cmd=' '.join(args[at+1:]);new=None
+ if not cmd:pass
+ elif cmd=='exec ~/.local/bin/cx helper':new={f'exec env {device_env} {BINARY} helper'!r}
+ elif cmd in ('exit 0','command -v rsync >/dev/null') or args[at+1:at+3]==['rsync','--server']:pass
+ else:new='true'
+ if new is not None:args[at+1:]=[new]
 os.execv({real_ssh!r},[{real_ssh!r},'-F',{str(root / 'client.conf')!r},*args])
 """)
     (tools / 'ssh').chmod(0o700)

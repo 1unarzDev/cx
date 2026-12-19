@@ -2,6 +2,26 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.16
+
+One quiet palette, a folder step wherever a screen has no folder, a visible send-to in Files, and a way for a watchdog to nudge a stalled Claude.
+
+### Features
+- **Starting from a device's screen or the hub asks where.** `c x a o s` (and Shift for resume), the New card's letters and Enter, and the hub's start chips open the "Start in" list for that device, with the best default on top (letter, then Enter, is still two keys). Esc from the list brings the card back. The device card reads "folder next · default …" instead of claiming a folder. Files is a folder: its card and keys still start there at once.
+- **Send to a device from Files, visibly.** `e` (shown on the Files status bar and in help) sends the marked files, or the hovered one, to a device: its letter, then a browser on that device at the last folder Files showed there, where Enter sends ("⏎ sends N items here · Esc cancels").
+- **`cx resume <id> [TEXT]`.** Types TEXT (default "continue where you stopped") into an idle Claude session of this device, by exact id, even when another terminal started it. It refuses a session that is busy, asking a question, holding a draft, typed into in the last 5 s, not Claude, not this user's, or the caller's own; it prints `{"sent":…,"why":…}` and exits non-zero on a refusal. `cx send` keeps its owner-only rule.
+- **`cx sessions --json` and `launched_by`.** The listing (same array as plain `cx sessions`) names who started each `--detach` session: `{"pane","session"}`, or null when unrecorded.
+
+### Changes
+- **One palette.** Every popup (the New card, choosers, list dialogs, the run panel, the trust prompt) has the same quiet rounded frame with its title in the accent; the accent marks only what is selected. The New card draws no filled key chips: an agent's hue is its letter and name.
+- **Violet means pinned.** The held-Shift resume look keeps each agent's hue (↻, capitals, an accent footer) instead of violet, and device letters use five hues without violet (a device's letter may change hue once). A pinned tile's rule is lighter; its `✦N` mark stays bold.
+- **Popups dim what is behind them**, as Ctrl+P and the send-to sheet already did.
+- The device screen's launch row no longer shows a `here ~/…` folder.
+
+### Known
+- `cx resume` works on this device only (no `-d`), and has been checked against a fake Claude, not a real one after an API failure.
+- The changed PTY fixtures have not been run on tmux 3.4.
+
 ## v0.8.15
 
 Starting work from one card, pins every viewer shares, hand-offs without a cx screen in between, and no folder-trust question to answer by hand.

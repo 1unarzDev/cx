@@ -140,3 +140,22 @@ fn the_new_card_is_ink_only_and_never_violet() {
         assert_eq!(Some(heavy[0].fg), accent, "held {held}");
     }
 }
+
+/// The hub's start chips (`new-claude`, `new-shell`, as tapped there) ask where like a
+/// device's screen (this device, the default on top); nothing starts until a folder is
+/// chosen.
+#[test]
+fn hub_start_chips_ask_where() {
+    let (mut a, rx) = queued_app();
+    a.open_picker();
+    let _ = rx.try_iter().count();
+    let local = a.local_index();
+    assert!(a.view_action("new-claude"));
+    assert_eq!(a.launch_where, Some((local, "claude", false)));
+    assert!(nothing_launched(&rx));
+    a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    a.launch_where = None;
+    assert!(a.view_action("new-shell"));
+    assert_eq!(a.launch_where, Some((local, "shell", false)));
+    assert!(nothing_launched(&rx));
+}

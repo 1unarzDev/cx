@@ -856,8 +856,12 @@ impl App {
             }
             return;
         }
-        // A device's screen is no folder's: every type asks where first (its folders,
-        // the default on top, so letter+Enter is two keys). A shell never resumes.
+        self.ask_where(d, provider, resume);
+    }
+    /// A device's screen (and the hub) is no folder's: every type asks where first (its
+    /// folders, the default on top, so letter+Enter is two keys). A shell never resumes.
+    /// (Files is a folder: its keys start there at once.)
+    fn ask_where(&mut self, d: usize, provider: &str, resume: bool) {
         match crate::model::agent(provider) {
             Some(agent) => self.open_where(d, agent.id, resume),
             None if resume => {
@@ -866,11 +870,11 @@ impl App {
             None => self.open_where(d, "shell", false),
         }
     }
-    /// The hub's bare `c x s C X`: this device, in the folder cx was started in (never
-    /// a device letter, never scoped by the hub's selection).
+    /// The hub's bare `c x s C X`: this device, asking where like a device's screen
+    /// (never a device letter, never scoped by the hub's selection).
     fn launch_here(&mut self, provider: &str, resume: bool) {
         let d = self.local_index();
-        self.quick_launch(d, self.launch_dir(d), provider, resume);
+        self.ask_where(d, provider, resume);
     }
     /// `-`: re-attach the last detached session, from any screen.
     pub(super) fn attach_last(&mut self) {

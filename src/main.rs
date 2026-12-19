@@ -17,6 +17,7 @@ mod network;
 mod orphans;
 mod peer_ssh;
 mod peers;
+mod pins;
 mod secrets;
 mod session_log;
 mod session_titles;
@@ -645,6 +646,12 @@ enum AvailabilityState {
 fn info() -> Result<serde_json::Value> {
     let d = store::local_device();
     let machine = std::fs::read_to_string("/etc/machine-id").unwrap_or_default();
+    // Debug builds only: loopback fixtures run a second identity on this machine.
+    #[cfg(debug_assertions)]
+    let machine = std::env::var("CX_JOIN_MACHINE_ID")
+        .ok()
+        .filter(|m| !m.is_empty())
+        .unwrap_or(machine);
     let mut caps = Vec::new();
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     for tool in ["tmux"] {
@@ -695,6 +702,7 @@ fn info() -> Result<serde_json::Value> {
     caps.push("session-observe-v2");
     caps.push("session-log-v1");
     caps.push(succession::CAPABILITY);
+    caps.push("pins-v1");
     let (claude_accounts, claude_account_default) = sessions::claude_accounts();
     // A relay that needs sudo can only move a terminal where a password prompt reaches
     // it: a viewer on this device. A helper reached over SSH has none, so a remote
@@ -813,6 +821,11 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
             ref hex,
         } => sessions::session_pane_input(session, pane_id, hex),
         Operation::Sessions => Ok(serde_json::to_value(sessions::list()?)?),
+        Operation::PinSet {
+            ref session,
+            pinned,
+            pinned_at,
+        } => pins::set(session, pinned, pinned_at, sessions::list),
         // Wrapped: a bare `null` result reads as an empty response on the wire.
         Operation::SessionObserve { id } => {
             Ok(serde_json::json!({"session": sessions::observe(&id)?}))
@@ -2297,10 +2310,7 @@ fn run() -> Result<()> {
             let d = device(d)?;
             let list: Vec<Session> =
                 serde_json::from_value(transport::request(&d, Operation::Sessions)?)?;
-            let s = list
-                .iter()
-                .find(|s| s.id == id || s.name == id)
-                .context("session not found")?;
+            let s = cli::pick_attach(&list, &id)?;
             if observe {
                 cli::observe(&d, s)
             } else {

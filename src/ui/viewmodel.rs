@@ -59,6 +59,11 @@ impl From<&App> for ViewModel {
                 .launch_where
                 .filter(|_| app.input == Some(Input::Palette))
                 .map(|(d, agent, resume)| {
+                    // (The New card's folder: no agent chosen yet.)
+                    let (agent, resume) = match app.card_where {
+                        Some(_) => ("new session", false),
+                        None => (agent, resume),
+                    };
                     let verb = if resume { "resume " } else { "" };
                     // (The agent as people call it: `antigravity`, not `agy`.)
                     let agent = crate::model::agent(agent)
@@ -69,9 +74,10 @@ impl From<&App> for ViewModel {
                         format!("{verb}{agent} on {} in", safe_label(&app.devices[d].name))
                     }
                 }),
-            palette_pick: app.launch_where.is_some_and(|(_, agent, _)| {
-                crate::model::agent(agent).is_some_and(|a| a.resume_pick.is_some())
-            }),
+            palette_pick: app.card_where.is_none()
+                && app.launch_where.is_some_and(|(_, agent, _)| {
+                    crate::model::agent(agent).is_some_and(|a| a.resume_pick.is_some())
+                }),
             palette_account: app.launch_where.is_some_and(|(d, agent, _)| {
                 agent == crate::model::CLAUDE.id
                     && app
@@ -133,6 +139,7 @@ pub(super) fn terminal_caps() -> LabCaps {
 /// Which screen to draw, with its focus and selection set on `caps`.
 fn screen(app: &App, state: &LabState, caps: &mut LabCaps) -> LabView {
     caps.stop = app.stop_armed.is_some();
+    caps.shift = app.shift_held;
     if app.help {
         // The table for the screen it was opened over.
         caps.focus = match app.view {
@@ -615,7 +622,13 @@ fn sessions(app: &App) -> Vec<LabSession> {
             .into_iter()
             .map(|(s, k)| (s, k, false))
             .chain(outside.into_iter().map(|s| (s, None, true)));
+        // (Pinned tiles come first, so their places count up from 1.)
+        let mut pins = 0u8;
         for (s, slot, outside_row) in rows {
+            let pinned = app.pinned(d, s);
+            if pinned {
+                pins = pins.saturating_add(1);
+            }
             let key = workspaces::runtime_key(s);
             let (screen, cols) = if pane_ended(s) {
                 (Vec::new(), 0)
@@ -695,7 +708,9 @@ fn sessions(app: &App) -> Vec<LabSession> {
                 id: key,
                 key: slot,
                 outside_row,
-                pinned: app.pinned(d, s),
+                pinned,
+                pin_order: if pinned { pins } else { 0 },
+                pin_here: pinned && app.pinned_here_only(d),
                 stale: is_stale(app, d, s),
                 handed_off: s.successor.is_some(),
                 leaving: app
@@ -803,6 +818,8 @@ fn ended(app: &App) -> Vec<LabSession> {
                 key: None,
                 outside_row: false,
                 pinned: app.pinned(d, s),
+                pin_order: 0,
+                pin_here: false,
                 stale: false,
                 handed_off: false,
                 leaving: 0,

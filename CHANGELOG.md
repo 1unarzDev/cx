@@ -2,6 +2,28 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.14
+
+An orchestrator can hand its place to a fresh session, and everyone watching follows.
+
+### Features
+- **`--replace` on `cx <agent> --detach`.** Run from a cx session's own pane (the same check as `cx exit`), it starts a successor (with `--handoff FILE`, it reads the handoff) that takes the session's place: it gets the session's name only if a person chose that name (`-n` or a rename; `-n` picks another), and once it is ready every viewer of the old session, on every device, is moved to it at once. Only then is its first prompt typed. The JSON line carries `"replaces"`, `"moved"` and `"workers"`. With `"moved": false` nothing was handed off: the viewers stay where they were, and a successor that never reported itself ready is stopped by its exact id (the `"error"` says why). With `"moved": true` and an `"error"`, the hand-off happened and only the first prompt was not typed. The old session keeps running, out of sight, until it ends itself.
+- **`cx exit`.** A session that has handed off with `--replace` ends itself. It works only after a `--replace`, and only for a caller running in that session's own pane on its own server (checked by walking the caller's process ancestry to the pane); otherwise it refuses ("has not handed off"). It waits at most 10 s for the stop to answer, then kills it and says so; if the stop fails, the next `cx exit` there says why.
+- **`cx attach NAME` refuses an ambiguous name.** When a name matches several sessions it prefers the one that has not handed off, and refuses when that still leaves more than one, instead of picking one.
+- **Viewers follow a handoff.** The UI, `cx attach` and `cx attach --observe` move to the successor when the session they show hands off, wherever the viewer runs, and only to a successor that names that session as the one it replaces; a read-only watch stays read-only. The UI looks the successor up in the background and says it is following meanwhile (a key cancels it). The UI notes "→ name (handed off)"; a viewer that cannot follow says which session handed off, why, and that it stays.
+
+### Changes
+- A session that handed off is drawn faint and last, titled "handed off → name". A successor's title carries a small generation mark (`orch ²`, ` #2` in ASCII).
+- A successor on the same device takes over the old session's pin, slot key (only when the two name each other: the successor replaces it and it names the successor; a pin made on the old session after it handed off stays on it) and the workers it started (`cx send`, `cx wait`, `cx read`, `cx kill` by id or name; the old session no longer can). A successor on another device (`-d`) takes no workers.
+- The cx-orchestrate skill describes replacing yourself: write the handoff, `--replace`, optionally `cx wait` on the successor, then `cx exit`; it reads `moved` to tell a hand-off whose prompt must be sent by hand from one that did not happen.
+- The listing carries `successor`, `replaces` and `generation` for a session (optional fields), and helpers advertise `succession-v1`. A helper without it refuses `--replace` before anything starts ("needs a newer cx").
+
+### Fixes
+- Test fixtures' ssh wrappers no longer pass an unknown remote command through to the account's installed cx; anything but the fixture helper and its probes runs `true`.
+
+### Known
+- With a read-only viewer attached, text sent with `cx send` can be lost (seen on tmux 3.8).
+
 ## v0.8.13
 
 Reading what a worker is doing, messaging it without colliding with a person, and faster routes.

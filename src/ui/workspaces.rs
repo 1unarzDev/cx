@@ -10,6 +10,8 @@ pub(super) fn same_scope(a: Option<&ContainerScope>, b: Option<&ContainerScope>)
         _ => false,
     }
 }
+/// A session's runtime identity (`succession::runtime_key`, which `pins` re-exports: the
+/// one its device keeps pins by and handoffs name).
 pub(super) fn runtime_key(s: &Session) -> String {
     crate::succession::runtime_key(s)
 }
@@ -37,6 +39,13 @@ impl App {
             .find(|p| self.pin_matches(p, d, s))
             .map(|p| p.pinned_at)
     }
+    /// A pin on `d` is this viewer's only: its cx answered without `pins-v1`, so the
+    /// pin is kept here and other viewers do not see it (not known yet: false).
+    pub(super) fn pinned_here_only(&self, d: usize) -> bool {
+        self.providers
+            .get(&d)
+            .is_some_and(|(caps, _)| !caps.is_empty() && !caps.iter().any(|c| c == "pins-v1"))
+    }
     pub(super) fn observed(&self, d: usize, s: &Session) -> bool {
         {
             let key = runtime_key(s);
@@ -60,15 +69,31 @@ impl App {
             "+ live"
         }
     }
+    /// The device keeps pins itself (`pins-v1`): every viewer sees the same.
+    pub(super) fn device_pins(&self, d: usize) -> bool {
+        self.providers
+            .get(&d)
+            .is_some_and(|(caps, _)| caps.iter().any(|c| c == "pins-v1"))
+    }
+    /// `P`: pin or unpin the selected session. On a device that keeps pins (`pins-v1`)
+    /// the pin is its device's (shown here at once, sent as `PinSet`); elsewhere it is
+    /// this viewer's own, and says so.
     pub(super) fn toggle_pin(&mut self) {
         let Some((d, s)) = self.selected_session() else {
             return;
         };
         let remove = self.pinned(d, &s);
+        let shared = self.device_pins(d);
+        let before = self
+            .pins
+            .iter()
+            .find(|p| self.pin_matches(p, d, &s))
+            .cloned();
         let pin = store::SessionPin {
             device: self.devices[d].clone(),
             session: s.clone(),
             pinned_at: transport::now(),
+            shared,
         };
         match store::change_session_pin(&pin, remove, |p| self.pin_matches(p, d, &s)) {
             Ok(pins) => {
@@ -78,16 +103,141 @@ impl App {
                     .iter()
                     .position(|(i, row)| *i == d && runtime_key(row) == runtime_key(&s))
                     .unwrap_or(0);
-                self.set_notice(
-                    if remove {
-                        "Unpinned · back in its usual place"
-                    } else {
-                        "Pinned · first on this device and in Ctrl+P, kept after it ends"
-                    }
-                    .into(),
-                );
+                if shared {
+                    self.send_pin(d, &s, !remove, None, before);
+                }
+                let name = safe_label(&self.devices[d].name);
+                self.set_notice(if remove {
+                    "Unpinned · back in its usual place".into()
+                } else if shared {
+                    format!("Pinned · first on {name} and in Ctrl+P, on every viewer")
+                } else if self.pinned_here_only(d) {
+                    format!("Pinned here only · {name}'s cx is older: update it to share pins")
+                } else {
+                    "Pinned · first on this device and in Ctrl+P, kept after it ends".into()
+                });
             }
             Err(e) => self.set_notice_as(NoticeKind::Error, format!("Could not save pin: {e}")),
+        }
+    }
+    /// Ask `d` to pin or unpin `s` (its listing confirms it); `before` is this viewer's
+    /// record as it was, put back should the device refuse.
+    fn send_pin(
+        &mut self,
+        d: usize,
+        s: &Session,
+        pinned: bool,
+        pinned_at: Option<u64>,
+        before: Option<store::SessionPin>,
+    ) {
+        let op = Operation::PinSet {
+            session: Box::new(s.clone()),
+            pinned,
+            pinned_at,
+        };
+        if self.send(d, op) {
+            self.pin_pending
+                .insert((self.devices[d].id.clone(), runtime_key(s)), before);
+        }
+    }
+    /// `PinSet`'s answer: the device's pin time is the one shown; a refusal puts this
+    /// viewer's record back as it was and says why.
+    pub(super) fn pin_answered(&mut self, d: usize, s: &Session, result: Result<Option<u64>>) {
+        let id = (self.devices[d].id.clone(), runtime_key(s));
+        let before = self.pin_pending.remove(&id).flatten();
+        let device = self.devices[d].clone();
+        let key = runtime_key(s);
+        let matches = |p: &store::SessionPin| {
+            device_matches(&p.device, &device) && runtime_key(&p.session) == key
+        };
+        let changed = match result {
+            Ok(at) => store::change_session_pins(|pins| {
+                for p in pins.iter_mut().filter(|p| matches(p)) {
+                    p.shared = true;
+                    if let Some(at) = at {
+                        p.pinned_at = at;
+                    }
+                }
+                Ok(())
+            }),
+            Err(e) => {
+                self.set_notice_as(
+                    NoticeKind::Error,
+                    format!(
+                        "Could not change the pin on {}: {}",
+                        safe_label(&device.name),
+                        safe_text(&e.to_string())
+                    ),
+                );
+                store::change_session_pins(|pins| {
+                    pins.retain(|p| !matches(p));
+                    pins.extend(before);
+                    Ok(())
+                })
+            }
+        };
+        if let Ok(pins) = changed {
+            self.pins = pins;
+        }
+        self.work[d].loading = self.send(d, Operation::Sessions);
+    }
+    /// A listing from a device that keeps pins: this viewer's records follow it for
+    /// every runtime it lists (pinned or unpinned on any viewer). Once a run, this
+    /// viewer's own pins on it (from before the device kept pins) move to it.
+    ///
+    /// Before its capabilities are known, a listing that carries pins is evidence enough
+    /// to show them; only a device known to keep pins clears or receives them.
+    pub(super) fn sync_device_pins(&mut self, d: usize) {
+        let listed: Vec<Session> = self.work[d]
+            .sessions
+            .iter()
+            .filter(|s| !super::is_discovered_external(s))
+            .cloned()
+            .collect();
+        let full = self.device_pins(d);
+        if !full && !listed.iter().any(|s| s.pinned_at.is_some()) {
+            return;
+        }
+        let device = self.devices[d].clone();
+        let migrate = full && self.pins_migrated.insert(device.id.clone());
+        let mut moves = Vec::new();
+        let pending = &self.pin_pending;
+        let changed = store::change_session_pins(|pins| {
+            for s in &listed {
+                let key = runtime_key(s);
+                if pending.contains_key(&(device.id.clone(), key.clone())) {
+                    continue;
+                }
+                let at = pins.iter().position(|p| {
+                    device_matches(&p.device, &device) && runtime_key(&p.session) == key
+                });
+                match (s.pinned_at, at) {
+                    (Some(when), None) => pins.push(store::SessionPin {
+                        device: device.clone(),
+                        session: s.clone(),
+                        pinned_at: when,
+                        shared: true,
+                    }),
+                    (Some(when), Some(i)) => {
+                        pins[i].pinned_at = when;
+                        pins[i].shared = true;
+                        pins[i].session = s.clone();
+                    }
+                    (None, Some(i)) if full && pins[i].shared => {
+                        pins.remove(i);
+                    }
+                    (None, Some(i)) if migrate => moves.push(pins[i].clone()),
+                    _ => {}
+                }
+            }
+            Ok(())
+        });
+        if let Ok(pins) = changed {
+            self.pins = pins;
+        }
+        for pin in moves {
+            let s = pin.session.clone();
+            self.send_pin(d, &s, true, Some(pin.pinned_at), Some(pin));
         }
     }
     /// How an attach ended, back on cx's screen. Only a detach (or the session's end
@@ -143,17 +293,177 @@ impl App {
     }
     /// The attached session handed off (`--replace`): its successor, on `device`,
     /// attaches now with a notice. The old one stays listed, faint and last on its
-    /// device. False when `device` is not one of this viewer's.
-    pub(super) fn follow_successor(&mut self, device: &Device, next: Session) -> bool {
+    /// device. A watch (read-only) stays a watch. False when `device` is not one of this
+    /// viewer's.
+    pub(super) fn follow_successor(&mut self, device: &Device, next: Session, watch: bool) -> bool {
         let Some(d) = self.devices.iter().position(|x| x.id == device.id) else {
             return false;
         };
         self.returned = None;
         self.returned_from(d, &next);
         self.set_notice(format!("→ {} (handed off)", session_preview::label(&next)));
-        self.pending_attach = Some((d, next, false));
+        self.pending_attach = Some((d, next, watch));
         self.refresh_work();
         true
+    }
+    /// The runtime key of the session on `d` that `s` took over: `s` names it
+    /// (`replaces`) and it, listed here, names `s` back as its successor. Both ends must
+    /// agree, as when a viewer follows.
+    pub(super) fn handed_to(&self, d: usize, s: &Session) -> Option<String> {
+        let old = s.replaces.as_deref()?;
+        let key = runtime_key(s);
+        self.work[d]
+            .sessions
+            .iter()
+            .filter(|p| runtime_key(p) == old)
+            .any(|p| {
+                p.successor
+                    .as_deref()
+                    .and_then(crate::succession::parse_successor)
+                    .is_some_and(|(_, next)| next == key)
+            })
+            .then(|| old.to_string())
+    }
+    /// A successor (`--replace`) takes over its predecessor's pin, in the predecessor's
+    /// place: the pin of the exact runtime it took over ([`Self::handed_to`]) moves to it,
+    /// if the pin was made before that one handed off (a pin made after, on the old
+    /// session itself, stays there). A successor that is already pinned keeps its own.
+    ///
+    /// Only this viewer's own pins move here. A shared pin (`pins-v1`) is its device's:
+    /// the device moves it as it lists the pair (`pins::annotate`) and this viewer
+    /// follows that listing. A viewer pin not yet on a `pins-v1` device moves here and
+    /// then to the device, already on the successor.
+    pub(super) fn inherit_pins(&mut self, d: usize) {
+        let moves: Vec<(Session, String, store::SessionPin)> = self.work[d]
+            .sessions
+            .iter()
+            .filter(|s| !self.pinned(d, s))
+            .filter_map(|s| {
+                let old = self.handed_to(d, s)?;
+                let pin = self.pins.iter().find(|p| {
+                    !p.shared
+                        && device_matches(&p.device, &self.devices[d])
+                        && runtime_key(&p.session) == old
+                        && p.session.successor.is_none()
+                })?;
+                Some((s.clone(), old, pin.clone()))
+            })
+            .collect();
+        let shared = self.device_pins(d);
+        for (s, old, before) in moves {
+            let pin = store::SessionPin {
+                device: self.devices[d].clone(),
+                session: s.clone(),
+                pinned_at: before.pinned_at,
+                shared: false,
+            };
+            let device = &self.devices[d];
+            let matches = |p: &store::SessionPin| {
+                !p.shared
+                    && device_matches(&p.device, device)
+                    && runtime_key(&p.session) == old
+                    && p.session.successor.is_none()
+            };
+            match store::change_session_pin(&pin, false, matches) {
+                Ok(pins) => {
+                    self.pins = pins;
+                    if shared {
+                        self.send_pin(d, &s, true, Some(before.pinned_at), Some(before));
+                    }
+                }
+                Err(e) => self.set_notice_as(NoticeKind::Warning, format!("pin not moved: {e}")),
+            }
+        }
+    }
+    /// A listing of device `d` arrived while an attach there that just returned awaits
+    /// it (`awaiting_follow`): when that session handed off meanwhile, its viewer
+    /// follows now, to the successor this listing holds (or, past it or on another
+    /// device, the one a lookup finds). An ended session, or a key, ends the wait.
+    pub(super) fn follow_listed(&mut self, d: usize) {
+        let Some((at, attached, watch, until)) = self.awaiting_follow.clone() else {
+            return;
+        };
+        if at != d {
+            return;
+        }
+        let key = runtime_key(&attached);
+        let now = self.work[d].sessions.iter().find(|s| runtime_key(s) == key);
+        let value = now.and_then(|now| crate::succession::follows(&attached, now));
+        let Some(value) = value.map(str::to_owned) else {
+            // Not handed off (yet: a listing sent before the return may still arrive).
+            if now.is_none() || Instant::now() > until {
+                self.awaiting_follow = None;
+            }
+            return;
+        };
+        self.awaiting_follow = None;
+        let listed = crate::succession::parse_successor(&value).and_then(|(_, next)| {
+            self.work[d]
+                .sessions
+                .iter()
+                .find(|s| crate::succession::takes_over(s, next, &key) && s.successor.is_none())
+                .cloned()
+        });
+        let device = self.devices[d].clone();
+        match listed {
+            Some(next) => {
+                self.follow_successor(&device, next, watch);
+            }
+            None => self.start_following(d, &attached, value, watch),
+        }
+    }
+    /// `attached` (on `d`) handed off to the successor `value` names: look it up in the
+    /// background (it may be on another device, over SSH), saying so meanwhile; the
+    /// viewer follows once it is found ([`Self::poll_following`]). A key cancels it.
+    pub(super) fn start_following(
+        &mut self,
+        d: usize,
+        attached: &Session,
+        value: String,
+        watch: bool,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let (device, key, resolve) = (
+            self.devices[d].clone(),
+            runtime_key(attached),
+            self.resolver,
+        );
+        std::thread::spawn(move || {
+            let _ = tx.send(resolve(&device, &value, vec![key]));
+        });
+        self.following = Some((attached.clone(), watch, rx));
+        self.set_notice(format!("following {}…", session_preview::label(attached)));
+    }
+    /// A background successor lookup answered: follow it, or say why not.
+    pub(super) fn poll_following(&mut self) -> bool {
+        let Some((_, _, rx)) = &self.following else {
+            return false;
+        };
+        let follow = match rx.try_recv() {
+            Ok(f) => f,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => crate::follow::Follow::Stay,
+        };
+        let (attached, watch, _) = self.following.take().unwrap();
+        match follow {
+            crate::follow::Follow::To(device, next) => {
+                if !self.follow_successor(&device, *next, watch) {
+                    let why = crate::follow::not_a_viewer_device(&device.name);
+                    self.successor_missing(&attached, &why);
+                }
+            }
+            crate::follow::Follow::Missing(why) => self.successor_missing(&attached, &why),
+            crate::follow::Follow::Stay => {}
+        }
+        true
+    }
+    /// `s` handed off, but its viewer stays: say why.
+    pub(super) fn successor_missing(&mut self, s: &Session, why: &str) {
+        let label = session_preview::label(s);
+        self.set_notice_as(
+            NoticeKind::Warning,
+            crate::follow::missing_notice(&label, why),
+        );
     }
     /// A terminal its device says no longer exists: its tile goes now (the next
     /// listing reconciles), the selection stays where it was, the screen stays put.

@@ -75,12 +75,12 @@ with tempfile.TemporaryDirectory(prefix='cx-startup-loader-') as tmp:
         assert predicate(), text()
     try:
         # This device's screen (or, with only this device, its welcome; Esc is plain
-        # SSH), then its Files (`f`), where `n` opens the chooser.
+        # SSH), then its Files (`f`), where `!` Enter opens the New card (`s`: a shell).
         wait(lambda:on_device(text()) or 'plain ssh' in text()); read(.4)
         os.write(master,b'\x1b'); read(.5)
         os.write(master,b'f'); wait(lambda:' NOR ' in text()); read(.4)
-        os.write(master,b'!\r'); wait(lambda:'[n] Shell' in text())
-        os.write(master,b'n'); pressed=time.monotonic()
+        os.write(master,b'!\r'); wait(lambda:'New ·' in text() and 'Shell' in text())
+        os.write(master,b's'); pressed=time.monotonic()
         # The native client attaches while the shell still starts (it sleeps 2 s): the
         # viewer's own control-mode client (its live watch) is not a native attach.
         def native_clients():

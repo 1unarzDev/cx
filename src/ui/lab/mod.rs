@@ -202,7 +202,7 @@ mod review_tests {
         (text(&buf), targets)
     }
 
-    /// A waiting fifth session has its own key (`u`, after `s d g q`) and the ticker
+    /// A waiting fifth session has its own key (`z`, after `g q w y`) and the ticker
     /// attaches it by it; one past the key pool has no address: the ticker says `/ find`
     /// and never prints another session's key for it.
     #[test]
@@ -227,11 +227,11 @@ mod review_tests {
         fifth.state = SessionState::AwaitingInput;
         // (Ranked after the other waiting session, so the ticker names it.)
         fifth.last_activity_secs = 99_999;
-        assert_eq!(fifth.key, Some('u'));
+        assert_eq!(fifth.key, Some('z'));
         let (t, _) = draw(LabView::Hub, &s, 200, 60);
         let row = t.lines().find(|l| l.contains("FIFTH needs you"));
         let row = row.expect("ticker row");
-        assert!(row.contains(" u ") && row.contains("attach"), "{row}");
+        assert!(row.contains(" z ") && row.contains("attach"), "{row}");
         // Past the pool.
         s.sessions
             .iter_mut()
@@ -1554,7 +1554,11 @@ mod key_tests {
                         // answers to, printed in the target, once per device.
                         let key = match t.action.split(':').collect::<Vec<_>>()[..] {
                             ["new", d, p] => {
-                                let k = crate::model::agent(p).map_or('n', |a| a.key);
+                                let k = match p {
+                                    "card" => 'n',
+                                    "shell" => 's',
+                                    _ => crate::model::agent(p).map_or('?', |a| a.key),
+                                };
                                 Some((d, &k.to_string()))
                             }
                             ["launch", d, k] => Some((d, &k.to_string())),
@@ -1575,9 +1579,10 @@ mod key_tests {
                             .iter()
                             .filter(|t| t.action.starts_with(&format!("new:{}:", d.id)))
                             .count();
-                        // (Its offered agents and a shell; compact keys where the
+                        // (Its offered agents, a shell and the card; compact keys where the
                         // words do not fit, never a dropped agent.)
-                        let want = crate::ui::views::mission::offered(d).count() + 1;
+                        // (And the New card's `n`.)
+                        let want = crate::ui::views::mission::offered(d).count() + 2;
                         // (One alone is the vitals strip's `c claude` hint.)
                         assert!(
                             n <= 1 || n == want,

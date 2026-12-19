@@ -194,16 +194,19 @@ def image_flows():
     kitty = rb'\x1b_Gq=2,i=\d+,a=T,U=1,f=100,m=[01];iVBORw0KGgo'
     sixel = rb'(?<!tmux;\x1b)\x1bP[0-9;]*q'
     da1 = b'\x1b[c'
+    # (The graphics answers go to the graphics query only: cx's keyboard protocol
+    # query, `CSI ? u` then DA1, gets a DA1 alone, as a real terminal gives it.)
+    gq = b'\x1b_Gi=31,'
     probe = dict(CX_THEME=None, TERM='xterm-256color')
     cases = [
         ('kitty', dict(TERM='xterm-kitty', KITTY_WINDOW_ID='1'), kitty, []),
         ('iterm2', dict(TERM='xterm-256color', TERM_PROGRAM='WezTerm'), rb'\x1b\]1337;File=', []),
         # The terminal's own answers (no environment names it).
-        ('kitty-probe', probe, kitty, [(da1, b'\x1b_Gi=31;OK\x1b\\\x1b[?62;22c')]),
+        ('kitty-probe', probe, kitty, [(gq, b'\x1b_Gi=31;OK\x1b\\\x1b[?62;22c')]),
         ('sixel-probe', probe, sixel, [(da1, b'\x1b[?62;4;22c')]),
         # No pixels in the pty size: the cell size comes from CSI 16 t.
         ('kitty-16t', dict(probe, CELLS='none'), kitty,
-         [(da1, b'\x1b[6;20;10t\x1b_Gi=31;OK\x1b\\\x1b[?62;22c')]),
+         [(gq, b'\x1b[6;20;10t\x1b_Gi=31;OK\x1b\\\x1b[?62;22c')]),
     ]
     tmux = shutil.which('tmux')
     if tmux:

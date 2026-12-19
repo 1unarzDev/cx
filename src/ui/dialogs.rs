@@ -8,6 +8,11 @@ impl App {
             self.paste_conflict_key(key);
             return;
         }
+        if let Dialog::SessionChooser(d, path) = &dialog {
+            if self.new_card_key(key, *d, path.clone()) {
+                return;
+            }
+        }
         if matches!(dialog, Dialog::Jobs | Dialog::Device(_))
             && matches!(key.code, KeyCode::Char('/' | 'f'))
             && !key
@@ -340,29 +345,9 @@ impl App {
     fn session_dialog_enter(&mut self, dialog: Dialog) {
         match dialog {
             Dialog::SessionChooser(d, path) => {
-                let Some(choice) = self
-                    .host_session_choices(d)
-                    .get(self.dialog_selected)
-                    .copied()
-                else {
-                    return;
-                };
-                let provider = choice.provider;
-                if !self.provider_choices(d).contains(&provider) {
-                    self.check_providers(d);
-                    self.set_notice_as(NoticeKind::Warning, if self.provider_loading.contains(&d) {
-                    "Checking availability · choose again when ready".into()
-                } else {
-                    format!("{} is unavailable on {} · install its runtime or update the helper", provider, self.devices[d].name)
-                });
-                    return;
-                }
-                self.dialog = None;
-                if provider == "container" {
-                    self.device = d + 1;
-                    self.open_containers();
-                } else {
-                    self.start_at(d, path, provider.into());
+                if let Some(choice) = self.host_session_choices(d).get(self.dialog_selected) {
+                    let provider = choice.provider;
+                    self.card_launch(d, path, provider, false);
                 }
             }
 

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Launch keys: `cx` started in a folder, then `c` (2 keys) starts Claude there; cx
-opens on this device's screen (v0.6.0), where c / x / a / o / n and C / X / A / O start
-in the folder cx was started in, each agent in the mode it was last started in; the
-picker's `H`, a device letter, then c / x / C / X does the same; Enter on a device with
-nothing running opens the full chooser; Files `!` then c / x / n starts in the folder
-Files shows.
+opens on this device's screen (v0.6.0), where c / x / a / o / s and C / X / A / O start
+in the folder cx was started in, each agent in the mode it was last started in, and `n`
+opens the New card there; the picker's `H`, a device letter, then c / x / C / X does
+the same; Enter on a device with nothing running opens the New card; Files `!` then
+c / x / s, or `n` then a letter, starts in the folder Files shows. Resuming a Claude
+conversation that already runs in cx attaches that session instead of a second one.
 
 usage: tests/isolate.sh python tests/launch_keys_pty.py BINARY
 
@@ -13,19 +14,24 @@ A private HOME inside private namespaces (pty_lib.isolate), with stand-in `claud
 argv, working folder (and opencode's inline config), then wait. (isolate.sh covers any
 real agy/opencode on the caller's PATH, so only these can run.) Viewers run on a 120x40 PTY started in HOME/src/robot-arm; each
 launch attaches, and Ctrl+\\ detaches back to the device's screen.
-  1. Esc (the first-run welcome), Enter (nothing runs yet): the chooser; Left / Right keep it open; `x`, Enter
-     (New), Down, Enter: codex in YOLO, in the folder cx was started in.
+  1. Esc (the first-run welcome), Enter (nothing runs yet): the New card; Left / Right
+     keep it open; `x` (codex never started: its mode, once), Down, Enter: codex in
+     YOLO, in the folder cx was started in.
   2. A new viewer: `c` is its first key: claude (default) there, attached; the launch
-     row says `here ~/src/robot-arm`.
+     row says `here ~/src/robot-arm`. `s`: a shell there at once. `n` `c`: the card,
+     then claude at once (no dialog).
   3. Bare `x` / `X` / `C`: codex YOLO (remembered), codex resume --last YOLO, claude
      --continue, all there. `H t x` / `H t C` through the picker: the same folder.
   4. Bare `a` / `A` / `o` / `O`: agy full screen (its per-run settings), agy -c,
      opencode --standalone with its inline `{"mouse":true}`, opencode -c; `H t A`,
      `H t o` through the picker.
   5. `f` (Files opens where cx was started), `h`, then `!` `c` and `!` `a`: claude and
-     agy in ~/src.
+     agy in ~/src; Files `n` `c` and `n` `C`: claude and claude --continue, 2 keys each.
   6. Viewer B, open since before the YOLO choice, closes after this one; a new viewer
      still remembers codex's YOLO (`x`): the mode is merged state, not B's snapshot.
+  7. The stand-in claude now writes Claude's own records (its session file and the
+     conversation's transcript): `c` starts one, then `C` (its latest conversation in
+     that folder is that one) attaches it: no new argv, no new tmux session.
 """
 import json, pathlib, subprocess, sys, time
 
@@ -43,6 +49,19 @@ if [ "$1" = --version ]; then echo "9.9.9 (stand-in)"; exit 0; fi
 line="{name} $*${{OPENCODE_CLI_CONFIG_CONTENT:+ [cfg=$OPENCODE_CLI_CONFIG_CONTENT]}}"
 echo "${{line% }} @ $(pwd -P)" >> {log}
 echo "STANDIN {name} $*"
+if [ "{name}" = claude ] && [ -e "$HOME/.records" ]; then
+  # Claude's own records (as session_titles reads them), for this process.
+  sid=$(cat /proc/sys/kernel/random/uuid)
+  start=$(cut -d' ' -f22 /proc/$$/stat)
+  mkdir -p "$HOME/.claude/sessions"
+  printf '{{"pid":%s,"procStart":"%s","sessionId":"%s","cwd":"%s","status":"idle"}}' \
+    $$ "$start" "$sid" "$(pwd -P)" > "$HOME/.claude/sessions/$$.json"
+  project="$HOME/.claude/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')"
+  mkdir -p "$project"
+  echo '{{"type":"user"}}' > "$project/$sid.jsonl"
+  sleep 600
+  exit 0
+fi
 exec sleep 600
 '''
 YOLO = {'codex': '--dangerously-bypass-approvals-and-sandbox', 'claude': '--dangerously-skip-permissions'}
@@ -61,6 +80,8 @@ def main():
             (bin_dir / name).chmod(0o700)
         env.env['PATH'] = f"{bin_dir}:{env.env['PATH']}"
         env.env['CX_REDUCED_MOTION'] = '1'
+        # (Claude's records live in this HOME's ~/.claude, never the caller's.)
+        env.env.pop('CLAUDE_CONFIG_DIR', None)
         here = env.root / 'src/robot-arm'
         here.mkdir(parents=True)
         here, home = here.resolve(), env.root.resolve()
@@ -92,6 +113,29 @@ def main():
             out = subprocess.run(['tmux', '-S', sock, 'list-clients', '-F', '#{client_control_mode}'],
                                  env=env.env, capture_output=True, text=True)
             return [c for c in out.stdout.split() if c != '1']
+
+        def tmux_sessions():
+            out = subprocess.run(['tmux', '-S', sock, 'list-sessions', '-F', '#{session_name}'],
+                                 env=env.env, capture_output=True, text=True)
+            return out.stdout.split()
+
+        def attach_only(v, keys, what):
+            """Press `keys`, wait for an attached client, detach: nothing new may start."""
+            before, names = len(launches()), tmux_sessions()
+            for k in keys:
+                v.write(k)
+                v.read(.15)
+            wait(v, lambda: clients() or ' in ▏' in text(v), f'{what}: nothing')
+            if ' in ▏' in text(v):
+                v.write(b'\r')
+            wait(v, lambda: clients(), f'{what}: never attached')
+            wait(v, lambda: 'STANDIN' in text(v), f'{what}: attached screen')
+            v.read(.5)
+            assert len(launches()) == before, f'{what}: started {launches()[before:]!r}'
+            assert tmux_sessions() == names, f'{what}: a new tmux session {tmux_sessions()} vs {names}'
+            v.write(b'\x1c')
+            wait(v, lambda: not clients() and 'cx ›' in text(v), f'{what}: detach')
+            return f'{b"".join(keys).decode()!r} -> attached the open one'
 
         def launches():
             return [x.rstrip() for x in log.read_text().splitlines()] if log.exists() else []
@@ -128,25 +172,33 @@ def main():
         wait(viewer, lambda: 'start' in text(viewer) and 'network' not in viewer.screen.display[0],
              "the device's screen")
         viewer.write(b'\r')
-        wait(viewer, lambda: '[x] Codex' in text(viewer), 'chooser with codex')
+        card = lambda: 'New ·' in text(viewer) and 'Codex' in text(viewer)  # noqa: E731
+        wait(viewer, card, 'the New card with codex')
         for k in (LEFT, RIGHT, LEFT):
             viewer.write(k)
             viewer.read(.2)
-            assert '[x] Codex' in text(viewer), f'an arrow closed the chooser:\n{text(viewer)}'
+            assert card(), f'an arrow closed the card:\n{text(viewer)}'
+        # (Codex was never started here: its mode, once; no picker step.)
         viewer.write(b'x')
-        # (The stand-in has a `resume`, so the picker may offer past conversations first.)
-        wait(viewer, lambda: 'New codex session' in text(viewer) or 'YOLO' in text(viewer),
-             'new or past codex')
-        if 'YOLO' not in text(viewer):
-            viewer.write(b'\r')
-            wait(viewer, lambda: 'YOLO' in text(viewer), 'permissions')
+        wait(viewer, lambda: 'YOLO' in text(viewer), 'permissions')
         proof.append(launch(viewer, [DOWN, b'\r'], f"codex {YOLO['codex']}"))
         closed = viewer.close()
         assert closed['clean_exit'], closed
         # 2. `cx` in the folder, then `c`: two keys.
         viewer = start()
         proof.append(launch(viewer, [b'c'], 'claude'))
-        wait(viewer, lambda: 'here ~/src/robot-arm' in text(viewer), 'the launch row names where c x n start')
+        wait(viewer, lambda: 'here ~/src/robot-arm' in text(viewer), 'the launch row names where c x s start')
+        # `s`: a shell there at once (no argv log: a new tmux session, attached).
+        names = tmux_sessions()
+        viewer.write(b's')
+        wait(viewer, lambda: clients() and len(tmux_sessions()) > len(names), "'s': no shell attached")
+        viewer.write(b'\x1c')
+        wait(viewer, lambda: not clients() and 'cx ›' in text(viewer), "'s': detach")
+        proof.append("'s' -> a shell")
+        # `n`: the New card; its `c` starts claude at once, in its last mode.
+        viewer.write(b'n')
+        wait(viewer, lambda: 'New ·' in text(viewer), "'n': the New card")
+        proof.append(launch(viewer, [b'c'], 'claude'))
         # 3. The bare keys, and the picker's letter's, in the last mode, in that folder.
         proof.append(launch(viewer, [b'x'], f"codex {YOLO['codex']}"))
         proof.append(launch(viewer, [b'X'], f"codex resume --last {YOLO['codex']}"))
@@ -181,6 +233,13 @@ def main():
         viewer.write(b'!')
         wait(viewer, lambda: 'New agy here' in text(viewer), 'the ! panel lists agy')
         proof.append(launch(viewer, [b'a'], agy, folder=shown))
+        # Files `n` then a letter: 2 keys, no dialog; its capital resumes.
+        for keys, argv in (([b'n', b'c'], 'claude'), ([b'n', b'C'], 'claude --continue')):
+            viewer.write(b'f')
+            wait(viewer, lambda: 'NOR' in text(viewer), 'files for n')
+            head = viewer.screen.display[0] + viewer.screen.display[1]
+            shown = here if '~/src/robot-arm' in head else here.parent
+            proof.append(launch(viewer, keys, argv, folder=shown))
         # 6. The mode survives another viewer closing last, and a new viewer.
         for v in (viewer, other):
             closed = v.close()
@@ -188,6 +247,10 @@ def main():
         other = None
         viewer = start()
         proof.append(launch(viewer, [b'x'], f"codex {YOLO['codex']}"))
+        # 7. A conversation already open in cx: its resume attaches it.
+        (env.root / '.records').touch()
+        proof.append(launch(viewer, [b'c'], 'claude'))
+        proof.append(attach_only(viewer, [b'C'], "'C' on an open conversation"))
         print('PASS launch_keys_pty: ' + '; '.join(proof))
     finally:
         for v in (viewer, other):

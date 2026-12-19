@@ -13,6 +13,10 @@ pub struct SessionPin {
     pub device: Device,
     pub session: crate::model::Session,
     pub pinned_at: u64,
+    /// The session's device keeps this pin too (`pins-v1`): its listings decide it.
+    /// False: this viewer's own (an older device, or not moved to it yet).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 /// Open `path` for reading with O_NOFOLLOW and return its bytes, or None when it does not exist. The file must be a
@@ -127,14 +131,17 @@ fn private_state_name(name: &str) -> Result<()> {
         matches!(
             name,
             "session-pins.json"
+                | "device-pins.json"
                 | "ui-navigation.json"
                 | "edges.json"
                 | "addresses.json"
                 | "providers.json"
                 | "launch-modes.json"
+                | "launch-modes-known.json"
                 | "agent-sessions.json"
                 | "launch-accounts.json"
                 | "helper-capabilities.json"
+                | "exit-failed.json"
         ),
         "invalid private state name"
     );
@@ -305,14 +312,25 @@ pub fn change_session_pin(
     remove: bool,
     matches: impl Fn(&SessionPin) -> bool,
 ) -> Result<Vec<SessionPin>> {
+    change_session_pins(|pins| {
+        pins.retain(|p| !matches(p));
+        if !remove {
+            anyhow::ensure!(pins.len() < 128, "pin limit reached");
+            pins.push(pin.clone());
+        }
+        Ok(())
+    })
+}
+
+/// Edit the pins under the same lock (several changes in one write).
+pub fn change_session_pins(
+    change: impl FnOnce(&mut Vec<SessionPin>) -> Result<()>,
+) -> Result<Vec<SessionPin>> {
     let dir = ensure()?;
     let _lock = private_lock(&dir, "session-pins.lock", false)?.context("pins busy; retry")?;
     let mut pins = session_pins()?;
-    pins.retain(|p| !matches(p));
-    if !remove {
-        anyhow::ensure!(pins.len() < 128, "pin limit reached");
-        pins.push(pin.clone());
-    }
+    change(&mut pins)?;
+    anyhow::ensure!(pins.len() <= 128, "pin limit reached");
     for pin in &mut pins {
         pin.session.activity = None;
         pin.session.agent_tasks.clear();
@@ -327,12 +345,24 @@ pub fn launch_yolo() -> Result<std::collections::BTreeSet<(String, String)>> {
     Ok(read_state("launch-modes.json", 64 * 1024)?.unwrap_or_default())
 }
 
+/// (device id, agent) pairs launched at least once since cx kept this list: with
+/// `launch_yolo` (older YOLO launches), the pairs whose mode is remembered.
+pub fn launch_modes_known() -> Result<std::collections::BTreeSet<(String, String)>> {
+    Ok(read_state("launch-modes-known.json", 64 * 1024)?.unwrap_or_default())
+}
+
 /// Record one launch's mode under a private lock, so simultaneous viewers keep each other's.
 pub fn set_launch_yolo(device: &str, provider: &str, yolo: bool) -> Result<()> {
     let dir = ensure()?;
     let _lock = private_lock(&dir, "launch-modes.lock", true)?;
     let mut modes = launch_yolo()?;
     let key = (device.to_string(), provider.to_string());
+    // (Every launch also marks the mode as known: the New card asks only before the first.)
+    let mut known = launch_modes_known()?;
+    if !known.contains(&key) && known.len() < 512 {
+        known.insert(key.clone());
+        write_state_at(&dir, "launch-modes-known.json", &known, 64 * 1024)?;
+    }
     if yolo == modes.contains(&key) {
         return Ok(());
     }
@@ -497,6 +527,12 @@ mod ui_state_tests {
             launch_yolo().unwrap().into_iter().collect::<Vec<_>>(),
             [("i".to_string(), "codex".to_string())]
         );
+        // Every pair launched is known, whichever mode it last took; others are not.
+        let known = launch_modes_known().unwrap();
+        for pair in [("t", "claude"), ("i", "codex"), ("t", "codex")] {
+            assert!(known.contains(&(pair.0.into(), pair.1.into())), "{pair:?}");
+        }
+        assert!(!known.contains(&("i".into(), "claude".into())));
     }
 
     #[test]

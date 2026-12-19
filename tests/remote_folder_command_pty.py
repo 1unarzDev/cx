@@ -41,7 +41,7 @@ try:
   def send(text):output.clear();os.write(master,text)
   try:
    wait('marker.txt');time.sleep(2)
-   send(b'n');wait('New session');wait('Shell');assert b'Claude' not in output and b'Codex' not in output
+   send(b'n');wait('New ·');wait('Shell');assert b'Claude' not in output and b'Codex' not in output
    send(b'\x1b');time.sleep(.2)
    send(b':');wait('Run command')
    os.write(master,b"printf remote-proof > result.txt\r")

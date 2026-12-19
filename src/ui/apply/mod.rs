@@ -321,6 +321,10 @@ impl App {
                 if matches!(reply.op, Operation::ProbeCandidate { .. }) {
                     return;
                 }
+                if let Operation::PinSet { session, .. } = &reply.op {
+                    self.pin_answered(reply.device, session, Err(e));
+                    return;
+                }
                 let message =
                     safe_text(&format!("{}: {e:#}", identity(&self.devices[reply.device])));
                 if matches!(reply.op, Operation::Network | Operation::NetworkCandidates) {
@@ -485,6 +489,7 @@ impl App {
                 | Operation::StopAgentSession { .. }
                 | Operation::StopExternal { .. }
                 | Operation::RenameSession { .. }
+                | Operation::PinSet { .. }
         ) {
             self.apply_session_reply(reply, value);
         } else if matches!(

@@ -58,9 +58,9 @@ pub struct LaunchArgs {
     #[arg(long, value_name = "FILE", requires = "detach")]
     pub with: Vec<String>,
     /// With --detach, from inside a cx session: the new session takes this one's place.
-    /// It gets this session's name; once it is ready every viewer of this session, on
-    /// any device, moves to it. This session keeps running until it exits itself
-    /// (`cx exit`).
+    /// It gets this session's name if you gave it one (else -n's, or its own); once it
+    /// is ready every viewer of this session, on any device, moves to it. This session
+    /// keeps running until it exits itself (`cx exit`).
     #[arg(long, requires = "detach")]
     pub replace: bool,
 }
@@ -223,11 +223,35 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
     } else {
         anyhow::ensure!(a.with.is_empty(), "--with goes with --prompt or --handoff");
     }
+    // A resume whose conversation is already open in cx gets that session back (the
+    // device never starts a second copy): it is listed already.
+    let before: Vec<String> = if a.resume && !a.pick {
+        transport::request(&d, Operation::Sessions)
+            .ok()
+            .and_then(|v| serde_json::from_value::<Vec<Session>>(v).ok())
+            .unwrap_or_default()
+            .iter()
+            .map(same_runtime)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let session: Session = serde_json::from_value(transport::request(&d, op)?)?;
+    if before.contains(&same_runtime(&session)) {
+        if a.detach {
+            let out = serde_json::json!({"id": session.id, "name": session.name,
+                "provider": session.provider, "device": d.name, "already_open": true});
+            return Ok(Some(out));
+        }
+        eprintln!(
+            "cx: already open → {} ({}) · attaching it",
+            crate::ui::safe_label(&session.name),
+            session.id
+        );
+    }
     if !a.detach {
         return attach(&d, &session, !a.no_ui).map(|()| None);
     }
-    let marked = replacing.as_ref().map(|r| r.mark(&d, &session));
     crate::agent_control::own(
         &d,
         &session,
@@ -242,6 +266,10 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
         "model": a.model, "effort": a.effort,
         "directory": crate::files::decode_path(&session.directory)
             .map(|p| p.display().to_string()).unwrap_or(session.directory.clone())});
+    if let Some(r) = &replacing {
+        r.take_over(&d, &session, first.as_deref(), yolo, &mut out);
+        return Ok(Some(out));
+    }
     // An agent answers its startup questions before anything is typed; with no prompt
     // it is still made ready, so `cx send` reaches its prompt box.
     let started = if agent || first.is_some() {
@@ -256,32 +284,14 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
         }
         Err(e) => out["error"] = serde_json::json!(format!("{e:#}")),
     }
-    // Only a ready successor takes the viewers; otherwise they stay here.
-    if let (Some(r), Some(marked)) = (&replacing, marked) {
-        out["replaces"] = serde_json::json!(r.old.id);
-        let moved = match (&out.get("error"), marked) {
-            (Some(e), _) => Err(anyhow::anyhow!(
-                "{}",
-                e.as_str().unwrap_or("it is not ready")
-            )),
-            (None, Err(e)) => Err(e),
-            (None, Ok(())) => r.hand_off(&d, &session.id),
-        };
-        match moved {
-            Ok(()) => {
-                out["moved"] = serde_json::json!(true);
-                eprintln!(
-                    "{}: viewers moved; this session keeps running until it exits (`cx exit`)",
-                    session.id
-                );
-            }
-            Err(e) => {
-                out["moved"] = serde_json::json!(false);
-                out["error"] = serde_json::json!(format!("viewers stayed here: {e:#}"));
-            }
-        }
-    }
     Ok(Some(out))
+}
+
+/// A running session's identity on its device (its tmux server and session, never its
+/// name or folder).
+fn same_runtime(s: &Session) -> String {
+    serde_json::to_string(&(&s.id, &s.socket, s.pid, &s.started, &s.boot_id, &s.terminal))
+        .unwrap_or_default()
 }
 
 /// A `--detach` failure already printed as JSON: exits 1 without repeating it.
@@ -405,6 +415,37 @@ fn home() -> Result<std::path::PathBuf> {
     Ok(std::env::var_os("HOME").context("HOME unavailable")?.into())
 }
 
+/// The session `cx attach ID` means: the one with that id, else the one with that name.
+/// Of a name that a handed-off session and its successor share, the successor (the
+/// one that has not handed off); still more than one is refused, never a guess.
+pub fn pick_attach<'a>(list: &'a [Session], id: &str) -> Result<&'a Session> {
+    if let Some(s) = list.iter().find(|s| s.id == id) {
+        return Ok(s);
+    }
+    let named: Vec<&Session> = list.iter().filter(|s| s.name == id).collect();
+    let current: Vec<&Session> = named
+        .iter()
+        .copied()
+        .filter(|s| s.successor.is_none())
+        .collect();
+    match (named.as_slice(), current.as_slice()) {
+        ([], _) => bail!("session not found"),
+        ([s], _) | (_, [s]) => Ok(s),
+        (_, more) => {
+            let ids: Vec<&str> = (if more.is_empty() { &named } else { more })
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect();
+            bail!(
+                "{} sessions are named {}; attach one by id: {}",
+                ids.len(),
+                crate::ui::safe_label(id),
+                ids.join(", ")
+            )
+        }
+    }
+}
+
 /// Attach, and once the session ends or you detach, open cx on its device (`ui`, on
 /// a terminal), as if the attach had started there: the tile selected, or saying it
 /// ended. `--no-ui` (or no terminal) returns to the shell, as before.
@@ -447,11 +488,16 @@ fn following(
                 (d, s) = (next_d, *next);
             }
             Follow::To(..) => {
-                eprintln!("cx: successor (a loop) not found");
+                let name = crate::ui::safe_label(&s.name);
+                eprintln!(
+                    "cx: {}",
+                    crate::follow::missing_notice(&name, crate::follow::LOOP)
+                );
                 return (d, s, result);
             }
-            Follow::Missing(what) => {
-                eprintln!("cx: successor {what} not found");
+            Follow::Missing(why) => {
+                let name = crate::ui::safe_label(&s.name);
+                eprintln!("cx: {}", crate::follow::missing_notice(&name, &why));
                 return (d, s, result);
             }
             Follow::Stay => return (d, s, result),
@@ -623,4 +669,53 @@ pub fn adopt(terminal: Option<String>, device: Option<String>, no_ui: bool) -> R
         eprintln!("quitting the agent returns to its shell; `exit` there ends the session");
     }
     attach(&d, &moved, !no_ui)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(id: &str, name: &str, handed_off: bool) -> Session {
+        let mut s: Session = serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "directory": "/", "provider": "shell",
+            "host": "h", "account": "a", "pid": 1, "started": "1:2", "boot_id": "b",
+            "external": false,
+        }))
+        .unwrap();
+        s.successor = handed_off.then(|| "m:a/k".to_string());
+        s
+    }
+
+    #[test]
+    fn attach_by_name_prefers_the_successor_and_refuses_a_guess() {
+        let a = named("cx-a", "orch", true);
+        let b = named("cx-b", "orch", false);
+        let c = named("cx-c", "orch", false);
+        assert_eq!(
+            pick_attach(&[a.clone(), b.clone()], "orch").unwrap().id,
+            "cx-b"
+        );
+        assert_eq!(
+            pick_attach(std::slice::from_ref(&a), "orch").unwrap().id,
+            "cx-a"
+        );
+        assert_eq!(
+            pick_attach(&[a.clone(), b.clone()], "cx-a").unwrap().id,
+            "cx-a"
+        );
+        let e = pick_attach(&[a.clone(), b, c], "orch")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("2 sessions are named orch") && e.contains("cx-b, cx-c"),
+            "{e}"
+        );
+        let mut a2 = a.clone();
+        a2.id = "cx-a2".into();
+        assert!(
+            pick_attach(&[a, a2], "orch").is_err(),
+            "two handed off: no guess"
+        );
+        assert!(pick_attach(&[], "orch").is_err());
+    }
 }

@@ -4,7 +4,7 @@ successor, and the old session runs on until it ends itself (`cx exit`). In
 tests/isolate.sh with a private HOME, state and tmux dir; only the fixture's own tmux
 server is touched, and it is killed at the end.
 
-  python tests/succession_pty.py [path/to/cx] [--ssh [--helper OLD_CX]]   (needs pyte)
+  python tests/succession_pty.py [path/to/cx] [--ssh [--helper OLD_CX | --legacy-id]]   (needs pyte)
 
 Local: session A (`orch`) gets three viewers, the viewer's TUI (its tile's key),
 `cx attach A --no-ui` and `cx attach A --observe`; `cx shell --detach --replace` runs
@@ -15,6 +15,8 @@ that has not handed off, and ends A (only A) inside it.
 
 --ssh: device `fixture`, a loopback sshd whose helper (this cx, or --helper OLD_CX) runs
 with the same HOME, enrolled under this machine's own id (what `--replace` names it by).
+--ssh --legacy-id: enrolled under an older id (its name) while it answers as another
+machine, so the successor's device id names no enrolled device: viewers still follow.
 The TUI and `cx attach` reach A through it, and the successor starts there (`-d fixture`):
 the follow goes over SSH. With an old helper `--replace -d fixture` must be refused
 before anything starts, and the viewers stay on A.
@@ -30,6 +32,7 @@ import pty_lib  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ARGS = sys.argv[1:]
 SSH = '--ssh' in ARGS
+LEGACY_ID = '--legacy-id' in ARGS
 HELPER = ARGS[ARGS.index('--helper') + 1] if '--helper' in ARGS else None
 POS = [a for i, a in enumerate(ARGS) if not a.startswith('--') and (i == 0 or ARGS[i - 1] != '--helper')]
 CX = pathlib.Path(POS[0] if POS else ROOT / 'target/debug/cx').resolve()
@@ -45,6 +48,12 @@ env = dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(home / '.local/state')
            HISTFILE='/dev/null', CX_THEME='dark')
 for key in ('TMUX', 'TMUX_PANE', 'NO_COLOR', 'CX_ASCII', 'SSH_AUTH_SOCK', 'SSH_AGENT_PID'):
     env.pop(key, None)
+# A `claude` that never gets ready (no prompt, no output): the not-ready successor case.
+agents = tmp / 'agents'
+agents.mkdir()
+(agents / 'claude').write_text('#!/bin/sh\n[ "$1" = --version ] && { echo 2.0.0; exit 0; }\nexec sleep 600\n')
+(agents / 'claude').chmod(0o755)
+env['PATH'] = f"{agents}{os.pathsep}{env.get('PATH', '/usr/bin:/bin')}"
 SOCKET = home / '.local/state/cx/managed.sock'
 failures = []
 viewers = []
@@ -97,12 +106,6 @@ def until(cond, seconds=20, step=0.05):
     return False
 
 
-def units():
-    r = subprocess.run(['systemctl', '--user', 'list-units', '--all', '--no-legend', 'cx-tmux-*'],
-                       capture_output=True, text=True, timeout=10)
-    return sorted(r.stdout.split()) if r.returncode == 0 else None
-
-
 def inside(sid, command, out, via=None):
     """Run `command` in session `sid`'s own shell (as its agent would), stdout+stderr to `out`:
     typed through viewer `via` when given (tmux 3.8 drops `send-keys` from outside while a
@@ -143,8 +146,55 @@ def start_viewers(a, device_args):
     return tui, plain, watcher
 
 
+def started(sid, seconds=10):
+    return until(lambda: session(sid) is not None, seconds) and until(
+        lambda: '$' in tm('capture-pane', '-p', '-t', f'={sid}:'), seconds)
+
+
+def last_json(text):
+    line = next((l for l in text.splitlines() if l.startswith('{')), '{}')
+    return json.loads(line)
+
+
+def solo_case(D):
+    """No viewer at all: the hand-off still commits (tmux's detach-client fails then), and
+    the first prompt is typed only once the old session is marked. A hand-off that fails
+    stops the new session (by its id) before anything is typed into it."""
+    solo = json.loads(cx('shell', '--detach', '-n', 'solo').stdout.splitlines()[0])['id']
+    started(solo)
+    said = inside(solo, f'CX_TEST_HANDOFF_FAIL=1 {CX} shell --detach --replace {" ".join(D)} '
+                        "--prompt 'echo NEVER-$((1+1))'", tmp / 'fail.out')
+    res = last_json(said)
+    check('a failed hand-off reports it', res.get('moved') is False and 'nothing handed off' in
+          res.get('error', '') and 'was stopped' in res.get('error', ''), said)
+    check('and stops the new session', res.get('id') and until(lambda: session(res['id']) is None, 10))
+    check('and nothing was typed into it, nor marked', not any(
+        'NEVER-2' in tm('capture-pane', '-p', '-t', f"={x['id']}:") for x in sessions())
+          and not (session(solo) or {}).get('successor'))
+    # A successor that never reports itself ready: stopped too, nothing handed off.
+    said = inside(solo, f'CX_TEST_READY_SECS=3 {CX} claude --detach {proj} --replace {" ".join(D)} '
+                        "--prompt 'hello'", tmp / 'notready.out')
+    res = last_json(said)
+    err = res.get('error', '')
+    check('a successor that is never ready is reported', res.get('moved') is False
+          and 'nothing handed off' in err and 'did not report itself ready' in err
+          and 'was stopped' in err and 'cx send' not in err, said)
+    check('and stopped', res.get('id') and until(lambda: session(res['id']) is None, 10),
+          str([(x['id'], x['name']) for x in sessions()]))
+    check('and the old session is not marked', not (session(solo) or {}).get('successor'))
+    said = inside(solo, f'{CX} shell --detach --replace {" ".join(D)} '
+                        "--prompt 'echo PROMPTED-$((40+2))'", tmp / 'solo.out')
+    res = last_json(said)
+    check('with no viewers --replace still hands off', res.get('moved') is True and 'DONE-0' in said, said)
+    check('and marks the old session', bool((session(solo) or {}).get('successor')))
+    check('then types the first prompt', res.get('prompted') is True and until(
+        lambda: 'PROMPTED-42' in tm('capture-pane', '-p', '-t', f"={res['id']}:"), 10))
+    for sid, args in ((res.get('id'), D), (solo, [])):
+        if sid:
+            cx('kill', sid, '--yes', *args)
+
+
 def main():
-    units_before = units()
     D = ['-d', 'fixture'] if SSH else []
     r = cx('shell', '--detach', '-n', 'orch')
     a = json.loads(r.stdout.splitlines()[0])['id']
@@ -161,6 +211,9 @@ def main():
           r.stderr)
     check('nothing started', len(sessions()) == count)
 
+    if not OLD:
+        solo_case(D)
+        count = len(sessions())
     tui, plain, watcher = start_viewers(a, ['--device', 'fixture'] if SSH and not OLD else [])
     if OLD:
         said = inside(a, f'{CX} shell --detach --replace -d fixture', tmp / 'old.out', plain)
@@ -168,8 +221,11 @@ def main():
         check('nothing started there', len(sessions()) == count, str(sessions()))
         check('the viewers stay on A', clients().count(a) == 3, str(clients()))
         check('A is not marked', not (session(a) or {}).get('successor'))
-        return units_before
+        return
 
+    # A worker A started: after the hand-off its successor drives it, A no longer.
+    said = inside(a, f'{CX} shell --detach -n w1', tmp / 'w1.out', plain)
+    check('A starts a worker', 'DONE-0' in said, said)
     out = tmp / 'replace.out'
     # Typed at A's prompt through a viewer (see `inside`).
     plain.write(f'{CX} shell --detach --replace {" ".join(D)} > {out} 2>{tmp}/replace.err\r'.encode())
@@ -212,15 +268,44 @@ def main():
     check('then returns without following', until(lambda: watch.proc.poll() is not None, 10)
           and b not in clients(), str(clients()))
 
+    if not SSH:  # A successor on another device starts its own workers.
+        check('--replace says how many workers passed', res.get('workers') == 1, str(res))
+        said = inside(b, f'{CX} send w1 "echo FROM-B"', tmp / 'send-b.out')
+        check("the successor drives A's worker", 'DONE-0' in said, said)
+        said = inside(a, f'{CX} send w1 "echo FROM-A"', tmp / 'send-a.out')
+        check('A no longer does', 'DONE-1' in said and 'not started with --detach here' in said, said)
     # Ending itself: refused where it has not handed off, A only where it has.
     said = inside(b, f'{CX} exit', tmp / 'exit-b.out')
     check('cx exit in a session that has not handed off is refused', 'has not' in said
           and 'DONE-1' in said, said)
-    tm('send-keys', '-t', f'={a}:', '-l', f'{CX} exit')
+    # $TMUX and $TMUX_PANE copied from A, from a process outside it: refused.
+    pid, sid, pane = tm('display-message', '-p', '-t', f'={a}:', '#{pid} #{session_id} #{pane_id}').split()
+    forged = dict(env, TMUX=f'{SOCKET},{pid},{sid[1:]}', TMUX_PANE=pane)
+    r = subprocess.run([str(CX), 'exit'], env=forged, cwd=proj, capture_output=True, text=True,
+                       timeout=60)
+    check('cx exit from outside with A\'s $TMUX is refused', r.returncode != 0
+          and 'does not run in its pane' in r.stderr, r.stderr)
+    check('and A keeps running', not until(lambda: session(a) is None, 3))
+    # A stop that never answers: cx exit gives up after 10 s and kills it, and A runs on.
+    t0 = time.monotonic()
+    said = inside(a, f'CX_TEST_EXIT_HANG=14 {CX} exit', tmp / 'exit-hang.out')
+    took = time.monotonic() - t0
+    check('cx exit gives up on a stop that does not answer', 'did not answer within 10 s' in said
+          and 'DONE-1' in said and took < 14, f'{took:.0f}s {said}')
+    check('and that stop never ends A', not until(lambda: session(a) is None, 6))
+    # A stop that fails once `cx exit` has returned: A runs on, and the next cx exit says why.
+    said = inside(a, f'CX_TEST_EXIT_FAIL=1 {CX} exit', tmp / 'exit-fail.out')
+    check('cx exit returns at once', 'ending' in said and 'DONE-0' in said, said)
+    failed = home / '.local/state/cx/exit-failed.json'
+    check('a failed stop is kept for the next look', until(failed.exists, 10)
+          and 'CX_TEST_EXIT_FAIL' in failed.read_text() and session(a) is not None)
+    tm('send-keys', '-t', f'={a}:', '-l', f'{CX} exit 2> {tmp}/exit-again.err')
     tm('send-keys', '-t', f'={a}:', 'Enter')
+    check('the next cx exit says why the last one did not end it',
+          until(lambda: 'did not end it: stop failed' in (tmp / 'exit-again.err').read_text()
+                if (tmp / 'exit-again.err').exists() else False, 20))
     check('cx exit ends A', until(lambda: session(a) is None, 20))
     check('and only A', session(b) is not None)
-    return units_before
 
 
 @contextlib.contextmanager
@@ -267,6 +352,8 @@ AllowUsers {account}
     env['PATH'] = f"{tools}{os.pathsep}{env.get('PATH', '/usr/bin:/bin')}"
     device_env = ' '.join(f'{k}={env[k]}' for k in ('HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME',
                                                      'XDG_CACHE_HOME', 'TMUX_TMPDIR', 'SHELL', 'PATH'))
+    if LEGACY_ID:  # The device answers as another machine (debug builds only).
+        device_env += ' CX_JOIN_MACHINE_ID=0123456789abcdef0123456789abcdef'
     (tools / 'ssh').write_text(f"""#!{sys.executable}
 import os,sys
 args=sys.argv[1:]
@@ -286,7 +373,7 @@ os.execv({real_ssh!r},[{real_ssh!r},'-F',{str(tmp / 'client.conf')!r},*args])
     store.mkdir(parents=True, exist_ok=True)
     machine = pathlib.Path('/etc/machine-id').read_text().strip()
     (store / 'devices.json').write_text(json.dumps([dict(
-        id=f'{machine}:{account}', name='fixture', target='fixture', account=account, host='fixture',
+        id='fixture' if LEGACY_ID else f'{machine}:{account}', name='fixture', target='fixture', account=account, host='fixture',
         status='unknown', observed_at=0)]))
     (store / 'devices.json').chmod(0o600)
     daemon = subprocess.Popen([sshd, '-D', '-e', '-f', str(tmp / 'sshd.conf')],
@@ -310,21 +397,17 @@ os.execv({real_ssh!r},[{real_ssh!r},'-F',{str(tmp / 'client.conf')!r},*args])
         daemon.wait(timeout=5)
 
 
-units_before = None
 try:
     if SSH:
         with loopback():
-            units_before = main()
+            main()
     else:
-        units_before = main()
+        main()
 finally:
     for v in viewers:
         v.close()
     if SOCKET.exists():
         tm('kill-server')
-    after = units()
-    if units_before is not None and after is not None:
-        check('no cx-tmux user unit was added or removed', after == units_before, f'{units_before} {after}')
     shutil.rmtree(tmp, ignore_errors=True)
 
 print(f'{len(failures)} failed' if failures else 'all passed')

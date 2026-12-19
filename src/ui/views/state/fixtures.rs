@@ -311,6 +311,8 @@ fn session(
         key: None,
         outside_row: false,
         pinned: false,
+        pin_order: 0,
+        pin_here: false,
         stale: false,
         handed_off: false,
         leaving: 0,
@@ -571,7 +573,7 @@ pub fn typical() -> LabState {
         ),
         dev(
             "skimmer-gpu-box",
-            's',
+            'u',
             "jetpack 5.1",
             Down,
             "no route · last seen 3h",
@@ -841,6 +843,7 @@ pub fn typical() -> LabState {
     sessions[0].clients = 1;
     // Pinned (`P`): its tiles wear the pin mark (first on ironbridge already).
     sessions[0].pinned = true;
+    sessions[0].pin_order = 1;
     sessions[1].unread = true;
     for (i, d) in devices.iter_mut().enumerate() {
         d.hue = (i % crate::ui::theme::SWATCHES as usize) as u8;
@@ -1515,6 +1518,8 @@ pub fn outside_open() -> LabState {
             outside_row: true,
             key: None,
             pinned: false,
+            pin_order: 0,
+            pin_here: false,
             stale: false,
             handed_off: false,
             note: Some("outside cx · ⏎ moves it in".into()),

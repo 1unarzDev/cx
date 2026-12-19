@@ -179,7 +179,7 @@ pub(super) fn draw(cx: &Cx, view: &LabView, buf: &mut Buffer) {
                 } else {
                     vec![
                         ("⏎", "attach", "attach"),
-                        ("t s d g", "jump", ""),
+                        ("t d g q", "jump", ""),
                         ("tab", "next", "peek-next"),
                         ("⌫", "stop", "stop"),
                         ("esc", "back", "back"),
@@ -700,7 +700,7 @@ fn device(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
     let outside_open = d.outside > 0 && d.outside_open && !rows.is_empty();
     // (Phones keep a folded rule: their tap target, with no `U` to press.)
     let outside_h: u16 = if d.outside > 0 && cx.touch() { 2 } else { 0 };
-    // The start row is one row under the tiles (`new c claude x codex n shell`), so the
+    // The start row is one row under the tiles (`start c claude x codex s shell n new…`), so the
     // sessions take the full width; with none, the launch panel (no card) takes their
     // place, one row under the header, and the links take every row it leaves.
     let mut shown = 0;
@@ -1404,9 +1404,9 @@ fn device_header(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) {
 
 /// What a device offers where no session tile is: no card, no frame, top-aligned, one
 /// grammar on every row (a quiet label column, then the key, then what it does). The
-/// launch row (the agents its helper reported, in their colours, on `c x n`), `+ invite`
+/// launch row (the agents its helper reported, in their colours, on `c x s`, and `n new…`), `+ invite`
 /// while this is the only device, then the newest session that ended (resume) and
-/// recent folders on the session keys `a s d ...` (free while nothing runs). An
+/// recent folders on the session keys `d g q ...` (free while nothing runs). An
 /// unreachable device says why, and keeps its
 /// last session and folders as a quiet history without keys. Phones drop the label
 /// column. A blank row between groups where they all fit (on a device screen from
@@ -1488,14 +1488,16 @@ pub(super) fn launch_panel(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) ->
         let cards = (idle && !cx.touch() && r.height >= 4 + rest)
             .then(|| launch_cards(cx, buf, cx0, y, right, d))
             .flatten();
+        // (Shift held: the same keys resume, and the label says so.)
+        let verb = if cx.c.shift { "resume" } else { "start" };
         if let Some(h) = cards {
-            label(buf, y + 1, "start");
+            label(buf, y + 1, verb);
             y += h;
             if start_hint(cx, buf, cx0.saturating_sub(1), y, right, d) > 0 {
                 y += 1;
             }
         } else {
-            label(buf, y, "start");
+            label(buf, y, verb);
             let x = launch_keys(cx, buf, cx0, y, r.right(), d, cx.key_style());
             // Where its keys start.
             start_hint(cx, buf, x, y, right, d);
@@ -1632,7 +1634,48 @@ pub(super) fn launch_panel(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) ->
     (y - r.y).min(r.height)
 }
 
-/// `c claude  x codex  a agy  o opencode  n shell` from `x`: the agents `d` offers
+/// What a device's launch keys show: each agent `d` offers, a shell (`s`) and the New
+/// card (`n`), as (key, id, word, colour, tap verb). While Shift is held (kitty keyboard
+/// protocol) the resume look: each agent's capital in the resume hue, as Shift+letter
+/// resumes; the shell, with nothing to resume, faint. (Each agent's word is its name as
+/// people say it: `antigravity`, not `agy`.)
+fn launch_items(cx: &Cx, d: &LabDevice) -> Vec<(String, &'static str, String, Tok, &'static str)> {
+    let shift = cx.c.shift;
+    super::offered(d)
+        .map(|a| {
+            let tok = super::provider_tok(crate::ui::views::Provider::of(a.id));
+            if shift {
+                (
+                    a.resume_key.to_string(),
+                    a.id,
+                    a.label.to_lowercase(),
+                    Tok::Mesh,
+                    "resume",
+                )
+            } else {
+                (a.key.to_string(), a.id, a.label.to_lowercase(), tok, "new")
+            }
+        })
+        .chain([
+            (
+                "s".to_string(),
+                "shell",
+                "shell".to_string(),
+                if shift { Tok::Faint } else { Tok::Shell },
+                "new",
+            ),
+            (
+                "n".to_string(),
+                "card",
+                "new…".to_string(),
+                Tok::Muted,
+                "new",
+            ),
+        ])
+        .collect()
+}
+
+/// `c claude  x codex  a agy  o opencode  s shell  n new…` from `x`: the agents `d` offers
 /// (`offered`) and a shell, each word in its provider's colour, keys in `kst`. Where the
 /// words do not all fit (phones, narrow panes), every key stays, its letter in its
 /// provider's colour. One component wherever a session can start (the empty panel and
@@ -1651,17 +1694,11 @@ fn launch_cards(
     if y + 3 > buf.area.bottom() {
         return None;
     }
-    let items: Vec<(String, &str, String, Tok)> = super::offered(d)
-        .map(|a| {
-            let tok = super::provider_tok(crate::ui::views::Provider::of(a.id));
-            (a.key.to_string(), a.id, a.label.to_lowercase(), tok)
-        })
-        .chain([("n".to_string(), "shell", "shell".to_string(), Tok::Shell)])
-        .collect();
+    let items = launch_items(cx, d);
     // One width for every card (the longest name and its margins), a cell apart.
     let inner = items
         .iter()
-        .map(|(_, _, w, _)| super::width(w, cx.uni()))
+        .map(|(_, _, w, _, _)| super::width(w, cx.uni()))
         .max()
         .unwrap_or(5)
         + 4;
@@ -1676,7 +1713,7 @@ fn launch_cards(
         ["+", "+", "+", "+", "-", "|"]
     };
     let mut x = x0;
-    for (k, id, word, tok) in items {
+    for (k, id, word, tok, verb) in items {
         let edge = cx.ink(tok, 0.45);
         let rule = h.repeat(usize::from(inner));
         cx.put(buf, x, y, cw, &format!("{tl}{rule}{tr}"), edge);
@@ -1695,7 +1732,7 @@ fn launch_cards(
             &word,
             cx.st(tok).add_modifier(Modifier::BOLD),
         );
-        cx.hit(Rect::new(x, y, cw, 3), format!("new:{}:{id}", d.id));
+        cx.hit(Rect::new(x, y, cw, 3), format!("{verb}:{}:{id}", d.id));
         x += cw + 1;
     }
     Some(3)
@@ -1710,21 +1747,14 @@ fn launch_keys(
     d: &LabDevice,
     kst: Style,
 ) -> u16 {
-    // (Each agent's word is its name as people say it: `antigravity`, not `agy`.)
-    let items: Vec<(String, &str, String, Tok)> = super::offered(d)
-        .map(|a| {
-            let tok = super::provider_tok(crate::ui::views::Provider::of(a.id));
-            (a.key.to_string(), a.id, a.label.to_lowercase(), tok)
-        })
-        .chain([("n".to_string(), "shell", "shell".to_string(), Tok::Shell)])
-        .collect();
+    let items = launch_items(cx, d);
     let full: u16 = items
         .iter()
-        .map(|(_, _, w, _)| 6 + super::width(w, cx.uni()))
+        .map(|(_, _, w, _, _)| 6 + super::width(w, cx.uni()))
         .sum::<u16>()
         .saturating_sub(2);
     let words = x + full <= right;
-    for (k, id, word, tok) in items {
+    for (k, id, word, tok, verb) in items {
         let k = k.as_str();
         let ww = super::width(&word, cx.uni());
         if x + if words { 9 } else { 3 } > right {
@@ -1737,7 +1767,7 @@ fn launch_keys(
         } else {
             x += cx.keycap(buf, x, y, 3, k, kst.patch(cx.st(tok)));
         }
-        cx.hit(Rect::new(x1, y, x - x1, 1), format!("new:{}:{id}", d.id));
+        cx.hit(Rect::new(x1, y, x - x1, 1), format!("{verb}:{}:{id}", d.id));
         x += if words { 2 } else { 1 };
     }
     x
@@ -2013,7 +2043,7 @@ pub(super) fn stop_confirm(cx: &Cx, buf: &mut Buffer, tr: Rect, x: &LabSession) 
     }
 }
 
-/// The launch row under a device's tiles: `start  c claude  x codex  n shell`, the same
+/// The launch row under a device's tiles: `start  c claude  x codex  s shell  n new…`, the same
 /// component, label column and colours as the empty panel's.
 /// `◆ 2 need you · ironbridge, concerto  H devices`, ending at `right`: the other devices
 /// with a session waiting on you (the names go first when they do not fit; nothing when
@@ -2197,10 +2227,12 @@ fn outside_panel(
 }
 
 fn new_row(cx: &Cx, buf: &mut Buffer, x: u16, y: u16, right: u16, d: &LabDevice) {
-    // `start` reads as the keys' label: one space (and the keycap's own) before them.
-    let lw = if right.saturating_sub(x) >= 52 { 6 } else { 0 };
+    // `start` reads as the keys' label: one space (and the keycap's own) before them;
+    // its width fits `resume` too (Shift held), so the keys never move.
+    let lw = if right.saturating_sub(x) >= 53 { 7 } else { 0 };
     if lw > 0 {
-        cx.put(buf, x + 1, y, lw, "start", cx.ink(Tok::Muted, 0.8));
+        let verb = if cx.c.shift { "resume" } else { "start" };
+        cx.put(buf, x + 1, y, lw, verb, cx.ink(Tok::Muted, 0.8));
     }
     let x = launch_keys(cx, buf, x + 1 + lw, y, right, d, cx.key_style());
     start_hint(cx, buf, x, y, right, d);
@@ -3148,14 +3180,18 @@ pub(super) fn palette(cx: &Cx, buf: &mut Buffer, a: Rect, q: &str, cursor: usize
             yy += 1;
         }
         if head > 0 {
-            cx.put(
-                buf,
-                inner.x,
-                yy,
-                inner.width,
-                &group.to_uppercase(),
-                cx.ink(Tok::Muted, 0.8).add_modifier(Modifier::BOLD),
-            );
+            // The pins' section in their hue, with their mark: what you chose to keep
+            // at hand reads first.
+            let (label, st) = if group == "pinned" {
+                let (g, st) = tiles::pin_mark(cx);
+                (format!("{g} {}", group.to_uppercase()), st)
+            } else {
+                (
+                    group.to_uppercase(),
+                    cx.ink(Tok::Muted, 0.8).add_modifier(Modifier::BOLD),
+                )
+            };
+            cx.put(buf, inner.x, yy, inner.width, &label, st);
             yy += 1;
             last_group = group.clone();
         }
@@ -4304,7 +4340,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
     let new_keys = |ags: &[&crate::model::Agent]| -> String {
         ags.iter()
             .map(|a| a.key.to_string())
-            .chain(["n".to_string()])
+            .chain(["s".to_string()])
             .collect::<Vec<_>>()
             .join(" ")
     };
@@ -4409,6 +4445,14 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                     ),
                     (resume_keys(&anywhere), resumes(&anywhere, wide)),
                     (
+                        k("n"),
+                        if wide {
+                            "the New card: every type, this folder's sessions (a letter starts, shift+letter resumes)"
+                        } else {
+                            "new card: pick visually"
+                        },
+                    ),
+                    (
                         k("c ⏎"),
                         if wide {
                             "where its keys start (type to pick a folder)"
@@ -4507,7 +4551,7 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                 "  then",
                 vec![
                     (
-                        k("s d g q …"),
+                        k("d g q w …"),
                         if wide {
                             "attach the session showing that key"
                         } else {

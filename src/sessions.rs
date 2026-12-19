@@ -665,6 +665,21 @@ fn follows_provider_title(prior: &Session) -> bool {
     !prior.named && (automatically_named(prior) || prior.origin.is_some())
 }
 
+/// The name the user gave managed session `id` (at its start, or a rename in cx), from
+/// its record; None when its name is one cx or its agent derived (a default, a folder,
+/// the agent's title).
+pub(crate) fn chosen_name(id: &str) -> Option<String> {
+    if !(id.len() == 67 && id.starts_with("cx-") && id[3..].bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let raw = fs::read(state().ok()?.join(format!("{id}.json"))).ok()?;
+    chosen(&serde_json::from_slice(&raw).ok()?)
+}
+fn chosen(prior: &Session) -> Option<String> {
+    (!follows_provider_title(prior)).then(|| prior.name.clone())
+}
+
 fn current_session_name(prior: &Session, provider: &str, directory: &str) -> String {
     // Refresh blank or cx-generated labels; preserve explicitly chosen names.
     if automatically_named(prior) {
@@ -777,7 +792,11 @@ fn inspect_observed(
     let (host, account, boot_id) = host_identity.clone();
     // Pin metadata reads to the observed pane; selection can change during refresh.
     let target = observed.pane_id.as_str();
-    let name = field(managed, target, "#{session_name}")?;
+    // The name, and in the same read a replacing handoff's tmux options (`succession`):
+    // tmux session names never hold ':', so the name is what follows the last one.
+    let read = field(managed, target, crate::succession::NAMED_FORMAT)?;
+    let (options, name) = crate::succession::split_named(&read);
+    let (options, name) = (options.to_owned(), name.to_owned());
     let record = state()?.join(format!("{name}.json"));
     let prior: Option<Session> = if managed
         && name.len() == 67
@@ -967,9 +986,7 @@ fn inspect_observed(
     };
     // A replacing handoff, by its own tmux options (`succession`): cx's sessions only.
     let (successor, replaces, generation) = if prior.is_some() {
-        crate::succession::parse_options(
-            &field(managed, target, crate::succession::FORMAT).unwrap_or_default(),
-        )
+        crate::succession::parse_options(&options)
     } else {
         (None, None, None)
     };
@@ -999,6 +1016,7 @@ fn inspect_observed(
         agent_tasks,
         idle_seconds: idle_seconds(last_output),
         conversation,
+        pinned_at: None,
         origin: prior.as_ref().and_then(|s| s.origin.clone()),
         container: prior.as_ref().and_then(|s| s.container.clone()),
         launcher: prior.as_ref().and_then(|s| s.launcher.clone()),
@@ -1287,6 +1305,7 @@ fn external_terminal(terminal: &crate::adoption::Terminal) -> Option<Session> {
         agent_tasks,
         idle_seconds: None,
         conversation,
+        pinned_at: None,
         origin: Some(origin(terminal)),
         successor: None,
         replaces: None,
@@ -1950,6 +1969,8 @@ pub fn list() -> Result<Vec<Session>> {
     }
     // Labels change as commands and native names change; identity ordering stays stable.
     result.sort_by(|a, b| (a.external, &a.id).cmp(&(b.external, &b.id)));
+    // Every listing (polled, watched, the CLI's) carries this device's pins.
+    crate::pins::annotate(&mut result);
     Ok(result)
 }
 
@@ -2085,6 +2106,25 @@ pub fn stop_operation(s: &Session) -> Result<(crate::model::Operation, &'static 
     }
 }
 
+/// The panes of managed session `session_id` (`$N`): (pane id, pane process pid).
+pub(crate) fn session_panes(session_id: &str) -> Result<Vec<(String, u32)>> {
+    let mut c = tmux(true)?;
+    c.args([
+        "list-panes",
+        "-s",
+        "-t",
+        session_id,
+        "-F",
+        "#{pane_id} #{pane_pid}",
+    ]);
+    Ok(output(c)?
+        .lines()
+        .filter_map(|l| {
+            let (id, pid) = l.trim().split_once(' ')?;
+            Some((id.to_string(), pid.parse().ok()?))
+        })
+        .collect())
+}
 /// Stop the exact CX-owned runtime shown at confirmation; preserve external sessions.
 pub fn stop_shell(
     id: &str,
@@ -2250,7 +2290,7 @@ pub fn mark_succession(
 /// on its own server once its terminal generation is checked. It runs on.
 pub fn hand_off(old: &Session, successor: &str) -> Result<()> {
     anyhow::ensure!(
-        crate::succession::parse_successor(successor).is_some(),
+        crate::succession::parse_successor(successor).is_some() && managed_session_name(&old.id),
         "invalid successor"
     );
     let t = old
@@ -2265,6 +2305,7 @@ pub fn hand_off(old: &Session, successor: &str) -> Result<()> {
             && !r.ended()
     });
     anyhow::ensure!(same, "this session changed; nothing handed off");
+    // The mark is the commit point: from here the session has handed off.
     let mut c = tmux(true)?;
     c.args([
         "set-option",
@@ -2272,8 +2313,23 @@ pub fn hand_off(old: &Session, successor: &str) -> Result<()> {
         &t.session_id,
         crate::succession::SUCCESSOR,
     ])
-    .args([successor, ";", "detach-client", "-s", &t.session_id]);
-    output(c).map(|_| ())
+    .arg(successor);
+    output(c)?;
+    // Then its clients, if any (`detach-client` with none fails: "no current client").
+    let detach = format!("detach-client -s ={}", old.id);
+    let mut c = tmux(true)?;
+    c.args([
+        "if-shell",
+        "-F",
+        "-t",
+        &t.session_id,
+        "#{session_attached}",
+        &detach,
+    ]);
+    if let Err(e) = output(c) {
+        eprintln!("cx: handed off, but its viewers were not detached ({e:#}); they follow at their next detach");
+    }
+    Ok(())
 }
 fn stop_managed(
     id: &str,
@@ -3481,6 +3537,63 @@ fn claude_project_name(path: &std::path::Path) -> Option<String> {
     // Claude shortens long names with a hash cx doesn't reproduce: unknown, not absent.
     (name.len() <= 200).then_some(name)
 }
+/// The conversation `claude --continue` resumes in `folder`: the newest non-empty
+/// `*.jsonl` in its projects directory, by modification time (its file name is the
+/// conversation id). None when there is none, or the newest two share a time.
+fn claude_latest_conversation(
+    projects: &std::path::Path,
+    folder: &std::path::Path,
+) -> Option<String> {
+    let dir = projects.join(claude_project_name(folder)?);
+    let mut logs: Vec<(std::time::SystemTime, String)> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .take(4096)
+        .filter_map(|e| {
+            let path = e.path();
+            let id = path
+                .extension()
+                .filter(|x| *x == "jsonl")
+                .and(path.file_stem())?
+                .to_str()?
+                .to_owned();
+            let m = e.metadata().ok().filter(|m| m.is_file() && m.len() > 0)?;
+            crate::session_titles::uuid(&id).then_some((m.modified().ok()?, id))
+        })
+        .collect();
+    logs.sort();
+    match logs.as_slice() {
+        [.., (a, _), (b, _)] if a == b => None,
+        [.., (_, id)] => Some(id.clone()),
+        [] => None,
+    }
+}
+/// A resume of the last conversation (`--continue`) whose conversation already runs in
+/// a cx session here: that session, so the viewer (or `cx claude -r`) attaches it rather
+/// than a second copy of the same conversation. Matched only on the exact conversation
+/// id (never folder, recency or title). Claude only: which thread Codex's `resume
+/// --last` takes is not resolved here, and the agents' own pickers choose after launch.
+fn already_open(request: &CreateSession, folder: &std::path::Path) -> Option<Session> {
+    if !request.resume || request.resume_pick || request.provider != crate::model::CLAUDE.id {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    let projects = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"))
+        .join("projects");
+    let id = claude_latest_conversation(&projects, folder)?;
+    open_conversation(list().ok()?, &request.provider, &id)
+}
+/// The cx session (on the host, not one outside cx) running `provider`'s conversation `id`.
+fn open_conversation(sessions: Vec<Session>, provider: &str, id: &str) -> Option<Session> {
+    sessions.into_iter().find(|s| {
+        !s.external
+            && s.container.is_none()
+            && s.provider == provider
+            && s.conversation.as_deref() == Some(id)
+    })
+}
 fn claude_history_at(projects: &std::path::Path, folder: &std::path::Path) -> Option<u64> {
     let dir = projects.join(claude_project_name(folder)?);
     fs::read_dir(dir)
@@ -3720,6 +3833,11 @@ fn create_with_permissions(
     if !directory.is_dir() {
         bail!("execution location is not a directory");
     }
+    if container.is_none() {
+        if let Some(open) = already_open(request, &directory) {
+            return Ok(open);
+        }
+    }
     let display_name = if request.name.is_empty() {
         if let Some(scope) = container {
             format!("{} · {}", scope.name, request.provider)
@@ -3852,6 +3970,7 @@ fn create_with_permissions(
         agent_tasks: vec![],
         idle_seconds: None,
         conversation: None,
+        pinned_at: None,
         origin: None,
         container: container.cloned(),
         successor: None,
@@ -6178,6 +6297,61 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         assert_eq!(claude_project_name(&long), None);
     }
 
+    /// `--continue` resumes the folder's newest conversation: its id, from the file name
+    /// alone; a resume finds the cx session already running exactly that id, and nothing
+    /// for any other id, provider, outside terminal or container.
+    #[test]
+    fn a_resume_of_an_open_conversation_finds_its_session_by_exact_id() {
+        let projects = tempfile::tempdir().unwrap();
+        let folder = std::path::Path::new("/home/u/robot");
+        assert_eq!(claude_latest_conversation(projects.path(), folder), None);
+        let dir = projects.path().join("-home-u-robot");
+        fs::create_dir_all(&dir).unwrap();
+        let old = "11111111-1111-4111-8111-111111111111";
+        let new = "22222222-2222-4222-8222-222222222222";
+        fs::write(dir.join("not-an-id.jsonl"), "{}").unwrap();
+        fs::write(dir.join(format!("{old}.jsonl")), "{}").unwrap();
+        fs::write(dir.join(format!("{new}.jsonl")), "{}").unwrap();
+        let at = |id: &str, secs: u64| {
+            let f = fs::File::options()
+                .write(true)
+                .open(dir.join(format!("{id}.jsonl")))
+                .unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        at(old, 1_000);
+        at(new, 2_000);
+        assert_eq!(
+            claude_latest_conversation(projects.path(), folder).as_deref(),
+            Some(new)
+        );
+        // Two newest at one time: no guess.
+        at(old, 2_000);
+        assert_eq!(claude_latest_conversation(projects.path(), folder), None);
+        let session = |id: &str, provider: &str, conversation: Option<&str>| -> Session {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "directory": "/home/u/robot", "provider": provider,
+                "host": "h", "account": "u", "pid": 1, "started": "0", "boot_id": "b",
+                "external": false, "socket": null, "conversation": conversation,
+            }))
+            .unwrap()
+        };
+        let mut outside = session("outside", "claude", Some(new));
+        outside.external = true;
+        let list = vec![
+            outside,
+            session("other", "claude", Some(old)),
+            session("codex", "codex", Some(new)),
+            session("unknown", "claude", None),
+            session("open", "claude", Some(new)),
+        ];
+        let found = open_conversation(list.clone(), "claude", new).map(|s| s.id);
+        assert_eq!(found.as_deref(), Some("open"));
+        let none = "33333333-3333-4333-8333-333333333333";
+        assert!(open_conversation(list, "claude", none).is_none());
+    }
+
     #[test]
     fn a_design_account_rewrites_only_claude_and_never_in_containers() {
         let err = |r: Result<String>| r.unwrap_err().to_string();
@@ -7209,6 +7383,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             agent_tasks: vec![],
             idle_seconds: None,
             conversation: None,
+            pinned_at: None,
             origin: None,
             container: None,
             successor: None,
@@ -7248,6 +7423,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             "shell-123456-654321"
         );
         assert!(!follows_provider_title(&session));
+        assert_eq!(chosen(&session).as_deref(), Some("shell-123456-654321"));
         // An adopted terminal's saved name is its title at adoption, not a choice:
         // a rename in the agent replaces it, and it stays only as the fallback.
         session.provider = "claude".into();
@@ -7263,6 +7439,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             holder: None,
         });
         assert!(follows_provider_title(&session));
+        assert_eq!(chosen(&session), None, "a successor does not copy it");
         assert_eq!(
             current_session_name(&session, "claude", "/projects/cx"),
             "crane-ml-e4"
@@ -7271,8 +7448,14 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         // it is cleared; even a name that looks generated stays the user's.
         session.named = true;
         assert!(!follows_provider_title(&session));
+        assert_eq!(chosen(&session).as_deref(), Some("crane-ml-e4"));
         session.name = default_session_name("claude", "/projects/cx");
         assert!(!automatically_named(&session));
+        let (name, origin) = (session.name.clone(), session.origin.take());
+        session.named = false;
+        session.name = default_session_name(&session.provider, &session.directory);
+        assert_eq!(chosen(&session), None, "a default name is not copied");
+        (session.name, session.origin) = (name, origin);
         session.named = false;
         session.name = "crane-ml-e4".into();
         let renamed = crate::session_titles::NativeMetadata {

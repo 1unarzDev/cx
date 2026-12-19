@@ -35,7 +35,7 @@ Transfer is bounded. Signature verification uses CX's pinned release key before 
 
 Homelab attempted GSSAPI before its working robot key; this took about19 seconds and exceeded the15-second helper response deadline. Prioritizing public-key authentication reduced the measured SSH connection to about1.2 seconds. CX keeps GSSAPI, hostbased, keyboard-interactive and password methods available after public keys; personal SSH config is preserved. The new background policy uses a separate CX-owned versioned file, keeping the previous file for older viewers.
 
-Network discovery plus Enter on a neighbor is the primary connection path. Ctrl+P retains **Add by SSH address** for uncached targets, aliases and discovery gaps, and asks which gateway to use. Files, Network, Sessions, SSH terminal and session creation in Ctrl+P offer explicit device choices. Network/Sessions also offer All devices. Contextual file/command actions show the active device/folder. `n` creates a new shell in the selected device's home; from Files it uses the current directory.
+Network discovery plus Enter on a neighbor is the primary connection path. Ctrl+P retains **Add by SSH address** for uncached targets, aliases and discovery gaps, and asks which gateway to use. Files, Network, Sessions, SSH terminal and session creation in Ctrl+P offer explicit device choices. Network/Sessions also offer All devices. Contextual file/command actions show the active device/folder. `s` creates a new shell in the selected device's home and `n` opens the New card; from Files `n` uses the current directory.
 
 ## Remaining limits
 

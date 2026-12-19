@@ -224,7 +224,9 @@ os.execv({ssh!r},[{ssh!r},*args])
         if 'welcome' in p.screen.display[0]:
             p.write(b'\x1b')
             settle(lambda: 'welcome' not in p.screen.display[0], 'Esc kept the welcome page')
-        p.write(b'r')
+        # The device's letter: `remote` skips r (rename) and e (never device letters since
+        # 9f003a5, before v0.8.12), so it is m (this device has taken its own first letter).
+        p.write(b'm')
         settle(lambda: sum(n in text() for n in marks) >= 1 or 'SESSIONS' in text(),
                'the device did not open')
         # (v0.2.1 captures only the selected tile, so the selection walks the tiles: in

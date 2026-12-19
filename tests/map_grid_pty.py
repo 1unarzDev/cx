@@ -74,9 +74,10 @@ def main():
 
         # ---------------------------------------------------------------- the map
         def picked():
-            """The node the vitals strip names (`  name  this device` / `  name  no route`)."""
+            """The node the vitals strip names (`  name  this device` / `  name  no route`,
+            its keycap first when its letter is not in its name: `  b east  no route`)."""
             for line in viewer.screen.display:
-                m = re.match(r'  (home|north|east|south|west)  ', line)
+                m = re.match(r'  (?:\w )?(home|north|east|south|west)  ', line)
                 if m:
                     return m.group(1)
             return None
@@ -85,7 +86,7 @@ def main():
             """(row, column) of a node's name on the map."""
             # (Above the vitals strip: the picker centres its map in the rows over it.)
             strip = next((y for y, line in enumerate(viewer.screen.display)
-                          if re.match(r'  (home|north|east|south|west)  ', line)), 20)
+                          if re.match(r'  (?:\w )?(home|north|east|south|west)  ', line)), 20)
             for y, line in enumerate(viewer.screen.display[:strip]):
                 if y == 0:
                     continue  # (the top bar)

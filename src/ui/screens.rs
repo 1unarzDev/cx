@@ -120,7 +120,7 @@ impl App {
     pub(super) fn slot_pool(&self) -> Vec<char> {
         super::views::mission::slots(self.hotkeys().values().copied())
     }
-    /// A device's sessions, pinned first, then in key order (`s d g ...`, then those
+    /// A device's sessions, pinned first, then in key order (`d g q ...`, then those
     /// without a key): the order its tiles are drawn in.
     pub(super) fn slot_sessions(&self, d: usize) -> Vec<&Session> {
         self.slot_keys(d).into_iter().map(|(s, _)| s).collect()
@@ -147,11 +147,17 @@ impl App {
         let live: Vec<String> = list.iter().map(|s| workspaces::runtime_key(s)).collect();
         let mut memo = self.slot_memo.borrow_mut();
         let pool = self.slot_pool();
-        let keys = assign_slots(
+        // A successor (`--replace`) takes its predecessor's key; the predecessor gets a new one.
+        let handed: Vec<(String, String)> = list
+            .iter()
+            .zip(&live)
+            .filter_map(|(s, k)| Some((k.clone(), self.handed_to(d, s)?)))
+            .collect();
+        let prev = inherit_slots(
             memo.get(&self.devices[d].id).map_or(&[][..], |v| v),
-            &live,
-            &pool,
+            &handed,
         );
+        let keys = assign_slots(&prev, &live, &pool);
         let mut out: Vec<(&Session, Option<char>)> = list
             .into_iter()
             .zip(&live)
@@ -818,13 +824,13 @@ impl App {
             self.open_session(d, s, false);
         }
     }
-    /// A session slot on the current device (`a s d g`).
+    /// A session slot on the current device (`d g q`).
     fn attach_session(&mut self, d: usize, s: Session) {
         self.reconcile_session_selection(Some((d, workspaces::runtime_key(&s))));
         self.peek = false;
         self.open_session(d, s, false);
     }
-    /// New claude / codex / shell where `c x n` start on the device (`launch_dir`),
+    /// New claude / codex / shell where `c x s` start on the device (`launch_dir`),
     /// attached at once; an agent in the mode it was last started in there.
     fn new_session(&mut self, d: usize, provider: &str) {
         self.launch(d, provider, false);
@@ -857,7 +863,7 @@ impl App {
             None => self.quick_launch(d, self.launch_dir(d), provider, resume),
         }
     }
-    /// The hub's bare `c x n C X`: this device, in the folder cx was started in (never
+    /// The hub's bare `c x s C X`: this device, in the folder cx was started in (never
     /// a device letter, never scoped by the hub's selection).
     fn launch_here(&mut self, provider: &str, resume: bool) {
         let d = self.local_index();
@@ -1504,8 +1510,13 @@ impl App {
                 self.toggle_outside(d);
                 true
             }
-            KeyCode::Char('n') => {
+            // `s` a shell at once; `n` the New card (every type, the folder's sessions).
+            KeyCode::Char('s') => {
                 self.new_session(d, "shell");
+                true
+            }
+            KeyCode::Char('n') => {
+                self.open_new_card(d);
                 true
             }
             KeyCode::Char(c) if crate::model::agent_for_key(c).is_some() => {
@@ -1951,9 +1962,19 @@ impl App {
                     }
                 }
             }
+            ("new", Some(d), Some("card")) => {
+                if let Some(d) = dev_index(d) {
+                    self.open_new_card(d);
+                }
+            }
             ("new", Some(d), Some(provider)) => {
                 if let Some(d) = dev_index(d) {
                     self.new_session(d, provider);
+                }
+            }
+            ("resume", Some(d), Some(provider)) if crate::model::agent(provider).is_some() => {
+                if let Some(d) = dev_index(d) {
+                    self.resume_session(d, provider);
                 }
             }
             // The launch panel's resume and folder rows: the key they show.
@@ -2089,6 +2110,8 @@ impl App {
             }
             ("lane", None, _) => self.edge_lane(),
             ("skip", None, _) => self.onboarding_dismissed = true,
+            // The New card (`n`), on the device the screen shows (else this one).
+            ("new", None, _) => self.open_new_card(current.unwrap_or_else(|| self.local_index())),
             (verb, None, _)
                 if verb
                     .strip_prefix("new-")
@@ -2191,6 +2214,21 @@ pub(super) fn toward<'a>(
 
 /// Keys for the live sessions (runtime keys, slot order): each keeps the key it had
 /// while it is still in `pool`, the others take the first free ones in `pool` order.
+/// `handed` holds (successor key, the key it replaces). A successor with no key of its
+/// own takes its predecessor's; the predecessor is left without one, so it gets a free one.
+fn inherit_slots(prev: &[(String, char)], handed: &[(String, String)]) -> Vec<(String, char)> {
+    let mut out = prev.to_vec();
+    for (succ, old) in handed {
+        if out.iter().any(|(k, _)| k == succ) {
+            continue;
+        }
+        if let Some(slot) = out.iter_mut().find(|(k, _)| k == old) {
+            slot.0 = succ.clone();
+        }
+    }
+    out
+}
+
 fn assign_slots(prev: &[(String, char)], live: &[String], pool: &[char]) -> Vec<(String, char)> {
     let mut out: Vec<(String, char)> = prev
         .iter()
@@ -2210,9 +2248,20 @@ fn assign_slots(prev: &[(String, char)], live: &[String], pool: &[char]) -> Vec<
 
 #[cfg(test)]
 mod slot_tests {
-    use super::assign_slots;
+    use super::{assign_slots, inherit_slots};
     fn keys(v: &[(String, char)]) -> String {
         v.iter().map(|(_, c)| *c).collect()
+    }
+    #[test]
+    fn a_successor_takes_its_predecessors_key_once() {
+        let s = |x: &str| x.to_string();
+        let prev = vec![(s("a"), 'd'), (s("o"), 'g')];
+        // `b` replaces `a`: it takes `d`, and `a` is left to get a free key.
+        let next = inherit_slots(&prev, &[(s("b"), s("a"))]);
+        assert_eq!(next, vec![(s("b"), 'd'), (s("o"), 'g')]);
+        // A successor that already has a key keeps it.
+        let held = vec![(s("a"), 'd'), (s("b"), 'q')];
+        assert_eq!(inherit_slots(&held, &[(s("b"), s("a"))]), held);
     }
     #[test]
     fn a_session_keeps_its_key_until_it_ends_and_new_ones_take_the_first_free() {

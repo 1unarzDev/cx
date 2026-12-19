@@ -12,8 +12,10 @@ pub const CAPABILITY: &str = "succession-v1";
 pub const SUCCESSOR: &str = "@cx_successor";
 pub const REPLACES: &str = "@cx_replaces";
 pub const GENERATION: &str = "@cx_generation";
-/// All three in one read (the values cx writes hold no tab).
-pub const FORMAT: &str = "#{@cx_successor}\t#{@cx_replaces}\t#{@cx_generation}";
+/// All three (the values cx writes hold no tab), then ':' and the session's name, in
+/// one read (see [`split_named`]).
+pub const NAMED_FORMAT: &str =
+    "#{@cx_successor}\t#{@cx_replaces}\t#{@cx_generation}:#{session_name}";
 const KEY_MAX: usize = 1024;
 const DEVICE_MAX: usize = 256;
 
@@ -63,7 +65,7 @@ pub fn parse_successor(v: &str) -> Option<(&str, &str)> {
     Some((clean(device, DEVICE_MAX)?, clean(key, KEY_MAX)?))
 }
 
-/// The three options as read through `FORMAT`: (successor, replaces, generation).
+/// The three options as read through [`NAMED_FORMAT`]: (successor, replaces, generation).
 /// Anything malformed reads as unset.
 pub fn parse_options(raw: &str) -> (Option<String>, Option<String>, Option<u32>) {
     let mut f = raw.split('\t');
@@ -99,6 +101,19 @@ pub fn follows<'a>(attached: &Session, now: &'a Session) -> Option<&'a str> {
         return None;
     }
     now.successor.as_deref()
+}
+
+/// Whether `s` is the successor a handed-off session named: it has the runtime `key`
+/// the mark names, and it names that session (`predecessor`, its runtime key) as the
+/// one it replaces. Both ends must agree.
+pub fn takes_over(s: &Session, key: &str, predecessor: &str) -> bool {
+    runtime_key(s) == key && s.replaces.as_deref() == Some(predecessor)
+}
+
+/// A [`NAMED_FORMAT`] read: (the options, the session name). tmux session names never
+/// hold ':' (an option may), so the name is what follows the last one.
+pub fn split_named(read: &str) -> (&str, &str) {
+    read.rsplit_once(':').unwrap_or(("", read))
 }
 
 /// A successor's mark after its (inherited) name: ` ²`, ` ³`, ... (` #2` in ASCII).
@@ -165,6 +180,18 @@ mod tests {
     }
 
     #[test]
+    fn the_name_and_options_come_from_one_read() {
+        assert!(NAMED_FORMAT.ends_with(":#{session_name}"));
+        let key = runtime_key(&session("1"));
+        let read = format!("m:a/{key}\t\t2:cx-ab\tc");
+        let (options, name) = split_named(&read);
+        assert_eq!(name, "cx-ab\tc");
+        assert_eq!(parse_options(options).2, Some(2));
+        assert_eq!(parse_options(options).0, Some(format!("m:a/{key}")));
+        assert_eq!(split_named("\t\t:orch"), ("\t\t", "orch"));
+    }
+
+    #[test]
     fn a_viewer_follows_only_a_handoff_made_while_it_was_attached() {
         let attached = session("1");
         let mut now = attached.clone();
@@ -182,6 +209,19 @@ mod tests {
         other.id = attached.id.clone();
         other.successor = Some("m:a/k".into());
         assert_eq!(follows(&attached, &other), None);
+    }
+
+    #[test]
+    fn a_successor_is_followed_only_when_it_names_its_predecessor() {
+        let a = session("1");
+        let mut b = session("2");
+        let (ka, kb) = (runtime_key(&a), runtime_key(&b));
+        assert!(!takes_over(&b, &kb, &ka), "B does not say it replaces A");
+        b.replaces = Some(runtime_key(&session("3")));
+        assert!(!takes_over(&b, &kb, &ka), "B replaces another");
+        b.replaces = Some(ka.clone());
+        assert!(takes_over(&b, &kb, &ka));
+        assert!(!takes_over(&a, &kb, &ka), "not the runtime the mark names");
     }
 
     #[test]

@@ -4,9 +4,10 @@
 usage: chooser_arrows_pty.py BINARY
 
 A private HOME; the viewer runs on a 120x40 PTY.
-  * Files, `!` Enter: the session chooser. Left and Right keep it open and, with more than
-    one choice offered (Shell, plus Devcontainer, Claude or Codex where the host has
-    them), move its selection along the row; Esc closes it. Before v0.2.2 Left closed it.
+  * Files, `!` Enter: the New card. Left and Right keep it open and, with more than
+    one card offered (Shell, plus Devcontainer, Claude or Codex where the host has
+    them), move its selection along the row; Up and Down keep it open too; Esc closes it.
+    Before v0.2.2 Left closed it.
   * The palette's New session: the device chooser, Enter: the agent step. Left there
     returns to the device chooser; Esc closes it.
 No session is created.
@@ -19,7 +20,7 @@ import pty_lib  # noqa: E402
 
 COLS, ROWS = 120, 40
 LEFT, RIGHT = b'\x1b[D', b'\x1b[C'
-CHOICES = ['[c] Claude', '[x] Codex', '[n] Shell', '[d] Devcontainer']
+CHOICES = ['Claude', 'Codex', 'Shell', 'Devcontainer']
 
 
 def main():
@@ -43,13 +44,17 @@ def main():
             viewer.write(keys)
             settle(until, what)
 
+        def card():
+            return 'New ·' in text()
+
         def selected():
-            """The chooser choice in the box marked `›` (the selection), else None."""
+            """The card in the heavy frame (the selection), else None."""
             rows = viewer.screen.display
             for y, line in enumerate(rows[:-1]):
-                x = line.find('┏ ›')
-                if x >= 0:
-                    cell = rows[y + 1][x:].split('┃')[1]
+                x = line.find('┏')
+                if x >= 0 and 'New ·' not in line:  # (not the card's own frame)
+                    end = line.find('┓', x)
+                    cell = rows[y + 1][x:end + 1]
                     return next((c for c in CHOICES if c in cell), None)
             return None
 
@@ -63,11 +68,11 @@ def main():
         if 'welcome' in viewer.screen.display[0]:
             press(b'\x1b', lambda: 'welcome' not in viewer.screen.display[0], 'Esc kept the welcome page')
         # The only device, nothing running: cx opens on its screen (v0.6.0), whose launch
-        # panel says its keys (`start c claude x codex n shell`).
+        # panel says its keys (`start c claude x codex s shell n new…`).
         settle(lambda: 'start' in text() and 'claude' in text()
                and 'network' not in viewer.screen.display[0], 'no launch row on this device', 15)
         press(b'f', lambda: 'NOR' in text(), 'files did not open')  # yazi's mode pill
-        press(b'!\r', lambda: '[n] Shell' in text() and selected(), '! Enter did not open the chooser')
+        press(b'!\r', lambda: card() and selected(), '! Enter did not open the New card')
         # (The availability check may add choices: it can take two 3 s probe timeouts.)
         end = time.monotonic() + 8
         while time.monotonic() < end and sum(c in text() for c in CHOICES) < 2:
@@ -75,18 +80,18 @@ def main():
         offered = [c for c in CHOICES if c in text()]
         moves = 0
         # Left first: on the first choice it stays there (before v0.2.2 it closed).
-        for key in (LEFT, RIGHT, LEFT):
+        for key in (LEFT, RIGHT, LEFT, b'\x1b[A', b'\x1b[B'):
             before = selected()
             viewer.write(key)
             end = time.monotonic() + 1
             while selected() == before and time.monotonic() < end:
                 viewer.read(.03)
             viewer.read(.1)
-            assert '[n] Shell' in text() and selected(), f'{key!r} closed the chooser:\n{text()}'
-            if len(offered) > 1 and moves:
+            assert card() and selected(), f'{key!r} closed the card:\n{text()}'
+            if len(offered) > 1 and moves and key in (LEFT, RIGHT):
                 assert selected() != before, f'{key!r} did not move from {before}:\n{text()}'
             moves += 1
-        press(b'\x1b', lambda: '[n] Shell' not in text(), 'Esc did not close the chooser')
+        press(b'\x1b', lambda: not card(), 'Esc did not close the New card')
 
         # The agent step, from the device chooser: Left goes back a step.
         press(b'H', lambda: re.search(r'cx › (network|sessions)', viewer.screen.display[0]),

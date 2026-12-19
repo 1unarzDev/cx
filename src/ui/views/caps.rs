@@ -49,6 +49,8 @@ pub struct LabCaps {
     /// Where a device's SESSIONS stood scrolled on the last frame (the view returns the
     /// next in `Drawn::scroll`).
     pub scroll: TileScroll,
+    /// Bare Shift is held (kitty keyboard protocol): launch keys show the resume look.
+    pub shift: bool,
 }
 
 /// SESSIONS scrolled by lines, as a chat scrolls: the view brings the selected tile into
@@ -204,6 +206,7 @@ impl Default for LabCaps {
             motion: Motion::default(),
             stop: false,
             scroll: TileScroll::default(),
+            shift: false,
         }
     }
 }
@@ -230,6 +233,9 @@ pub enum Tok {
     /// opencode: the nebula's moss.
     Opencode,
     Shell,
+    /// A pinned session (`P`): its mark, its tile's header band and Ctrl+P's Pinned
+    /// header. A violet no provider, state or device letter uses.
+    Pin,
     Id(u8),
 }
 
@@ -305,6 +311,14 @@ fn row(t: Tok) -> Option<Row> {
             Some(Color::Green),
         )),
         Tok::Shell => Some(((0xaa, 0xb2, 0xbf), (0x4b, 0x55, 0x63), 249, 240, None)),
+        // 6.5:1 on #282c34, 5.9:1 on #f0f0f0; bold magenta in 16 colours.
+        Tok::Pin => Some((
+            (0xb8, 0xa4, 0xff),
+            (0x5b, 0x45, 0xc9),
+            147,
+            62,
+            Some(Color::LightMagenta),
+        )),
     }
 }
 

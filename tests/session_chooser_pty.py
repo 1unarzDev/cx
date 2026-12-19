@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real n chooser keys, safe cancel, shell attachment and home scope; owned state."""
+"""Real New card keys (Files `!` Enter), safe cancel, shell attachment (`s`) and home scope; owned state."""
 import fcntl,json,os,pathlib,pty,select,struct,subprocess,sys,tempfile,termios,time
 import pyte
 binary=str(pathlib.Path(sys.argv[1]).resolve())
@@ -30,23 +30,24 @@ with tempfile.TemporaryDirectory(prefix='cx-session-chooser-') as tmp:
  def text():return '\n'.join(screen.display)
  def sessions():return json.loads(subprocess.check_output([binary,'sessions'],env=env))
  try:
-  # The device's screen; its files (home), where `n` opens the chooser.
-  read(1);send(b'f');read(1);send(b'!\r');wait(lambda:'[n] Shell' in text())
+  # The device's screen; its files (home), where `!` Enter opens the New card.
+  card=lambda:'New ·' in text() and 'Shell' in text()
+  read(1);send(b'f');read(1);send(b'!\r');wait(card)
   # (Devcontainer is offered once this device's capabilities arrive: containers-v1.)
-  assert '[c] Claude' not in text() and '[x] Codex' not in text(), text()
+  assert 'Claude' not in text() and 'Codex' not in text(), text()
   assert not sessions(),'n created a session before a profile choice'
   def selected(label):
    for y,line in enumerate(screen.display):
     x=line.find(label)
     if x>=0:return screen.buffer[y][x].bold
    return False
-  send(b'gg');wait(lambda:selected('[n] Shell'))
+  send(b'gg');wait(lambda:selected('Shell'))
   send(b'l');send(b'\x1b[D');send(b'\x1b[C');send(b'h')
-  send(b'\x1b');wait(lambda:'[n] Shell' not in text());assert not sessions()
+  send(b'\x1b');wait(lambda:not card());assert not sessions()
   if ' NOR ' not in text():send(b'f');read(.5)  # an Esc from Files is the device's screen
-  send(b'!\r');wait(lambda:'[n] Shell' in text());send(b'n')
+  send(b'!\r');wait(card);send(b's')
   wait(lambda:len(sessions())==1);created=sessions()[0];assert created['provider']=='shell' and pathlib.Path(created['directory'])==root
-  wait(lambda:'Ctrl+\\' in text() or '[n] Shell' not in text());read(1);send(b'printf "chooser-proof" > chooser-proof\n')
+  wait(lambda:'Ctrl+\\' in text() or not card());read(1);send(b'printf "chooser-proof" > chooser-proof\n')
   wait(lambda:(root/'chooser-proof').exists());assert (root/'chooser-proof').read_text()=='chooser-proof'
   send(b'\x1c');read(.5);assert proc.poll() is None and len(sessions())==1
   # Detach lands on the session's device, its tile selected, where `W` watches it.
@@ -70,4 +71,4 @@ with tempfile.TemporaryDirectory(prefix='cx-session-chooser-') as tmp:
   end=time.monotonic()+5
   while time.monotonic()<end and any(os.path.exists(f'/proc/{p}') for p in ours):time.sleep(.05)
   os.close(master);os.close(slave)
-print(json.dumps(dict(result='PASS',checks='Files n filters unavailable profiles, shell quick launch at home, native command, one detach, w read-only watch/input refusal and termios',scope='private CX state/tmux and owned shell')))
+print(json.dumps(dict(result='PASS',checks='Files New card filters unavailable profiles, s shell quick launch at home, native command, one detach, w read-only watch/input refusal and termios',scope='private CX state/tmux and owned shell')))

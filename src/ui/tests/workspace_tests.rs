@@ -99,6 +99,7 @@ fn pin(a: &mut App, d: usize, s: &Session) {
         device: a.devices[d].clone(),
         session: s.clone(),
         pinned_at: 1,
+        shared: false,
     });
 }
 fn observed_reply(a: &mut App, task: Task, sessions: Vec<Session>) {
@@ -1348,13 +1349,545 @@ fn a_handed_off_session_points_at_its_successor_and_its_viewer_follows() {
     assert!(tiles[1].handed_off);
     // Its viewer follows: the successor attaches with a notice.
     let device = a.devices[0].clone();
-    assert!(a.follow_successor(&device, new.clone()));
+    assert!(a.follow_successor(&device, new.clone(), false));
     assert!(matches!(&a.pending_attach, Some((0, s, false)) if s.id == "cx-successor"));
+    // A watch follows as a watch: read-only on the successor too.
+    assert!(a.follow_successor(&device, new.clone(), true));
+    assert!(matches!(&a.pending_attach, Some((0, s, true)) if s.id == "cx-successor"));
     assert!(a.notice.contains("(handed off)"), "{}", a.notice);
     // A device this viewer does not have: nothing to attach.
     a.pending_attach = None;
     let mut elsewhere = device;
     elsewhere.id = "unknown:device".into();
-    assert!(!a.follow_successor(&elsewhere, new));
+    assert!(!a.follow_successor(&elsewhere, new, false));
     assert!(a.pending_attach.is_none());
+}
+
+/// A successor (`--replace`) takes over its predecessor's pin and its slot key, in
+/// the same place: the hand-off does not cost the viewer's layout or muscle memory.
+#[test]
+fn a_successor_takes_over_its_predecessors_pin_and_slot_key() {
+    let (mut a, _rx) = queued_app();
+    let mut old = identified_shell();
+    old.name = "orch".into();
+    let mut other = identified_shell();
+    other.id = "cx-other".into();
+    other.terminal.as_mut().unwrap().session_id = "$3".into();
+    let rows = vec![other.clone(), old.clone()];
+    a.apply(reply(
+        &a,
+        0,
+        Operation::Sessions,
+        Ok(serde_json::json!(rows)),
+    ));
+    // The viewer pinned the orchestrator, and it holds a key.
+    let pin = store::SessionPin {
+        device: a.devices[0].clone(),
+        session: old.clone(),
+        pinned_at: 7,
+        shared: false,
+    };
+    a.pins = store::change_session_pin(&pin, false, |_| false).unwrap();
+    let key_of = |a: &App, id: &str| {
+        a.slot_keys(0)
+            .into_iter()
+            .find(|(s, _)| s.id == id)
+            .and_then(|(_, k)| k)
+    };
+    let order = |a: &App| -> Vec<String> {
+        a.slot_keys(0)
+            .into_iter()
+            .map(|(s, _)| s.id.clone())
+            .collect()
+    };
+    assert_eq!(order(&a), ["cx-disposable", "cx-other"]);
+    let old_key = key_of(&a, "cx-disposable").unwrap();
+    // It hands off to a successor.
+    let mut new = identified_shell();
+    new.id = "cx-successor".into();
+    new.terminal.as_mut().unwrap().session_id = "$2".into();
+    new.replaces = Some(workspaces::runtime_key(&old));
+    new.generation = Some(2);
+    old.successor = Some(crate::succession::successor_value(
+        "m:a",
+        &workspaces::runtime_key(&new),
+    ));
+    let rows = vec![other.clone(), old.clone(), new.clone()];
+    a.apply(reply(
+        &a,
+        0,
+        Operation::Sessions,
+        Ok(serde_json::json!(rows)),
+    ));
+    assert_eq!(order(&a), ["cx-successor", "cx-other", "cx-disposable"]);
+    assert_eq!(key_of(&a, "cx-successor"), Some(old_key), "the key moved");
+    let moved = key_of(&a, "cx-disposable").unwrap();
+    assert_ne!(moved, old_key);
+    assert_ne!(Some(moved), key_of(&a, "cx-other"));
+    assert_eq!(a.pinned_at(0, &new), Some(7), "the pin moved, in its place");
+    assert_eq!(a.pinned_at(0, &old), None);
+    assert_eq!(store::session_pins().unwrap().len(), 1, "saved");
+    // The next listing changes nothing.
+    a.apply(reply(
+        &a,
+        0,
+        Operation::Sessions,
+        Ok(serde_json::json!(rows)),
+    ));
+    assert_eq!(key_of(&a, "cx-successor"), Some(old_key));
+    assert_eq!(a.pinned_at(0, &new), Some(7));
+}
+
+/// An attach on another device that returned does not wait on a lookup: the next
+/// listing of that device says it handed off, and its viewer follows then (a watch
+/// as a watch). No hand-off in it, or a key first, and it stays.
+#[test]
+fn a_viewer_of_another_devices_session_follows_on_the_next_listing() {
+    let (mut a, _rx) = queued_app();
+    let mut old = identified_shell();
+    old.name = "orch".into();
+    let mut new = identified_shell();
+    new.id = "cx-successor".into();
+    new.terminal.as_mut().unwrap().session_id = "$2".into();
+    new.replaces = Some(workspaces::runtime_key(&old));
+    let mut marked = old.clone();
+    marked.successor = Some(crate::succession::successor_value(
+        "remote",
+        &workspaces::runtime_key(&new),
+    ));
+    let until = Instant::now() + Duration::from_secs(10);
+    // A listing without a hand-off: nothing yet.
+    a.awaiting_follow = Some((1, old.clone(), true, until));
+    a.apply(reply(
+        &a,
+        1,
+        Operation::Sessions,
+        Ok(serde_json::json!([old.clone()])),
+    ));
+    assert!(a.pending_attach.is_none());
+    assert!(a.awaiting_follow.is_some(), "still waiting");
+    // A listing of another device: not this one's.
+    let both = serde_json::json!([marked.clone(), new.clone()]);
+    a.apply(reply(&a, 0, Operation::Sessions, Ok(both.clone())));
+    assert!(a.pending_attach.is_none());
+    // Its device's: it follows, read-only as it was.
+    a.apply(reply(&a, 1, Operation::Sessions, Ok(both.clone())));
+    assert!(matches!(&a.pending_attach, Some((1, s, true)) if s.id == "cx-successor"));
+    assert!(a.awaiting_follow.is_none());
+    assert!(a.notice.contains("(handed off)"), "{}", a.notice);
+    // A key in between: the viewer moved on, no follow.
+    a.pending_attach = None;
+    a.awaiting_follow = Some((1, old.clone(), false, until));
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    a.apply(reply(&a, 1, Operation::Sessions, Ok(both)));
+    assert!(a.pending_attach.is_none());
+}
+
+/// A viewer that cannot follow a handoff says which session handed off and why it stays.
+#[test]
+fn a_viewer_that_cannot_follow_says_who_handed_off_and_why() {
+    let (mut a, _rx) = queued_app();
+    let mut s = identified_shell();
+    s.name = "orch".into();
+    a.successor_missing(&s, &crate::follow::not_a_viewer_device("laptop"));
+    assert!(
+        a.notice.ends_with(
+            "handed off, but its successor runs on laptop, not a device here; staying here"
+        ),
+        "{}",
+        a.notice
+    );
+    assert!(a.notice.contains("orch"), "{}", a.notice);
+}
+
+/// A pin and a key move only to a successor its predecessor names back, and only a pin
+/// made before the hand-off: one made on the old session after it stays there.
+#[test]
+fn only_a_named_successor_takes_a_pin_and_key_and_only_one_made_before() {
+    let (mut a, _rx) = queued_app();
+    let old = identified_shell();
+    let mut new = identified_shell();
+    new.id = "cx-successor".into();
+    new.terminal.as_mut().unwrap().session_id = "$2".into();
+    new.replaces = Some(workspaces::runtime_key(&old));
+    a.apply(reply(
+        &a,
+        0,
+        Operation::Sessions,
+        Ok(serde_json::json!([old.clone()])),
+    ));
+    let pin = store::SessionPin {
+        device: a.devices[0].clone(),
+        session: old.clone(),
+        pinned_at: 7,
+        shared: false,
+    };
+    a.pins = store::change_session_pin(&pin, false, |_| false).unwrap();
+    let key_of = |a: &App, id: &str| {
+        a.slot_keys(0)
+            .into_iter()
+            .find(|(s, _)| s.id == id)
+            .and_then(|(_, k)| k)
+    };
+    let old_key = key_of(&a, "cx-disposable").unwrap();
+    // B says it replaces A, but A does not name B: nothing moves.
+    let rows = serde_json::json!([old.clone(), new.clone()]);
+    a.apply(reply(&a, 0, Operation::Sessions, Ok(rows)));
+    assert_eq!(a.pinned_at(0, &old), Some(7));
+    assert_eq!(a.pinned_at(0, &new), None);
+    assert_eq!(key_of(&a, "cx-disposable"), Some(old_key));
+    // The pin was made after A handed off (its snapshot names a successor): it stays.
+    let mut marked = old.clone();
+    marked.successor = Some(crate::succession::successor_value(
+        "m:a",
+        &workspaces::runtime_key(&new),
+    ));
+    let late = store::SessionPin {
+        device: a.devices[0].clone(),
+        session: marked.clone(),
+        pinned_at: 9,
+        shared: false,
+    };
+    a.pins = store::change_session_pin(&late, false, |_| true).unwrap();
+    let rows = serde_json::json!([marked.clone(), new.clone()]);
+    a.apply(reply(&a, 0, Operation::Sessions, Ok(rows)));
+    assert_eq!(a.pinned_at(0, &marked), Some(9), "the later pin stays on A");
+    assert_eq!(a.pinned_at(0, &new), None);
+}
+
+/// A successor the listing does not hold (past it, or on another device) is looked up in
+/// the background: the screen never waits on it, says it is following meanwhile, and
+/// follows once found. A key cancels it.
+#[test]
+fn a_successor_lookup_runs_in_the_background_and_a_key_cancels_it() {
+    fn slow(_: &Device, _: &str, _: Vec<String>) -> crate::follow::Follow {
+        std::thread::sleep(Duration::from_millis(300));
+        let mut next = identified_shell();
+        next.id = "cx-far".into();
+        let mut device = app().devices[0].clone();
+        device.id = "remote".into();
+        crate::follow::Follow::To(device, Box::new(next))
+    }
+    let (mut a, _rx) = queued_app();
+    a.resolver = slow;
+    let mut old = identified_shell();
+    old.name = "orch".into();
+    let mut marked = old.clone();
+    marked.successor = Some(crate::succession::successor_value("elsewhere:a", "[\"k\"]"));
+    let until = Instant::now() + Duration::from_secs(10);
+    a.awaiting_follow = Some((1, old.clone(), true, until));
+    let started = Instant::now();
+    a.apply(reply(
+        &a,
+        1,
+        Operation::Sessions,
+        Ok(serde_json::json!([marked.clone()])),
+    ));
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "the screen did not wait"
+    );
+    assert!(a.pending_attach.is_none());
+    assert!(a.notice.contains("following"), "{}", a.notice);
+    let end = Instant::now() + Duration::from_secs(5);
+    while a.pending_attach.is_none() && Instant::now() < end {
+        a.poll_following();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(&a.pending_attach, Some((1, s, true)) if s.id == "cx-far"));
+    // A key while it looks: the viewer moved on, no follow.
+    a.pending_attach = None;
+    a.awaiting_follow = Some((1, old, false, until));
+    a.apply(reply(
+        &a,
+        1,
+        Operation::Sessions,
+        Ok(serde_json::json!([marked])),
+    ));
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!a.poll_following());
+    assert!(a.pending_attach.is_none());
+}
+
+/// Two shells on device 0, listed now; the device keeps pins (`pins-v1`) when `shared`.
+fn pin_device(shared: bool) -> (App, mpsc::Receiver<Task>) {
+    let (mut a, rx) = queued_app();
+    let mut caps: Vec<String> = vec!["claude".into(), "session-rename-v1".into()];
+    if shared {
+        caps.push("pins-v1".into());
+    }
+    a.providers.insert(0, (caps, transport::now()));
+    let first = disposable_shell();
+    let mut second = disposable_shell();
+    second.id = "orchestrator".into();
+    second.name = "orchestrator".into();
+    second.pid = 4321;
+    a.work[0].sessions = vec![first, second];
+    a.work[0].fetched = transport::now();
+    a.open_device(0);
+    let _ = rx.try_iter().count();
+    (a, rx)
+}
+fn select(a: &mut App, id: &str) {
+    a.selected = a
+        .session_rows()
+        .iter()
+        .position(|(d, s)| *d == 0 && s.id == id)
+        .unwrap();
+}
+fn shift_p(a: &mut App) {
+    a.key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
+}
+fn pin_sets(rx: &mpsc::Receiver<Task>) -> Vec<Task> {
+    rx.try_iter()
+        .filter(|t| matches!(t.op, Operation::PinSet { .. }))
+        .collect()
+}
+fn answer(a: &mut App, task: Task, result: Result<Value>) {
+    a.apply(Reply {
+        device_id: None,
+        execution_target: None,
+        preview: None,
+        device: task.device,
+        op: task.op,
+        generation: task.generation,
+        result,
+    });
+}
+/// The device's next listing: the same sessions, with its pins.
+fn listing(a: &mut App, pinned: &[(&str, u64)]) {
+    let mut sessions = a.work[0].sessions.clone();
+    for s in &mut sessions {
+        s.pinned_at = pinned.iter().find(|(id, _)| *id == s.id).map(|(_, at)| *at);
+    }
+    let task = Task {
+        device: 0,
+        execution: a.devices[0].clone(),
+        op: Operation::Sessions,
+        generation: a.generation,
+        hover: false,
+    };
+    answer(a, task, Ok(serde_json::to_value(sessions).unwrap()));
+}
+
+/// On a device that keeps pins, `P` pins at once and asks the device (`PinSet` with
+/// the exact runtime); the device's answer makes it shared, and a refreshed listing
+/// follows. `P` again unpins there too.
+#[test]
+fn p_on_a_device_with_pins_sends_pin_set_and_keeps_it_shared() {
+    let (mut a, rx) = pin_device(true);
+    select(&mut a, "orchestrator");
+    shift_p(&mut a);
+    let s = a.work[0].sessions[1].clone();
+    assert!(a.pinned(0, &s));
+    assert!(a.notice.contains("on every viewer"), "{}", a.notice);
+    let mut sent = pin_sets(&rx);
+    assert_eq!(sent.len(), 1);
+    let task = sent.remove(0);
+    match &task.op {
+        Operation::PinSet {
+            session,
+            pinned: true,
+            pinned_at: None,
+        } => assert_eq!(
+            workspaces::runtime_key(session),
+            workspaces::runtime_key(&s)
+        ),
+        other => panic!("{other:?}"),
+    }
+    // A listing already in flight (no pin yet) leaves the pin alone.
+    listing(&mut a, &[]);
+    assert!(a.pinned(0, &s), "an in-flight listing unpinned it");
+    answer(&mut a, task, Ok(serde_json::json!({"pinned_at": 77})));
+    assert!(a.pins.iter().all(|p| p.shared && p.pinned_at == 77));
+    assert!(rx.try_iter().any(|t| matches!(t.op, Operation::Sessions)));
+    let stored = store::session_pins().unwrap();
+    assert!(stored.len() == 1 && stored[0].shared);
+    // Unpin: at once, and on the device.
+    listing(&mut a, &[("orchestrator", 77)]);
+    select(&mut a, "orchestrator");
+    shift_p(&mut a);
+    assert!(!a.pinned(0, &s));
+    let sent = pin_sets(&rx);
+    assert!(matches!(
+        sent[..],
+        [Task {
+            op: Operation::PinSet { pinned: false, .. },
+            ..
+        }]
+    ));
+}
+
+/// Another viewer's pin shows here from the device's listing, in its order, with the
+/// mark; its unpin there clears it here. No `PinSet` is sent for either.
+#[test]
+fn a_pin_made_on_another_viewer_shows_here_and_its_unpin_clears_it() {
+    let (mut a, rx) = pin_device(true);
+    listing(&mut a, &[("orchestrator", 40)]);
+    let s = a.work[0].sessions[1].clone();
+    assert!(a.pinned(0, &s));
+    assert_eq!(a.slot_sessions(0)[0].id, "orchestrator");
+    let text = draw_h(&a, 120, 40);
+    let label = format!("✦1 {}", session_preview::label(&s));
+    assert!(text.contains(&label), "{text}");
+    assert_eq!(text.matches('✦').count(), 1, "{text}");
+    assert!(!text.contains("pinned here only"), "{text}");
+    listing(&mut a, &[]);
+    assert!(!a.pinned(0, &s));
+    assert!(pin_sets(&rx).is_empty());
+}
+
+/// This viewer's pins from before its device kept pins move to it once, on the first
+/// listing from a device with `pins-v1`, keeping their pin time; once moved they are
+/// shared, and later listings send nothing more.
+#[test]
+fn viewer_pins_move_to_their_device_once() {
+    let (mut a, rx) = pin_device(true);
+    let s = a.work[0].sessions[1].clone();
+    a.pins = store::change_session_pin(
+        &store::SessionPin {
+            device: a.devices[0].clone(),
+            session: s.clone(),
+            pinned_at: 12,
+            shared: false,
+        },
+        false,
+        |_| false,
+    )
+    .unwrap();
+    listing(&mut a, &[]);
+    assert!(a.pinned(0, &s), "the pin was dropped while it moves");
+    let mut sent = pin_sets(&rx);
+    assert_eq!(sent.len(), 1);
+    let task = sent.remove(0);
+    assert!(matches!(
+        task.op,
+        Operation::PinSet {
+            pinned: true,
+            pinned_at: Some(12),
+            ..
+        }
+    ));
+    answer(&mut a, task, Ok(serde_json::json!({"pinned_at": 12})));
+    assert!(a.pins[0].shared);
+    listing(&mut a, &[("orchestrator", 12)]);
+    listing(&mut a, &[("orchestrator", 12)]);
+    assert!(pin_sets(&rx).is_empty(), "moved twice");
+    assert!(a.pinned(0, &s));
+}
+
+/// A device refusing a pin (its session just ended there): this viewer's record goes
+/// back to what it was and the notice says why.
+#[test]
+fn a_refused_pin_set_puts_the_pin_back() {
+    let (mut a, rx) = pin_device(true);
+    select(&mut a, "orchestrator");
+    shift_p(&mut a);
+    let s = a.work[0].sessions[1].clone();
+    let task = pin_sets(&rx).remove(0);
+    answer(
+        &mut a,
+        task,
+        Err(anyhow::anyhow!("that session is no longer running here")),
+    );
+    assert!(!a.pinned(0, &s));
+    assert!(store::session_pins().unwrap().is_empty());
+    assert!(a.notice.contains("no longer running"), "{}", a.notice);
+}
+
+/// A device whose cx is older (no `pins-v1`): `P` keeps today's viewer-local pin, sends
+/// nothing it would refuse, and the pin says it is here only (notice and tile).
+#[test]
+fn an_older_device_keeps_pins_here_only_and_says_so() {
+    let (mut a, rx) = pin_device(false);
+    select(&mut a, "orchestrator");
+    shift_p(&mut a);
+    let s = a.work[0].sessions[1].clone();
+    assert!(a.pinned(0, &s));
+    assert!(pin_sets(&rx).is_empty());
+    assert!(a.notice.contains("Pinned here only"), "{}", a.notice);
+    let stored = store::session_pins().unwrap();
+    assert!(stored.len() == 1 && !stored[0].shared);
+    // Its listings never clear it (they carry no pins).
+    listing(&mut a, &[]);
+    assert!(a.pinned(0, &s));
+    a.notice.clear();
+    let text = draw_h(&a, 120, 40);
+    assert!(text.contains("pinned here only"), "{text}");
+}
+
+/// On a device that keeps pins (`pins-v1`) the device moves a shared pin to a successor
+/// (`pins::annotate`): this viewer follows its listing and moves nothing itself, so the
+/// pin is on the successor once, and no `PinSet` fights it. A viewer pin not yet on the
+/// device moves here, then to the device on the successor.
+#[test]
+fn a_shared_pin_follows_the_devices_handoff_move_and_the_viewer_moves_nothing() {
+    let (mut a, rx) = queued_app();
+    a.providers.insert(
+        0,
+        (vec!["claude".into(), "pins-v1".into()], transport::now()),
+    );
+    let old = identified_shell();
+    let mut new = identified_shell();
+    new.id = "cx-successor".into();
+    new.terminal.as_mut().unwrap().session_id = "$2".into();
+    new.replaces = Some(workspaces::runtime_key(&old));
+    new.generation = Some(2);
+    let mut marked = old.clone();
+    marked.successor = Some(crate::succession::successor_value(
+        "m:a",
+        &workspaces::runtime_key(&new),
+    ));
+    let mut pinned_old = old.clone();
+    pinned_old.pinned_at = Some(7);
+    a.apply(reply(
+        &a,
+        0,
+        Operation::Sessions,
+        Ok(serde_json::json!([pinned_old])),
+    ));
+    assert!(a.pins.iter().all(|p| p.shared) && a.pins.len() == 1);
+    let _ = rx.try_iter().count();
+    // The device moved it as it listed the pair: B pinned, A not.
+    let mut pinned_new = new.clone();
+    pinned_new.pinned_at = Some(7);
+    let rows = serde_json::json!([marked.clone(), pinned_new]);
+    a.apply(reply(&a, 0, Operation::Sessions, Ok(rows.clone())));
+    assert_eq!(a.pinned_at(0, &new), Some(7));
+    assert_eq!(a.pinned_at(0, &marked), None);
+    assert!(
+        !rx.try_iter()
+            .any(|t| matches!(t.op, Operation::PinSet { .. })),
+        "the viewer sent a pin of its own"
+    );
+    a.apply(reply(&a, 0, Operation::Sessions, Ok(rows)));
+    assert_eq!(store::session_pins().unwrap().len(), 1, "moved once");
+    // A viewer-local pin (not on the device yet) of a session that then hands off: it
+    // moves here and goes to the device on the successor.
+    let (mut a, rx) = queued_app();
+    a.providers.insert(
+        0,
+        (vec!["claude".into(), "pins-v1".into()], transport::now()),
+    );
+    a.pins_migrated.insert(a.devices[0].id.clone());
+    let pin = store::SessionPin {
+        device: a.devices[0].clone(),
+        session: old.clone(),
+        pinned_at: 5,
+        shared: false,
+    };
+    a.pins = store::change_session_pin(&pin, false, |_| true).unwrap();
+    let rows = serde_json::json!([marked.clone(), new.clone()]);
+    a.apply(reply(&a, 0, Operation::Sessions, Ok(rows)));
+    assert_eq!(a.pinned_at(0, &new), Some(5));
+    let sent: Vec<_> = rx
+        .try_iter()
+        .filter(|t| matches!(t.op, Operation::PinSet { .. }))
+        .collect();
+    assert!(
+        matches!(&sent[..], [t] if matches!(&t.op, Operation::PinSet { session, pinned: true, pinned_at: Some(5) } if session.id == "cx-successor")),
+        "{:?}",
+        sent.iter().map(|t| &t.op).collect::<Vec<_>>()
+    );
 }

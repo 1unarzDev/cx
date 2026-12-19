@@ -96,11 +96,11 @@ pub(super) enum Y {
     Volumes,
     /// `-` / `_`: symlink the yanked entries here (relative with `_`).
     Link(bool),
-    /// cx's own: `!` `<Enter>` (and `n` outside a find), the full new-session chooser for
+    /// cx's own: `!` `<Enter>` or `!` `n` (and `n` outside a find), the New card for
     /// this folder (`!` is free in yazi; `T` stays cx's transfers, as everywhere else).
     NewSession,
-    /// cx's own: `!` then `c`/`x`/`n` starts Claude, Codex or a shell in this folder, in
-    /// its last mode (a device screen's `c`/`x`/`n`).
+    /// cx's own: `!` then `c`/`x`/`s` starts Claude, Codex or a shell in this folder, in
+    /// its last mode (a device screen's `c`/`x`/`s`).
     Launch(&'static str),
 }
 
@@ -291,7 +291,7 @@ pub(super) fn keymap() -> &'static [Bind] {
             b!(
                 ["n"],
                 FindNext(false),
-                "New session here · next found during a find"
+                "New card here · next found during a find"
             ),
             b!(["N"], FindNext(true), "Previous found"),
             b!([",", "m"], Sort("mtime", false), "Sort by modified time"),
@@ -381,8 +381,9 @@ pub(super) fn keymap() -> &'static [Bind] {
                 Launch(crate::model::OPENCODE.id),
                 "New opencode here"
             ),
-            b!(["!", "n"], Launch("shell"), "New shell here"),
-            b!(["!", "<Enter>"], NewSession, "New session here: chooser"),
+            b!(["!", "s"], Launch("shell"), "New shell here"),
+            b!(["!", "n"], NewSession, "New card here: every type"),
+            b!(["!", "<Enter>"], NewSession, "New card here: every type"),
         ]
     })
 }

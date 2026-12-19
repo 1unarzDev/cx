@@ -103,11 +103,13 @@ cx wait NEW_ID                                             # 3. optional: watch 
 cx exit                                                    # 4. you end yourself
 ```
 
-- `--replace` and `cx exit` need a cx that has them (`cx exit --help` works). `--replace` works only from inside a cx session. The successor gets your session's name (unless you pass `-n`), shown with a small generation mark (`orch ²`).
-- Once it is ready, every viewer of your session, on every device, is moved to it at once. The user doesn't have to find it. Your session keeps running, out of sight, drawn faint and last as "handed off → name".
-- The JSON line has `"replaces"` (your id) and `"moved": true`. If it has an `"error"`, the viewers stayed with you. Say so and don't exit.
-- You may watch the successor with `cx wait` and `cx read` (you started it, so it's yours). cx never stops you. When you're satisfied, **end yourself with `cx exit`**. It works only after a `--replace`, and only on your own session.
-- Workers you started are driven only from your terminal. Put their ids in the handoff: the successor can `cx read` and `cx wait` them by id, but it can't `cx send` to them, and after you exit nobody can. Finish or stop (`cx kill`) workers that still need input before you replace yourself, or let the successor start its own.
+- Run both from your own cx session (`cx exit --help` tells you this cx has them). If you were given a name (by `-n` or a rename), the successor gets it with a small generation mark (`orch ²`); pass `-n` to choose another.
+- Once the successor is ready, every viewer of your session, on every device, moves to it at once, and its pin and tile key go with them. The user doesn't have to find it. Only then does it get its prompt. Your session keeps running, out of sight, drawn faint and last as "handed off → name".
+- The JSON line has `"replaces"` (your id) and `"moved"`. Read `moved` first:
+  - `"moved": true`: it was handed off and the viewers are on the successor. If there is also an `"error"`, only its first prompt wasn't typed: `cx send NEW_ID` the prompt, then you may exit.
+  - `"moved": false`: nothing was handed off. The viewers stayed with you, and the successor was stopped (the `"error"` says why). Say so, and don't exit.
+- You may watch the successor with `cx wait` and `cx read`. cx never stops you. When you're satisfied, **end yourself with `cx exit`**. It works only after a `--replace`, and only in your own session. It returns at once and your session ends a moment later. If you are still running after that, run `cx exit` again: it says why the last one did not end you.
+- Workers you started pass to the successor when it takes over: it can `cx send`, `cx wait`, `cx read` and `cx kill` them by id or name, and you no longer can. The JSON line's `"workers"` says how many passed. Put their ids and jobs in the handoff. A successor on another device (`-d`) gets none: finish or stop yours first.
 - A device whose cx is too old refuses `--replace` before anything starts ("needs a newer cx").
 
 ## Other devices

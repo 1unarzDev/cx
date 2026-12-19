@@ -221,6 +221,11 @@ pub struct LabSession {
     pub leaving: u16,
     /// Pinned (`P`): first among its device's tiles, marked, and in Ctrl+P's Pinned.
     pub pinned: bool,
+    /// Its place among its device's pins (1 = first; 0: not pinned).
+    pub pin_order: u8,
+    /// Pinned on this viewer only: its device's cx keeps no pins (older than `pins-v1`),
+    /// so other viewers do not see it.
+    pub pin_here: bool,
     /// Idle for days, not pinned, not working or waiting on you: likely forgotten, a
     /// candidate for cleanup (`viewmodel::STALE_SECS`).
     pub stale: bool,
@@ -507,7 +512,7 @@ mod tests {
             keys.sort();
             keys.dedup();
             assert_eq!(keys.len(), lettered, "hotkeys unique in {}", st.fixture);
-            assert_eq!(lettered, st.devices.len().min(14), "{}", st.fixture);
+            assert_eq!(lettered, st.devices.len().min(13), "{}", st.fixture);
             assert!(st.preview().is_some());
         }
     }

@@ -62,11 +62,11 @@ def run(binary):
         viewer.send(b'\x1c')
         viewer.wait(lambda: '⏏ detach' not in viewer.text(), 'Ctrl+\\ did not return navigation')
         viewer.send(b'n')
-        viewer.wait(lambda: 'Shell' in viewer.text() and 'Session' in viewer.text(), 'unified New session chooser missing Shell')
+        viewer.wait(lambda: 'Shell' in viewer.text() and 'New ·' in viewer.text(), 'the New card missing Shell')
         viewer.send(b'\x1b')
         viewer.quit()
         require(len(f.rows()) == 2, 'focus created or killed a session')
-        print(json.dumps(dict(status='PASS',checks=['wheel reveals scrollback', 'reading position stays fixed', 'scroll down resumes live output', 'focused pane scrolling and paste resume', 'actual live pane in viewer PTY','i focuses same running shell','bracketed paste and Enter delivered','Ctrl+\\ returns navigation','hover never selects','unified New session chooser','termios restored; runtime preserved'])))
+        print(json.dumps(dict(status='PASS',checks=['wheel reveals scrollback', 'reading position stays fixed', 'scroll down resumes live output', 'focused pane scrolling and paste resume', 'actual live pane in viewer PTY','i focuses same running shell','bracketed paste and Enter delivered','Ctrl+\\ returns navigation','hover never selects','the New card','termios restored; runtime preserved'])))
     finally:
         if viewer: viewer.close()
         f.close()

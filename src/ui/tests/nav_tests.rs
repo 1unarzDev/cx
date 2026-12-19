@@ -168,8 +168,8 @@ fn device_slots_attach_and_moving_clamps_without_wrapping() {
     let (mut a, _rx) = queued_app();
     sessions(&mut a, 0, 3);
     a.open_device(0);
-    // Slot `d` is the second session: it attaches at once.
-    press(&mut a, 'd');
+    // Slot `g` is the second session: it attaches at once.
+    press(&mut a, 'g');
     let attached = a
         .pending_attach
         .as_ref()
@@ -254,8 +254,8 @@ fn every_session_key_attaches_its_session_and_keys_are_stable() {
 }
 
 /// A device with nothing running: a session that ended while cx watched is its resume
-/// row (`s` continues the agent's latest conversation in that folder) and recent
-/// folders follow on `d g ...` (each opens the launch chooser there); taps do the same.
+/// row (`d` continues the agent's latest conversation in that folder) and recent
+/// folders follow on `g q ...` (each opens the launch chooser there); taps do the same.
 #[test]
 fn an_ended_session_resumes_and_recent_folders_start_with_one_key() {
     let (mut a, rx) = queued_app();
@@ -282,25 +282,25 @@ fn an_ended_session_resumes_and_recent_folders_start_with_one_key() {
             .to_string()
     };
     assert!(
-        row("resume").contains(" s ") && row("resume").contains("/srv/proj"),
+        row("resume").contains(" d ") && row("resume").contains("/srv/proj"),
         "{text}"
     );
     assert!(
-        row("recent").contains(" d ") && row("recent").contains("/srv/notes"),
+        row("recent").contains(" g ") && row("recent").contains("/srv/notes"),
         "{text}"
     );
     let _ = rx.try_iter().count();
-    press(&mut a, 's');
+    press(&mut a, 'd');
     assert!(rx.try_iter().any(|t| matches!(&t.op,
         Operation::Create(c) if c.resume && !c.resume_pick && c.directory == "/srv/proj" && c.provider == "claude")));
     a.creating = false;
     a.open_device(0);
-    press(&mut a, 'd');
+    press(&mut a, 'g');
     assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(0, p)) if p == "/srv/notes"));
     a.dialog = None;
     // The row's tap is its key.
     draw(&a, 120, 40);
-    let r = act("launch:0:d");
+    let r = act("launch:0:g");
     click(&mut a, r.x + 1, r.y, Rect::new(0, 0, 120, 40));
     assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(0, p)) if p == "/srv/notes"));
 }
@@ -314,7 +314,7 @@ fn attaching_from_a_tile_expands_it_and_a_key_skips_it() {
     sessions(&mut a, 0, 2);
     a.open_device(0);
     draw(&a, 120, 40);
-    press(&mut a, 'd');
+    press(&mut a, 'g');
     let e = a.expand.clone().expect("the tile grows");
     assert!(e.grow && e.from.is_some_and(|r| r.width < 120), "{e:?}");
     let t0 = e.start;
@@ -567,7 +567,7 @@ fn help_and_footer_teach_the_design_keys_and_each_chip_runs_its_key() {
     a.open_picker();
     a.help = true;
     let text = draw(&a, 120, 40);
-    for key in ["DEVICES", "s d g q", "c x n", "ctrl+\\", "find", "secrets"] {
+    for key in ["DEVICES", "d g q w", "c x s", "ctrl+\\", "find", "secrets"] {
         assert!(text.contains(key), "help lacks {key}: {text}");
     }
     a.help = false;
@@ -1465,7 +1465,7 @@ fn gg_is_the_first_row_when_no_device_has_g() {
     assert_ne!(a.hub_device, last);
 }
 
-/// In a device a slot key moves the stop question to that session: `⌫ d ⌫`.
+/// In a device a slot key moves the stop question to that session: `⌫ g ⌫`.
 #[test]
 fn a_slot_key_retargets_an_armed_stop() {
     let (mut a, rx) = queued_app();
@@ -1475,7 +1475,7 @@ fn a_slot_key_retargets_an_armed_stop() {
     a.open_device(0);
     let _ = rx.try_iter().count();
     bksp(&mut a);
-    press(&mut a, 'd');
+    press(&mut a, 'g');
     let (_, armed) = a.stop_armed.clone().expect("the question moved");
     assert_eq!(armed.id, a.slot_sessions(0)[1].id);
     bksp(&mut a);
@@ -3786,6 +3786,7 @@ fn pin_at(a: &mut App, d: usize, s: &Session, at: u64) {
         device: a.devices[d].clone(),
         session: s.clone(),
         pinned_at: at,
+        shared: false,
     });
 }
 
@@ -3847,24 +3848,92 @@ fn pinned_tiles_come_first_keep_their_keys_and_navigation_follows_them() {
     assert_eq!(a.selected_session().unwrap().1.id, "nav-0-01");
 }
 
-/// A pinned tile wears the pin mark before its title: `✦`, `pin` in ASCII; others none.
+/// The key Ctrl+P's pin row names is the key that pins: pressed on the device screen
+/// (as a terminal sends it), it pins the focused tile, and again unpins it. (The row
+/// once said `p`, a session slot key that pins nothing.)
+#[test]
+fn the_palette_pin_rows_key_pins_the_selected_tile() {
+    crate::store::isolate_test_state();
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 3);
+    a.open_device(0);
+    let (_, label) = crate::ui::ACTIONS
+        .iter()
+        .find(|(action, _)| *action == Action::PinSession)
+        .unwrap();
+    let key = label.rsplit(" · ").next().unwrap();
+    assert_eq!(key.chars().count(), 1, "{label}");
+    let key = key.chars().next().unwrap();
+    let modifiers = if key.is_ascii_uppercase() {
+        KeyModifiers::SHIFT
+    } else {
+        KeyModifiers::NONE
+    };
+    // The last tile: pinning it brings it first.
+    let last = a.slot_sessions(0)[2].clone();
+    let at = a
+        .session_rows()
+        .iter()
+        .position(|(_, s)| s.id == last.id)
+        .unwrap();
+    a.selected = at;
+    a.key(KeyEvent::new(KeyCode::Char(key), modifiers));
+    assert!(a.pinned(0, &last), "`{key}` (from {label:?}) did not pin");
+    assert_eq!(a.slot_sessions(0)[0].id, last.id);
+    a.key(KeyEvent::new(KeyCode::Char(key), modifiers));
+    assert!(!a.pinned(0, &last), "`{key}` again did not unpin");
+    // Its help names the pin and where it puts the session.
+    let pin = crate::ui::keymap::BINDINGS
+        .iter()
+        .find(|b| b.cmd == crate::ui::keymap::Cmd::Pin)
+        .unwrap();
+    assert_eq!(
+        pin.help,
+        "Pin / unpin: keep it on top of its device and first in Ctrl+P"
+    );
+}
+
+/// A pinned tile stands out: the pin mark and its place among the device's pins before
+/// its title (`✦1`, `pin1` in ASCII), the title in the pin hue, and a rule in the pin
+/// hue across its header row. Others wear none of it.
 #[test]
 fn pinned_tile_shows_the_pin_mark_with_an_ascii_fallback() {
     let (mut a, _rx) = queued_app();
-    sessions(&mut a, 0, 2);
+    sessions(&mut a, 0, 3);
     let s = a.work[0].sessions[1].clone();
+    let t = a.work[0].sessions[2].clone();
     pin_at(&mut a, 0, &s, 1);
+    pin_at(&mut a, 0, &t, 2);
     a.open_device(0);
     let text = draw(&a, 120, 40);
-    assert!(text.contains("✦ nav 0 01"), "{text}");
-    assert_eq!(text.matches('✦').count(), 1, "{text}");
+    assert!(text.contains("✦1 nav 0 01"), "{text}");
+    assert!(text.contains("✦2 nav 0 02"), "{text}");
+    assert_eq!(text.matches('✦').count(), 2, "{text}");
+    // The rule: the pinned tile's header row runs a line from its title to its state,
+    // the plain tile's none.
+    let header = |name: &str| text.lines().find(|l| l.contains(name)).unwrap().to_string();
+    let tile = |row: &str, name: &str| {
+        let at = row.find(name).unwrap();
+        row[at..].split('│').next().unwrap().to_string()
+    };
+    assert!(
+        tile(&header("nav 0 01"), "nav 0 01").contains("━━━━"),
+        "{text}"
+    );
+    assert!(
+        !tile(&header("nav 0 00"), "nav 0 00").contains('━'),
+        "{text}"
+    );
     let ascii = caps::Caps {
         unicode: false,
         ..caps::Caps::default()
     };
     let text = caps::with_caps(ascii, || draw(&a, 120, 40));
-    assert!(text.contains("pin nav 0 01"), "{text}");
-    assert!(!text.contains("pin nav 0 00"), "{text}");
+    assert!(text.contains("pin1 nav 0 01"), "{text}");
+    assert!(
+        !text.contains("pin nav 0 00") && !text.contains("pin3"),
+        "{text}"
+    );
 }
 
 /// Ctrl+P opens on a Pinned section (in pin order, with the mark): a running pin is

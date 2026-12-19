@@ -77,6 +77,10 @@ impl App {
                 }
                 self.providers
                     .insert(reply.device, (available, transport::now()));
+                // (Its listing may have come first: its pins show now, not at the next.)
+                if self.work[reply.device].fetched > 0 {
+                    self.sync_device_pins(reply.device);
+                }
                 self.resume_pending_launch(reply.device, true);
                 if first_adopt {
                     self.request_externals(reply.device);
@@ -174,8 +178,11 @@ impl App {
                                 .filter(is_discovered_external),
                         );
                         self.work[reply.device].sessions = s;
+                        self.inherit_pins(reply.device);
+                        self.follow_listed(reply.device);
                         let recovered = self.work[reply.device].error.take().is_some();
                         self.work[reply.device].fetched = transport::now();
+                        self.sync_device_pins(reply.device);
                         // Back after an outage (its capabilities check failed with it): ask
                         // now, so its outside terminals and vitals follow at once.
                         if recovered && !self.providers.contains_key(&reply.device) {
@@ -330,10 +337,19 @@ impl App {
             | Operation::ContainerAgentCreate { .. } => {
                 match serde_json::from_value::<Session>(value) {
                     Ok(s) => {
-                        self.work[reply.device].sessions.retain(|current| {
-                            workspaces::runtime_key(current) != workspaces::runtime_key(&s)
-                        });
-                        self.work[reply.device].sessions.push(s.clone());
+                        let key = workspaces::runtime_key(&s);
+                        let sessions = &mut self.work[reply.device].sessions;
+                        let listed = sessions.iter().any(|c| workspaces::runtime_key(c) == key);
+                        sessions.retain(|current| workspaces::runtime_key(current) != key);
+                        sessions.push(s.clone());
+                        // A resume of a conversation already open in cx: the device sent
+                        // that session (never a second copy), so this attaches it.
+                        if listed {
+                            self.set_notice(format!(
+                                "Already open → {}",
+                                session_preview::label(&s)
+                            ));
+                        }
                         self.pending_attach = Some((reply.device, s, false));
                     }
                     Err(_) => self.set_notice_as(
@@ -415,6 +431,9 @@ impl App {
                 }
             }
             Operation::PaneInput { .. } | Operation::PaneClose { .. } => {}
+            Operation::PinSet { ref session, .. } => {
+                self.pin_answered(reply.device, session, Ok(value["pinned_at"].as_u64()));
+            }
             Operation::RenameSession { .. } => {
                 let name = value["name"].as_str().unwrap_or("");
                 self.set_notice(if value["named"].as_bool() == Some(true) {

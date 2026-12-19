@@ -16,6 +16,10 @@ mod session_titles;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/sessions.rs"]
 mod sessions;
+// (Listings carry the device's pins; only `annotate` is used here.)
+#[allow(dead_code)]
+#[path = "../src/pins.rs"]
+mod pins;
 #[allow(dead_code)]
 #[path = "../src/store.rs"]
 mod store;

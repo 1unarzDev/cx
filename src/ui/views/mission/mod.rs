@@ -261,7 +261,7 @@ pub fn slots(device_letters: impl IntoIterator<Item = char>) -> Vec<char> {
         .filter(|c| !crate::ui::hotkeys::never(*c) && !devices.contains(c))
         .collect()
 }
-const SLOT_ORDER: &str = "sdgqwrtyuipzvbm123456789";
+const SLOT_ORDER: &str = "dgqwrtyuipzvbm123456789";
 /// The keys screen's cards (no device letters there): the home row.
 pub const HOME: [char; 3] = ['s', 'd', 'g'];
 

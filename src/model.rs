@@ -81,6 +81,10 @@ pub struct Session {
     /// Its place along a replacing chain: 2 for the first successor, then 3, ...
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u32>,
+    /// When it was pinned (`P`), by its device's own pins (`pins-v1`), so every viewer
+    /// sees the same ones. Older helpers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalOrigin {
@@ -300,6 +304,16 @@ pub enum Operation {
         boot_id: String,
         replaces: String,
         generation: u32,
+    },
+    /// Pin (`pinned`) or unpin a session on the device that runs it, keyed by its
+    /// runtime identity; `pinned_at` keeps a pin's original time (a viewer's own pin
+    /// moving to its device). Helper capability `pins-v1`; older helpers reject the
+    /// variant.
+    PinSet {
+        session: Box<Session>,
+        pinned: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned_at: Option<u64>,
     },
     Create(CreateSession),
     CreateYolo(CreateSession),
@@ -794,6 +808,44 @@ mod tests {
         ));
         assert!(serde_json::from_value::<Operation>(
             serde_json::json!({"op": "peer_authorize", "args": {"client_key": "c"}})
+        )
+        .is_err());
+    }
+    /// `pins-v1` is additive: a listing without `pinned_at` (an older helper) decodes as
+    /// unpinned and an unpinned session sends no field; `PinSet` sends `pinned_at` only
+    /// when it keeps a pin's original time, and needs `session` and `pinned` (a truncated
+    /// request never decodes as an unpin of something else).
+    #[test]
+    fn pin_wire_changes_are_additive() {
+        let old = serde_json::json!({"id": "$1", "name": "n", "directory": "/d",
+            "provider": "shell", "host": "h", "account": "a", "pid": 1, "started": "1",
+            "boot_id": "b", "external": false, "socket": null});
+        let s: Session = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(s.pinned_at, None);
+        assert!(serde_json::to_value(&s).unwrap().get("pinned_at").is_none());
+        let mut pinned = s.clone();
+        pinned.pinned_at = Some(9);
+        assert_eq!(serde_json::to_value(&pinned).unwrap()["pinned_at"], 9);
+        let set = Operation::PinSet {
+            session: Box::new(s.clone()),
+            pinned: true,
+            pinned_at: None,
+        };
+        let wire = serde_json::to_value(&set).unwrap();
+        assert_eq!(wire["op"], "pin_set");
+        assert_eq!(wire["args"]["pinned"], true);
+        assert!(wire["args"].get("pinned_at").is_none());
+        let back: Operation = serde_json::from_value(wire).unwrap();
+        assert!(matches!(
+            back,
+            Operation::PinSet {
+                pinned: true,
+                pinned_at: None,
+                ..
+            }
+        ));
+        assert!(serde_json::from_value::<Operation>(
+            serde_json::json!({"op": "pin_set", "args": {"session": old}})
         )
         .is_err());
     }

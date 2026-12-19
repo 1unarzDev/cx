@@ -306,6 +306,13 @@ pub(super) fn passive_input(input: &Event) -> bool {
             MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
         ),
         Event::FocusGained | Event::FocusLost | Event::Resize(..) => true,
+        // (Kitty keyboard protocol:) a key's release and a bare modifier are no typing:
+        // Enter's own release never cancels the attach it asked for.
+        Event::Key(k) => {
+            k.kind == KeyEventKind::Release
+                || super::keyboard::silent(k)
+                || super::keyboard::shift_change(k).is_some()
+        }
         _ => false,
     }
 }
@@ -1045,6 +1052,8 @@ pub(super) struct Screen {
     active: bool,
     mouse: bool,
     paste: bool,
+    /// The kitty keyboard protocol (`keyboard`): asked once, on while cx has the screen.
+    keyboard: super::keyboard::Enhancement,
 }
 impl Screen {
     fn new() -> Result<Self> {
@@ -1062,13 +1071,25 @@ impl Screen {
                 return Err(e.into());
             }
         };
-        Ok(Self {
+        // (Asked before the input thread starts reading: crossterm reads the answer. A
+        // terminal without the protocol answers its DA1 only, at once.)
+        let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
+        let keyboard = super::keyboard::Enhancement {
+            supported: tty
+                && super::keyboard::wanted(&|k| std::env::var(k).ok())
+                && terminal::supports_keyboard_enhancement().unwrap_or(false),
+            pushed: false,
+        };
+        let mut screen = Self {
             terminal,
             frames,
             active: true,
             mouse: false,
             paste: false,
-        })
+            keyboard,
+        };
+        screen.keyboard.push(&mut io::stdout())?;
+        Ok(screen)
     }
     fn bracketed_paste(&mut self, enabled: bool) -> Result<()> {
         if enabled != self.paste {
@@ -1108,6 +1129,13 @@ impl Screen {
     fn release(&mut self, leave_screen: bool, clear: bool) -> Result<()> {
         if self.active {
             pause_input();
+            // First: whatever reads the keys next (tmux, a shell, the user's own
+            // terminal) reads them in its own encoding, on this screen's stack.
+            let keyboard = self.keyboard.pop(&mut io::stdout()).map(|popped| {
+                if popped {
+                    super::keyboard::settle();
+                }
+            });
             let paste = self.bracketed_paste(false);
             let mouse = self.mouse_capture(false);
             self.active = false;
@@ -1127,6 +1155,7 @@ impl Screen {
                 Ok(())
             };
             let cursor = self.terminal.show_cursor();
+            keyboard?;
             paste?;
             mouse?;
             raw?;
@@ -1157,6 +1186,7 @@ impl Screen {
             EnterAlternateScreen,
             terminal::Clear(terminal::ClearType::All)
         )?;
+        self.keyboard.push(&mut io::stdout())?;
         // Diff the next frame against blank: that repaints exactly what is drawn.
         self.terminal.swap_buffers();
         self.terminal.current_buffer_mut().reset();
@@ -1947,7 +1977,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
     });
     let mut last_inventory_check = Instant::now();
     let mut app = App::new(devices, tx);
-    // `cx` started in a folder: `c x n` on the hub start there.
+    // `cx` started in a folder: `c x s` on the hub start there.
     app.here = std::env::current_dir()
         .ok()
         .map(|p| crate::files::encode_path(&p));
@@ -2503,28 +2533,41 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
                 result => (result, None),
             };
             screen.resume()?;
+            // (A Shift held as the attach began was released in the session.)
+            app.shift_held = false;
             last_interaction = Instant::now();
-            // Handed off while attached (`--replace`): straight on to its successor.
-            let follow = match (&result, &left) {
-                (Ok(()), None) => crate::follow::follow(&app.devices[d], &session),
-                _ => crate::follow::Follow::Stay,
-            };
-            let missing = match follow {
-                crate::follow::Follow::To(device, next) => {
-                    (!app.follow_successor(&device, *next)).then(|| device.name.clone())
+            // Handed off while attached (`--replace`): on to its successor. Here one local
+            // lookup tells that and whether it still runs, and the successor is looked up
+            // in the background; on another device the next listing tells
+            // (`follow_listed`). Nothing waits on the network.
+            let returned = matches!((&result, &left), (Ok(()), None));
+            let (successor, running) = if !returned || session.external {
+                (None, None)
+            } else if app.devices[d].target.is_none() {
+                crate::follow::successor_of(&app.devices[d], &session)
+            } else {
+                if session.successor.is_none() {
+                    app.awaiting_follow = Some((
+                        d,
+                        session.clone(),
+                        observe,
+                        Instant::now() + Duration::from_secs(10),
+                    ));
                 }
-                crate::follow::Follow::Missing(what) => Some(what),
-                crate::follow::Follow::Stay => None,
+                (None, None)
             };
-            if app.pending_attach.is_none() {
-                let running = result
+            let running = running.or_else(|| {
+                result
                     .as_ref()
                     .ok()
-                    .and_then(|_| sessions::still_running(&app.devices[d], &session));
-                app.attach_returned(d, &session, result, left, running);
+                    .and_then(|_| sessions::still_running(&app.devices[d], &session))
+            });
+            app.attach_returned(d, &session, result, left, running);
+            if app.awaiting_follow.is_some() {
+                app.refresh_work();
             }
-            if let Some(what) = missing {
-                app.set_notice_as(NoticeKind::Warning, format!("successor {what} not found"));
+            if let Some(value) = successor {
+                app.start_following(d, &session, value, observe);
             }
             // The vitals fell due while attached: a sample now would redraw the frame
             // just painted on return (a new rtt point) a round trip later.
@@ -2533,6 +2576,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
         }
         dirty |= app.expire_notice(Instant::now());
         dirty |= app.poll_edge_job();
+        dirty |= app.poll_following();
         dirty |= app.poll_invite();
         dirty |= app.poll_secret_job();
         let was_encoding = native_preview.pending();
@@ -2693,9 +2737,20 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
                     continue;
                 }
                 match input {
+                    // (Kitty keyboard protocol only.) A bare Shift turns the launch
+                    // keys to the resume look while held; it is no key of its own.
+                    Event::Key(k) if super::keyboard::shift_change(&k).is_some() => {
+                        let held = super::keyboard::shift_change(&k) == Some(true);
+                        dirty |= app.shift_held != held;
+                        app.shift_held = held;
+                    }
+                    Event::Key(k) if super::keyboard::silent(&k) => {}
                     Event::Key(k) => {
                         last_interaction = Instant::now();
-                        app.key(k);
+                        if app.shift_held && super::keyboard::ends_shift(&k) {
+                            app.shift_held = false;
+                        }
+                        app.key(super::keyboard::normalize(k));
                         dirty = true;
                     }
                     Event::Paste(text) if app.pane_focused() => {

@@ -134,6 +134,46 @@ pub fn forget(device: &str, id: &str) {
     });
 }
 
+/// On a hand-off (`--replace`): the workers `old`'s panes started pass to `new` (its
+/// pane), so the successor drives them (`cx send`, `cx kill`, by name too); the
+/// successor's own record stays with the caller. Both run on this device. How many.
+pub fn pass_workers(old: &Session, new: &Session) -> Result<usize> {
+    let (socket, _, _) = tmux_env().context("not in a cx session")?;
+    let panes = |s: &Session| -> Result<Vec<String>> {
+        let id = &s
+            .terminal
+            .as_ref()
+            .context("no terminal identity")?
+            .session_id;
+        Ok(crate::sessions::session_panes(id)?
+            .into_iter()
+            .map(|(pane, _)| pane)
+            .collect())
+    };
+    let from = panes(old)?;
+    let to = panes(new)?
+        .into_iter()
+        .next()
+        .context("the successor has no pane")?;
+    let here = store::local_device().id;
+    change_owned(|l| Ok(rehome(l, &socket, &from, &to, (&here, &new.id))))
+}
+/// Owners `socket:pane` for `from` panes become `socket:to`, except the record `except`
+/// (device, id). How many changed.
+fn rehome(l: &mut [Owned], socket: &str, from: &[String], to: &str, except: (&str, &str)) -> usize {
+    let owners: Vec<String> = from.iter().map(|p| format!("{socket}:{p}")).collect();
+    let mut n = 0;
+    for o in l.iter_mut() {
+        if (o.device.as_str(), o.id.as_str()) != except
+            && o.owner.as_ref().is_some_and(|x| owners.contains(x))
+        {
+            o.owner = Some(format!("{socket}:{to}"));
+            n += 1;
+        }
+    }
+    n
+}
+
 /// The caller's tmux pane (`socket:pane`), if it runs in one: who owns what it starts.
 fn caller() -> Option<String> {
     let (socket, _, _) = tmux_env()?;
@@ -177,7 +217,7 @@ fn is_caller(s: &Session, pane: &str) -> bool {
 /// The cx session the caller runs in, on this device: the managed session of `$TMUX`
 /// (its socket and session number, this boot), by runtime identity alone.
 pub fn own_session() -> Result<Session> {
-    let (socket, _, number) =
+    let (socket, pid, number) =
         tmux_env().context("--replace runs inside a cx session; $TMUX is not set here")?;
     let boot = crate::sessions::boot_id();
     let mine: Vec<Session> = crate::sessions::list()?
@@ -193,28 +233,102 @@ pub fn own_session() -> Result<Session> {
                     .is_some_and(|t| t.session_id == format!("${number}"))
         })
         .collect();
-    match <[Session; 1]>::try_from(mine) {
-        Ok([s]) => Ok(s),
+    let s = match <[Session; 1]>::try_from(mine) {
+        Ok([s]) => s,
         Err(_) => bail!("this terminal is not a cx session (its tmux is not cx's own)"),
+    };
+    // $TMUX alone is only an environment variable: the caller must run inside that
+    // session's own panes, on that server.
+    let panes = crate::sessions::session_panes(&format!("${number}"))?;
+    let pane = std::env::var("TMUX_PANE").ok();
+    if let Err(why) = runs_in(&s, &pid, &panes, pane.as_deref(), &ancestors()) {
+        bail!("this terminal is not a cx session ({why})");
     }
+    Ok(s)
+}
+
+/// Whether the caller runs in `s`: `$TMUX`'s server pid is its server's, `$TMUX_PANE`
+/// is one of its panes, and that pane's process is one of the caller's ancestors.
+fn runs_in(
+    s: &Session,
+    server_pid: &str,
+    panes: &[(String, u32)],
+    pane: Option<&str>,
+    ancestors: &[u32],
+) -> std::result::Result<(), &'static str> {
+    let server = s.terminal.as_ref().map(|t| t.server_pid.to_string());
+    if server.as_deref() != Some(server_pid) {
+        return Err("$TMUX names another tmux server");
+    }
+    let pane = pane.ok_or("$TMUX_PANE is not set")?;
+    let (_, pid) = panes
+        .iter()
+        .find(|(id, _)| id == pane)
+        .ok_or("$TMUX_PANE is not one of its panes")?;
+    if !ancestors.contains(pid) {
+        return Err("this process does not run in its pane");
+    }
+    Ok(())
+}
+
+/// This process and its ancestors, nearest first (bounded; init excluded).
+fn ancestors() -> Vec<u32> {
+    let parent = |pid: u32| -> Option<u32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    };
+    let mut out = vec![std::process::id()];
+    while out.len() < 128 {
+        match parent(out[out.len() - 1]) {
+            Some(p) if p > 1 && !out.contains(&p) => out.push(p),
+            _ => break,
+        }
+    }
+    out
 }
 
 /// `cx exit`: end the caller's own cx session, only once it handed off (`--replace`).
 /// The stop runs in a process outside the session's tree (`--now`, started in its own
 /// session once this one has gone), so the hang-up it sends never cuts it short.
 pub fn exit_own(now: bool) -> Result<()> {
-    let s = own_session()?;
-    anyhow::ensure!(
-        s.successor.is_some(),
-        "cx exit ends a session that handed off with --replace; this one has not (`cx kill` \
-         stops others you started)"
-    );
+    let checked = own_session().and_then(|s| {
+        anyhow::ensure!(
+            s.successor.is_some(),
+            "cx exit ends a session that handed off with --replace; this one has not (`cx kill` \
+             stops others you started)"
+        );
+        Ok(s)
+    });
+    let s = match checked {
+        Ok(s) => s,
+        Err(e) if now => {
+            // The starting cx reads the one line.
+            println!("{}", format!("{e:#}").replace('\n', " "));
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    const FAILED: &str = "exit-failed.json";
     if !now {
+        // A stop that failed after an earlier `cx exit` here returned: say why now.
+        let last: Option<(String, String)> = store::read_state(FAILED, 16 * 1024).ok().flatten();
+        if let Some((_, why)) = last.filter(|(id, _)| *id == s.id) {
+            eprintln!("the last cx exit here did not end it: {why}");
+            let _ = std::fs::remove_file(store::state_dir().join(FAILED));
+        }
+    }
+    if !now {
+        use std::io::BufRead;
         use std::os::unix::process::CommandExt;
         let mut c = std::process::Command::new(crate::self_exe()?);
         c.args(["exit", "--now"])
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
         // SAFETY: setsid is async-signal-safe and touches no memory of this process.
         unsafe {
@@ -223,9 +337,53 @@ pub fn exit_own(now: bool) -> Result<()> {
                 Ok(())
             });
         }
-        c.spawn().context("cannot start the stop")?;
-        eprintln!("ending {} (handed off)", label(&s));
+        let mut child = c.spawn().context("cannot start the stop")?;
+        // The stop checks the caller for itself while this, its parent, still runs in
+        // the session's pane, and answers one line, within 10 s.
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(out) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut said = String::new();
+                std::io::BufReader::new(out).read_line(&mut said).ok();
+                let _ = tx.send(said);
+            });
+        }
+        let Ok(said) = rx.recv_timeout(Duration::from_secs(10)) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "cannot end {}: its stop did not answer within 10 s (stopped it; nothing ended)",
+                label(&s)
+            );
+        };
+        if said.trim() != "ok" {
+            let _ = child.wait();
+            bail!("cannot end {}: {}", label(&s), said.trim());
+        }
+        eprintln!(
+            "ending {} (handed off); if it keeps running, cx exit again says why",
+            label(&s)
+        );
         return Ok(());
+    }
+    // Debug builds only: a stop that never answers, for tests/succession_pty.py.
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("CX_TEST_EXIT_HANG")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        std::thread::sleep(Duration::from_secs(secs));
+    }
+    // Checked above, with the caller alive: say so, then let it exit.
+    {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "ok")?;
+        out.flush()?;
+    }
+    // SAFETY: closes this process's own stdout descriptor; nothing else holds it.
+    unsafe {
+        libc::close(1);
     }
     // Wait for the starting cx to exit, so the stop's process tree no longer holds this.
     let parent = std::os::unix::process::parent_id();
@@ -233,8 +391,24 @@ pub fn exit_own(now: bool) -> Result<()> {
     while std::os::unix::process::parent_id() == parent && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let (op, _) = crate::sessions::stop_operation(&s)?;
-    transport::request(&store::local_device(), op).map(|_| ())
+    let stopped = crate::sessions::stop_operation(&s).and_then(|(op, _)| {
+        // Debug builds only: a failed stop, for tests/succession_pty.py.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("CX_TEST_EXIT_FAIL").is_some() {
+            bail!("stop failed (CX_TEST_EXIT_FAIL)");
+        }
+        transport::request(&store::local_device(), op)
+    });
+    if let Err(e) = &stopped {
+        // Nobody reads this process's output any more: keep the reason for the next look.
+        let why: String = format!("{e:#}")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(400)
+            .collect();
+        store::write_state(FAILED, &(s.id.clone(), why), 16 * 1024)?;
+    }
+    stopped.map(|_| ())
 }
 
 /// What changed between the session as owned and as it is now, if anything.
@@ -1811,7 +1985,7 @@ pub fn first_prompt(
     yolo: bool,
 ) -> Result<Vec<&'static str>> {
     let start = Instant::now();
-    let timeout = Duration::from_secs(90);
+    let timeout = ready_timeout();
     let mut answered: Vec<&'static str> = Vec::new();
     let mut last: Option<Vec<String>> = None;
     loop {
@@ -1851,16 +2025,45 @@ pub fn first_prompt(
             return Ok(answered);
         }
         if start.elapsed() >= timeout {
-            bail!(
-                "{} did not report itself ready within {} s (`cx read {}`); send the \
-                 prompt with `cx send` once it is",
-                s.id,
-                timeout.as_secs(),
-                s.id
-            );
+            return Err(NotReady {
+                id: s.id.clone(),
+                secs: timeout.as_secs(),
+            }
+            .into());
         }
         std::thread::sleep(poll(d));
     }
+}
+
+/// A new session that did not report itself ready in time ([`first_prompt`]).
+#[derive(Debug)]
+pub struct NotReady {
+    pub id: String,
+    pub secs: u64,
+}
+impl std::fmt::Display for NotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} did not report itself ready within {} s (`cx read {}`); send the prompt with \
+             `cx send` once it is",
+            self.id, self.secs, self.id
+        )
+    }
+}
+impl std::error::Error for NotReady {}
+
+/// How long a new session has to report itself ready: 90 s (debug builds take
+/// `CX_TEST_READY_SECS`, so tests/succession_pty.py's never-ready agent stays fast).
+fn ready_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(s) = std::env::var("CX_TEST_READY_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return Duration::from_secs(s);
+    }
+    Duration::from_secs(90)
 }
 
 fn keys(d: &Device, id: &str, names: &[&str]) -> Result<()> {
@@ -1955,6 +2158,32 @@ pub fn install_skill(force: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// `cx exit` and `--replace` act on the caller's session only when the caller runs
+    /// in it: a forged `$TMUX` or `$TMUX_PANE` from outside is refused.
+    #[test]
+    fn the_callers_session_needs_its_server_pane_and_process_tree() {
+        let s = session(None, None);
+        let panes = vec![("%4".to_string(), 400), ("%5".to_string(), 500)];
+        let here = [77, 60, 500];
+        assert_eq!(runs_in(&s, "1", &panes, Some("%5"), &here), Ok(()));
+        assert!(
+            runs_in(&s, "2", &panes, Some("%5"), &here).is_err(),
+            "server"
+        );
+        assert!(runs_in(&s, "1", &panes, None, &here).is_err(), "no pane");
+        assert!(runs_in(&s, "1", &panes, Some("%9"), &here).is_err(), "pane");
+        // Its pane named, but run from elsewhere (or from the session's other pane).
+        assert!(
+            runs_in(&s, "1", &panes, Some("%5"), &[77, 60]).is_err(),
+            "tree"
+        );
+        assert!(
+            runs_in(&s, "1", &panes, Some("%5"), &[77, 400]).is_err(),
+            "pane tree"
+        );
+        assert!(ancestors().first() == Some(&std::process::id()));
+    }
+
     fn session(activity: Option<&str>, idle: Option<u64>) -> Session {
         serde_json::from_value(serde_json::json!({
             "id": "cx-1", "name": "w", "directory": "/p", "provider": "claude",
@@ -1982,6 +2211,40 @@ mod tests {
             model: None,
             effort: None,
         }
+    }
+
+    /// On a hand-off the old session's workers (from any of its panes) pass to the
+    /// successor's pane; the successor's own record, and others' workers, stay.
+    #[test]
+    fn a_hand_off_passes_the_old_sessions_workers_to_the_successor() {
+        let base = owned(&session(None, None));
+        let rec = |id: &str, owner: Option<&str>| Owned {
+            id: id.into(),
+            owner: owner.map(String::from),
+            ..base.clone()
+        };
+        let mut l = vec![
+            rec("cx-w1", Some("/s:%1")),
+            rec("cx-w2", Some("/s:%2")),
+            rec("cx-b", Some("/s:%1")),
+            rec("cx-x", Some("/s:%9")),
+            rec("cx-y", Some("/other:%1")),
+            rec("cx-z", None),
+        ];
+        let from = ["%1".to_string(), "%2".to_string()];
+        assert_eq!(rehome(&mut l, "/s", &from, "%7", ("local", "cx-b")), 2);
+        let owners: Vec<_> = l.iter().map(|o| o.owner.as_deref()).collect();
+        assert_eq!(
+            owners,
+            [
+                Some("/s:%7"),
+                Some("/s:%7"),
+                Some("/s:%1"),
+                Some("/s:%9"),
+                Some("/other:%1"),
+                None
+            ]
+        );
     }
 
     #[test]

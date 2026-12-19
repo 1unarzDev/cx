@@ -123,7 +123,7 @@ impl App {
         dirs.truncate(5);
         (resume, dirs)
     }
-    /// A launch panel key (`a s d ...` while nothing runs on `d`): resume the session
+    /// A launch panel key (`d g q ...` while nothing runs on `d`): resume the session
     /// that ended (the agent's latest conversation in its folder, or a shell there), or
     /// open the launch chooser in a recent folder. False when the key names nothing.
     pub(super) fn launch_item(&mut self, d: usize, c: char) -> bool {
@@ -308,10 +308,208 @@ impl App {
             self.dialog_selected = 0;
         }
     }
+    /// The New card (`Dialog::SessionChooser`) for `path` on `d`: every type the device
+    /// starts, and the folder's running sessions.
     pub(super) fn open_session_chooser(&mut self, d: usize, path: String) {
         self.check_providers(d);
         self.dialog = Some(Dialog::SessionChooser(d, path));
         self.dialog_selected = 0;
+        self.card_session = None;
+    }
+    /// A device's `n`: the New card where its keys start (`launch_dir`). A selected
+    /// container session scopes new work to its container's own chooser instead.
+    pub(super) fn open_new_card(&mut self, d: usize) {
+        if let Some(scope) = self
+            .selected_session()
+            .filter(|(sd, _)| *sd == d)
+            .and_then(|(_, s)| s.container)
+        {
+            if !self.creating {
+                self.open_container_chooser(d, scope);
+            }
+            return;
+        }
+        if !self.launch_blocked(d) {
+            self.open_session_chooser(d, self.launch_dir(d));
+        }
+    }
+    /// The New card's row: sessions running in its folder on `d` (on the host, cx's own
+    /// and moved-in ones), in the device's tile order. A folder matches by the label it
+    /// shows (`~/x` and its absolute spelling are one folder).
+    pub(super) fn card_sessions(&self, d: usize, path: &str) -> Vec<Session> {
+        let device = &self.devices[d];
+        let local = device.target.is_none();
+        let label = |dir: &str| -> Option<String> {
+            let plain = if dir == "~" {
+                dir.to_owned()
+            } else {
+                crate::files::decode_path(dir)
+                    .ok()?
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            (!plain.is_empty()).then(|| super::viewmodel::tilde(&plain, &device.account, local))
+        };
+        let Some(want) = label(path) else {
+            return Vec::new();
+        };
+        self.slot_sessions(d)
+            .into_iter()
+            .filter(|s| {
+                s.container.is_none()
+                    && !super::is_discovered_external(s)
+                    && label(&s.directory).as_deref() == Some(want.as_str())
+            })
+            .cloned()
+            .collect()
+    }
+    /// Whether `provider` was launched on `d` before (its mode is remembered): the card
+    /// asks for the mode only before the first launch.
+    pub(super) fn mode_known(&self, d: usize, provider: &str) -> bool {
+        let key = (self.devices[d].id.clone(), provider.to_string());
+        store::launch_modes_known().is_ok_and(|k| k.contains(&key))
+            || store::launch_yolo().is_ok_and(|y| y.contains(&key))
+    }
+    /// A letter (or Enter) on the New card: that type in the card's folder, at once, in
+    /// the mode it was last started in there (the device keys' quick launch); Shift
+    /// (`resume`) continues its last conversation there instead. A type never started
+    /// on the device asks its mode once. Devcontainer opens the device's containers.
+    pub(super) fn card_launch(&mut self, d: usize, path: String, provider: &str, resume: bool) {
+        if !self.provider_choices(d).contains(&provider) {
+            self.check_providers(d);
+            let name = safe_label(&self.devices[d].name);
+            self.set_notice_as(
+                NoticeKind::Warning,
+                if self.provider_loading.contains(&d) {
+                    "Checking availability · choose again when ready".into()
+                } else {
+                    format!("{provider} is unavailable on {name} · install its runtime or update the helper")
+                },
+            );
+            return;
+        }
+        if resume && crate::model::agent(provider).is_none() {
+            self.set_notice(match provider {
+                "shell" => "A shell has nothing to resume · s starts one".into(),
+                _ => "Nothing to resume here".into(),
+            });
+            return;
+        }
+        if provider != "container" && self.launch_blocked(d) {
+            return;
+        }
+        self.dialog = None;
+        self.card_session = None;
+        match provider {
+            "container" => {
+                self.device = d + 1;
+                self.open_containers();
+            }
+            "shell" => self.quick_launch(d, path, provider, false),
+            _ if !self.mode_known(d, provider) => {
+                self.ask_permissions(d, path, provider.to_string(), resume, false);
+            }
+            _ => self.quick_launch(d, path, provider, resume),
+        }
+    }
+    /// The New card's keys. Its type letters start (`c x a o s`, `d`) and their capitals
+    /// resume; arrows (and `h j k l`) move along a row, Up from the cards reaches the
+    /// folder's sessions and Down comes back; Enter starts or attaches the selection
+    /// (Shift+Enter resumes); Tab or `/` changes the folder. Esc (the shared dialog
+    /// keys) closes it; nothing else does. False: not the card's key.
+    pub(super) fn new_card_key(&mut self, key: KeyEvent, d: usize, path: String) -> bool {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return false;
+        }
+        let sessions = self.card_sessions(d, &path);
+        let choices: Vec<(char, &'static str)> = self
+            .host_session_choices(d)
+            .iter()
+            .map(|c| (c.key, c.provider))
+            .collect();
+        let count = choices.len();
+        let columns = self.card_columns.get().clamp(1, count.max(1));
+        self.dialog_selected = self.dialog_selected.min(count.saturating_sub(1));
+        self.card_session = self
+            .card_session
+            .filter(|_| !sessions.is_empty())
+            .map(|i| i.min(sessions.len() - 1));
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT) || self.shift_held;
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('/') => self.card_folder(d, path),
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.card_session.is_none() {
+                    if self.dialog_selected >= columns {
+                        self.dialog_selected -= columns;
+                    } else if !sessions.is_empty() {
+                        self.card_session = Some(self.dialog_selected.min(sessions.len() - 1));
+                    }
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.card_session.is_some() {
+                    self.card_session = None;
+                } else if self.dialog_selected + columns < count {
+                    self.dialog_selected += columns;
+                }
+            }
+            // Along the sessions' row (along the cards: the shared dialog keys, counts
+            // and `gg` / `G` included).
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l')
+                if self.card_session.is_some() =>
+            {
+                let back = matches!(key.code, KeyCode::Left | KeyCode::Char('h'));
+                let i = self.card_session.unwrap_or(0);
+                self.card_session = Some(if back {
+                    i.saturating_sub(1)
+                } else {
+                    (i + 1).min(sessions.len() - 1)
+                });
+            }
+            KeyCode::Home if self.card_session.is_some() => self.card_session = Some(0),
+            KeyCode::End if self.card_session.is_some() => {
+                self.card_session = Some(sessions.len() - 1)
+            }
+            KeyCode::Enter => match self.card_session {
+                Some(i) => {
+                    self.dialog = None;
+                    self.card_session = None;
+                    self.open_session(d, sessions[i].clone(), false);
+                }
+                None => {
+                    if let Some((_, provider)) = choices.get(self.dialog_selected) {
+                        self.card_launch(d, path, provider, shift);
+                    }
+                }
+            },
+            KeyCode::Char(c) if choices.iter().any(|(k, _)| *k == c.to_ascii_lowercase()) => {
+                let lower = c.to_ascii_lowercase();
+                if let Some(at) = choices.iter().position(|(k, _)| *k == lower) {
+                    self.dialog_selected = at;
+                    self.card_session = None;
+                    let provider = choices[at].1;
+                    self.card_launch(d, path, provider, c.is_ascii_uppercase());
+                }
+            }
+            // A type this device does not start (yet): nothing, quietly.
+            KeyCode::Char(c) if c.is_ascii_alphabetic() && !matches!(c, 'g' | 'G' | 'h' | 'l') => {}
+            _ => return false,
+        }
+        true
+    }
+    /// Tab or `/` on the New card: the "start in" list picks its folder (the card's on
+    /// top), then the card comes back there; Esc brings it back as it was.
+    pub(super) fn card_folder(&mut self, d: usize, path: String) {
+        self.dialog = None;
+        self.open_palette("");
+        // (No agent yet: no continue rows, no account, no picker.)
+        self.launch_where = Some((d, "shell", true));
+        self.card_where = Some((d, path));
+        self.where_listings.clear();
+        self.request_recent_folders(d);
     }
     pub(super) fn choose_device(&mut self, purpose: ChooseDevice) {
         if self.device > 0 && purpose != ChooseDevice::Destination {
@@ -412,7 +610,7 @@ impl App {
         }
         self.create_permission_session(d, directory, provider, false, false, false);
     }
-    /// Where `c x n` start on device `d`: on this device the folder cx was started in,
+    /// Where `c x s` start on device `d`: on this device the folder cx was started in,
     /// elsewhere the last folder Files showed there, else the device's home.
     pub(super) fn launch_dir(&self, d: usize) -> String {
         self.here
@@ -553,7 +751,7 @@ impl App {
     /// Ctrl+R while the folder list asks where: the agent's own picker of past
     /// conversations in the selected folder (agy and opencode say where theirs is).
     pub(super) fn where_pick(&mut self) {
-        let Some((d, agent, _)) = self.launch_where else {
+        let Some((d, agent, _)) = self.launch_where.filter(|_| self.card_where.is_none()) else {
             return;
         };
         let Some(dir) = self.where_selected_dir() else {
@@ -648,6 +846,7 @@ impl App {
             return;
         };
         self.launch_where = None;
+        self.card_where = None;
         self.input = None;
         self.text.clear();
         self.open_host_browser(d, dir);
@@ -981,7 +1180,7 @@ impl App {
         self.palette_selected = 0;
         self.where_request_listing();
     }
-    /// The one quick launch (the hub's and a device's `c x n C X`, Files' `!` keys, the
+    /// The one quick launch (the hub's and a device's `c x s C X`, Files' `!` keys, the
     /// launch panel's resume): `provider` in `directory` on `d`, resumed or new, in the
     /// mode it was last started in on that device, attached once it starts. No dialog.
     pub(super) fn quick_launch(

@@ -669,15 +669,20 @@ fn network_numeric_order_stale_port_and_linklocal_enrollment() {
 }
 #[test]
 fn new_session_shortcut_chooses_before_launching_at_home() {
-    // `n` on a device starts a shell in its home at once (two keys from the hub).
+    // `s` on a device starts a shell in its home at once (two keys from the hub);
+    // `n` opens the New card there instead, and starts nothing.
     let (mut a, rx) = queued_app();
     a.device = 2;
     a.view = View::Work;
-    press(&mut a, 'n');
+    press(&mut a, 's');
     assert!(a.view == View::Work);
     assert!(a.dialog.is_none());
     assert!(a.browser.is_none());
     assert!(rx.try_iter().any(|task| task.device == 1 && matches!(task.op, Operation::Create(ref c) if c.directory == "~" && c.provider == "shell")));
+    a.creating = false;
+    press(&mut a, 'n');
+    assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(1, p)) if p == "~"));
+    assert!(!rx.try_iter().any(|t| matches!(t.op, Operation::Create(_))));
 }
 #[test]
 fn palette_files_always_asks_for_execution_device() {
@@ -2177,8 +2182,8 @@ fn new_shortcut_chooses_profile_and_preserves_focused_folder() {
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(1,path)) if path == "/projects/robot"));
     assert!(rx.try_recv().is_err());
-    // `n` is Shell everywhere: the device screen's verb and the chooser's choice (`n` `n` = new shell).
-    press(&mut a, 'n');
+    // `s` is Shell everywhere: the device screen's verb and the card's letter (`n` `s` = new shell).
+    press(&mut a, 's');
     assert!(a.dialog.is_none());
     assert!(rx.try_iter().any(|task| task.device == 1 && matches!(task.op, Operation::Create(ref c) if c.directory == "/projects/robot" && c.provider == "shell")));
 }
@@ -2452,9 +2457,10 @@ fn session_chooser_device_focus_never_inherits_other_browser_or_search() {
     assert_eq!(a.dialog_selected, 1);
     press(&mut a, 'h');
     assert_eq!(a.dialog_selected, 0);
+    // A type never launched here asks its mode once (the card has no picker step).
     press(&mut a, 'x');
     assert!(
-        matches!(&a.dialog,Some(Dialog::SessionPicker(1,path,None,provider,_)) if path=="~" && provider=="codex")
+        matches!(&a.dialog,Some(Dialog::Permissions(1,path,provider,false,false)) if path=="~" && provider=="codex")
     );
 }
 #[test]
@@ -2487,8 +2493,11 @@ fn session_chooser_hides_unavailable_profiles_and_preserves_selection_on_check()
     a.session_shortcut();
     assert!(matches!(rx.try_recv().unwrap().op, Operation::Info));
     let text = capture_app(&a, 100);
-    assert!(text.contains("[n] Shell"));
-    assert!(!text.contains("[c] Claude") && !text.contains("[x] Codex"));
+    assert!(text.contains("Shell"), "{text}");
+    assert!(
+        !text.contains("Claude") && !text.contains("Codex"),
+        "{text}"
+    );
     a.apply(Reply {
         device_id: None,
         execution_target: None,
@@ -2503,12 +2512,17 @@ fn session_chooser_hides_unavailable_profiles_and_preserves_selection_on_check()
         "shell"
     );
     let text = capture_app(&a, 100);
-    assert!(text.contains("[x] Codex") && text.contains("[d] Devcontainer"));
-    assert!(!text.contains("[c] Claude"));
+    assert!(
+        text.contains("Codex") && text.contains("Devcontainer"),
+        "{text}"
+    );
+    assert!(!text.contains("Claude"), "{text}");
     press(&mut a, 'c');
     assert!(matches!(a.dialog, Some(Dialog::SessionChooser(..))));
     press(&mut a, 'x');
-    assert!(matches!(a.dialog, Some(Dialog::SessionPicker(_, _, None, ref p, _)) if p == "codex"));
+    assert!(
+        matches!(a.dialog, Some(Dialog::Permissions(_, _, ref p, false, false)) if p == "codex")
+    );
 }
 #[test]
 fn watch_key_attaches_highlighted_session_read_only_and_is_contextual() {
@@ -2612,8 +2626,6 @@ fn new_session_from_all_explicitly_selects_execution_provider_directory() {
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(a.dialog, Some(Dialog::SessionChooser(..))));
     press(&mut a, 'x');
-    assert!(matches!(a.dialog, Some(Dialog::SessionPicker(..))));
-    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(a.dialog, Some(Dialog::Permissions(..))));
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let task = rx
@@ -7829,7 +7841,7 @@ fn info_reply(a: &mut App, d: usize, caps: serde_json::Value) {
 }
 
 #[test]
-fn c_x_n_start_where_cx_was_started_on_this_device_in_the_last_mode() {
+fn c_x_s_start_where_cx_was_started_on_this_device_in_the_last_mode() {
     let (mut a, rx) = queued_app();
     a.here = Some("/work/proj".into());
     store::set_launch_yolo("local", "claude", true).unwrap();
@@ -7839,7 +7851,7 @@ fn c_x_n_start_where_cx_was_started_on_this_device_in_the_last_mode() {
     for (key, want) in [
         ('c', (true, "claude", false)),
         ('x', (false, "codex", false)),
-        ('n', (false, "shell", false)),
+        ('s', (false, "shell", false)),
         ('C', (true, "claude", true)),
         ('X', (false, "codex", true)),
     ] {
@@ -7864,7 +7876,7 @@ fn c_x_n_start_where_cx_was_started_on_this_device_in_the_last_mode() {
     // Started outside any folder (no `here`): the home.
     a.creating = false;
     a.here = None;
-    press(&mut a, 'n');
+    press(&mut a, 's');
     assert_eq!(launched(&rx).2.directory, "~");
 }
 
@@ -7875,7 +7887,7 @@ fn device_keys_start_in_here_locally_and_in_the_last_files_folder_remotely() {
     // The remote: home until Files has shown a folder there.
     a.open_device(1);
     let _ = rx.try_iter().count();
-    press(&mut a, 'n');
+    press(&mut a, 's');
     assert_eq!(launched(&rx).2.directory, "~");
     a.creating = false;
     a.file_locations.insert(1, "/srv/app".into());
@@ -7891,8 +7903,8 @@ fn device_keys_start_in_here_locally_and_in_the_last_files_folder_remotely() {
     let (d, _, c) = launched(&rx);
     assert_eq!((d, c.directory.as_str()), (0, "/work/proj"));
     a.creating = false;
-    // Enter with nothing selected: the full chooser there, its mode step preselecting
-    // the last mode.
+    // Enter with nothing selected: the New card there; the mode step (a type's first
+    // launch) preselects the last mode.
     store::set_launch_yolo("local", "codex", true).unwrap();
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
@@ -8057,7 +8069,7 @@ fn a_waiting_yolo_launch_is_never_dropped_silently_nor_started_after_moving_on()
 }
 
 #[test]
-fn files_bang_then_c_x_n_starts_in_the_folder_in_the_last_mode() {
+fn files_bang_then_c_x_s_starts_in_the_folder_in_the_last_mode() {
     let (mut a, rx) = file_app();
     store::set_launch_yolo("local", "claude", true).unwrap();
     let _ = rx.try_iter().count();
@@ -8082,7 +8094,7 @@ fn files_bang_then_c_x_n_starts_in_the_folder_in_the_last_mode() {
         (0, true, "claude", "/files")
     );
     a.creating = false;
-    for (key, provider) in [('x', "codex"), ('n', "shell")] {
+    for (key, provider) in [('x', "codex"), ('s', "shell")] {
         press(&mut a, '!');
         press(&mut a, key);
         let (_, yolo, c) = launched(&rx);
@@ -8092,14 +8104,77 @@ fn files_bang_then_c_x_n_starts_in_the_folder_in_the_last_mode() {
         );
         a.creating = false;
     }
-    // `!` Enter and `n` (no find) open the full chooser for the folder.
+    // `!` Enter, `!` `n` and `n` (no find) open the New card for the folder.
     press(&mut a, '!');
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(0, p)) if p == "/files"));
+    a.dialog = None;
+    press(&mut a, '!');
+    press(&mut a, 'n');
     assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(0, p)) if p == "/files"));
     a.dialog = None;
     press(&mut a, 'n');
     assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(0, p)) if p == "/files"));
     // Files' folder is where a remote device's keys start next (`file_locations`).
+}
+
+/// Files `n c`: Claude in the folder Files shows, in 2 keys, in its remembered mode,
+/// with no dialog on the way (before, the card's letter went on to the session picker
+/// and the permissions dialog every time). Its capital resumes there; Shift+Enter on a
+/// selected card too. A type never started on the device asks its mode once.
+#[test]
+fn files_n_then_a_letter_starts_there_at_once_and_its_capital_resumes() {
+    let (mut a, rx) = file_app();
+    store::set_launch_yolo("local", "claude", true).unwrap();
+    // (Running sessions and history in the folder no longer add a step.)
+    let mut s = disposable_shell();
+    s.directory = "/files".into();
+    a.work[0].sessions.push(s);
+    let _ = rx.try_iter().count();
+    press(&mut a, 'n');
+    press(&mut a, 'c');
+    let (d, yolo, c) = launched(&rx);
+    assert_eq!(
+        (d, yolo, c.provider.as_str(), c.directory.as_str(), c.resume),
+        (0, true, "claude", "/files", false)
+    );
+    assert!(a.dialog.is_none(), "no dialog after the letter");
+    a.creating = false;
+    press(&mut a, 'n');
+    press(&mut a, 'C');
+    let (_, yolo, c) = launched(&rx);
+    assert_eq!(
+        (yolo, c.provider.as_str(), c.resume, c.resume_pick),
+        (true, "claude", true, false)
+    );
+    assert!(a.dialog.is_none());
+    a.creating = false;
+    press(&mut a, 'n');
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    let (_, _, c) = launched(&rx);
+    assert!(c.resume && c.provider == "claude", "Shift+Enter resumes");
+    a.creating = false;
+    // Codex, never started here: its mode, once; then its letter starts at once.
+    press(&mut a, 'n');
+    press(&mut a, 'x');
+    assert!(nothing_launched(&rx));
+    assert!(
+        matches!(&a.dialog, Some(Dialog::Permissions(0, p, x, false, false)) if p == "/files" && x == "codex")
+    );
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let (_, yolo, c) = launched(&rx);
+    assert_eq!((yolo, c.provider.as_str()), (false, "codex"));
+    a.creating = false;
+    press(&mut a, 'n');
+    press(&mut a, 'x');
+    assert_eq!(launched(&rx).2.provider, "codex");
+    assert!(a.dialog.is_none(), "asked once");
+    a.creating = false;
+    // A shell has nothing to resume: `S` says so and starts nothing.
+    press(&mut a, 'n');
+    press(&mut a, 'S');
+    assert!(nothing_launched(&rx));
+    assert!(a.notice.contains("nothing to resume"), "{}", a.notice);
 }
 
 /// A moved agent runs in its old terminal's shell: the notice says quitting it
@@ -8231,24 +8306,27 @@ fn agy_and_opencode_are_offered_only_where_info_lists_them() {
     assert!(super::menus::CONTAINER
         .iter()
         .all(|c| !matches!(c.provider, "agy" | "opencode")));
-    // The chooser fits with all six, and its quick keys are the ones shown.
+    // The New card fits with all six, and its keys are the ones shown.
     a.open_session_chooser(1, "/folder".into());
     for (w, h) in [(120, 40), (80, 24), (40, 20)] {
         let text = draw_h(&a, w, h);
+        if std::env::var_os("CX_PRINT_CARD").is_some() {
+            eprintln!("{text}");
+        }
         if w >= 80 {
             assert!(
-                text.contains("[a] Antigravity") && text.contains("[o] opencode"),
+                text.contains("Antigravity") && text.contains("opencode"),
                 "{text}"
             );
         }
         if w >= 120 {
-            assert!(text.contains("c/x/a/o/n/d quick pick"), "{text}");
+            assert!(text.contains("c x a o s d start"), "{text}");
         }
     }
     a.dialog = Some(Dialog::SessionChooser(0, "/folder".into()));
     let text = draw_h(&a, 120, 40);
     assert!(
-        !text.contains("Antigravity") && text.contains("c/x/n quick pick"),
+        !text.contains("Antigravity") && text.contains("c x s start"),
         "{text}"
     );
     // No picker row: agy's chooser goes straight to the mode.
@@ -8509,4 +8587,105 @@ fn folder_list_offers_new_continue_pick_and_claude_accounts() {
     assert!(a.notice.contains("default login"), "{}", a.notice);
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(launched(&rx).2.claude_account.is_none());
+}
+/// Holding Shift (seen only where the terminal reports it) flips the device's launch
+/// chips and the New card to the resume look; letting go flips them back. The card's
+/// running-here row comes first: up, then Enter attaches that session (no picker).
+#[test]
+fn held_shift_shows_the_resume_look_and_the_card_attaches_what_runs_here() {
+    let (mut a, rx) = file_app();
+    let mut s = disposable_shell();
+    s.directory = "/files".into();
+    s.name = "here-shell".into();
+    a.work[0].sessions.push(s);
+    press(&mut a, 'n');
+    let plain = draw_h(&a, 120, 34);
+    if std::env::var_os("CX_PRINT_CARD").is_some() {
+        eprintln!("{plain}");
+    }
+    assert!(
+        plain.contains("New ·") && plain.contains("running here"),
+        "{plain}"
+    );
+    assert!(plain.contains("⇧letter resume"), "{plain}");
+    a.shift_held = true;
+    let held = draw_h(&a, 120, 34);
+    if std::env::var_os("CX_PRINT_CARD").is_some() {
+        eprintln!("{held}");
+    }
+    assert!(
+        held.contains("Resume ·") && held.contains("let go of ⇧"),
+        "{held}"
+    );
+    assert!(!held.contains("New ·"), "{held}");
+    a.shift_held = false;
+    let _ = rx.try_iter().count();
+    // Up to the running row; Enter attaches it, nothing new starts.
+    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(nothing_launched(&rx));
+    let attached = a
+        .pending_attach
+        .as_ref()
+        .map(|(_, s, _)| s.name.clone())
+        .or_else(|| a.attach_check.as_ref().map(|(_, s, _, _)| s.name.clone()));
+    assert_eq!(attached.as_deref(), Some("here-shell"));
+    // The device's launch chips flip too.
+    a.dialog = None;
+    a.pending_attach = None;
+    a.attach_check = None;
+    a.open_device(0);
+    let plain = draw_h(&a, 120, 34);
+    a.shift_held = true;
+    let held = draw_h(&a, 120, 34);
+    if std::env::var_os("CX_PRINT_CARD").is_some() {
+        eprintln!("{plain}\n{held}");
+    }
+    assert_ne!(plain, held);
+    assert!(held.contains("resume"), "{held}");
+}
+/// A resume the device answered with a session cx already lists (the conversation was
+/// open: `sessions::create` redirects to it) attaches that one and says so; a new
+/// session says nothing.
+#[test]
+fn a_resume_answered_with_an_open_session_attaches_it_with_a_notice() {
+    let (mut a, _rx) = queued_app();
+    let open = disposable_shell();
+    a.work[0].sessions = vec![open.clone()];
+    let reply = |a: &App, s: &Session| Reply {
+        device_id: None,
+        execution_target: None,
+        preview: None,
+        device: 0,
+        op: Operation::Create(CreateSession {
+            key: "redirect".into(),
+            directory: "/tmp/cx-disposable".into(),
+            provider: "claude".into(),
+            name: String::new(),
+            resume: true,
+            resume_pick: false,
+            claude_account: None,
+            model: None,
+            effort: None,
+        }),
+        generation: a.generation,
+        result: Ok(serde_json::to_value(s).unwrap()),
+    };
+    let r = reply(&a, &open);
+    a.apply(r);
+    assert!(a.notice.starts_with("Already open → "), "{}", a.notice);
+    assert_eq!(a.work[0].sessions.len(), 1, "never a second copy");
+    assert_eq!(
+        a.pending_attach.as_ref().map(|(_, s, _)| s.id.as_str()),
+        Some("cx-disposable")
+    );
+    a.pending_attach = None;
+    a.notice.clear();
+    let mut new = open.clone();
+    new.id = "cx-new".into();
+    new.pid = 4321;
+    let r = reply(&a, &new);
+    a.apply(r);
+    assert!(!a.notice.contains("Already open"), "{}", a.notice);
+    assert_eq!(a.work[0].sessions.len(), 2);
 }

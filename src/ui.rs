@@ -44,6 +44,7 @@ mod actions;
 mod containers_view;
 pub(super) mod hotkeys;
 mod input;
+mod keyboard;
 mod keys;
 #[cfg(test)]
 mod lab;
@@ -477,7 +478,7 @@ enum Action {
     Quit,
 }
 const ACTIONS: &[(Action, &str)] = &[
-    (Action::PinSession, "Pin / unpin selected session · p"),
+    (Action::PinSession, "Pin / unpin selected session · P"),
     (Action::FolderSessions, "Sessions in selected folder · s"),
     (
         Action::DevcontainerUp,
@@ -619,6 +620,11 @@ struct App {
     view: View,
     work: Vec<Cached>,
     pins: Vec<store::SessionPin>,
+    /// `PinSet`s in flight, by (device id, runtime key), with this viewer's record from
+    /// before (put back on a refusal). Listings leave these runtimes' pins alone.
+    pin_pending: HashMap<(String, String), Option<store::SessionPin>>,
+    /// Devices whose viewer-local pins were offered to them this run (`pins-v1`).
+    pins_migrated: BTreeSet<String>,
     selected: usize,
     search: String,
     input: Option<Input>,
@@ -657,6 +663,8 @@ struct App {
     dialog_back: Option<(Dialog, usize)>,
     dialog_scroll: u16,
     dialog_scroll_max: std::cell::Cell<u16>,
+    /// The New card's cards per row as last drawn (Up and Down move a row).
+    card_columns: std::cell::Cell<usize>,
     /// Session tiles per row as last drawn (`Drawn::tile_cols`): a row for up and down.
     tile_cols: std::cell::Cell<usize>,
     /// SESSIONS' line scroll as last drawn (`Drawn::scroll`), plus wheel lines pending.
@@ -725,6 +733,15 @@ struct App {
     transfer_drawer: bool,
     jobs: HashMap<usize, Value>,
     pending_attach: Option<(usize, Session, bool)>,
+    /// An attach of this session on another device just returned (device, session,
+    /// watch, until when): the next listing says whether it handed off, and its viewer
+    /// follows then (`follow_listed`), never blocking on a lookup. A key cancels it.
+    awaiting_follow: Option<(usize, Session, bool, Instant)>,
+    /// A successor being looked for in the background (`start_following`): the
+    /// session that handed off, the watch flag, and the answer to come. A key cancels.
+    following: Option<(Session, bool, mpsc::Receiver<crate::follow::Follow>)>,
+    /// How `start_following` looks a successor up (tests put a stand-in here).
+    resolver: fn(&Device, &str, Vec<String>) -> crate::follow::Follow,
     attach_check: Option<(usize, Session, bool, u64)>,
     command_target: Option<(usize, String)>,
     pending_command: Option<(Device, RunCommand)>,
@@ -764,6 +781,15 @@ struct App {
     last_tile: Option<(usize, String)>,
     /// The palette asks where an agent starts: (device, agent, resume).
     launch_where: Option<(usize, &'static str, bool)>,
+    /// The palette picks the New card's folder (Tab or `/` on the card): the card's
+    /// device and folder, reopened as it was on Esc.
+    card_where: Option<(usize, String)>,
+    /// On the New card: the selected running session of its folder (Up from the cards),
+    /// None while the cards have the selection (`dialog_selected`).
+    card_session: Option<usize>,
+    /// Bare Shift is held (kitty keyboard protocol only): the New card and a device's
+    /// launch keys show what Shift+letter does (resume).
+    shift_held: bool,
     /// Each device's zoxide folders (`RecentFolders`) and when they were asked for.
     recent_folders: BTreeMap<usize, (Vec<String>, u64)>,
     /// Each device's volumes (Files' places rail) and when they were asked for.
@@ -891,6 +917,8 @@ impl App {
             view: View::Network,
             work,
             pins: Vec::new(),
+            pin_pending: HashMap::new(),
+            pins_migrated: BTreeSet::new(),
             selected: 0,
             search: String::new(),
             input: None,
@@ -920,6 +948,7 @@ impl App {
             dialog_back: None,
             dialog_scroll: 0,
             dialog_scroll_max: std::cell::Cell::new(4096),
+            card_columns: std::cell::Cell::new(6),
             tile_cols: std::cell::Cell::new(1),
             tile_scroll: std::cell::Cell::new(views::TileScroll::default()),
             launch_provider: None,
@@ -979,6 +1008,9 @@ impl App {
             transfer_drawer: false,
             jobs: HashMap::new(),
             pending_attach: None,
+            awaiting_follow: None,
+            following: None,
+            resolver: crate::follow::resolve,
             attach_check: None,
             command_target: None,
             pending_command: None,
@@ -1004,6 +1036,9 @@ impl App {
             outside_open: None,
             last_tile: None,
             launch_where: None,
+            card_where: None,
+            card_session: None,
+            shift_held: false,
             recent_folders: BTreeMap::new(),
             volumes: BTreeMap::new(),
             mounting: None,
@@ -1819,6 +1854,7 @@ fn command_panel_session(panel: &CommandPanel) -> Session {
         agent_tasks: vec![],
         idle_seconds: None,
         conversation: None,
+        pinned_at: None,
         origin: None,
         terminal: None,
         successor: None,

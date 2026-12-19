@@ -612,10 +612,9 @@ fn render_frame(
                 )
             }
         };
-        if matches!(
-            dialog,
-            Dialog::SessionChooser(..) | Dialog::ContainerProvider(..)
-        ) {
+        if let Dialog::SessionChooser(d, path) = dialog {
+            menus::render_new_card(frame, app, area, *d, path);
+        } else if matches!(dialog, Dialog::ContainerProvider(..)) {
             render_session_chooser(frame, app, area, dialog, &title, &detail);
         } else if matches!(dialog, Dialog::PasteConflict(..)) {
             let rect = confirmation_popup(area, &detail);

@@ -251,7 +251,7 @@ pub(super) const BINDINGS: &[Binding] = &[
     bind!(
         Device,
         [code(Enter)],
-        "Enter · s d g …",
+        "Enter · d g q …",
         Cmd::View("attach"),
         "Attach the selected session / the one showing that key; with nothing running, resume the last one or start in a recent folder",
         hint("Attach")
@@ -274,11 +274,19 @@ pub(super) const BINDINGS: &[Binding] = &[
     ),
     bind!(
         Device,
-        [ch('n')],
-        "n",
+        [ch('s')],
+        "s",
         Cmd::View("new-shell"),
         "New shell, attached",
         hint("Shell")
+    ),
+    bind!(
+        Device,
+        [ch('n')],
+        "n",
+        Cmd::View("new"),
+        "New card: every type this device starts and the folder's sessions (a letter starts it in its last mode, Shift+letter resumes, Tab changes the folder)",
+        hint("New")
     ),
     bind!(
         Device,
@@ -387,7 +395,7 @@ pub(super) const BINDINGS: &[Binding] = &[
         [ch('P')],
         "P",
         Cmd::Pin,
-        "Pin / unpin: keep it at the top and in Ctrl+P",
+        "Pin / unpin: keep it on top of its device and first in Ctrl+P",
         hint("Pin / unpin"),
         Some(sessions_selected)
     ),
@@ -505,7 +513,7 @@ pub(super) const BINDINGS: &[Binding] = &[
         [ch('n')],
         "n",
         Cmd::New,
-        "New session in this folder"
+        "New card in this folder: a letter starts that type in its last mode, Shift+letter resumes"
     ),
     bind!(
         Files,

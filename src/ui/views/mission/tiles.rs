@@ -386,26 +386,71 @@ pub(super) fn addr(cx: &Cx, buf: &mut Buffer, x: u16, y: u16, s: &LabSession) ->
 }
 
 /// A pinned session's mark (`P`), before its title on its tile, phone row and palette
-/// row: `✦` / `pin`, in the accent and bold, so it reads without colour too.
+/// row: `✦` / `pin`, in the pin hue and bold, so it reads without colour too.
 pub(super) fn pin_mark(cx: &Cx) -> (&'static str, Style) {
     (
         cx.g("✦", "pin"),
-        cx.st(Tok::Accent).add_modifier(Modifier::BOLD),
+        cx.st(Tok::Pin).add_modifier(Modifier::BOLD),
     )
 }
 
-/// Draws the pin mark and a space at (x, y) when `x` is pinned; returns the width used.
+/// Draws the pin mark, its place among the device's pins where it fits (`✦2`), and a
+/// space at (x, y) when `x` is pinned; returns the width used.
 fn put_pin(cx: &Cx, buf: &mut Buffer, x: u16, y: u16, max: u16, s: &LabSession) -> u16 {
     if !s.pinned {
         return 0;
     }
     let (g, st) = pin_mark(cx);
-    let w = super::width(g, cx.uni()) + 1;
+    let numbered = format!("{g}{}", s.pin_order);
+    let mark = if s.pin_order > 0 && max >= super::width(&numbered, cx.uni()) + 9 {
+        numbered.as_str()
+    } else {
+        g
+    };
+    let w = super::width(mark, cx.uni()) + 1;
     if max < w + 4 {
         return 0;
     }
-    cx.put(buf, x, y, w, g, st);
+    cx.put(buf, x, y, w, mark, st);
     w
+}
+
+/// A pinned tile's header row: a rule in the pin hue from its title to its state, so
+/// the pins read across the grid at a glance (chrome paints no background). None in
+/// ASCII, where the mark and its place say it.
+fn pin_rule(cx: &Cx, buf: &mut Buffer, from: u16, to: u16, y: u16, s: &LabSession) {
+    if !s.pinned || !cx.uni() || to < from + 3 {
+        return;
+    }
+    let w = to - from;
+    cx.put(
+        buf,
+        from,
+        y,
+        w,
+        &"━".repeat(usize::from(w)),
+        cx.st(Tok::Pin),
+    );
+}
+
+/// A tile's title: bold, the accent when focused, the pin hue when pinned.
+fn title_style(cx: &Cx, s: &LabSession, pick: Pick) -> Style {
+    if pick == Some(true) {
+        cx.st(Tok::Accent).add_modifier(Modifier::BOLD)
+    } else if s.pinned {
+        cx.st(Tok::Pin).add_modifier(Modifier::BOLD)
+    } else {
+        cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD)
+    }
+}
+
+/// What a tile's caption says of its folder: a pin kept on this viewer only says so first.
+fn folder_caption(s: &LabSession) -> String {
+    if s.pinned && s.pin_here {
+        format!("pinned here only · {}", s.cwd)
+    } else {
+        s.cwd.clone()
+    }
 }
 
 /// A session as a two-row thumb target (phones): its address, title and state, then the
@@ -433,17 +478,21 @@ pub(super) fn session_row(cx: &Cx, buf: &mut Buffer, r: Rect, x: &LabSession, pi
     let tw = super::width(&tail, cx.uni());
     xx += put_pin(cx, buf, xx, r.y, right.saturating_sub(xx + tw + 1), x);
     let room = right.saturating_sub(xx + tw + 1);
-    cx.put(
+    let title = cx.put(
         buf,
         xx,
         r.y,
         room,
         &fit(&x.title, room as usize, cx.uni()),
-        if pick == Some(true) {
-            cx.st(Tok::Accent).add_modifier(Modifier::BOLD)
-        } else {
-            cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD)
-        },
+        title_style(cx, x, pick),
+    );
+    pin_rule(
+        cx,
+        buf,
+        xx + title + 1,
+        right.saturating_sub(tw + 1),
+        r.y,
+        x,
     );
     cx.put_r(buf, right, r.y, &tail, st);
     if r.height >= 2 {
@@ -455,6 +504,8 @@ pub(super) fn session_row(cx: &Cx, buf: &mut Buffer, r: Rect, x: &LabSession, pi
             note_line(cx, n.lines().next().unwrap_or(""))
         } else if ask {
             format!("is asking {} open to answer", cx.g("·", "-"))
+        } else if x.pinned && x.pin_here {
+            "pinned here only".to_string()
         } else {
             caption(x)
         };
@@ -562,18 +613,23 @@ pub(super) fn thumb_with(
     let pw = put_pin(cx, buf, hx, r.y, room, x);
     hx += pw;
     let room = room - pw;
-    let tst = if pick == Some(true) {
-        cx.st(Tok::Accent).add_modifier(Modifier::BOLD)
-    } else {
-        cx.ink(Tok::Fg, 1.0).add_modifier(Modifier::BOLD)
-    };
-    cx.put(
+    let tst = title_style(cx, x, pick);
+    let title = cx.put(
         buf,
         hx,
         r.y,
         room,
         &fit(&x.title, room as usize, cx.uni()),
         tst,
+    );
+    let state_w = if show_state { sw } else { 2 };
+    pin_rule(
+        cx,
+        buf,
+        hx + title + 1,
+        right.saturating_sub(state_w + 1),
+        r.y,
+        x,
     );
     if show_state {
         cx.put_r(buf, right, r.y, &format!("{g} {state}"), sst);
@@ -616,7 +672,7 @@ pub(super) fn thumb_with(
             fx,
             fy,
             rest,
-            &fit(&x.cwd, rest as usize, cx.uni()),
+            &fit(&folder_caption(x), rest as usize, cx.uni()),
             cx.ink(Tok::Muted, 0.9),
         );
         cx.put_r(buf, right, fy, &age, cx.ink(Tok::Muted, 0.9));

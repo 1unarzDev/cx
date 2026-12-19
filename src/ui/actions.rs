@@ -834,7 +834,11 @@ impl App {
             PaletteTarget::Launch(d, dir) => {
                 self.input = None;
                 self.text.clear();
-                if let Some((_, agent, resume)) = self.launch_where.take() {
+                let agent = self.launch_where.take();
+                // The New card's folder: the card again, there.
+                if self.card_where.take().is_some() {
+                    self.open_session_chooser(d, dir);
+                } else if let Some((_, agent, resume)) = agent {
                     self.quick_launch(d, dir, agent, resume);
                 }
             }
@@ -881,6 +885,7 @@ impl App {
     /// Open the palette with a prefilled query (empty for Ctrl+P).
     pub(super) fn open_palette(&mut self, query: &str) {
         self.launch_where = None;
+        self.card_where = None;
         self.input = Some(Input::Palette);
         self.text = query.to_owned();
         self.rename_cursor = self.text.len();

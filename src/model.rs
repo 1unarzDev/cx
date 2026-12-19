@@ -85,6 +85,11 @@ pub struct Session {
     /// sees the same ones. Older helpers omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at: Option<u64>,
+    /// Its hand-off moved its viewers onto the successor in place (`switch-client`, the
+    /// two on one tmux server) rather than detaching them: a viewer whose attach ends
+    /// later was on the successor, and left it. Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub switched: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalOrigin {

@@ -211,7 +211,7 @@ impl Default for LabCaps {
     }
 }
 
-/// Semantic tokens. `Id(n)` is the per-device identity hue (0..6).
+/// Semantic tokens. `Id(n)` is the per-device identity hue (0..5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tok {
     Fg,
@@ -555,6 +555,42 @@ mod tests {
     /// Every agent has its own tone in each theme (truecolor and 256) and a 16-colour
     /// one; without colour (ASCII) they are plain text: foreground only, never a cell
     /// background (transparent terminals).
+    /// Violet is the pin's alone: no device letter hue and no launch look sits near it,
+    /// so a pinned title never reads as a device or a mode (0.8.16 palette).
+    #[test]
+    fn the_pin_hue_is_its_own() {
+        fn hue((r, g, b): Rgb) -> f32 {
+            let (r, g, b) = (f32::from(r), f32::from(g), f32::from(b));
+            let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+            let d = (max - min).max(1.0);
+            let h = if max == r {
+                (g - b) / d
+            } else if max == g {
+                2.0 + (b - r) / d
+            } else {
+                4.0 + (r - g) / d
+            };
+            (h * 60.0).rem_euclid(360.0)
+        }
+        let pin = hue(row(Tok::Pin).unwrap().0);
+        let near = |t: Tok| {
+            let h = hue(row(t).unwrap().0);
+            let gap = (h - pin).abs();
+            gap.min(360.0 - gap) < 30.0
+        };
+        for i in 0..crate::ui::theme::SWATCHES {
+            assert!(!near(Tok::Id(i)), "device hue {i} reads as the pin");
+        }
+        for t in [
+            Tok::Claude,
+            Tok::Codex,
+            Tok::Agy,
+            Tok::Opencode,
+            Tok::Accent,
+        ] {
+            assert!(!near(t), "{t:?} reads as the pin");
+        }
+    }
     #[test]
     fn every_agent_has_its_own_tone_at_every_level() {
         let toks = [Tok::Claude, Tok::Codex, Tok::Agy, Tok::Opencode, Tok::Shell];

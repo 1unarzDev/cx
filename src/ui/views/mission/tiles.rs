@@ -415,7 +415,7 @@ fn put_pin(cx: &Cx, buf: &mut Buffer, x: u16, y: u16, max: u16, s: &LabSession) 
     w
 }
 
-/// A pinned tile's header row: a rule in the pin hue from its title to its state, so
+/// A pinned tile's header row: a quiet rule in the pin hue from its title to its state, so
 /// the pins read across the grid at a glance (chrome paints no background). None in
 /// ASCII, where the mark and its place say it.
 fn pin_rule(cx: &Cx, buf: &mut Buffer, from: u16, to: u16, y: u16, s: &LabSession) {
@@ -428,8 +428,10 @@ fn pin_rule(cx: &Cx, buf: &mut Buffer, from: u16, to: u16, y: u16, s: &LabSessio
         from,
         y,
         w,
-        &"━".repeat(usize::from(w)),
-        cx.st(Tok::Pin),
+        &"─".repeat(usize::from(w)),
+        // Half strength: the mark (`✦2`) is the pin's loud part, the rule only joins
+        // it across the header, so it never outshouts the focused title beside it.
+        cx.ink(Tok::Pin, 0.45),
     );
 }
 

@@ -131,13 +131,17 @@ def main():
         v.write(SHIFT_DOWN)
         wait(lambda: 'Resume ·' in text() and 'let go of ⇧' in text(), 'the card in the resume look')
         proof.append('held shift flips the card')
-        # Shift+c resumes claude (never started here: its mode once), Enter's release is
-        # no key; the pop comes before tmux has the terminal.
+        # Shift+c resumes claude: where first (a device's card, 0.8.16), then its mode
+        # (never started here: once); Enter's release is no key; the pop comes before
+        # tmux has the terminal.
         mark = len(raw)
         v.write(SHIFT_C)
-        wait(lambda: 'YOLO' in text(), 'the mode, once')
+        wait(lambda: 'resume claude in' in text(), 'where, first')
         v.write(SHIFT_C_UP + SHIFT_UP)
         pump(.2)
+        v.write(ENTER)
+        v.write(ENTER_UP)
+        wait(lambda: 'YOLO' in text(), 'the mode, once')
         v.write(ENTER)
         v.write(ENTER_UP)
         wait(lambda: launches(), 'no launch')

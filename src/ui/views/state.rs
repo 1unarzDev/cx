@@ -63,9 +63,6 @@ pub struct LabDevice {
     pub caps: Vec<String>,
     /// Folders cx has seen work in on this device (ended sessions, Files), newest first.
     pub recent: Vec<String>,
-    /// Where `c x n` start on it, home as `~`: on the viewer the folder cx was started
-    /// in, elsewhere the last folder Files showed there.
-    pub start: String,
     /// Outside-cx terminals listed on it, and whether they show as tiles (else one
     /// collapsed row on its screen).
     pub outside: usize,

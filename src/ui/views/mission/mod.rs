@@ -86,6 +86,45 @@ pub fn render_palette(
     cx.hits.into_inner()
 }
 
+/// The backdrop behind an overlay (the palette, the send-to sheet, every dialog and the
+/// New card): each ink pulled most of the way to the background, so only the overlay
+/// reads at full strength and nothing behind it competes with its colours.
+pub fn dim_backdrop(caps: &LabCaps, r: Rect, buf: &mut Buffer) {
+    let r = r.intersection(buf.area);
+    let dark = caps.theme == Theme::Dark;
+    let (fg0, bg0) = if dark {
+        ((0xd5, 0xd9, 0xe0), (0x12, 0x15, 0x19))
+    } else {
+        ((0x24, 0x29, 0x2f), (0xfa, 0xfa, 0xf8))
+    };
+    let blend = matches!(caps.color, ColorLevel::Truecolor | ColorLevel::C256);
+    for y in r.top()..r.bottom() {
+        for x in r.left()..r.right() {
+            let c = &mut buf[(x, y)];
+            if blend {
+                let fg = to_rgb(c.fg).unwrap_or(fg0);
+                // One level for every ink (names, strokes, tile text, bold or screen-authored).
+                let (r, g, b) = mix(bg0, fg, 0.17);
+                c.fg = match caps.color {
+                    ColorLevel::Truecolor => Color::Rgb(r, g, b),
+                    _ => Color::Indexed(rgb_to_256(r, g, b)),
+                };
+                // No cell behind a backdrop (a dimmed pill or diff line would be a
+                // slab over a transparent terminal), and a pill's caps go with it.
+                c.bg = Color::Reset;
+                if matches!(c.symbol(), PILL_L | PILL_R) {
+                    c.set_symbol(" ");
+                }
+                c.modifier = Modifier::empty();
+            } else {
+                // No blending: clear the backdrop rather than let it bleed around
+                // the overlay as half-legible fragments.
+                c.reset();
+            }
+        }
+    }
+}
+
 /// The send-to sheet alone, over the Files view the app drew (yazi's).
 pub fn render_send_to(
     state: &LabState,
@@ -705,29 +744,7 @@ impl<'a> Cx<'a> {
     /// Fade everything under an overlay: a scrim that keeps the picture (colours pulled
     /// toward the background); below 256 colours the backdrop is cleared.
     pub fn dim(&self, buf: &mut Buffer, r: Rect) {
-        let r = r.intersection(buf.area);
-        let bg0 = self.bg0();
-        for y in r.top()..r.bottom() {
-            for x in r.left()..r.right() {
-                let c = &mut buf[(x, y)];
-                if self.tc() {
-                    let fg = to_rgb(c.fg).unwrap_or(self.fg0());
-                    // One level for every ink (names, strokes, tile text, bold or screen-authored).
-                    c.fg = self.col(mix(bg0, fg, 0.17)).unwrap_or(Color::Reset);
-                    // No cell behind a backdrop (a dimmed pill or diff line would be a
-                    // slab over a transparent terminal), and a pill's caps go with it.
-                    c.bg = Color::Reset;
-                    if matches!(c.symbol(), PILL_L | PILL_R) {
-                        c.set_symbol(" ");
-                    }
-                    c.modifier = Modifier::empty();
-                } else {
-                    // No blending: clear the backdrop rather than let it bleed around
-                    // the overlay as half-legible fragments.
-                    c.reset();
-                }
-            }
-        }
+        dim_backdrop(self.c, r, buf);
     }
 
     /// Identity keycap ` i ` in the device hue; returns its width.

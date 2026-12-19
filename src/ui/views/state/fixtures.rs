@@ -93,7 +93,6 @@ fn dev(
         core,
         caps: Vec::new(),
         recent: Vec::new(),
-        start: "~".into(),
         outside: 0,
         outside_open: false,
     }

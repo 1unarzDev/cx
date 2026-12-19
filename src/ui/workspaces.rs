@@ -301,7 +301,13 @@ impl App {
         };
         self.returned = None;
         self.returned_from(d, &next);
-        self.set_notice(format!("→ {} (handed off)", session_preview::label(&next)));
+        let label = session_preview::label(&next);
+        self.set_notice(format!("→ {label} (handed off)"));
+        // The card says where, from when it first showed (or from now).
+        let since = self.handing.as_ref().map_or_else(Instant::now, |(t, _)| *t);
+        let mark = crate::succession::mark(next.generation, ascii());
+        let card = format!("→ {label}{mark} · {}", self.devices[d].name);
+        self.handing = Some((since, card));
         self.pending_attach = Some((d, next, watch));
         self.refresh_work();
         true
@@ -376,9 +382,9 @@ impl App {
         }
     }
     /// A listing of device `d` arrived while an attach there that just returned awaits
-    /// it (`awaiting_follow`): when that session handed off meanwhile, its viewer
-    /// follows now, to the successor this listing holds (or, past it or on another
-    /// device, the one a lookup finds). An ended session, or a key, ends the wait.
+    /// it (`awaiting_follow`). Moved in place onto a successor (and left it): its tile.
+    /// Detached by a hand-off: on to the successor, from this listing when it holds it,
+    /// else looked up in the background. An ended session, or a key, ends the wait.
     pub(super) fn follow_listed(&mut self, d: usize) {
         let Some((at, attached, watch, until)) = self.awaiting_follow.clone() else {
             return;
@@ -386,30 +392,59 @@ impl App {
         if at != d {
             return;
         }
-        let key = runtime_key(&attached);
-        let now = self.work[d].sessions.iter().find(|s| runtime_key(s) == key);
-        let value = now.and_then(|now| crate::succession::follows(&attached, now));
-        let Some(value) = value.map(str::to_owned) else {
+        let ret = crate::follow::after_return(&self.work[d].sessions, &attached);
+        if let crate::follow::Return::Usual(running) = ret {
             // Not handed off (yet: a listing sent before the return may still arrive).
-            if now.is_none() || Instant::now() > until {
+            if running == Some(false) || Instant::now() > until {
                 self.awaiting_follow = None;
             }
             return;
-        };
+        }
         self.awaiting_follow = None;
-        let listed = crate::succession::parse_successor(&value).and_then(|(_, next)| {
-            self.work[d]
-                .sessions
-                .iter()
-                .find(|s| crate::succession::takes_over(s, next, &key) && s.successor.is_none())
-                .cloned()
-        });
-        let device = self.devices[d].clone();
-        match listed {
-            Some(next) => {
-                self.follow_successor(&device, next, watch);
+        self.after_hand_off(d, &attached, ret, watch);
+    }
+    /// Where a viewer goes whose attach of `attached` on `d` ended after a hand-off.
+    pub(super) fn after_hand_off(
+        &mut self,
+        d: usize,
+        attached: &Session,
+        ret: crate::follow::Return,
+        watch: bool,
+    ) {
+        use crate::follow::Return;
+        match ret {
+            Return::Usual(_) => {}
+            Return::Landed(next) => {
+                self.returned = None;
+                self.returned_from(d, &next);
+                self.set_notice(format!(
+                    "Left {} (handed off)",
+                    session_preview::label(&next)
+                ));
             }
-            None => self.start_following(d, &attached, value, watch),
+            Return::Ended => self.set_notice(format!(
+                "{} handed off; its successor has ended",
+                session_preview::label(attached)
+            )),
+            Return::Follow { from, value } => {
+                let key = runtime_key(&from);
+                let listed = crate::succession::parse_successor(&value).and_then(|(_, next)| {
+                    self.work[d]
+                        .sessions
+                        .iter()
+                        .find(|s| {
+                            crate::succession::takes_over(s, next, &key) && s.successor.is_none()
+                        })
+                        .cloned()
+                });
+                let device = self.devices[d].clone();
+                match listed {
+                    Some(next) => {
+                        self.follow_successor(&device, next, watch);
+                    }
+                    None => self.start_following(d, &from, value, watch),
+                }
+            }
         }
     }
     /// `attached` (on `d`) handed off to the successor `value` names: look it up in the
@@ -432,7 +467,9 @@ impl App {
             let _ = tx.send(resolve(&device, &value, vec![key]));
         });
         self.following = Some((attached.clone(), watch, rx));
-        self.set_notice(format!("following {}…", session_preview::label(attached)));
+        let text = format!("following {}…", session_preview::label(attached));
+        self.handing = Some((Instant::now(), text.clone()));
+        self.set_notice(text);
     }
     /// A background successor lookup answered: follow it, or say why not.
     pub(super) fn poll_following(&mut self) -> bool {
@@ -453,12 +490,13 @@ impl App {
                 }
             }
             crate::follow::Follow::Missing(why) => self.successor_missing(&attached, &why),
-            crate::follow::Follow::Stay => {}
+            crate::follow::Follow::Stay => self.handing = None,
         }
         true
     }
     /// `s` handed off, but its viewer stays: say why.
     pub(super) fn successor_missing(&mut self, s: &Session, why: &str) {
+        self.handing = None;
         let label = session_preview::label(s);
         self.set_notice_as(
             NoticeKind::Warning,

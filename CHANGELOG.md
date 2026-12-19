@@ -2,6 +2,34 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.15
+
+Starting work from one card, pins every viewer shares, hand-offs without a cx screen in between, and no folder-trust question to answer by hand.
+
+### Features
+- **The New card.** `n` on a device's screen and in Files (also `!` Enter in Files, and Enter on a device with nothing selected) opens a card for the folder: its running sessions first (↑ then Enter attaches), then a card per type the device starts and Devcontainer, each with its letter and remembered mode. A letter starts that type at once (a type never started on that device asks its mode once), Shift+letter resumes its last conversation, Tab changes the folder. It replaces the session chooser.
+- **`s` starts a shell** on a device's screen, at once, as `n` did before.
+- **The Shift resume look.** Where the terminal speaks the kitty keyboard protocol, cx turns it on while it has the screen (and off before every attach and on exit), and holding Shift turns the New card and a device's launch keys to the resume look. `CX_KITTY_KEYBOARD=0` turns it off; elsewhere every card shows both letters.
+- **Resuming an open Claude conversation attaches it.** A resume (`C`, `cx claude --continue`) whose conversation is already open in a live cx session attaches that session ("Already open") instead of starting a second one; the CLI prints its id (with `--detach`, `already_open: true`).
+- **Shared pins.** A pin (`P`) is kept by the device that runs the session (`device-pins.json`, by exact runtime identity), so every viewer of that device sees the same pins; the listing carries `pinned_at`. A viewer's own pins move to the device once. A device whose cx is older keeps today's viewer-local pin and says "pinned here only".
+- **Pinned sessions stand out.** A pinned tile wears `✦N` and a violet title and rule; Ctrl+P lists them under `✦ PINNED`.
+- **Viewers switch to a successor in place.** A hand-off (`--replace`) whose successor runs on the same tmux server moves every viewer onto it in place, with a banner, and no cx screen in between; leaving it later lands on its tile.
+- **A successor on another device shows a short card.** A viewer following a successor elsewhere shows a hand-off card ("→ name ² · device") instead of its device screen until it attaches.
+- **cx answers the folder-trust question.** For every Claude and Codex launch, the device answers the agent's folder-trust question once, by its option text, and stops once the input box shows (`trust-answer-v1`). This includes Codex 0.174's "Trust this folder?" screen, which a `--detach` launch could not get past before.
+- **Pins follow handoffs.** When a session hands off (`--replace`) to a successor on the same device and the two name each other, the device moves its pin to the successor, in its place, once. A pin made on the old session after it handed off stays on it.
+
+### Changes
+- Session slot keys start at `d` (`d g q w …`): `s` is the shell key.
+- In Files, `!` `s` starts a shell (it was `!` `n`); `!` `n` opens the New card.
+- Ctrl+P's pin row names `P`, the key that pins (it said `p`, a session slot key).
+- Helpers advertise `pins-v1` and answer `pin_set`; an older helper refuses it explicitly.
+- `--replace`'s JSON carries `"stopped"` when a successor could not take over: `true` when cx stopped it, `false` when it could not (then `cx kill` it).
+
+### Known
+- The duplicate-resume redirect covers Claude only: a Codex, Antigravity or opencode resume of the last conversation can still open a second session on a conversation already open.
+- The Shift resume look has not been checked on a physical terminal yet (fixtures only).
+- A 0.8.14 viewer re-attaches the successor once after you detach from it, until that viewer is updated.
+
 ## v0.8.14
 
 An orchestrator can hand its place to a fresh session, and everyone watching follows.

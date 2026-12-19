@@ -296,12 +296,13 @@ impl App {
                 }
             }
         }
-        let location = if self.view == View::Files {
-            self.browser.as_ref().map(|b| (b.device, b.path.clone()))
-        } else {
-            self.actual_device().map(|d| (d, "~".into()))
-        };
-        if let Some((d, path)) = location {
+        // (Files' card is its folder's; a device's asks where its types start.)
+        if self.view != View::Files {
+            if let Some(d) = self.actual_device() {
+                return self.open_device_card(d);
+            }
+        }
+        if let Some((d, path)) = self.browser.as_ref().map(|b| (b.device, b.path.clone())) {
             self.open_session_chooser(d, path);
         } else {
             self.dialog = Some(Dialog::Device(ChooseDevice::SessionChooser));
@@ -315,9 +316,17 @@ impl App {
         self.dialog = Some(Dialog::SessionChooser(d, path));
         self.dialog_selected = 0;
         self.card_session = None;
+        self.card_open = false;
     }
-    /// A device's `n`: the New card where its keys start (`launch_dir`). A selected
-    /// container session scopes new work to its container's own chooser instead.
+    /// A device's New card (its screen, the hub, Enter on an empty device): no folder is
+    /// decided there, so a type asks where first (`card_launch`), the default
+    /// (`launch_dir`) on top.
+    pub(super) fn open_device_card(&mut self, d: usize) {
+        self.open_session_chooser(d, self.launch_dir(d));
+        self.card_open = true;
+    }
+    /// A device's `n`: its New card (`open_device_card`: the folder comes next). A
+    /// selected container session scopes new work to its container's own chooser instead.
     pub(super) fn open_new_card(&mut self, d: usize) {
         if let Some(scope) = self
             .selected_session()
@@ -330,7 +339,7 @@ impl App {
             return;
         }
         if !self.launch_blocked(d) {
-            self.open_session_chooser(d, self.launch_dir(d));
+            self.open_device_card(d);
         }
     }
     /// The New card's row: sessions running in its folder on `d` (on the host, cx's own
@@ -374,6 +383,8 @@ impl App {
     /// the mode it was last started in there (the device keys' quick launch); Shift
     /// (`resume`) continues its last conversation there instead. A type never started
     /// on the device asks its mode once. Devcontainer opens the device's containers.
+    /// A device's card (`card_open`) asks where first: its folder list (the card's
+    /// default on top), then the same start there (`card_start`); Esc, the card again.
     pub(super) fn card_launch(&mut self, d: usize, path: String, provider: &str, resume: bool) {
         if !self.provider_choices(d).contains(&provider) {
             self.check_providers(d);
@@ -398,8 +409,24 @@ impl App {
         if provider != "container" && self.launch_blocked(d) {
             return;
         }
+        if self.card_open && provider != "container" {
+            let kind = crate::model::agent(provider).map_or("shell", |a| a.id);
+            self.open_where(d, kind, resume);
+            if self.launch_where.is_some() {
+                self.dialog = None;
+                self.card_session = None;
+                self.card_where = Some((d, path));
+                self.card_then = true;
+            }
+            return;
+        }
         self.dialog = None;
         self.card_session = None;
+        self.card_start(d, path, provider, resume);
+    }
+    /// The New card's type starting in `path` (its folder, or the one its folder list
+    /// chose): a shell at once, an agent in its remembered mode (asked once).
+    pub(super) fn card_start(&mut self, d: usize, path: String, provider: &str, resume: bool) {
         match provider {
             "container" => {
                 self.device = d + 1;
@@ -511,6 +538,17 @@ impl App {
         self.where_listings.clear();
         self.request_recent_folders(d);
     }
+    /// Esc on a folder list the New card opened (Tab, or a device's card's type): the
+    /// card again, as it was (a device's card still asks where next).
+    pub(super) fn where_back_to_card(&mut self) {
+        if let Some((d, path)) = self.card_where.take() {
+            self.launch_where = None;
+            self.card_then = false;
+            let open = self.card_open;
+            self.open_session_chooser(d, path);
+            self.card_open = open;
+        }
+    }
     pub(super) fn choose_device(&mut self, purpose: ChooseDevice) {
         if self.device > 0 && purpose != ChooseDevice::Destination {
             self.chosen_device(self.device - 1, purpose);
@@ -546,7 +584,7 @@ impl App {
                 self.device = d + 1;
                 self.open_containers();
             }
-            ChooseDevice::SessionChooser => self.open_session_chooser(d, "~".into()),
+            ChooseDevice::SessionChooser => self.open_device_card(d),
             ChooseDevice::New => {
                 self.check_providers(d);
                 self.work[d].loading = self.send(d, Operation::Sessions);
@@ -580,10 +618,18 @@ impl App {
                     self.dialog = Some(Dialog::DestinationScope(d, self.destination_containers(d)));
                     self.dialog_selected = 0;
                 } else {
-                    self.open_host_browser(d, "~".into());
+                    self.open_host_browser(d, self.destination_dir(d));
                 }
             }
         }
+    }
+    /// Where a destination browser on `d` opens: the folder Files last showed there,
+    /// else its home.
+    pub(super) fn destination_dir(&self, d: usize) -> String {
+        self.file_locations
+            .get(&d)
+            .cloned()
+            .unwrap_or_else(|| "~".into())
     }
     pub(super) fn start_at(&mut self, d: usize, directory: String, provider: String) {
         if !self.provider_choices(d).contains(&provider.as_str()) {
@@ -619,9 +665,9 @@ impl App {
             .or_else(|| self.file_locations.get(&d).cloned())
             .unwrap_or_else(|| "~".into())
     }
-    /// `c x a o` (`C X A O` resume) on a device: the palette asks where first, listing
+    /// `c x a o s` (`C X A O` resume) on a device: the palette asks where first, listing
     /// that device's folders (`where_folders`); its first row is where the keys used to
-    /// start, so `c ⏎` is the old launch.
+    /// start, so `c ⏎` is the old launch. (`agent` is `shell` for a shell.)
     pub(super) fn open_where(&mut self, d: usize, agent: &'static str, resume: bool) {
         if self.launch_blocked(d) || self.agent_missing(d, agent) {
             return;
@@ -751,7 +797,11 @@ impl App {
     /// Ctrl+R while the folder list asks where: the agent's own picker of past
     /// conversations in the selected folder (agy and opencode say where theirs is).
     pub(super) fn where_pick(&mut self) {
-        let Some((d, agent, _)) = self.launch_where.filter(|_| self.card_where.is_none()) else {
+        let Some((d, agent, _)) = self
+            .launch_where
+            .filter(|(_, agent, _)| crate::model::agent(agent).is_some())
+            .filter(|_| self.card_where.is_none() || self.card_then)
+        else {
             return;
         };
         let Some(dir) = self.where_selected_dir() else {
@@ -765,6 +815,8 @@ impl App {
             return;
         }
         self.launch_where = None;
+        self.card_where = None;
+        self.card_then = false;
         self.input = None;
         self.text.clear();
         self.quick_launch_with(d, dir, agent, true, true);
@@ -847,6 +899,7 @@ impl App {
         };
         self.launch_where = None;
         self.card_where = None;
+        self.card_then = false;
         self.input = None;
         self.text.clear();
         self.open_host_browser(d, dir);

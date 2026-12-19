@@ -2617,10 +2617,10 @@ fn backspace_stops_an_outside_agent_through_stop_external() {
     assert!(a.stop_armed.is_none());
 }
 
-/// This device's screen says where its `c x n` start (the folder cx was started in) on
-/// its launch row.
+/// A device's screen is no folder's (its keys ask where): its launch row names none,
+/// not even the folder cx was started in.
 #[test]
-fn this_device_shows_where_launch_keys_start() {
+fn device_screen_names_no_launch_folder() {
     let (tx, _rx) = mpsc::sync_channel(64);
     let mut devices = app().devices;
     let mut remote = devices[0].clone();
@@ -2634,7 +2634,8 @@ fn this_device_shows_where_launch_keys_start() {
     a.open_device(0);
     for (w, h) in [(120, 40), (80, 24)] {
         let text = draw(&a, w, h);
-        assert!(text.contains("robot-arm"), "{w}x{h}\n{text}");
+        assert!(!text.contains("robot-arm"), "{w}x{h}\n{text}");
+        assert!(!text.contains("here ~"), "{w}x{h}\n{text}");
         if std::env::var_os("CX_PRINT").is_some() {
             println!("{w}x{h}\n{text}\n");
         }
@@ -3917,11 +3918,11 @@ fn pinned_tile_shows_the_pin_mark_with_an_ascii_fallback() {
         row[at..].split('│').next().unwrap().to_string()
     };
     assert!(
-        tile(&header("nav 0 01"), "nav 0 01").contains("━━━━"),
+        tile(&header("nav 0 01"), "nav 0 01").contains("────"),
         "{text}"
     );
     assert!(
-        !tile(&header("nav 0 00"), "nav 0 00").contains('━'),
+        !tile(&header("nav 0 00"), "nav 0 00").contains('─'),
         "{text}"
     );
     let ascii = caps::Caps {

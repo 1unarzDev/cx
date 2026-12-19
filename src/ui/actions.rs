@@ -835,18 +835,29 @@ impl App {
                 self.input = None;
                 self.text.clear();
                 let agent = self.launch_where.take();
-                // The New card's folder: the card again, there.
-                if self.card_where.take().is_some() {
-                    self.open_session_chooser(d, dir);
-                } else if let Some((_, agent, resume)) = agent {
-                    self.quick_launch(d, dir, agent, resume);
+                let then = std::mem::take(&mut self.card_then);
+                match (self.card_where.take(), agent) {
+                    // A device's card's type: it starts there, as the card starts it.
+                    (Some(_), Some((_, agent, resume))) if then => {
+                        self.card_start(d, dir, agent, resume)
+                    }
+                    // The New card's folder: the card again, there.
+                    (Some(_), _) => self.open_session_chooser(d, dir),
+                    (None, Some((_, agent, resume))) => self.quick_launch(d, dir, agent, resume),
+                    (None, None) => {}
                 }
             }
             PaletteTarget::LaunchResume(d, dir) => {
                 self.input = None;
                 self.text.clear();
+                let then = std::mem::take(&mut self.card_then);
+                let card = self.card_where.take().is_some();
                 if let Some((_, agent, _)) = self.launch_where.take() {
-                    self.quick_launch(d, dir, agent, true);
+                    if card && then {
+                        self.card_start(d, dir, agent, true);
+                    } else {
+                        self.quick_launch(d, dir, agent, true);
+                    }
                 }
             }
             PaletteTarget::Run => {}
@@ -886,6 +897,7 @@ impl App {
     pub(super) fn open_palette(&mut self, query: &str) {
         self.launch_where = None;
         self.card_where = None;
+        self.card_then = false;
         self.input = Some(Input::Palette);
         self.text = query.to_owned();
         self.rename_cursor = self.text.len();

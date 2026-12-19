@@ -29,7 +29,7 @@ pub(super) enum Tok {
 }
 
 /// Number of identity hues.
-pub(super) const SWATCHES: u8 = 6;
+pub(super) const SWATCHES: u8 = 5;
 
 type Rgb = (u8, u8, u8);
 /// One token row: truecolor dark/light, xterm-256 dark/light, 16-color.
@@ -51,19 +51,19 @@ const fn row(dark: u32, light: u32, x256: (u8, u8), ansi: Option<Color>) -> Row 
     }
 }
 
-/// Identity hues: OKLCH L 0.74 / C 0.10 (dark) and L 0.47 / C 0.11 (light), six
+/// Identity hues: OKLCH L 0.74 / C 0.10 (dark) and L 0.47 / C 0.11 (light), five
 /// calm steps from sage to pink; every one reaches 4.5:1 on #282c34 and #f0f0f0.
 /// None is red, orange or yellow, so a device's letter never reads as an error or a
-/// warning. The 16-color column is the nearest ANSI hue of each swatch (green, cyan,
-/// bright cyan, bright blue, magenta, bright magenta), six distinct slots, so a device
-/// keeps the same hue family at every depth (bright blue: plain blue fails contrast
-/// on dark backgrounds, P9).
+/// warning, and none is violet: violet is the pin's alone (`views::Tok::Pin`), so a
+/// device letter never reads as a pin. The 16-color column is the nearest ANSI hue of
+/// each swatch (green, cyan, bright cyan, bright blue, bright magenta), five distinct
+/// slots, so a device keeps the same hue family at every depth (bright blue: plain
+/// blue fails contrast on dark backgrounds, P9).
 const IDS: [Row; SWATCHES as usize] = [
     row(0xa3b46b, 0x536304, (143, 64), Some(Color::Green)),
     row(0x68bf9b, 0x006d4b, (79, 29), Some(Color::Cyan)),
     row(0x51bcce, 0x006a7d, (74, 30), Some(Color::LightCyan)),
     row(0x79b0e8, 0x215d96, (110, 25), Some(Color::LightBlue)),
-    row(0xaf9ee4, 0x604c91, (146, 61), Some(Color::Magenta)),
     row(0xd692bf, 0x823f6e, (175, 125), Some(Color::LightMagenta)),
 ];
 
@@ -485,6 +485,26 @@ pub(super) fn block_for(title: String, focused: bool, caps: Caps) -> Block<'stat
         .border_set(border_set_for(focused, caps))
         .border_style(border_style)
 }
+/// Overlay frame (dialogs, the New card, sheets): one look for every popup, a
+/// rounded muted edge and the title in bold accent ink. The accent itself is kept for
+/// what is selected inside it, so the frame never competes with the selection.
+pub(super) fn overlay_block(title: String) -> Block<'static> {
+    let c = caps();
+    let title = if title.is_empty() {
+        Line::default()
+    } else {
+        Line::from(Span::styled(
+            format!(" {title} "),
+            tok_for(Tok::Accent, c).add_modifier(Modifier::BOLD),
+        ))
+    };
+    register_title(&title);
+    Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_set(border_set_for(false, c))
+        .border_style(tok_for(Tok::Muted, c))
+}
 /// Panel frame for the current capabilities. `focused` is downgraded while an
 /// overlay owns input, so only the overlay shows the focused treatment.
 pub(super) fn block(title: String, focused: bool) -> Block<'static> {
@@ -744,7 +764,7 @@ mod tests {
         let ansi: BTreeSet<_> = IDS.iter().map(|r| format!("{:?}", r.ansi)).collect();
         assert_eq!(
             (dark.len(), x256.len(), x256l.len(), ansi.len()),
-            (6, 6, 6, 6)
+            (5, 5, 5, 5)
         );
         assert_eq!(swatch_index("laptop"), swatch_index("laptop"));
         let spread: BTreeSet<_> = [

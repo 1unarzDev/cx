@@ -288,8 +288,10 @@ def local():
            '--prompt', 'hello MARK-10', timeout=120)
     took = time.monotonic() - t0
     t = json.loads(r.stdout.splitlines()[0]) if r.stdout else {}
+    # This device answers trust itself (trust-answer-v1, tests/trust_answer_live.py): listed
+    # when the detach saw the question before that answer landed.
     check('detach answers trust and bypass itself', r.returncode == 0
-          and t.get('answered') == ['trust', 'bypass'] and t.get('prompted') is True
+          and t.get('answered') in (['trust', 'bypass'], ['bypass']) and t.get('prompted') is True
           and t.get('yolo') is True, r.stdout + r.stderr)
     check('then types the first prompt', t and until(lambda: 'GOT: hello MARK-10' in screen(t['id'])),
           screen(t['id']) if t else '')
@@ -307,7 +309,7 @@ def local():
     # --normal: trust is still answered, nothing about bypass appears.
     r = cx('claude', '--detach', '--normal', timeout=120)
     t = json.loads(r.stdout.splitlines()[0]) if r.stdout else {}
-    check('--normal: trust answered, no bypass flag', r.returncode == 0 and t.get('answered') == ['trust']
+    check('--normal: trust answered, no bypass flag', r.returncode == 0 and t.get('answered') in (['trust'], [])
           and '--dangerously-skip-permissions' not in (home / 'claude-argv').read_text(), r.stdout + r.stderr)
     if t:
         cx('kill', t['id'], '--yes')

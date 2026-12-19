@@ -37,9 +37,8 @@ impl App {
                 self.input = None;
                 self.text.clear();
                 // The New card's folder list: back to the card, as it was.
-                if let Some((d, path)) = self.card_where.take().filter(|_| mode == Input::Palette) {
-                    self.launch_where = None;
-                    self.open_session_chooser(d, path);
+                if mode == Input::Palette {
+                    self.where_back_to_card();
                 }
                 self.session_rename = None;
                 self.yz.creating = false;

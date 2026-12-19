@@ -990,11 +990,13 @@ fn inspect_observed(
     } else {
         (None, None, None)
     };
+    let switched = prior.is_some() && crate::succession::parse_switched(&options);
     let terminal = terminal_identity(observed, process_start_ticks(observed.server_pid))?;
     Ok(Session {
         successor,
         replaces,
         generation,
+        switched,
         terminal,
         id: if managed { name } else { observed.id.clone() },
         name: display_name,
@@ -1310,6 +1312,7 @@ fn external_terminal(terminal: &crate::adoption::Terminal) -> Option<Session> {
         successor: None,
         replaces: None,
         generation: None,
+        switched: false,
     })
 }
 fn origin(terminal: &crate::adoption::Terminal) -> crate::model::ExternalOrigin {
@@ -2125,6 +2128,24 @@ pub(crate) fn session_panes(session_id: &str) -> Result<Vec<(String, u32)>> {
         })
         .collect())
 }
+/// The managed session (its name, the cx id) that holds pane `pane` (`%N`), and when
+/// that session was created; `None` when the pane is gone or the server is not running.
+pub(crate) fn pane_session(pane: &str) -> Option<(String, u64)> {
+    if !(pane.len() > 1 && pane.starts_with('%') && pane[1..].bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let mut c = tmux(true).ok()?;
+    c.args([
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{session_name} #{session_created}",
+    ]);
+    let out = output(c).ok()?;
+    let (name, created) = out.trim().rsplit_once(' ')?;
+    Some((name.to_string(), created.parse().ok()?))
+}
 /// Stop the exact CX-owned runtime shown at confirmation; preserve external sessions.
 pub fn stop_shell(
     id: &str,
@@ -2288,7 +2309,55 @@ pub fn mark_succession(
 /// `--replace` on this device: point `old` (the caller's own managed session) at its
 /// successor, then detach every client of exactly that session, in one tmux command
 /// on its own server once its terminal generation is checked. It runs on.
-pub fn hand_off(old: &Session, successor: &str) -> Result<()> {
+/// How a hand-off moves the old session's viewers: onto the successor in place, on this
+/// same tmux server (its session id `$N`, and the banner each switched viewer shows), or
+/// (None) by detaching them, so each follows on its own.
+pub struct Switch<'a> {
+    pub to: &'a str,
+    pub banner: &'a str,
+}
+
+/// The terminal (not control-mode) clients of session `sid` on the managed server.
+fn terminal_clients(sid: &str) -> Result<Vec<String>> {
+    let mut c = tmux(true)?;
+    c.args([
+        "list-clients",
+        "-t",
+        sid,
+        "-F",
+        "#{client_control_mode} #{client_name}",
+    ]);
+    Ok(output(c)?
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(control, name)| *control != "1" && !name.is_empty())
+        .map(|(_, name)| name.to_string())
+        .collect())
+}
+
+/// The tmux arguments that move `clients` onto `to`, each with `banner` for a moment
+/// (`-d` from tmux 3.2; older ones show it for their display-time): `;`-joined, for
+/// one command with the mark before them.
+fn switch_chain(clients: &[String], to: &str, banner: &str, timed: bool) -> Vec<String> {
+    let text: String = banner
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .replace('#', "##");
+    let mut out = Vec::new();
+    for c in clients {
+        out.extend([";", "switch-client", "-c", c, "-t", to].map(String::from));
+        out.extend([";", "display-message", "-c", c].map(String::from));
+        if timed {
+            out.extend(["-d", "1500"].map(String::from));
+        }
+        out.push(text.clone());
+    }
+    out
+}
+
+pub fn hand_off(old: &Session, successor: &str, switch: Option<Switch<'_>>) -> Result<()> {
     anyhow::ensure!(
         crate::succession::parse_successor(successor).is_some() && managed_session_name(&old.id),
         "invalid successor"
@@ -2305,16 +2374,63 @@ pub fn hand_off(old: &Session, successor: &str) -> Result<()> {
             && !r.ended()
     });
     anyhow::ensure!(same, "this session changed; nothing handed off");
-    // The mark is the commit point: from here the session has handed off.
-    let mut c = tmux(true)?;
-    c.args([
+    // The mark is the commit point: from here the session has handed off. Viewers on
+    // this server move onto the successor in the same tmux command, with no frame of
+    // anything else between.
+    let sid = t.session_id.as_str();
+    let mut args: Vec<String> = [
         "set-option",
         "-t",
-        &t.session_id,
+        sid,
         crate::succession::SUCCESSOR,
-    ])
-    .arg(successor);
-    output(c)?;
+        successor,
+    ]
+    .map(String::from)
+    .to_vec();
+    if let Some(sw) = &switch {
+        anyhow::ensure!(
+            sw.to.starts_with('$') && sw.to[1..].bytes().all(|b| b.is_ascii_digit()),
+            "invalid successor session"
+        );
+        let clients = terminal_clients(sid).unwrap_or_default();
+        args.extend(
+            [
+                ";",
+                "set-option",
+                "-t",
+                sid,
+                crate::succession::HANDOFF,
+                "switch",
+            ]
+            .map(String::from),
+        );
+        args.extend(switch_chain(
+            &clients,
+            sw.to,
+            sw.banner,
+            tmux_at_least(3, 2),
+        ));
+    }
+    let mut c = tmux(true)?;
+    c.args(&args);
+    if let Err(e) = output(c) {
+        // A client that left meanwhile fails its switch; the mark before it stands.
+        let marked = field(true, sid, &format!("#{{{}}}", crate::succession::SUCCESSOR))
+            .is_ok_and(|v| v.trim() == successor);
+        anyhow::ensure!(marked, "{e:#}; nothing handed off");
+    }
+    if let Some(sw) = switch {
+        // One that attached meanwhile moves now.
+        let late = terminal_clients(sid).unwrap_or_default();
+        if !late.is_empty() {
+            let mut c = tmux(true)?;
+            c.args(&switch_chain(&late, sw.to, sw.banner, tmux_at_least(3, 2))[1..]);
+            if let Err(e) = output(c) {
+                eprintln!("cx: handed off, but a viewer was not moved ({e:#})");
+            }
+        }
+        return Ok(());
+    }
     // Then its clients, if any (`detach-client` with none fails: "no current client").
     let detach = format!("detach-client -s ={}", old.id);
     let mut c = tmux(true)?;
@@ -3976,6 +4092,7 @@ fn create_with_permissions(
         successor: None,
         replaces: None,
         generation: None,
+        switched: false,
     };
     // Persist intent before starting: an interrupted helper response must never lose the launcher identity.
     // No fsync for these records: they describe a running terminal only, and no terminal outlives
@@ -4155,6 +4272,8 @@ fn create_with_permissions(
         return Err(error.context("terminal unavailable during startup"));
     }
     phase("record");
+    // The folder-trust question is answered here, on the device, for every viewer.
+    crate::trust_answer::spawn(&session);
     Ok(session)
 }
 /// opencode's inline cli config for cx's sessions (`OPENCODE_CLI_CONFIG_CONTENT`).
@@ -7389,6 +7508,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             successor: None,
             replaces: None,
             generation: None,
+            switched: false,
         };
         assert_eq!(
             current_session_name(&session, "codex", "/projects/cx"),

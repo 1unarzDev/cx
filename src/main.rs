@@ -30,6 +30,7 @@ mod syntax_preview;
 mod terminal_preview;
 mod transfers;
 mod transport;
+mod trust_answer;
 mod ui;
 mod update;
 mod volumes;
@@ -230,6 +231,20 @@ enum Cmd {
         #[arg(short, long)]
         device: Option<String>,
     },
+    /// Type TEXT, then Enter, into an idle Claude session of this device (exact id), whoever started it.
+    ///
+    /// Refused, with nothing typed, unless it is a Claude session of this device's cx run
+    /// by this user, idle (not running, not on a question), nobody typed into it in the
+    /// last few seconds, no draft in its input box, and not this terminal itself. Prints
+    /// one JSON line, `{"sent": true|false, "why": null|"reason"}`; exit 0 when sent, 1
+    /// when refused.
+    Resume {
+        /// The exact session id (`cx sessions`); names never select.
+        id: String,
+        /// What to type.
+        #[arg(default_value = agent_control::RESUME_TEXT)]
+        text: String,
+    },
     /// What a session is doing. One you started with --detach: a digest of its agent's
     /// own log (prompts, what it said, tool calls and results; a call still running is
     /// marked), ending with a cursor. Any other session: its screen as plain text.
@@ -385,9 +400,14 @@ enum Cmd {
         #[arg(long)]
         device: Option<String>,
     },
+    /// The sessions as a JSON array (each with `launched_by`: who started it with
+    /// --detach, or null).
     Sessions {
         #[arg(long)]
         device: Option<String>,
+        /// JSON (as without it).
+        #[arg(long)]
+        json: bool,
     },
     New {
         #[arg(long)]
@@ -456,6 +476,11 @@ enum Cmd {
     },
     #[command(hide = true)]
     Helper,
+    /// The device-side watcher that answers an agent's folder-trust question.
+    #[command(hide = true)]
+    TrustAnswer {
+        payload: String,
+    },
     #[command(hide = true)]
     ContainerRun {
         payload: String,
@@ -703,6 +728,9 @@ fn info() -> Result<serde_json::Value> {
     caps.push("session-log-v1");
     caps.push(succession::CAPABILITY);
     caps.push("pins-v1");
+    if trust_answer::enabled() {
+        caps.push(trust_answer::CAPABILITY);
+    }
     let (claude_accounts, claude_account_default) = sessions::claude_accounts();
     // A relay that needs sudo can only move a terminal where a password prompt reaches
     // it: a viewer on this device. A helper reached over SSH has none, so a remote
@@ -1603,6 +1631,7 @@ fn run() -> Result<()> {
             println!("{}", containers::local_wheel_owner(&id)?);
             Ok(())
         }
+        Some(Cmd::TrustAnswer { payload }) => trust_answer::run(&payload),
         Some(Cmd::ContainerRun { payload }) => containers::run_payload(&payload),
         Some(Cmd::Containers { device: d }) => {
             println!(
@@ -2066,6 +2095,7 @@ fn run() -> Result<()> {
             force,
             device,
         }) => agent_control::send(&id, text, file, keys, no_enter, device, dry_run, force),
+        Some(Cmd::Resume { id, text }) => agent_control::resume(&id, Some(text)),
         Some(Cmd::Read {
             id,
             lines,
@@ -2264,8 +2294,10 @@ fn run() -> Result<()> {
             );
             Ok(())
         }
-        Some(Cmd::Sessions { device: d }) => {
-            println!("{}", transport::request(&device(d)?, Operation::Sessions)?);
+        Some(Cmd::Sessions { device: d, json: _ }) => {
+            let d = device(d)?;
+            let listing = transport::request(&d, Operation::Sessions)?;
+            println!("{}", agent_control::with_launchers(&d, listing));
             Ok(())
         }
         Some(Cmd::New {

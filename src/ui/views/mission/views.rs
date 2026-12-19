@@ -1483,7 +1483,7 @@ pub(super) fn launch_panel(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) ->
     } else if y < r.bottom() {
         group(&mut y);
         // Nothing runs and there is room: the launch keys as cards (each agent in its
-        // own colour, its key on the frame), where they start under them.
+        // own colour, its key on the frame).
         let rest = ni + nr + nf + groups;
         let cards = (idle && !cx.touch() && r.height >= 4 + rest)
             .then(|| launch_cards(cx, buf, cx0, y, right, d))
@@ -1493,14 +1493,9 @@ pub(super) fn launch_panel(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) ->
         if let Some(h) = cards {
             label(buf, y + 1, verb);
             y += h;
-            if start_hint(cx, buf, cx0.saturating_sub(1), y, right, d) > 0 {
-                y += 1;
-            }
         } else {
             label(buf, y, verb);
-            let x = launch_keys(cx, buf, cx0, y, r.right(), d, cx.key_style());
-            // Where its keys start.
-            start_hint(cx, buf, x, y, right, d);
+            launch_keys(cx, buf, cx0, y, r.right(), d, cx.key_style());
             y += 1;
         }
     }
@@ -1636,7 +1631,7 @@ pub(super) fn launch_panel(cx: &Cx, buf: &mut Buffer, r: Rect, d: &LabDevice) ->
 
 /// What a device's launch keys show: each agent `d` offers, a shell (`s`) and the New
 /// card (`n`), as (key, id, word, colour, tap verb). While Shift is held (kitty keyboard
-/// protocol) the resume look: each agent's capital in the resume hue, as Shift+letter
+/// protocol) the resume look: each agent's capital (in its own hue: the word says resume), as Shift+letter
 /// resumes; the shell, with nothing to resume, faint. (Each agent's word is its name as
 /// people say it: `antigravity`, not `agy`.)
 fn launch_items(cx: &Cx, d: &LabDevice) -> Vec<(String, &'static str, String, Tok, &'static str)> {
@@ -1649,7 +1644,7 @@ fn launch_items(cx: &Cx, d: &LabDevice) -> Vec<(String, &'static str, String, To
                     a.resume_key.to_string(),
                     a.id,
                     a.label.to_lowercase(),
-                    Tok::Mesh,
+                    tok,
                     "resume",
                 )
             } else {
@@ -2234,23 +2229,8 @@ fn new_row(cx: &Cx, buf: &mut Buffer, x: u16, y: u16, right: u16, d: &LabDevice)
         let verb = if cx.c.shift { "resume" } else { "start" };
         cx.put(buf, x + 1, y, lw, verb, cx.ink(Tok::Muted, 0.8));
     }
-    let x = launch_keys(cx, buf, x + 1 + lw, y, right, d, cx.key_style());
-    start_hint(cx, buf, x, y, right, d);
-}
-
-/// `here ~/proj/foo` from `x`, quiet: where `d`'s launch keys start, left-cut to the
-/// room before `right` (nothing for the home, or under ten columns). Returns its width.
-fn start_hint(cx: &Cx, buf: &mut Buffer, x: u16, y: u16, right: u16, d: &LabDevice) -> u16 {
-    if d.start == "~" {
-        return 0;
-    }
-    let room = right.saturating_sub(x + 1);
-    if room < 10 {
-        return 0;
-    }
-    let w = cx.put(buf, x + 1, y, 5, "here ", cx.ink(Tok::Muted, 0.7));
-    let path = super::fit_left(&d.start, usize::from(room - w), cx.uni());
-    1 + w + cx.put(buf, x + 1 + w, y, room - w, &path, cx.ink(Tok::Muted, 0.95))
+    // (No folder beside them: a device's screen is no folder's, its keys ask where.)
+    launch_keys(cx, buf, x + 1 + lw, y, right, d, cx.key_style());
 }
 
 fn edge_kind(cx: &Cx, e: &LabEdge) -> (String, Tok) {
@@ -2829,7 +2809,8 @@ pub(super) fn send_to(cx: &Cx, buf: &mut Buffer, a: Rect) {
     let mut x = r.x + 2;
     let y = r.y + 1;
     x += cx.put(buf, x, y, 6, "send ", cx.ink(Tok::Fg, 0.9));
-    let room = r.right().saturating_sub(x + 30);
+    let hint = "pick a device, then its folder";
+    let room = r.right().saturating_sub(x + 4 + hint.len() as u16 + 2);
     x += cx.put(
         buf,
         x,
@@ -2840,13 +2821,7 @@ pub(super) fn send_to(cx: &Cx, buf: &mut Buffer, a: Rect) {
     );
     cx.put(buf, x, y, 4, " to", cx.ink(Tok::Fg, 0.9));
     if cx.size() >= Size::S {
-        cx.put_r(
-            buf,
-            r.right() - 2,
-            y,
-            "press a device letter",
-            cx.st(Tok::Muted),
-        );
+        cx.put_r(buf, r.right() - 2, y, hint, cx.st(Tok::Muted));
     }
     let band = Rect::new(r.x, y + 2, r.width, gh);
     nebula::draw(cx, buf, band, &f.device, &f.device, false, 0);
@@ -4534,9 +4509,9 @@ fn help(cx: &Cx, buf: &mut Buffer, r: Rect) {
                     (
                         k("s"),
                         if wide {
-                            "then a letter: send to that device"
+                            "send to a device, then pick its folder"
                         } else {
-                            "then a letter: send"
+                            "send to a device"
                         },
                     ),
                     (k("y"), "copy the path"),

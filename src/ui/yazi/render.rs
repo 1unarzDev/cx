@@ -865,7 +865,17 @@ fn status(p: &mut Pen, t: &Theme, r: Rect, s: &Status, keys: &mut Vec<(Rect, cha
     // Nothing to report: how to get out (each part taps as its key).
     if mid.is_none() {
         let sep = if look.unicode { " · " } else { " | " };
-        let parts = [('q', "q back"), ('H', "H hub"), ('~', "~ help")];
+        // (`e` sends what is selected, else the hovered entry, to another device.)
+        let send = if look.unicode {
+            "e send to…"
+        } else {
+            "e send to..."
+        };
+        let mut parts = vec![('q', "q back")];
+        if s.len > 0 {
+            parts.push(('e', send));
+        }
+        parts.extend([('H', "H hub"), ('~', "~ help")]);
         let room = end.saturating_sub(x + 2) as usize;
         let fits = (1..=parts.len()).rev().find(|&n| {
             parts[..n].iter().map(|(_, l)| width(l)).sum::<usize>() + (n - 1) * 3 <= room

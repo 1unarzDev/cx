@@ -61,8 +61,8 @@ impl From<&App> for ViewModel {
                 .map(|(d, agent, resume)| {
                     // (The New card's folder: no agent chosen yet.)
                     let (agent, resume) = match app.card_where {
-                        Some(_) => ("new session", false),
-                        None => (agent, resume),
+                        Some(_) if !app.card_then => ("new session", false),
+                        _ => (agent, resume),
                     };
                     let verb = if resume { "resume " } else { "" };
                     // (The agent as people call it: `antigravity`, not `agy`.)
@@ -74,7 +74,7 @@ impl From<&App> for ViewModel {
                         format!("{verb}{agent} on {} in", safe_label(&app.devices[d].name))
                     }
                 }),
-            palette_pick: app.card_where.is_none()
+            palette_pick: (app.card_where.is_none() || app.card_then)
                 && app.launch_where.is_some_and(|(_, agent, _)| {
                     crate::model::agent(agent).is_some_and(|a| a.resume_pick.is_some())
                 }),
@@ -373,14 +373,6 @@ fn devices(app: &App) -> Vec<LabDevice> {
                     .iter()
                     .map(|p| safe_label(&tilde(p, &d.account, d.target.is_none())))
                     .collect(),
-                start: match app.launch_dir(i) {
-                    home if home == "~" => home,
-                    dir => {
-                        let dir = crate::files::decode_path(&dir)
-                            .map_or(dir, |p| p.to_string_lossy().into_owned());
-                        safe_label(&tilde(&dir, &d.account, d.target.is_none()))
-                    }
-                },
                 outside: app.outside_count(i),
                 outside_open: app.outside_open == Some(i),
             }

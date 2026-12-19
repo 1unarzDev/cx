@@ -34,28 +34,71 @@ pub fn not_a_viewer_device(device: &str) -> String {
 }
 pub const LOOP: &str = "its successors lead back to it";
 
-/// After an attach of `attached` on `d` returned: where its viewer goes now.
-pub fn follow(d: &Device, attached: &Session) -> Follow {
-    match successor_of(d, attached).0 {
-        Some(value) => resolve(d, &value, vec![runtime_key(attached)]),
-        None => Follow::Stay,
-    }
+/// Where a viewer is once its attach of a session ended, from that device's listing.
+#[derive(Debug)]
+pub enum Return {
+    /// No hand-off while attached: return as usual (whether it still runs, if known).
+    Usual(Option<bool>),
+    /// It handed off and moved this viewer in place onto this session (or on along a
+    /// chain), which the viewer has now left on purpose: land there, attach nothing.
+    Landed(Box<Session>),
+    /// Moved in place onto a successor that has since ended: return as usual.
+    Ended,
+    /// Detached by the hand-off of `from` (the attached session, or the one it was
+    /// moved onto) to a successor on another server: follow `value` from there.
+    Follow { from: Box<Session>, value: String },
 }
 
-/// After an attach of `attached` on `d` returned, from one lookup on `d`: the successor
-/// it handed off to meanwhile (its `@cx_successor`, for [`resolve`]), and whether it
-/// still runs (None: not known, the lookup failed).
-pub fn successor_of(d: &Device, attached: &Session) -> (Option<String>, Option<bool>) {
-    if attached.external {
-        return (None, None);
+/// After an attach of `attached` ended, by `listing` (its device's sessions now): where
+/// its viewer is. In-place hand-offs (`switched`) carried the viewer's tmux client along;
+/// the first that did not (or none at all) tells whether it detached on its own.
+pub fn after_return(listing: &[Session], attached: &Session) -> Return {
+    let key = runtime_key(attached);
+    let Some(now) = listing.iter().find(|s| runtime_key(s) == key) else {
+        return Return::Usual(Some(false));
+    };
+    let Some(value) = follows(attached, now) else {
+        return Return::Usual(Some(true));
+    };
+    let (mut cur, mut value) = (now, value.to_owned());
+    let mut seen = vec![key];
+    for _ in 0..CHAIN_MAX {
+        if !cur.switched {
+            return Return::Follow {
+                from: Box::new(cur.clone()),
+                value,
+            };
+        }
+        let Some((_, next)) = parse_successor(&value) else {
+            break;
+        };
+        if seen.iter().any(|k| k == next) {
+            break;
+        }
+        let from = runtime_key(cur);
+        let Some(found) = listing.iter().find(|s| takes_over(s, next, &from)) else {
+            return Return::Ended;
+        };
+        seen.push(next.to_owned());
+        match &found.successor {
+            Some(v) => (cur, value) = (found, v.clone()),
+            None => return Return::Landed(Box::new(found.clone())),
+        }
     }
-    let Ok(now) = crate::agent_control::find(d, &attached.id) else {
-        return (None, None);
-    };
-    let Some(now) = now.filter(|n| runtime_key(n) == runtime_key(attached)) else {
-        return (None, Some(false));
-    };
-    (follows(attached, &now).map(str::to_owned), Some(true))
+    Return::Ended
+}
+
+/// Device `d`'s sessions now, for [`after_return`] (None: not known).
+pub fn listed(d: &Device) -> Option<Vec<Session>> {
+    serde_json::from_value(transport::request(d, Operation::Sessions).ok()?).ok()
+}
+
+/// After an attach of `attached` on `d` returned: where its viewer goes now.
+pub fn follow(d: &Device, attached: &Session) -> Follow {
+    match listed(d).map(|l| after_return(&l, attached)) {
+        Some(Return::Follow { from, value }) => resolve(d, &value, vec![runtime_key(&from)]),
+        _ => Follow::Stay,
+    }
 }
 
 /// The devices a successor's device id can name, from `from` (where the old session
@@ -198,18 +241,12 @@ impl Replacing {
                     Some(n) => format!("{} did not report itself ready within {} s", n.id, n.secs),
                     None => format!("{e:#}"),
                 };
-                out["error"] = serde_json::json!(format!(
-                    "nothing handed off: {why}; {}; the viewers stay here",
-                    stopped(d, &s.id)
-                ));
+                not_handed_off(out, &why, &s.id, stop(d, &s.id));
                 return;
             }
         }
         if let Err(e) = self.mark(d, s).and_then(|()| self.hand_off(d, &s.id)) {
-            out["error"] = serde_json::json!(format!(
-                "nothing handed off: {e:#}; {}; the viewers stay here",
-                stopped(d, &s.id)
-            ));
+            not_handed_off(out, &format!("{e:#}"), &s.id, stop(d, &s.id));
             return;
         }
         out["moved"] = serde_json::json!(true);
@@ -261,19 +298,61 @@ impl Replacing {
             anyhow::bail!("hand-off failed (CX_TEST_HANDOFF_FAIL)");
         }
         let s = crate::agent_control::find(d, id)?.context("the new session ended")?;
+        let banner = format!(
+            "↻ handed off → {}{}",
+            s.name,
+            crate::succession::mark(s.generation, false)
+        );
+        let to = s.terminal.as_ref().map(|t| t.session_id.clone());
+        let switch = match (same_server(&self.old, &s), &to) {
+            (true, Some(to)) => Some(crate::sessions::Switch {
+                to,
+                banner: &banner,
+            }),
+            _ => None,
+        };
         crate::sessions::hand_off(
             &self.old,
             &successor_value(&self.device_id, &runtime_key(&s)),
+            switch,
         )
     }
 }
 
-/// Stop the successor `id` that could not take over, and say how that went.
-fn stopped(d: &Device, id: &str) -> String {
-    match stop(d, id) {
-        Ok(()) => format!("{id} was stopped"),
-        Err(why) => format!("{id} could not be stopped ({why:#})"),
+/// Whether `b` runs on the very tmux server `a` does (one machine, one boot, one server
+/// instance): then a hand-off moves `a`'s viewers onto `b` in place.
+fn same_server(a: &Session, b: &Session) -> bool {
+    // Debug builds only: the cross-server path (viewers detach and follow), for
+    // tests/succession_pty.py, whose devices all share one server.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("CX_TEST_HANDOFF_DETACH").is_some() {
+        return false;
     }
+    match (&a.terminal, &b.terminal) {
+        (Some(x), Some(y)) => {
+            a.boot_id == b.boot_id
+                && !a.external
+                && !b.external
+                && x.server_pid == y.server_pid
+                && x.server_start == y.server_start
+        }
+        _ => false,
+    }
+}
+
+/// The launch's JSON `out` when the successor `id` could not take over (`why`) and
+/// was then stopped (`stop`'s outcome): `"moved": false`, `"stopped"` for machines,
+/// and the `"error"` saying both.
+fn not_handed_off(out: &mut serde_json::Value, why: &str, id: &str, stop: Result<()>) {
+    let stopped = match &stop {
+        Ok(()) => format!("{id} was stopped"),
+        Err(e) => format!("{id} could not be stopped ({e:#})"),
+    };
+    out["moved"] = serde_json::json!(false);
+    out["stopped"] = serde_json::json!(stop.is_ok());
+    out["error"] = serde_json::json!(format!(
+        "nothing handed off: {why}; {stopped}; the viewers stay here"
+    ));
 }
 
 /// Stop the session `id` this launch just created on `d`, by that exact id.
@@ -341,6 +420,74 @@ mod tests {
         // session's own device, where the runtime key still has to match.
         let legacy = device("laptop", Some("laptop"));
         assert_eq!(ids(candidates(&legacy, "mz:a", "mh:a", all)), ["laptop"]);
+    }
+
+    #[test]
+    fn a_successor_that_could_not_take_over_reports_whether_it_was_stopped() {
+        let mut out = serde_json::json!({"id": "cx-b", "moved": false});
+        not_handed_off(&mut out, "not ready", "cx-b", Ok(()));
+        assert_eq!(out["stopped"], true);
+        assert_eq!(out["moved"], false);
+        assert_eq!(out["id"], "cx-b");
+        assert!(out["error"].as_str().unwrap().contains("cx-b was stopped"));
+        not_handed_off(&mut out, "not ready", "cx-b", Err(anyhow::anyhow!("gone")));
+        assert_eq!(out["stopped"], false);
+        assert!(out["error"]
+            .as_str()
+            .unwrap()
+            .contains("could not be stopped (gone)"));
+    }
+
+    /// A viewer moved in place along switched hand-offs is on the last of them: leaving
+    /// it lands there. A hand-off that detached it is followed; an ended one returns.
+    #[test]
+    fn a_return_after_in_place_hand_offs_lands_where_the_viewer_was() {
+        let a = session("1");
+        let mut b = session("2");
+        let mut c = session("3");
+        let mut a2 = a.clone();
+        let link = |from: &mut Session, to: &mut Session, switched: bool| {
+            from.successor = Some(successor_value("m:a", &runtime_key(to)));
+            from.switched = switched;
+            to.replaces = Some(runtime_key(from));
+        };
+        link(&mut a2, &mut b, true);
+        // No hand-off: as usual; gone: ended.
+        assert!(matches!(
+            after_return(std::slice::from_ref(&a), &a),
+            Return::Usual(Some(true))
+        ));
+        assert!(matches!(after_return(&[], &a), Return::Usual(Some(false))));
+        // Switched to B, then left B: land on B, never re-attach it.
+        let got = after_return(&[a2.clone(), b.clone()], &a);
+        assert!(matches!(&got, Return::Landed(s) if s.id == b.id), "{got:?}");
+        // B ended since: return as usual.
+        assert!(matches!(after_return(&[a2.clone()], &a), Return::Ended));
+        // Detached (another server): follow from A.
+        let mut a3 = a2.clone();
+        a3.switched = false;
+        let got = after_return(&[a3, b.clone()], &a);
+        assert!(
+            matches!(&got, Return::Follow { from, .. } if from.id == a.id),
+            "{got:?}"
+        );
+        // On along a chain: A switched to B, B detached to C on another server.
+        let mut b2 = b.clone();
+        link(&mut b2, &mut c, false);
+        let got = after_return(&[a2.clone(), b2.clone(), c.clone()], &a);
+        assert!(
+            matches!(&got, Return::Follow { from, .. } if from.id == b.id),
+            "{got:?}"
+        );
+        // ... or switched to C as well: land on C.
+        b2.switched = true;
+        let got = after_return(&[a2.clone(), b2, c.clone()], &a);
+        assert!(matches!(&got, Return::Landed(s) if s.id == c.id), "{got:?}");
+        // Attached after the hand-off (to watch it): as usual.
+        assert!(matches!(
+            after_return(&[a2.clone(), b], &a2),
+            Return::Usual(Some(true))
+        ));
     }
 
     #[test]

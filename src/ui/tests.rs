@@ -3,6 +3,7 @@ use ratatui::backend::TestBackend;
 mod container_agent_tests;
 mod dead_tests;
 mod nav_tests;
+mod palette_capture;
 mod places_tests;
 mod workspace_tests;
 fn app() -> App {
@@ -669,12 +670,16 @@ fn network_numeric_order_stale_port_and_linklocal_enrollment() {
 }
 #[test]
 fn new_session_shortcut_chooses_before_launching_at_home() {
-    // `s` on a device starts a shell in its home at once (two keys from the hub);
-    // `n` opens the New card there instead, and starts nothing.
+    // A device's screen is no folder's: `s` asks where first (its home on top), and
+    // `⏎` there starts the shell; `n` opens the New card there instead, starting nothing.
     let (mut a, rx) = queued_app();
     a.device = 2;
     a.view = View::Work;
     press(&mut a, 's');
+    assert_eq!(a.launch_where, Some((1, "shell", false)));
+    assert!(a.input == Some(Input::Palette));
+    assert!(nothing_launched(&rx), "the folder comes first");
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(a.view == View::Work);
     assert!(a.dialog.is_none());
     assert!(a.browser.is_none());
@@ -682,7 +687,123 @@ fn new_session_shortcut_chooses_before_launching_at_home() {
     a.creating = false;
     press(&mut a, 'n');
     assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(1, p)) if p == "~"));
-    assert!(!rx.try_iter().any(|t| matches!(t.op, Operation::Create(_))));
+    assert!(nothing_launched(&rx));
+}
+/// The device screen's New card decides no folder: its letters (and Enter) ask where
+/// first, Esc there brings the card back, and the mode step follows the folder.
+#[test]
+fn device_card_types_ask_where_and_esc_returns_to_the_card() {
+    let (mut a, rx) = queued_app();
+    a.here = Some("/work/proj".into());
+    a.open_device(0);
+    let _ = rx.try_iter().count();
+    press(&mut a, 'n');
+    assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(0, p)) if p == "/work/proj"));
+    let text = capture_app(&a, 100);
+    assert!(text.contains("folder next"), "{text}");
+    // `c`: the folder list (the card's default on top), nothing started.
+    press(&mut a, 'c');
+    assert!(a.dialog.is_none());
+    assert_eq!(a.launch_where, Some((0, "claude", false)));
+    assert!(nothing_launched(&rx));
+    assert!(capture_app(&a, 100).contains("claude in"));
+    // Esc: the card again, still asking where next.
+    a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(0, p)) if p == "/work/proj"));
+    assert!(a.launch_where.is_none());
+    press(&mut a, 'c');
+    assert_eq!(a.launch_where, Some((0, "claude", false)));
+    // `⏎` on the top row: claude's mode, once, for that folder.
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(&a.dialog, Some(Dialog::Permissions(0, p, provider, false, false)) if p == "/work/proj" && provider == "claude"),
+        "{:?}",
+        a.dialog.as_ref().map(|_| ())
+    );
+    assert!(nothing_launched(&rx));
+    a.dialog = None;
+    // A shell from the card: where, then at once; its Shift still has nothing to resume.
+    press(&mut a, 'n');
+    press(&mut a, 'S');
+    assert!(a.notice.contains("nothing to resume"), "{}", a.notice);
+    assert!(a.launch_where.is_none());
+    press(&mut a, 's');
+    assert_eq!(a.launch_where, Some((0, "shell", false)));
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let (d, _, c) = launched(&rx);
+    assert_eq!(
+        (d, c.provider.as_str(), c.directory.as_str()),
+        (0, "shell", "/work/proj")
+    );
+    a.creating = false;
+    // Tab on the card picks its folder: the card there, now decided (letters start).
+    press(&mut a, 'n');
+    a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(a.card_where.is_some());
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(0, p)) if p == "/work/proj"));
+    assert!(!capture_app(&a, 100).contains("folder next"));
+    press(&mut a, 's');
+    assert_eq!(launched(&rx).2.directory, "/work/proj");
+    a.creating = false;
+    // Enter on an empty device's screen: the same card, asking where.
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(a.dialog, Some(Dialog::SessionChooser(0, _))));
+    assert!(a.card_open);
+}
+/// Files' New card is its folder's: a letter starts there at once.
+#[test]
+fn files_card_still_starts_in_the_browser_folder() {
+    let (mut a, rx) = file_app();
+    a.here = Some("/work/proj".into());
+    let _ = rx.try_iter().count();
+    a.session_shortcut();
+    assert!(matches!(&a.dialog, Some(Dialog::SessionChooser(0, p)) if p == "/files"));
+    assert!(!capture_app(&a, 100).contains("folder next"));
+    press(&mut a, 's');
+    assert!(a.launch_where.is_none() && a.input.is_none());
+    let (d, _, c) = launched(&rx);
+    assert_eq!(
+        (d, c.provider.as_str(), c.directory.as_str()),
+        (0, "shell", "/files")
+    );
+}
+/// Files' `e`: the send sheet (what is selected, else the hovered entry) says the
+/// folder comes next; a device letter opens that device's last Files folder, whose
+/// status line says Enter sends there.
+#[test]
+fn files_send_key_is_shown_and_opens_the_devices_last_folder() {
+    let (mut a, _rx) = file_app();
+    a.file_locations.insert(1, "/srv/drop".into());
+    let text = capture_app(&a, 120);
+    assert!(text.contains("e send to"), "{text}");
+    // Nothing marked: the hovered entry.
+    press(&mut a, 'e');
+    assert!(a.send_pick);
+    let text = capture_app(&a, 120);
+    assert!(text.contains("send alpha.txt to"), "{text}");
+    assert!(text.contains("pick a device, then its folder"), "{text}");
+    press(&mut a, 'p');
+    assert!(!a.send_pick);
+    assert!(a.destination_active);
+    let b = a.browser.as_ref().unwrap();
+    assert_eq!((b.device, b.path.as_str()), (1, "/srv/drop"));
+    assert_eq!(a.clipboard.as_ref().unwrap().entries[0].name, "alpha.txt");
+    let text = capture_app(&a, 120);
+    assert!(
+        text.contains("⏎ sends alpha.txt here · Esc cancels"),
+        "{text}"
+    );
+    // A device Files never showed: its home.
+    let (mut a, _rx) = file_app();
+    press(&mut a, 'e');
+    press(&mut a, 'p');
+    assert_eq!(a.browser.as_ref().unwrap().path, "~");
+    // An empty folder has nothing to send.
+    let (mut a, _rx) = file_app();
+    a.browser.as_mut().unwrap().entries.clear();
+    press(&mut a, 'e');
+    assert!(!a.send_pick);
 }
 #[test]
 fn palette_files_always_asks_for_execution_device() {
@@ -2457,8 +2578,11 @@ fn session_chooser_device_focus_never_inherits_other_browser_or_search() {
     assert_eq!(a.dialog_selected, 1);
     press(&mut a, 'h');
     assert_eq!(a.dialog_selected, 0);
-    // A type never launched here asks its mode once (the card has no picker step).
+    // A device's card asks where first (the default on top), then a type never
+    // launched here asks its mode once (the card has no picker step).
     press(&mut a, 'x');
+    assert_eq!(a.launch_where, Some((1, "codex", false)));
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
         matches!(&a.dialog,Some(Dialog::Permissions(1,path,provider,false,false)) if path=="~" && provider=="codex")
     );
@@ -2520,6 +2644,7 @@ fn session_chooser_hides_unavailable_profiles_and_preserves_selection_on_check()
     press(&mut a, 'c');
     assert!(matches!(a.dialog, Some(Dialog::SessionChooser(..))));
     press(&mut a, 'x');
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
         matches!(a.dialog, Some(Dialog::Permissions(_, _, ref p, false, false)) if p == "codex")
     );
@@ -7816,8 +7941,8 @@ fn launched(rx: &mpsc::Receiver<Task>) -> (usize, bool, CreateSession) {
         })
         .expect("nothing launched")
 }
-/// An agent key, then `⏎` on the first row of the folder list it opens (the folder
-/// the key started in before v0.6.1); a shell key starts at once.
+/// A type's key, then `⏎` on the first row of the folder list it opens (the folder
+/// the key started in before v0.6.1; a shell's too since 0.8.16).
 fn launch_key(a: &mut App, c: char) {
     press(a, c);
     if a.launch_where.is_some() {
@@ -7876,7 +8001,7 @@ fn c_x_s_start_where_cx_was_started_on_this_device_in_the_last_mode() {
     // Started outside any folder (no `here`): the home.
     a.creating = false;
     a.here = None;
-    press(&mut a, 's');
+    launch_key(&mut a, 's');
     assert_eq!(launched(&rx).2.directory, "~");
 }
 
@@ -7887,7 +8012,7 @@ fn device_keys_start_in_here_locally_and_in_the_last_files_folder_remotely() {
     // The remote: home until Files has shown a folder there.
     a.open_device(1);
     let _ = rx.try_iter().count();
-    press(&mut a, 's');
+    launch_key(&mut a, 's');
     assert_eq!(launched(&rx).2.directory, "~");
     a.creating = false;
     a.file_locations.insert(1, "/srv/app".into());

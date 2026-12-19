@@ -474,7 +474,7 @@ impl App {
             Dialog::DestinationScope(d, containers) => {
                 if self.dialog_selected == 0 {
                     self.dialog = None;
-                    self.open_host_browser(d, "~".into());
+                    self.open_host_browser(d, self.destination_dir(d));
                 } else if let Some(c) = containers.get(self.dialog_selected - 1).cloned() {
                     self.dialog = None;
                     self.open_scoped_browser(d, c.folder.clone(), Some(c.scope()));

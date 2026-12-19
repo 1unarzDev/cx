@@ -5,7 +5,7 @@ description: Start and drive other agent sessions (Claude, Codex, shells) throug
 
 # Orchestrating sessions with cx
 
-cx runs each session in its own managed terminal. You drive only the sessions **you start yourself** with `--detach`. cx refuses to write to anything else: the user's sessions, other orchestrators, or your own terminal.
+cx runs each session in its own managed terminal. You drive only the sessions **you start yourself** with `--detach`. cx refuses to write to anything else: the user's sessions, other orchestrators, or your own terminal. The one exception is `cx resume`, a nudge for an idle Claude when the user asked you to watch it (below).
 
 If `cx move --help` fails, the `cx` on PATH is too old for this skill. Tell the user which cx you found (`cx --version`), and don't drive sessions with tmux instead.
 
@@ -81,6 +81,19 @@ cx send W1 --key down --key enter          # answer a menu: enter escape tab c-c
 - If someone typed into the worker in the last few seconds, or left a draft in Claude's input box, cx waits up to 30 s for it to clear, then refuses: the user may be writing there. Retry later. Pass `--force` only if the user asked you to.
 - Input is never retried. If you're unsure whether something arrived, `cx read` it; don't resend blindly.
 
+## Nudge a stalled Claude (`cx resume`)
+
+The one write that needs no ownership: when the user asked you to watch their own Claude sessions and nudge one that stopped (say, its API pool ran out and is back), type a line into it by its exact id:
+
+```sh
+cx resume cx-…            # types "continue where you stopped", then Enter
+cx resume cx-… "the pool is back; continue where you stopped"
+```
+
+- Output is one JSON line, `{"sent": true, "why": null}` (exit 0) or `{"sent": false, "why": "…"}` (exit 1). A refusal types nothing.
+- Only a Claude session on this device's cx, run by this user, idle, with nobody typing in it and no draft in its input box, and never your own terminal. There is no `--force`: a refusal means wait and retry, or leave it.
+- Take the id from `cx sessions --json` only as the user asked (a stalled session you were told to watch), never by position. Each session's `launched_by` there says who started it with `--detach` (`{"pane", "session"}`), or is `null`.
+
 ## Context (Claude and Codex)
 
 ```sh
@@ -107,7 +120,7 @@ cx exit                                                    # 4. you end yourself
 - Once the successor is ready, every viewer of your session, on every device, moves to it at once, and its pin and tile key go with them. The user doesn't have to find it. Only then does it get its prompt. Your session keeps running, out of sight, drawn faint and last as "handed off → name".
 - The JSON line has `"replaces"` (your id) and `"moved"`. Read `moved` first:
   - `"moved": true`: it was handed off and the viewers are on the successor. If there is also an `"error"`, only its first prompt wasn't typed: `cx send NEW_ID` the prompt, then you may exit.
-  - `"moved": false`: nothing was handed off. The viewers stayed with you, and the successor was stopped (the `"error"` says why). Say so, and don't exit.
+  - `"moved": false`: nothing was handed off. The viewers stayed with you, and the `"error"` says why. `"stopped": true` means cx stopped the successor; `false` means it could not, so `cx kill NEW_ID` it. Say so, and don't exit.
 - You may watch the successor with `cx wait` and `cx read`. cx never stops you. When you're satisfied, **end yourself with `cx exit`**. It works only after a `--replace`, and only in your own session. It returns at once and your session ends a moment later. If you are still running after that, run `cx exit` again: it says why the last one did not end you.
 - Workers you started pass to the successor when it takes over: it can `cx send`, `cx wait`, `cx read` and `cx kill` them by id or name, and you no longer can. The JSON line's `"workers"` says how many passed. Put their ids and jobs in the handoff. A successor on another device (`-d`) gets none: finish or stop yours first.
 - A device whose cx is too old refuses `--replace` before anything starts ("needs a newer cx").
@@ -163,7 +176,7 @@ Each refusal sends nothing. Don't work around one with tmux or a different id:
 - **"was not started with --detach here"** or **"only that terminal drives it"**: it isn't yours. Leave it alone.
 - **"changed since it started"**: `cx read` it, tell the user, and start a fresh worker if needed.
 - **"is this terminal itself"**: you targeted yourself.
-- **"needs it idle"**: `cx wait`, then retry.
+- **"needs it idle"** or (from `cx resume`) **"is busy"**: `cx wait`, then retry.
 - **"someone typed into it"**: the user is there. Wait, then retry.
 - **"needs a newer cx"**: tell the user to run `cx update --device NAME`.
 - **"has not handed off"** (from `cx exit`): only a session that replaced itself with `--replace` ends itself this way. Don't stop yourself otherwise.

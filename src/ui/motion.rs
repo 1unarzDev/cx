@@ -68,6 +68,14 @@ impl Pulse {
 
 /// How long a transition takes.
 pub(super) const GLIDE: Duration = Duration::from_millis(160);
+/// The hand-off card's arrival (a viewer following a successor on another server):
+/// from the last frame to the centered card, then the successor's attach.
+pub(super) const HAND_OFF: Duration = Duration::from_millis(200);
+/// How far the hand-off card shown `since` has arrived at `now`, 0 to 1 (ease-out cubic).
+pub(super) fn hand_off_reach(since: Instant, now: Instant) -> f32 {
+    let t = (now.saturating_duration_since(since).as_secs_f32() / HAND_OFF.as_secs_f32()).min(1.0);
+    1.0 - (1.0 - t).powi(3)
+}
 /// How long the attach expand takes (ease-out cubic: it lands within a cell at about
 /// three quarters of this, and the attach hands off there, so it costs an attach at
 /// most about 40 ms), and the detach shrink.

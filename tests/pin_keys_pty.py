@@ -24,7 +24,7 @@ COLS, ROWS = 160, 44
 NAMES = ['pin-a', 'pin-b', 'pin-c']
 RIGHT, DOWN = b'\x1b[C', b'\x1b[B'
 MARK = '✦'
-RULE = '━━━━'
+RULE = '────'
 
 
 def main():

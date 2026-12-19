@@ -148,6 +148,11 @@ mod secrets {
     }
 }
 
+/// No trust watcher: these sessions run shells (tests/trust_answer_pty.py covers it).
+mod trust_answer {
+    pub fn spawn(_: &crate::model::Session) {}
+}
+
 mod transport {
     /// No shared-master warm-up in the fixture: the store command alone.
     pub fn ssh(target: &str, interactive: bool) -> anyhow::Result<std::process::Command> {

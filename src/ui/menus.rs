@@ -1,7 +1,7 @@
 //! Session menu definitions are shared by dispatch, shortcut lookup and rendering.
 use super::{
-    accent, ascii, block, border_set, faint, muted, popup, App, Block, Borders, Clear, Dialog,
-    Frame, Modifier, Paragraph, Rect, Wrap,
+    accent, ascii, border_set, faint, muted, overlay_block, popup, App, Block, Borders, Clear,
+    Dialog, Frame, Modifier, Paragraph, Rect, Wrap,
 };
 
 pub(super) struct SessionChoice {
@@ -102,7 +102,7 @@ pub(super) fn render_session_chooser(
     let rows = choices.len().div_ceil(columns);
     let rect = popup(area, 78, (7 + rows * 3) as u16);
     frame.render_widget(Clear, rect);
-    frame.render_widget(block(title.into(), true), rect);
+    frame.render_widget(overlay_block(title.into()), rect);
     let inner = Rect::new(
         rect.x + 2,
         rect.y + 1,
@@ -315,11 +315,11 @@ pub(super) fn render_new_card(frame: &mut Frame<'_>, app: &App, area: Rect, d: u
     frame.render_widget(Clear, rect);
     let name = super::safe_label(&device.name);
     let title = if resume {
-        format!("Resume · {name}")
+        format!("{} · {name}", if uni { "↻ Resume" } else { "Resume" })
     } else {
         format!("New · {name}")
     };
-    frame.render_widget(block(title, true), rect);
+    frame.render_widget(overlay_block(title), rect);
     let inner = Rect::new(
         rect.x + 2,
         rect.y + 1,
@@ -334,8 +334,13 @@ pub(super) fn render_new_card(frame: &mut Frame<'_>, app: &App, area: Rect, d: u
         }
     };
     let hue = |t: Tok| caps.tok(t);
-    let resume_hue = hue(Tok::Mesh);
-    // The folder line: where it starts, and how to change it.
+    // The folder line: where it starts, and how to change it. A device's card decides
+    // no folder: its types ask next, this default on top.
+    let lead = if app.card_open {
+        "folder next · default "
+    } else {
+        "in "
+    };
     let plain = if path == "~" {
         path.to_string()
     } else {
@@ -355,9 +360,10 @@ pub(super) fn render_new_card(frame: &mut Frame<'_>, app: &App, area: Rect, d: u
     };
     let cw = width(change);
     let mut x = inner.x;
-    x += width("in ");
-    put(buf, inner.x, inner.y, 3, "in ", muted());
-    let fw = inner.width.saturating_sub(3 + cw + 2);
+    let lw = width(lead);
+    x += lw;
+    put(buf, inner.x, inner.y, lw, lead, muted());
+    let fw = inner.width.saturating_sub(lw + cw + 2);
     let shown = if width(&folder) > fw {
         let keep: String = folder
             .chars()
@@ -427,7 +433,7 @@ pub(super) fn render_new_card(frame: &mut Frame<'_>, app: &App, area: Rect, d: u
                 break;
             }
             let st = if i == selected {
-                accent().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
             } else {
                 hue(tok)
             };
@@ -458,19 +464,13 @@ pub(super) fn render_new_card(frame: &mut Frame<'_>, app: &App, area: Rect, d: u
             p => super::views::mission::provider_tok(super::views::Provider::of(p)),
         };
         let active = app.card_session.is_none() && app.dialog_selected == i;
-        let ink = if text.idle {
-            hue(Tok::Faint)
-        } else if resume && crate::model::agent(choice.provider).is_some() {
-            resume_hue
-        } else {
-            hue(tok)
-        };
+        // The agent's hue is its ink (letter and name) only; the edges are the one
+        // focus colour on the selected card and quiet on the rest, as in every chooser.
+        let ink = if text.idle { hue(Tok::Faint) } else { hue(tok) };
         let edge = if active {
-            ink.add_modifier(Modifier::BOLD)
-        } else if text.idle {
-            hue(Tok::Faint)
+            accent().add_modifier(Modifier::BOLD)
         } else {
-            ink.add_modifier(Modifier::DIM)
+            faint()
         };
         let (a, b, c, e, hh, vv) = if active {
             (stl, str_, sbl, sbr, sh, sv)
@@ -507,7 +507,7 @@ pub(super) fn render_new_card(frame: &mut Frame<'_>, app: &App, area: Rect, d: u
             if text.idle {
                 hue(Tok::Faint)
             } else {
-                ink.add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                ink.add_modifier(Modifier::BOLD)
             },
         );
         let body = card_w.saturating_sub(4);
@@ -575,8 +575,13 @@ pub(super) fn render_new_card(frame: &mut Frame<'_>, app: &App, area: Rect, d: u
             format!(" · {} running", if uni { "↑" } else { "k" })
         };
         // (Tab's folder change is on the header line, by the folder.)
+        let verb = if app.card_open {
+            "start · folder next"
+        } else {
+            "start"
+        };
         format!(
-            "{} start · {shift}letter resume{up} · esc",
+            "{} {verb} · {shift}letter resume{up} · esc",
             letters.join(" ")
         )
     };
@@ -587,6 +592,6 @@ pub(super) fn render_new_card(frame: &mut Frame<'_>, app: &App, area: Rect, d: u
         fy,
         inner.width,
         &help,
-        if resume { resume_hue } else { muted() },
+        if resume { accent() } else { muted() },
     );
 }

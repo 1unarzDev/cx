@@ -368,7 +368,11 @@ pub(super) fn keymap() -> &'static [Bind] {
                 Devices,
                 "Switch this tab to another device (its hub letter)"
             ),
-            b!(["e"], SendTo, "Send selected files to a device (picker)"),
+            b!(
+                ["e"],
+                SendTo,
+                "Send to another device: its letter, then its folder"
+            ),
             b!(
                 ["!", "c"],
                 Launch(crate::model::CLAUDE.id),
@@ -1222,7 +1226,8 @@ impl App {
             Unsupported(desc) => {
                 self.set_notice(format!("{desc} is a yazi plugin · not in cx"));
             }
-            SendTo => self.send_pick = true,
+            // (What is selected, else the hovered entry; an empty folder has nothing.)
+            SendTo => self.send_pick = !self.chosen_entries().is_empty(),
             Volumes => self.volumes_popup(),
             Link(relative) => self.link_yanked(relative),
             NewSession => self.session_shortcut(),
@@ -1998,11 +2003,19 @@ impl App {
             cursor,
             len,
             progress: self.yazi_progress(),
-            // The send-to flow's destination (the earlier popup, kept): Enter pastes.
-            message: (self.destination_active && self.clipboard.is_some()).then(|| {
-                let n = self.clipboard.as_ref().map_or(0, |c| c.entries.len());
-                format!("⏎ transfer here ({n}) · Esc cancels")
-            }),
+            // The send-to flow's destination (the earlier popup, kept): Enter sends what
+            // was chosen into this folder (`l` goes into one first).
+            message: self
+                .clipboard
+                .as_ref()
+                .filter(|_| self.destination_active)
+                .map(|c| {
+                    let what = match c.entries.as_slice() {
+                        [one] => render::ellipsis(&safe_label(&one.name), 32, true, !ascii()),
+                        many => format!("{} items", many.len()),
+                    };
+                    format!("⏎ sends {what} here · Esc cancels")
+                }),
         };
         v.which = if self.yz.pending.is_empty() {
             Vec::new()

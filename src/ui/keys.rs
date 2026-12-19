@@ -45,6 +45,7 @@ impl App {
         self.finish_leave();
         self.awaiting_follow = None;
         self.following = None;
+        self.handing = None;
         // Ctrl+L: the whole screen again, as a shell does (a garbled frame over a
         // lossy link); a focused terminal or secret entry keeps it.
         if key.code == KeyCode::Char('l')

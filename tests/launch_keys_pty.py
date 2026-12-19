@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Launch keys: `cx` started in a folder, then `c` (2 keys) starts Claude there; cx
-opens on this device's screen (v0.6.0), where c / x / a / o / s and C / X / A / O start
-in the folder cx was started in, each agent in the mode it was last started in, and `n`
-opens the New card there; the picker's `H`, a device letter, then c / x / C / X does
-the same; Enter on a device with nothing running opens the New card; Files `!` then
-c / x / s, or `n` then a letter, starts in the folder Files shows. Resuming a Claude
+opens on this device's screen (v0.6.0), where c / x / a / o / s and C / X / A / O ask
+where first (the folder cx was started in on top, so letter + Enter starts there), each
+agent in the mode it was last started in, and `n` opens the New card, whose letters ask
+where too (0.8.16); the picker's `H`, a device letter, then c / x / C / X does the
+same; Enter on a device with nothing running opens the New card; Files `!` then
+c / x / s, or `n` then a letter, starts in the folder Files shows at once. Resuming a Claude
 conversation that already runs in cx attaches that session instead of a second one.
 
 usage: tests/isolate.sh python tests/launch_keys_pty.py BINARY
@@ -15,11 +16,11 @@ argv, working folder (and opencode's inline config), then wait. (isolate.sh cove
 real agy/opencode on the caller's PATH, so only these can run.) Viewers run on a 120x40 PTY started in HOME/src/robot-arm; each
 launch attaches, and Ctrl+\\ detaches back to the device's screen.
   1. Esc (the first-run welcome), Enter (nothing runs yet): the New card; Left / Right
-     keep it open; `x` (codex never started: its mode, once), Down, Enter: codex in
-     YOLO, in the folder cx was started in.
-  2. A new viewer: `c` is its first key: claude (default) there, attached; the launch
-     row says `here ~/src/robot-arm`. `s`: a shell there at once. `n` `c`: the card,
-     then claude at once (no dialog).
+     keep it open; `x`: where (Enter, the top row), then codex's mode (never started:
+     once), Down, Enter: codex in YOLO, in the folder cx was started in.
+  2. A new viewer: `c` Enter: claude (default) there, attached; the launch row names
+     no folder. `s` Enter: a shell there. `n` `c` Enter: the card, where, then claude
+     (no mode dialog).
   3. Bare `x` / `X` / `C`: codex YOLO (remembered), codex resume --last YOLO, claude
      --continue, all there. `H t x` / `H t C` through the picker: the same folder.
   4. Bare `a` / `A` / `o` / `O`: agy full screen (its per-run settings), agy -c,
@@ -178,8 +179,11 @@ def main():
             viewer.write(k)
             viewer.read(.2)
             assert card(), f'an arrow closed the card:\n{text(viewer)}'
-        # (Codex was never started here: its mode, once; no picker step.)
+        # (A device's card asks where first; codex was never started here: its mode,
+        # once; no picker step.)
         viewer.write(b'x')
+        wait(viewer, lambda: ' in ▏' in text(viewer), "the card's x asks where")
+        viewer.write(b'\r')
         wait(viewer, lambda: 'YOLO' in text(viewer), 'permissions')
         proof.append(launch(viewer, [DOWN, b'\r'], f"codex {YOLO['codex']}"))
         closed = viewer.close()
@@ -187,15 +191,18 @@ def main():
         # 2. `cx` in the folder, then `c`: two keys.
         viewer = start()
         proof.append(launch(viewer, [b'c'], 'claude'))
-        wait(viewer, lambda: 'here ~/src/robot-arm' in text(viewer), 'the launch row names where c x s start')
-        # `s`: a shell there at once (no argv log: a new tmux session, attached).
+        wait(viewer, lambda: 'cx ›' in text(viewer) and 'start' in text(viewer), "the device's screen")
+        assert 'here ~/src/robot-arm' not in text(viewer), f'the launch row names a folder:\n{text(viewer)}'
+        # `s`: where, then a shell there (no argv log: a new tmux session, attached).
         names = tmux_sessions()
         viewer.write(b's')
+        wait(viewer, lambda: 'shell in ▏' in text(viewer), "'s' asks where")
+        viewer.write(b'\r')
         wait(viewer, lambda: clients() and len(tmux_sessions()) > len(names), "'s': no shell attached")
         viewer.write(b'\x1c')
         wait(viewer, lambda: not clients() and 'cx ›' in text(viewer), "'s': detach")
         proof.append("'s' -> a shell")
-        # `n`: the New card; its `c` starts claude at once, in its last mode.
+        # `n`: the New card; its `c` asks where, then claude starts in its last mode.
         viewer.write(b'n')
         wait(viewer, lambda: 'New ·' in text(viewer), "'n': the New card")
         proof.append(launch(viewer, [b'c'], 'claude'))

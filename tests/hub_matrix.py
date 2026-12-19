@@ -431,7 +431,7 @@ def capture_config(binary, cfg, tiers, sizes, out, lab):
         try:
             for tier in tiers:
                 big = max(sizes)
-                # Started in a project folder, as `cx` usually is: the hub says `here ~/src/robot-arm`.
+                # Started in a project folder, as `cx` usually is (the hub's bare keys start there).
                 here = fleet.viewer / 'src/robot-arm'
                 here.mkdir(parents=True, exist_ok=True)
                 pty = pty_lib.Pty([binary], fleet.tier_env(tier), here, *big)

@@ -67,7 +67,7 @@ fn prompt_modal(screen: &mut Screen, prompt: crate::auth::Prompt) -> Result<crat
                 if trust { 13 } else { 7 },
             );
             f.render_widget(Clear, area);
-            let panel = block(title.into(), true).padding(Padding::horizontal(1));
+            let panel = overlay_block(title.into()).padding(Padding::horizontal(1));
             let inner = panel.inner(area);
             f.render_widget(panel, area);
             if trust {
@@ -2469,7 +2469,12 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
                 resume_input();
             }
         }
-        if app.pending_attach.is_some() && carried.is_empty() && !expanding {
+        let carding = app
+            .handing
+            .as_ref()
+            .is_some_and(|(t, _)| t.elapsed() < rendering::HAND_OFF_CARD);
+        if app.pending_attach.is_some() && carried.is_empty() && !expanding && !carding {
+            app.handing = None;
             let (d, session, observe) = app.pending_attach.take().unwrap();
             let grow = app.expand.take().filter(|e| e.grow);
             let key = workspaces::runtime_key(&session);
@@ -2536,15 +2541,19 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
             // (A Shift held as the attach began was released in the session.)
             app.shift_held = false;
             last_interaction = Instant::now();
-            // Handed off while attached (`--replace`): on to its successor. Here one local
-            // lookup tells that and whether it still runs, and the successor is looked up
-            // in the background; on another device the next listing tells
-            // (`follow_listed`). Nothing waits on the network.
+            // Handed off while attached (`--replace`). Here one local listing tells that
+            // and whether it still runs: moved in place onto the successor and left it
+            // (land on its tile), or detached to follow one on another server (a card,
+            // never this screen, while it is looked up in the background). On another
+            // device the next listing tells (`follow_listed`). Nothing waits on the network.
             let returned = matches!((&result, &left), (Ok(()), None));
-            let (successor, running) = if !returned || session.external {
-                (None, None)
+            let ret = if !returned || session.external {
+                crate::follow::Return::Usual(None)
             } else if app.devices[d].target.is_none() {
-                crate::follow::successor_of(&app.devices[d], &session)
+                crate::follow::listed(&app.devices[d])
+                    .map_or(crate::follow::Return::Usual(None), |l| {
+                        crate::follow::after_return(&l, &session)
+                    })
             } else {
                 if session.successor.is_none() {
                     app.awaiting_follow = Some((
@@ -2554,20 +2563,35 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
                         Instant::now() + Duration::from_secs(10),
                     ));
                 }
-                (None, None)
+                crate::follow::Return::Usual(None)
             };
-            let running = running.or_else(|| {
-                result
-                    .as_ref()
-                    .ok()
-                    .and_then(|_| sessions::still_running(&app.devices[d], &session))
-            });
-            app.attach_returned(d, &session, result, left, running);
-            if app.awaiting_follow.is_some() {
-                app.refresh_work();
-            }
-            if let Some(value) = successor {
-                app.start_following(d, &session, value, observe);
+            match ret {
+                crate::follow::Return::Usual(running) => {
+                    let running = running.or_else(|| {
+                        result
+                            .as_ref()
+                            .ok()
+                            .and_then(|_| sessions::still_running(&app.devices[d], &session))
+                    });
+                    app.attach_returned(d, &session, result, left, running);
+                    if app.awaiting_follow.is_some() {
+                        app.refresh_work();
+                    }
+                }
+                crate::follow::Return::Landed(next) => {
+                    app.attach_returned(d, &next, result, left, Some(true));
+                    app.after_hand_off(d, &session, crate::follow::Return::Landed(next), observe);
+                }
+                ret @ crate::follow::Return::Ended => {
+                    app.attach_returned(d, &session, result, left, Some(true));
+                    app.after_hand_off(d, &session, ret, observe);
+                }
+                ret @ crate::follow::Return::Follow { .. } => {
+                    // Straight to the card: no device screen between the two sessions.
+                    app.handing = Some((Instant::now(), String::new()));
+                    app.after_hand_off(d, &session, ret, observe);
+                    app.refresh_work();
+                }
             }
             // The vitals fell due while attached: a sample now would redraw the frame
             // just painted on return (a new rtt point) a round trip later.
@@ -2644,6 +2668,8 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
         app.motion.track_root(app.map_root().as_deref(), now);
         app.motion.track_pop(app.outside_focused(), now);
         dirty |= app.motion.animating(now);
+        // The hand-off card draws each frame while it is up (and its lookup answers).
+        dirty |= app.handing.is_some() || app.following.is_some();
         // The map's ambient life: a frame per tick while it plays.
         dirty |= app.motion.ambient_due(now);
         // Pings: something happened on a device; its ripple draws each frame.

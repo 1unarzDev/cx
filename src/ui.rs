@@ -740,6 +740,10 @@ struct App {
     /// A successor being looked for in the background (`start_following`): the
     /// session that handed off, the watch flag, and the answer to come. A key cancels.
     following: Option<(Session, bool, mpsc::Receiver<crate::follow::Follow>)>,
+    /// The hand-off card drawn instead of any screen while a viewer follows a successor
+    /// on another server (since when, and its text): "following orch…", then
+    /// "→ orch ² · tranquility" until that attach starts. A key cancels it.
+    handing: Option<(Instant, String)>,
     /// How `start_following` looks a successor up (tests put a stand-in here).
     resolver: fn(&Device, &str, Vec<String>) -> crate::follow::Follow,
     attach_check: Option<(usize, Session, bool, u64)>,
@@ -784,6 +788,14 @@ struct App {
     /// The palette picks the New card's folder (Tab or `/` on the card): the card's
     /// device and folder, reopened as it was on Esc.
     card_where: Option<(usize, String)>,
+    /// The folder list came from a type on a New card whose folder is only a default
+    /// (`card_open`): the folder chosen starts `launch_where`'s type there, as the card
+    /// would (its mode asked once); Esc brings the card back.
+    card_then: bool,
+    /// The New card is a device's (its screen, the hub, Enter on an empty device): no
+    /// folder is decided, so its types ask where first (its folder is the default on
+    /// top). Files' card, a recent folder's, or one whose folder Tab picked: false.
+    card_open: bool,
     /// On the New card: the selected running session of its folder (Up from the cards),
     /// None while the cards have the selection (`dialog_selected`).
     card_session: Option<usize>,
@@ -1010,6 +1022,7 @@ impl App {
             pending_attach: None,
             awaiting_follow: None,
             following: None,
+            handing: None,
             resolver: crate::follow::resolve,
             attach_check: None,
             command_target: None,
@@ -1037,6 +1050,8 @@ impl App {
             last_tile: None,
             launch_where: None,
             card_where: None,
+            card_then: false,
+            card_open: false,
             card_session: None,
             shift_held: false,
             recent_folders: BTreeMap::new(),
@@ -1860,5 +1875,6 @@ fn command_panel_session(panel: &CommandPanel) -> Session {
         successor: None,
         replaces: None,
         generation: None,
+        switched: false,
     }
 }

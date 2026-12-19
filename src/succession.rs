@@ -12,10 +12,12 @@ pub const CAPABILITY: &str = "succession-v1";
 pub const SUCCESSOR: &str = "@cx_successor";
 pub const REPLACES: &str = "@cx_replaces";
 pub const GENERATION: &str = "@cx_generation";
-/// All three (the values cx writes hold no tab), then ':' and the session's name, in
+/// How the hand-off moved its viewers: `switch` (in place, [`Session::switched`]).
+pub const HANDOFF: &str = "@cx_handoff";
+/// The four (the values cx writes hold no tab), then ':' and the session's name, in
 /// one read (see [`split_named`]).
 pub const NAMED_FORMAT: &str =
-    "#{@cx_successor}\t#{@cx_replaces}\t#{@cx_generation}:#{session_name}";
+    "#{@cx_successor}\t#{@cx_replaces}\t#{@cx_generation}\t#{@cx_handoff}:#{session_name}";
 const KEY_MAX: usize = 1024;
 const DEVICE_MAX: usize = 256;
 
@@ -67,6 +69,11 @@ pub fn parse_successor(v: &str) -> Option<(&str, &str)> {
 
 /// The three options as read through [`NAMED_FORMAT`]: (successor, replaces, generation).
 /// Anything malformed reads as unset.
+/// Whether the options read through [`NAMED_FORMAT`] say the viewers were switched in
+/// place (the fourth, `@cx_handoff`), for a session that handed off.
+pub fn parse_switched(raw: &str) -> bool {
+    parse_options(raw).0.is_some() && raw.split('\t').nth(3).is_some_and(|v| v.trim() == "switch")
+}
 pub fn parse_options(raw: &str) -> (Option<String>, Option<String>, Option<u32>) {
     let mut f = raw.split('\t');
     let successor = f
@@ -189,6 +196,10 @@ mod tests {
         assert_eq!(parse_options(options).2, Some(2));
         assert_eq!(parse_options(options).0, Some(format!("m:a/{key}")));
         assert_eq!(split_named("\t\t:orch"), ("\t\t", "orch"));
+        // Switched in place: only with a successor.
+        assert!(parse_switched(&format!("m:a/{key}\t\t2\tswitch")));
+        assert!(!parse_switched(&format!("m:a/{key}\t\t2\t")));
+        assert!(!parse_switched("\t\t\tswitch"));
     }
 
     #[test]

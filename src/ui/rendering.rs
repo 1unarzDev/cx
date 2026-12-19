@@ -25,12 +25,47 @@ pub(super) fn render_at(
     now: Instant,
 ) {
     begin_frame(overlay_owns_input(app));
-    render_frame(frame, app, native, now);
+    match &app.handing {
+        // Following a successor on another server: only the card, never a screen.
+        Some((since, text)) => render_hand_off(frame, *since, text, now),
+        None => render_frame(frame, app, native, now),
+    }
     let area = frame.area();
     fit_titles(frame.buffer_mut(), area);
     if ascii() {
         // ASCII parity (spec C11): UI glyphs from every view, in one place.
         asciify(frame.buffer_mut(), area);
+    }
+}
+/// While the attach waits on this card (see `motion::HAND_OFF`).
+pub(super) const HAND_OFF_CARD: Duration = motion::HAND_OFF;
+/// The hand-off card: it opens from the middle of a cleared screen to a centered box
+/// with `text` ("following orch…", then "→ orch ² · tranquility").
+fn render_hand_off(frame: &mut Frame<'_>, since: Instant, text: &str, now: Instant) {
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    let reach = motion::hand_off_reach(since, now);
+    let text = if text.is_empty() { "…" } else { text };
+    let full = (text.chars().count() as u16 + 6)
+        .min(area.width.saturating_sub(2))
+        .max(8);
+    let width = ((full as f32 * reach).round() as u16).clamp(2, full.max(2));
+    let height = 3.min(area.height);
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width.min(area.width),
+        height,
+    );
+    let outer = block(String::new(), true);
+    let inner = outer.inner(rect);
+    frame.render_widget(outer, rect);
+    if reach >= 0.6 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(text.to_string(), accent())))
+                .alignment(ratatui::layout::Alignment::Center),
+            inner,
+        );
     }
 }
 /// True while a modal overlay (help, a dialog, the palette or another input
@@ -292,7 +327,7 @@ fn render_frame(
     if app.creating && app.dialog.is_none() && app.input.is_none() {
         let rect = popup(body, 44, 6);
         frame.render_widget(Clear, rect);
-        let outer = block("New session".into(), true);
+        let outer = overlay_block("New session".into());
         let inner = outer.inner(rect);
         frame.render_widget(outer, rect);
         let body = Rect::new(
@@ -396,6 +431,8 @@ fn render_frame(
         }
     }
     if let Some(dialog) = &app.dialog {
+        // Every dialog over a quiet backdrop (as the palette and the send-to sheet).
+        views::mission::dim_backdrop(&viewmodel::terminal_caps(), area, frame.buffer_mut());
         let (title, labels, detail) = match dialog {
             Dialog::Links(links) => (
                 "Links".into(),
@@ -787,7 +824,7 @@ fn render_frame(
                     )
                     .header(Row::new(["Status", "File", "Progress"]).style(muted()))
                     .column_spacing(1)
-                    .block(block(title, !app.dialog_detail_focus))
+                    .block(dialog_pane(title, !app.dialog_detail_focus))
                     .row_highlight_style(selection_style),
                     parts[0],
                     &mut state,
@@ -797,7 +834,7 @@ fn render_frame(
                     ratatui::widgets::ListState::default().with_selected(Some(app.dialog_selected));
                 frame.render_stateful_widget(
                     List::new(labels.into_iter().map(ListItem::new).collect::<Vec<_>>())
-                        .block(block(title, !app.dialog_detail_focus))
+                        .block(dialog_pane(title, !app.dialog_detail_focus))
                         .highlight_style(selection_style),
                     parts[0],
                     &mut state,
@@ -813,12 +850,24 @@ fn render_frame(
                 Paragraph::new(detail)
                     .wrap(Wrap { trim: false })
                     .scroll((app.dialog_scroll.min(max_scroll), 0))
-                    .block(block("Details · PgUp/PgDn".into(), app.dialog_detail_focus)),
+                    .block(dialog_pane(
+                        "Details · PgUp/PgDn".into(),
+                        app.dialog_detail_focus,
+                    )),
                 parts[1],
             );
         }
     }
     hitmap::render_context_menu(frame, app, area);
+}
+/// A list dialog's pane: the popup frame where it has the keys, a quiet one where it
+/// does not (the accent is the selected row's).
+fn dialog_pane(title: String, focused: bool) -> Block<'static> {
+    if focused {
+        overlay_block(title)
+    } else {
+        block(title, false)
+    }
 }
 /// Key that returns from a managed session. The sessions wave moves this to
 /// Ctrl+\ together with the tmux binding; help reads it from here.
@@ -1009,7 +1058,7 @@ fn render_command_panel(frame: &mut Frame<'_>, app: &App, area: Rect) {
         &state,
         (inner_w as usize).saturating_sub(2),
     );
-    let outer = block(title, true).padding(Padding::horizontal(1));
+    let outer = overlay_block(title).padding(Padding::horizontal(1));
     let inner = outer.inner(rect);
     frame.render_widget(outer, rect);
     let body = Rect {
@@ -1457,7 +1506,7 @@ fn destination_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Paragraph::new(Line::from(vec![
             Span::raw(" "),
             Span::styled(if ascii() { " ret " } else { " ⏎ " }, key),
-            Span::styled(" transfer here  ", muted()),
+            Span::styled(" sends here  ", muted()),
             Span::styled(" esc ", key),
             Span::styled(" cancel  ", muted()),
             Span::styled(

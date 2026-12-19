@@ -830,8 +830,8 @@ impl App {
         self.peek = false;
         self.open_session(d, s, false);
     }
-    /// New claude / codex / shell where `c x s` start on the device (`launch_dir`),
-    /// attached at once; an agent in the mode it was last started in there.
+    /// New claude / codex / shell on the device: the folder list asks where first, then
+    /// it starts attached; an agent in the mode it was last started in there.
     fn new_session(&mut self, d: usize, provider: &str) {
         self.launch(d, provider, false);
     }
@@ -856,11 +856,14 @@ impl App {
             }
             return;
         }
-        // An agent asks where first (its folders, the default on top); a shell starts
-        // at once where the device's keys start.
+        // A device's screen is no folder's: every type asks where first (its folders,
+        // the default on top, so letter+Enter is two keys). A shell never resumes.
         match crate::model::agent(provider) {
             Some(agent) => self.open_where(d, agent.id, resume),
-            None => self.quick_launch(d, self.launch_dir(d), provider, resume),
+            None if resume => {
+                self.set_notice("A shell has nothing to resume · s starts one".into())
+            }
+            None => self.open_where(d, "shell", false),
         }
     }
     /// The hub's bare `c x s C X`: this device, in the folder cx was started in (never
@@ -1510,7 +1513,7 @@ impl App {
                 self.toggle_outside(d);
                 true
             }
-            // `s` a shell at once; `n` the New card (every type, the folder's sessions).
+            // `s` a shell (where first, as every type); `n` the New card (every type).
             KeyCode::Char('s') => {
                 self.new_session(d, "shell");
                 true
@@ -1738,10 +1741,13 @@ impl App {
         self.generation += 1;
         self.refresh_browser();
     }
-    /// Send the chosen files to device `d`: its destination browser opens, Enter there
-    /// transfers (the existing destination flow).
+    /// Send the chosen files (else the hovered entry) to device `d`: its destination
+    /// browser opens at the folder Files last showed there (`destination_dir`), Enter
+    /// there transfers (the existing destination flow; its status line says so).
     fn send_to(&mut self, d: usize) {
         self.execute(Action::Copy);
+        // (The status line names what goes where; no "copied" toast over it.)
+        self.set_notice(String::new());
         self.chosen_device(d, ChooseDevice::Destination);
     }
 
@@ -1773,9 +1779,8 @@ impl App {
                     // (An OUTSIDE CX row: moved into cx, then attached.)
                     self.attach_selected();
                 } else if !self.launch_blocked(self.device - 1) {
-                    // Nothing selected: the full chooser (agent, then its mode).
-                    let d = self.device - 1;
-                    self.open_session_chooser(d, self.launch_dir(d));
+                    // Nothing selected: the full chooser (agent, its folder, its mode).
+                    self.open_device_card(self.device - 1);
                 }
             }
             _ => self.primary(),
@@ -1790,6 +1795,7 @@ impl App {
         } else if self.input == Some(Input::Palette) {
             self.input = None;
             self.text.clear();
+            self.where_back_to_card();
         } else if self.edge.is_some() {
             self.edge = None;
         } else if self.peek {

@@ -594,7 +594,7 @@ pub fn screen_text(lines: &[String], last: Option<usize>) -> Vec<String> {
 fn is_bidi(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
 }
-fn lines_of(v: &serde_json::Value) -> Vec<String> {
+pub(crate) fn lines_of(v: &serde_json::Value) -> Vec<String> {
     v["lines"]
         .as_array()
         .map(|a| {
@@ -808,6 +808,170 @@ pub fn send(
         eprintln!("sent {} bytes to {}", sent.len(), label(&s));
     }
     Ok(())
+}
+
+/// What `cx resume` types when given no text.
+pub const RESUME_TEXT: &str = "continue where you stopped";
+
+/// Why `cx resume` must not type into `s` (the screen `view` shows), if anything. Unlike
+/// `cx send` it needs no ownership: any idle Claude session of this user's managed server,
+/// except the caller's own terminal (`own`). `managed`: it runs on this boot's managed
+/// server; `same_user`: its processes are this user's. Never into a busy agent, a question,
+/// someone's typing or their draft; there is no --force.
+fn resume_refusal(
+    s: &Session,
+    view: &serde_json::Value,
+    own: bool,
+    managed: bool,
+    same_user: bool,
+) -> Option<String> {
+    let id = &s.id;
+    if !managed {
+        return Some(format!("{id} is not a session of this device's cx"));
+    }
+    if s.provider != "claude" {
+        return Some(format!("{id} is a {}, not Claude", s.provider));
+    }
+    if !same_user {
+        return Some(format!("{id} is not run by this user"));
+    }
+    if own {
+        return Some(format!("{id} is this terminal itself"));
+    }
+    match (s.activity.as_deref(), settled(s, 1)) {
+        (Some("idle"), Some("idle")) => {}
+        (Some("idle"), _) => return Some(format!("{id} only just went idle; retry")),
+        (Some("waiting"), _) => {
+            return Some(format!(
+                "{id} is waiting on a question (`cx read {id} --screen`); text would answer it"
+            ))
+        }
+        (Some(other), _) => return Some(format!("{id} is busy ({other})")),
+        (None, _) => return Some(format!("{id} reports no activity; unknown is not idle")),
+    }
+    if let Some(age) = view["typed_seconds"].as_u64().filter(|a| *a < TYPING) {
+        return Some(format!("someone typed into {id} {age} s ago"));
+    }
+    if has_draft(view) {
+        return Some(format!("{id} has a draft in its input box"));
+    }
+    None
+}
+
+/// Whether the session's processes (its pane, its agent, its tmux server) belong to this
+/// user, by /proc: a session of another user is never typed into.
+fn run_by_this_user(s: &Session) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let mine = |pid: u32| std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == me);
+    mine(s.pid)
+        && s.process.as_ref().is_none_or(|p| mine(p.pid))
+        && s.terminal.as_ref().is_some_and(|t| mine(t.server_pid))
+}
+
+/// `cx resume ID [TEXT]`: type TEXT (then Enter) into an idle Claude session of this
+/// device's cx, by exact id, whoever started it. Prints `{"sent", "why"}`; exits 1 when
+/// refused. Delivery is `cx send`'s.
+pub fn resume(id: &str, text: Option<String>) -> Result<()> {
+    let text = text.unwrap_or_else(|| RESUME_TEXT.to_string());
+    let outcome = resume_into(id, &text);
+    let why = outcome.as_ref().err().map(|e| format!("{e:#}"));
+    println!("{}", serde_json::json!({"sent": why.is_none(), "why": why}));
+    if why.is_some() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+fn resume_into(id: &str, text: &str) -> Result<()> {
+    text_bytes(text, false)?;
+    let d = store::local_device();
+    let Some(s) = find(&d, id)? else {
+        bail!("{id} is not a session on this device; nothing sent");
+    };
+    let view = preview(&d, &s, false)?;
+    let pane = view["pane_id"]
+        .as_str()
+        .context("the session shows no pane")?;
+    let managed_socket = crate::sessions::socket()?;
+    let managed = !s.external
+        && s.boot_id == crate::sessions::boot_id()
+        && s.socket
+            .as_deref()
+            .is_some_and(|p| same_path(p, &managed_socket.to_string_lossy()));
+    if let Some(why) = resume_refusal(
+        &s,
+        &view,
+        is_caller(&s, pane),
+        managed,
+        run_by_this_user(&s),
+    ) {
+        bail!("{why}; nothing sent");
+    }
+    deliver(
+        &d,
+        &s,
+        &Input {
+            text: Some(text.to_string()),
+            keys: Vec::new(),
+            enter: true,
+            force: false,
+        },
+        false,
+    )?;
+    Ok(())
+}
+
+/// The sessions listing of `d` with `launched_by` on each: who started it with
+/// `--detach`, by this user's own record, while the session is still what was started
+/// (`changed`), else `null`. `{"pane": "SOCKET:%N" (null: from outside tmux), "session":
+/// the cx session holding that pane, if it is on this device's managed server and was
+/// there before the session started, else null}`.
+pub fn with_launchers(d: &Device, mut listing: serde_json::Value) -> serde_json::Value {
+    let owned = owned_list().unwrap_or_default();
+    let managed = crate::sessions::socket()
+        .map(|p| p.to_string_lossy().into_owned())
+        .ok();
+    let Some(rows) = listing.as_array_mut() else {
+        return listing;
+    };
+    for row in rows {
+        let launched = serde_json::from_value::<Session>(row.clone())
+            .map_or(serde_json::Value::Null, |s| {
+                launched_by(&owned, &d.id, &s, managed.as_deref())
+            });
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("launched_by".into(), launched);
+        }
+    }
+    listing
+}
+/// `launched_by` for `s` on device `device`, by the owned records.
+fn launched_by(
+    owned: &[Owned],
+    device: &str,
+    s: &Session,
+    managed: Option<&str>,
+) -> serde_json::Value {
+    owned
+        .iter()
+        .find(|o| o.device == device && o.id == s.id)
+        .filter(|o| changed(o, s).is_none())
+        .map_or(serde_json::Value::Null, |o| launcher_of(o, managed))
+}
+fn launcher_of(o: &Owned, managed: Option<&str>) -> serde_json::Value {
+    let session = o.owner.as_deref().and_then(|owner| {
+        let (socket, pane) = owner.rsplit_once(':')?;
+        if !managed.is_some_and(|m| same_path(socket, m)) {
+            return None;
+        }
+        let (name, created) = crate::sessions::pane_session(pane)?;
+        // Pane ids restart with a server: a pane created after the session started is
+        // not the one that started it.
+        let started: u64 = o.terminal.created.parse().ok()?;
+        (created <= started).then_some(name)
+    });
+    serde_json::json!({"pane": o.owner, "session": session})
 }
 
 /// Whether this terminal started `id` on `d` with `--detach` (it may read its log).
@@ -1878,6 +2042,14 @@ pub const DIALOGS: &[Dialog] = &[
         seen: &["bypass permissions mode", "yes, i accept"],
         answer: Answer::Choose("yes, i accept"),
     },
+    // Codex 0.174 (captured 2026-12-18): "Trust this folder? Codex can read, edit, and
+    // run files here…", "› 1. Trust and continue", "2. Back to Agent Command Center".
+    // Before Claude's entry, whose "trust this folder" it also shows.
+    Dialog {
+        name: "codex-trust",
+        seen: &["trust and continue"],
+        answer: Answer::Choose("trust and continue"),
+    },
     Dialog {
         name: "trust",
         seen: &[
@@ -1976,7 +2148,8 @@ pub fn own(d: &Device, s: &Session, launch: &Launch) -> Result<Owned> {
 
 /// After a `--detach` launch: answer the agent's startup questions (`DIALOGS`), wait until
 /// it is ready for its first prompt, then type it (when there is one). Returns the dialogs
-/// it answered. Keys go only to a screen that held still for one poll, and only for a
+/// answered (a trust question by the device itself where it does that,
+/// `crate::trust_answer`). Keys go only to a screen that held still for one poll, and only for a
 /// dialog in the table; the bypass prompt is accepted only for a launch that asked for it.
 pub fn first_prompt(
     d: &Device,
@@ -1988,6 +2161,13 @@ pub fn first_prompt(
     let timeout = ready_timeout();
     let mut answered: Vec<&'static str> = Vec::new();
     let mut last: Option<Vec<String>> = None;
+    let device_answers_trust = if d.target.is_none() {
+        crate::trust_answer::enabled()
+    } else {
+        capabilities(d)?
+            .iter()
+            .any(|c| c == crate::trust_answer::CAPABILITY)
+    };
     loop {
         let Some(live) = find(d, &s.id)? else {
             bail!("{} ended before its first prompt", s.id);
@@ -1996,7 +2176,16 @@ pub fn first_prompt(
         let still = last.as_ref() == Some(&screen);
         last = Some(screen.clone());
         if let Some(dialog) = startup_dialog(&screen) {
-            if still {
+            if device_answers_trust
+                && crate::trust_answer::answers(dialog)
+                && start.elapsed() < crate::trust_answer::BOUND + Duration::from_secs(5)
+            {
+                // The device answers this one itself (`trust-answer-v1`): two answerers
+                // would race on the cursor. Past its bound, it is answered here.
+                if !answered.contains(&dialog.name) {
+                    answered.push(dialog.name);
+                }
+            } else if still {
                 anyhow::ensure!(
                     answered.len() < 8,
                     "{} keeps asking startup questions (`cx read {}`)",
@@ -2097,34 +2286,58 @@ fn answer(d: &Device, id: &str, dialog: &Dialog, yolo: bool) -> Result<()> {
                 dialog.name != "bypass" || yolo,
                 "{id} asks to accept bypass mode, which this launch did not ask for"
             );
-            let mut direction = "down";
-            let mut previous: Option<String> = None;
-            for _ in 0..12 {
-                let live = find(d, id)?.with_context(|| format!("{id} has ended"))?;
-                let screen = screen_text(&lines_of(&preview(d, &live, false)?), None);
-                let Some(selected) = selected_option(&screen) else {
-                    bail!(
-                        "{id}: the {} question shows no menu cursor (`cx read {id}`)",
-                        dialog.name
-                    );
-                };
-                if selected.contains(option) {
-                    return keys(d, id, &["enter"]);
-                }
-                // At the end of the list the cursor stops: go the other way.
-                if previous.as_ref() == Some(&selected) {
-                    direction = if direction == "down" { "up" } else { "down" };
-                }
-                previous = Some(selected);
-                keys(d, id, &[direction])?;
-                std::thread::sleep(poll(d));
-            }
-            bail!(
-                "{id}: could not find {option:?} in the {} question (`cx read {id}`)",
-                dialog.name
+            choose(
+                id,
+                dialog,
+                option,
+                || {
+                    let live = find(d, id)?.with_context(|| format!("{id} has ended"))?;
+                    Ok(screen_text(&lines_of(&preview(d, &live, false)?), None))
+                },
+                |key| keys(d, id, &[key]),
+                poll(d),
             )
         }
     }
+}
+
+/// Pick `option` in a dialog's menu: read the screen, step the cursor one line at a time
+/// (`key("down")`/`key("up")`) and look again, and press `key("enter")` only once the
+/// line under the cursor holds `option`. `screen` may refuse (an error stops the choice
+/// before any further key).
+pub(crate) fn choose(
+    id: &str,
+    dialog: &Dialog,
+    option: &str,
+    mut screen: impl FnMut() -> Result<Vec<String>>,
+    mut key: impl FnMut(&str) -> Result<()>,
+    pause: Duration,
+) -> Result<()> {
+    let mut direction = "down";
+    let mut previous: Option<String> = None;
+    for _ in 0..12 {
+        let screen = screen()?;
+        let Some(selected) = selected_option(&screen) else {
+            bail!(
+                "{id}: the {} question shows no menu cursor (`cx read {id}`)",
+                dialog.name
+            );
+        };
+        if selected.contains(option) {
+            return key("enter");
+        }
+        // At the end of the list the cursor stops: go the other way.
+        if previous.as_ref() == Some(&selected) {
+            direction = if direction == "down" { "up" } else { "down" };
+        }
+        previous = Some(selected);
+        key(direction)?;
+        std::thread::sleep(pause);
+    }
+    bail!(
+        "{id}: could not find {option:?} in the {} question (`cx read {id}`)",
+        dialog.name
+    )
 }
 
 /// The skill this binary ships: how an agent drives cx sessions.
@@ -2510,6 +2723,102 @@ mod tests {
         assert!(crate::model::AGY.clear.is_none() && crate::model::OPENCODE.compact.is_none());
     }
 
+    /// `cx resume`: any idle Claude session of this user's cx, owned or not; nothing
+    /// else, and never over a person's typing or draft.
+    #[test]
+    fn resume_types_only_into_an_idle_claude_nobody_is_writing_in() {
+        let quiet = serde_json::json!({"lines": ["❯\u{a0}", ""], "cursor_x": 2, "cursor_y": 0});
+        let idle = session(Some("idle"), Some(5));
+        // Not owned by this caller (there is no owned record at all): allowed.
+        assert_eq!(resume_refusal(&idle, &quiet, false, true, true), None);
+        let why = |s: &Session, view: &serde_json::Value, own: bool, managed: bool, user: bool| {
+            resume_refusal(s, view, own, managed, user).unwrap_or_default()
+        };
+        let mut shell = idle.clone();
+        shell.provider = "shell".into();
+        assert!(why(&shell, &quiet, false, true, true).contains("not Claude"));
+        let mut codex = idle.clone();
+        codex.provider = "codex".into();
+        assert!(why(&codex, &quiet, false, true, true).contains("not Claude"));
+        assert!(why(&idle, &quiet, false, false, true).contains("not a session of this device"));
+        assert!(why(&idle, &quiet, false, true, false).contains("not run by this user"));
+        assert!(why(&idle, &quiet, true, true, true).contains("this terminal itself"));
+        let running = session(Some("running"), Some(9));
+        assert!(why(&running, &quiet, false, true, true).contains("busy"));
+        assert!(why(&session(Some("output"), Some(9)), &quiet, false, true, true).contains("busy"));
+        let waiting = session(Some("waiting"), Some(9));
+        assert!(why(&waiting, &quiet, false, true, true).contains("waiting on a question"));
+        assert!(why(&session(None, Some(60)), &quiet, false, true, true).contains("unknown"));
+        // Idle by its report, but output this second: the turn may be starting.
+        assert!(why(&session(Some("idle"), Some(0)), &quiet, false, true, true).contains("just"));
+        let mut typed = quiet.clone();
+        typed["typed_seconds"] = 2.into();
+        assert!(why(&idle, &typed, false, true, true).contains("someone typed"));
+        typed["typed_seconds"] = (TYPING + 1).into();
+        assert_eq!(resume_refusal(&idle, &typed, false, true, true), None);
+        let draft =
+            serde_json::json!({"lines": ["❯\u{a0}half a thought"], "cursor_x": 16, "cursor_y": 0});
+        assert!(why(&idle, &draft, false, true, true).contains("draft"));
+    }
+
+    /// The pane processes cx observes are checked against this user by /proc.
+    #[test]
+    fn resume_checks_the_processes_belong_to_this_user() {
+        let mut s = session(Some("idle"), Some(5));
+        s.pid = std::process::id();
+        s.terminal.as_mut().unwrap().server_pid = std::process::id();
+        assert!(run_by_this_user(&s));
+        let mut other = s.clone();
+        other.terminal.as_mut().unwrap().server_pid = u32::MAX;
+        assert!(!run_by_this_user(&other), "a process that is not there");
+        let mut no_terminal = s.clone();
+        no_terminal.terminal = None;
+        assert!(!run_by_this_user(&no_terminal));
+    }
+
+    /// `launched_by`: the recorded starter, while the session is the one started.
+    #[test]
+    fn launched_by_names_the_starter_of_an_unchanged_session() {
+        let s = session(Some("idle"), Some(5));
+        let mut o = owned(&s);
+        o.owner = Some("/elsewhere/sock:%7".into());
+        let listing = serde_json::to_value(vec![s.clone()]).unwrap();
+        let d = store::local_device();
+        let launched = |o: &Owned, s: &Session| {
+            launched_by(std::slice::from_ref(o), "local", s, Some("/managed.sock"))
+        };
+        // Another tmux than the managed server: the pane, no cx session.
+        assert_eq!(
+            launched(&o, &s),
+            serde_json::json!({"pane": "/elsewhere/sock:%7", "session": null})
+        );
+        o.owner = None;
+        assert_eq!(
+            launched(&o, &s),
+            serde_json::json!({"pane": null, "session": null})
+        );
+        let mut respawned = s.clone();
+        respawned.pid += 1;
+        assert_eq!(launched(&o, &respawned), serde_json::Value::Null);
+        // The same id recorded for another device is not this one.
+        assert_eq!(
+            launched_by(std::slice::from_ref(&o), "odyssey", &s, None),
+            serde_json::Value::Null
+        );
+        // A listing row nobody recorded gets null; other fields are kept as they were.
+        let rows = with_launchers(
+            &Device {
+                id: "nowhere".into(),
+                ..d
+            },
+            listing.clone(),
+        );
+        assert_eq!(rows[0]["launched_by"], serde_json::Value::Null);
+        let mut kept = rows[0].clone();
+        kept.as_object_mut().unwrap().remove("launched_by");
+        assert_eq!(kept, listing[0]);
+    }
+
     #[test]
     fn the_shipped_skill_names_every_verb() {
         for verb in [
@@ -2526,6 +2835,8 @@ mod tests {
             "SendMessage",
             "--replace",
             "cx exit",
+            "cx resume",
+            "launched_by",
         ] {
             assert!(SKILL.contains(verb), "{verb}");
         }

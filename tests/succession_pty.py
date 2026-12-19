@@ -93,7 +93,9 @@ def clients():
 
 def pump():
     for v in viewers:
-        v.read(0.01)
+        data = v.read(0.01)
+        if data:
+            v.raw = getattr(v, 'raw', b'') + data
 
 
 def until(cond, seconds=20, step=0.05):
@@ -165,8 +167,8 @@ def solo_case(D):
     said = inside(solo, f'CX_TEST_HANDOFF_FAIL=1 {CX} shell --detach --replace {" ".join(D)} '
                         "--prompt 'echo NEVER-$((1+1))'", tmp / 'fail.out')
     res = last_json(said)
-    check('a failed hand-off reports it', res.get('moved') is False and 'nothing handed off' in
-          res.get('error', '') and 'was stopped' in res.get('error', ''), said)
+    check('a failed hand-off reports it', res.get('moved') is False and res.get('stopped') is True
+          and 'nothing handed off' in res.get('error', '') and 'was stopped' in res.get('error', ''), said)
     check('and stops the new session', res.get('id') and until(lambda: session(res['id']) is None, 10))
     check('and nothing was typed into it, nor marked', not any(
         'NEVER-2' in tm('capture-pane', '-p', '-t', f"={x['id']}:") for x in sessions())
@@ -177,7 +179,7 @@ def solo_case(D):
     res = last_json(said)
     err = res.get('error', '')
     check('a successor that is never ready is reported', res.get('moved') is False
-          and 'nothing handed off' in err and 'did not report itself ready' in err
+          and res.get('stopped') is True and 'nothing handed off' in err and 'did not report itself ready' in err
           and 'was stopped' in err and 'cx send' not in err, said)
     check('and stopped', res.get('id') and until(lambda: session(res['id']) is None, 10),
           str([(x['id'], x['name']) for x in sessions()]))
@@ -227,9 +229,12 @@ def main():
     said = inside(a, f'{CX} shell --detach -n w1', tmp / 'w1.out', plain)
     check('A starts a worker', 'DONE-0' in said, said)
     out = tmp / 'replace.out'
+    pump()
+    for v in viewers:
+        v.raw = b''
     # Typed at A's prompt through a viewer (see `inside`).
     plain.write(f'{CX} shell --detach --replace {" ".join(D)} > {out} 2>{tmp}/replace.err\r'.encode())
-    check('A is detached', until(lambda: a not in clients(), 60),
+    check('the viewers leave A', until(lambda: a not in clients(), 60),
           str(clients()) + tm('capture-pane', '-p', '-t', f'={a}:'))
     detached = time.monotonic()
     check('the launch reports it', until(lambda: out.exists() and out.read_text().strip().endswith('}'), 10))
@@ -242,9 +247,24 @@ def main():
     on_b = until(lambda: clients().count(b) == 3, 2)
     took = time.monotonic() - detached
     check('all three viewers are on B within 2 s', on_b, f'{took:.1f}s {clients()}')
-    print(f'     (viewers on the successor {took:.2f} s after the detach)')
+    print(f'     (viewers on the successor {took:.2f} s after leaving A)')
+    # One tmux server: each viewer's terminal was switched onto B in place. The TUI never
+    # left tmux (no alternate-screen exit, no cx frame: its tiles draw `▌`), and each shows
+    # the banner for a moment.
+    until(lambda: all('handed off' in v.text() for v in (tui, plain, watcher)), 3)
+    raw = tui.raw.decode('utf-8', 'replace')
+    check('the TUI viewer is switched in place, no cx screen between A and B',
+          '\x1b[?1049l' not in raw and '▌' not in raw and '→ orch ² · ' not in raw, repr(raw[-400:]))
+    check('each switched viewer shows the hand-off banner',
+          all('handed off → orch ²' in v.text() for v in (tui, plain, watcher)),
+          '\n---\n'.join(v.text() for v in (tui, plain, watcher)))
+    readonly = tm('list-clients', '-t', f'={b}', '-F', '#{client_readonly}').split()
+    watcher.write(b'echo RO-$((1+2))\r')
+    time.sleep(1)
+    check('the read-only viewer stays read-only', readonly.count('1') == 1
+          and 'RO-3' not in tm('capture-pane', '-p', '-t', f'={b}:'), str(readonly))
     sa, sb = session(a), session(b)
-    check('A keeps running', sa is not None)
+    check('A keeps running, marked switched', sa is not None and sa.get('switched') is True, str(sa))
     key = lambda x: [x['terminal'], x['boot_id'], None]  # noqa: E731  (runtime_key)
     succ = (sa or {}).get('successor') or ''
     check('A names its successor by device and runtime key', sb and '/' in succ
@@ -254,12 +274,21 @@ def main():
     check('B has the name and generation 2', sb and sb['name'] == 'orch' and sb.get('generation') == 2,
           str(sb))
 
-    # A later detach from B: no successor, so it stays (the plain viewer leaves).
+    # Something on B's screen, for the TUI's preview of B after it leaves.
+    plain.write(b'echo B-MARK-$((5+5))\r')
+    until(lambda: 'B-MARK-10' in tm('capture-pane', '-p', '-t', f'={b}:'), 5)
+    # Ctrl+\ in the TUI, now on B: it lands on B's tile (its preview follows B), and
+    # never bounces back onto A or B.
+    tui.write(b'\x1c')
+    check('Ctrl+\\ after the switch leaves B', until(lambda: clients().count(b) == 2, 10), str(clients()))
+    check('and lands on B\'s tile', until(lambda: 'Left orch (handed off)' in tui.text(), 10), tui.text())
+    check('whose preview shows B', until(lambda: 'B-MARK-10' in tui.text(), 10), tui.text())
+    check('with no bounce', not until(lambda: clients().count(b) == 3 or a in clients(), 2), str(clients()))
+    # A later detach of the others from B: it stays (the plain viewer leaves).
     tm('detach-client', '-s', f'={b}')
     check('a detach from B ends cx attach --no-ui', until(lambda: plain.proc.poll() is not None
                                                           and watcher.proc.poll() is not None, 10))
-    check('and the TUI returns to its screen', until(lambda: b not in clients(), 5)
-          and until(lambda: 'orch' in tui.text(), 10), tui.text())
+    check('and nothing re-attaches', not until(lambda: bool(clients()), 2), str(clients()))
     # Attaching the handed-off A on purpose (to watch it): a detach returns, no bounce.
     watch = pty_lib.Pty([str(CX), 'attach', a, '--no-ui'], env, proj, 120, 40)
     viewers.append(watch)
@@ -306,6 +335,33 @@ def main():
                 if (tmp / 'exit-again.err').exists() else False, 20))
     check('cx exit ends A', until(lambda: session(a) is None, 20))
     check('and only A', session(b) is not None)
+    if not SSH:
+        cross_server(tui, b, D)
+
+
+def cross_server(tui, b, D):
+    """A successor on another server (forced: this fixture has one): the viewer detaches,
+    and draws the hand-off card, never its device screen, until it attaches the successor."""
+    slot = next((m.group(1) for m in (re.match(r'\s*▌?\s+(\w)\s+orch ²', line)
+                                      for line in tui.screen.display) if m), None)
+    if slot:
+        tui.write(slot.encode())
+    check('the TUI attaches B', until(lambda: clients().count(b) == 1, 15), str(clients()) + tui.text())
+    until(lambda: '$' in tui.text(), 5)
+    out = tmp / 'cross.out'
+    pump()
+    tui.raw = b''
+    tui.write(f'CX_TEST_HANDOFF_DETACH=1 {CX} shell --detach --replace {" ".join(D)} > {out} 2>/dev/null\r'
+              .encode())
+    check('the launch reports it', until(lambda: out.exists() and out.read_text().strip().endswith('}'), 60))
+    res = json.loads(out.read_text().splitlines()[0]) if out.exists() and out.read_text().strip() else {}
+    c = res.get('id')
+    check('it hands off by detaching', c and res.get('moved') is True
+          and not (session(b) or {}).get('switched'), str(res))
+    check('the TUI follows to the successor', until(lambda: clients().count(c) == 1, 5), str(clients()))
+    raw = tui.raw.decode('utf-8', 'replace')
+    check('through the hand-off card, with no device screen', '→ orch ³' in raw and '▌' not in raw,
+          repr(raw[-600:]))
 
 
 @contextlib.contextmanager

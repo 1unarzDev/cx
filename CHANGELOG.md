@@ -2,7 +2,9 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
-## Unreleased
+## v0.8.18
+
+Answer a Claude session's question from elsewhere, and `cx wait` on several sessions no longer crashes.
 
 ### Features
 - **`cx question ID` and `cx answer ID`: answer a Claude session's question from elsewhere.** `cx question` prints the AskUserQuestion dialog of a waiting Claude session as one JSON line: its questions, headers, options and an identity (`tool_use`). `cx answer ID --tool-use T (--option N… | --other TEXT)` answers the question that `T` names (the question shown: its number, text and options) with the dialog's own keys. A digit picks or ticks an option, ←/→ switch questions, and free text goes into the dialog's "Type something else" row. Before any key, cx refuses unless the screen still shows that question, unanswered, and the choice fits it. That covers a question someone answered in the session, a replaced dialog, and the same headers asked again with other options. cx then checks the screen before and after every key, stops with nothing more pressed if the dialog closes before the answer is complete, and once the dialog is submitted it confirms the answer in Claude's log (a cancel at the device in that moment is reported as not answered). With no answer in the log within 15 s, a dialog still on screen is reported as not answered, and one gone as submitted but not confirmed (`"tool_use": null`). The guards are the same as `cx resume`'s (this device's cx, this user, not your own terminal, nobody typing). Other agents are refused as "not supported" for now.

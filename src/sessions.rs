@@ -88,21 +88,42 @@ fn identity() -> (String, String, String) {
         .unwrap_or_else(|_| "unknown".into())
         .trim()
         .to_string();
-    let user = unsafe {
-        let p = libc::getpwuid(libc::geteuid());
-        if p.is_null() {
-            "unknown".into()
-        } else {
-            std::ffi::CStr::from_ptr((*p).pw_name)
-                .to_string_lossy()
-                .into_owned()
-        }
-    };
+    let user = user_name();
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .unwrap_or_default()
         .trim()
         .to_string();
     (host, user, boot)
+}
+/// This user's login name, looked up once per process. musl's `getpwuid` shares one
+/// static buffer across threads, and a multi-id `cx wait` observes sessions from several
+/// threads at once (it crashed in memcpy), so this uses the reentrant `getpwuid_r`.
+fn user_name() -> String {
+    static USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    USER.get_or_init(|| {
+        // SAFETY: an all-zero passwd is a valid out-parameter for getpwuid_r.
+        let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        // SAFETY: pw, buf and out are owned here and outlive the call.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                libc::geteuid(),
+                &mut pw,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut out,
+            )
+        };
+        if rc != 0 || out.is_null() || pw.pw_name.is_null() {
+            return "unknown".into();
+        }
+        // SAFETY: pw_name points into buf, which is alive here.
+        unsafe { std::ffi::CStr::from_ptr(pw.pw_name) }
+            .to_string_lossy()
+            .into_owned()
+    })
+    .clone()
 }
 /// This machine's boot id, as sessions report it.
 pub(crate) fn boot_id() -> String {
@@ -5778,6 +5799,16 @@ fn stopped_command_choice(fd: i32, pid: libc::pid_t) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_user_name_is_safe_to_read_from_many_threads() {
+        // Red on musl with the old getpwuid (a multi-id `cx wait` segfaulted); run it
+        // under `--target x86_64-unknown-linux-musl` to see that.
+        let threads: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(|| (0..20_000).all(|_| identity().1 != "unknown")))
+            .collect();
+        assert!(threads.into_iter().all(|t| t.join().unwrap()));
+    }
     #[test]
     fn model_and_effort_become_per_session_flags() {
         use super::model_flags;

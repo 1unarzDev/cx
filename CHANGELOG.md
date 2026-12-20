@@ -2,6 +2,35 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## Unreleased
+
+### Features
+- **`cx question ID` and `cx answer ID`: answer a Claude session's question from elsewhere.** `cx question` prints the AskUserQuestion dialog of a waiting Claude session as one JSON line: its questions, headers, options and an identity (`tool_use`). `cx answer ID --tool-use T (--option N… | --other TEXT)` answers the question that `T` names (the question shown: its number, text and options) with the dialog's own keys. A digit picks or ticks an option, ←/→ switch questions, and free text goes into the dialog's "Type something else" row. Before any key, cx refuses unless the screen still shows that question, unanswered, and the choice fits it. That covers a question someone answered in the session, a replaced dialog, and the same headers asked again with other options. cx then checks the screen before and after every key, stops with nothing more pressed if the dialog closes before the answer is complete, and once the dialog is submitted it confirms the answer in Claude's log (a cancel at the device in that moment is reported as not answered). With no answer in the log within 15 s, a dialog still on screen is reported as not answered, and one gone as submitted but not confirmed (`"tool_use": null`). The guards are the same as `cx resume`'s (this device's cx, this user, not your own terminal, nobody typing). Other agents are refused as "not supported" for now.
+
+### Fixes
+- **A `cx wait` on several sessions no longer crashes after a few minutes.** Its threads looked up the user name with musl's `getpwuid`, which is not thread-safe (a segfault in memcpy, since 0.8.10); the name is now read once with `getpwuid_r`.
+
+### Changes
+- The skill asks sessions peers message to keep one name across hand-offs (`--replace`), and says a message to the bare name reaches the successor.
+
+### Known
+- Claude Code 2.1.353 writes an AskUserQuestion call to its log only with its answer, or earlier when something else is logged while its dialog is open, so an open question is read from the screen: only the question on screen has its text and options, and the other questions of a dialog show their header only. Dialogs with option previews (a side-by-side layout) are untested; a layout cx does not recognise is refused, and so is a pane taller than the 60 rows cx reads.
+- A person who starts typing in the moment between cx's last look and its next key is noticed only after that key; cx then stops.
+
+## v0.8.17
+
+A hand-off can switch Claude logins without changing what the folder starts with.
+
+### Fixes
+- **`--account` with `--detach` is for that session only.** An agent that hands off to another Claude login (`cx claude --detach DIR --account NAME --handoff H --replace`, e.g. to a claude.ai account that can publish Claude Design artifacts) and back (`--account default`) no longer changes the folder's remembered account, which the user's own launches and the hub use. An attached `cx claude --account NAME` still remembers it, as before.
+
+### Changes
+- The cx-orchestrate skill describes switching accounts on a hand-off, and asks for the return account in the handoff.
+- The skill says what to do when a hand-off fails and cx could not stop the successor (`"moved": false, "stopped": false`): leave it running, log its id and tell the user, instead of killing it.
+
+### Known
+- Claude asks before deleting an artifact even with approvals bypassed, so an unattended design session stops at a delete until someone answers.
+
 ## v0.8.16
 
 One quiet palette, a folder step wherever a screen has no folder, a visible send-to in Files, and a way for a watchdog to nudge a stalled Claude.

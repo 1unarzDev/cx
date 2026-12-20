@@ -5,7 +5,7 @@ description: Start and drive other agent sessions (Claude, Codex, shells) throug
 
 # Orchestrating sessions with cx
 
-cx runs each session in its own managed terminal. You drive only the sessions **you start yourself** with `--detach`. cx refuses to write to anything else: the user's sessions, other orchestrators, or your own terminal. The one exception is `cx resume`, a nudge for an idle Claude when the user asked you to watch it (below).
+cx runs each session in its own managed terminal. You drive only the sessions **you start yourself** with `--detach`. cx refuses to write to anything else: the user's sessions, other orchestrators, or your own terminal. The exceptions are `cx resume`, a nudge for an idle Claude when the user asked you to watch it, and `cx answer`, the user's answer to a Claude's question (below).
 
 If `cx move --help` fails, the `cx` on PATH is too old for this skill. Tell the user which cx you found (`cx --version`), and don't drive sessions with tmux instead.
 
@@ -94,6 +94,25 @@ cx resume cx-… "the pool is back; continue where you stopped"
 - Only a Claude session on this device's cx, run by this user, idle, with nobody typing in it and no draft in its input box, and never your own terminal. There is no `--force`: a refusal means wait and retry, or leave it.
 - Take the id from `cx sessions --json` only as the user asked (a stalled session you were told to watch), never by position. Each session's `launched_by` there says who started it with `--detach` (`{"pane", "session"}`), or is `null`.
 
+## Relay a question to the user (`cx question`, `cx answer`)
+
+When a Claude session waits on a question (its AskUserQuestion dialog) and the user wants to answer it from where they are, read it and answer it by the session's exact id:
+
+```sh
+cx question cx-…   # {"provider":"claude","tool_use":"ask-…-1-…","questions":[…],"current":1}
+cx answer cx-… --tool-use ask-…-1-… --option 2                # one option
+cx answer cx-… --tool-use ask-…-2-… --option 1 --option 3     # a multi-select
+cx answer cx-… --tool-use ask-…-1-… --other "staging, but skip the cache"
+```
+
+- The answer is the user's. Show them the question and its options as printed, and send only what they chose. Never pick an option yourself, because the agent will act on it as the user's decision.
+- `--tool-use` is the id `cx question` printed, and it names the one question the user saw: its number, its text and its options. cx refuses, typing nothing, when the screen no longer shows that question. That covers someone already answering it in the session, the dialog being replaced, or the same question being asked again with other options. So a stale relay can't answer a question the user never saw. On a refusal, run `cx question` again and show the user what it prints now.
+- Only the question on screen has its text and options. The other questions of a dialog show their header only, because cx reads the dialog from the screen, which shows one question at a time. Answer one question at a time, each with its own `cx question`. Each `cx answer` prints `"remaining"`, and the last one submits the dialog (`"submitted": true`, with the `tool_use` that Claude's log shows). `"tool_use": null` with `"submitted": true` means not confirmed: the dialog left the screen but Claude's log showed no answer. Tell the user it is unconfirmed, and look with `cx read`. If the dialog is still open by then, cx reports `"answered": false` instead.
+- `--other` is one line of plain text, up to 500 characters (no tabs or control characters).
+- `"answered": false` after keys went in (its `why` says how many) means the dialog closed or changed under cx, for example someone cancelled it in the session: cx stopped there and typed nothing more. It also covers an answer that did not take (the dialog still open with nothing in the log) and a log cx could not read after the keys. Run `cx question` again; don't resend.
+- `{"question": null, "why": "…"}` (exit 1) means there is nothing cx can answer: the session isn't waiting, it isn't Claude (other agents aren't supported yet), or the dialog isn't one cx can read. Tell the user to answer it in the session.
+- The same rules as `cx resume` apply: this device's cx, this user, never your own terminal, nobody typing in it.
+
 ## Context (Claude and Codex)
 
 ```sh
@@ -117,13 +136,15 @@ cx exit                                                    # 4. you end yourself
 ```
 
 - Run both from your own cx session (`cx exit --help` tells you this cx has them). If you were given a name (by `-n` or a rename), the successor gets it with a small generation mark (`orch ²`); pass `-n` to choose another.
+- **Give any session that peers will message a name (`-n`), and keep that name across `--replace`** (don't pass a different `-n`). Peers address sessions by name, so a successor with a new or missing name makes every peer learn a new address, and each announcement wakes an idle peer for a full-context turn. The `²` mark is cx's display only: the successor's own Claude name, which session messages use, is the bare name, so a message to `orch` reaches it. While the predecessor is still running, two sessions share the name and a bare-name message is ambiguous (the sender must add the `[ref]`), so `cx exit` soon after the successor is ready.
 - Once the successor is ready, every viewer of your session, on every device, moves to it at once, and its pin and tile key go with them. The user doesn't have to find it. Only then does it get its prompt. Your session keeps running, out of sight, drawn faint and last as "handed off → name".
 - The JSON line has `"replaces"` (your id) and `"moved"`. Read `moved` first:
   - `"moved": true`: it was handed off and the viewers are on the successor. If there is also an `"error"`, only its first prompt wasn't typed: `cx send NEW_ID` the prompt, then you may exit.
-  - `"moved": false`: nothing was handed off. The viewers stayed with you, and the `"error"` says why. `"stopped": true` means cx stopped the successor; `false` means it could not, so `cx kill NEW_ID` it. Say so, and don't exit.
+  - `"moved": false`: nothing was handed off. The viewers stayed with you, and the `"error"` says why. `"stopped": true` means cx stopped the successor. `false` means it could not: leave it running (don't kill it), write its id where your work is logged, and tell the user its id and the `"error"`, so they decide what happens to it. Either way, don't `cx exit`. This skill is the one place that says what the replace JSON means; other skills point here.
 - You may watch the successor with `cx wait` and `cx read`. cx never stops you. When you're satisfied, **end yourself with `cx exit`**. It works only after a `--replace`, and only in your own session. It returns at once and your session ends a moment later. If you are still running after that, run `cx exit` again: it says why the last one did not end you.
 - Workers you started pass to the successor when it takes over: it can `cx send`, `cx wait`, `cx read` and `cx kill` them by id or name, and you no longer can. The JSON line's `"workers"` says how many passed. Put their ids and jobs in the handoff. A successor on another device (`-d`) gets none: finish or stop yours first.
 - A device whose cx is too old refuses `--replace` before anything starts ("needs a newer cx").
+- To hand off to another Claude login (e.g. a claude.ai account that can use Claude Design), add `--account NAME`; to come back, `--account default` (the device's plain `claude`). With `--detach` the account is for that session only: the folder's remembered account, which the user's own launches use, stays as it was. Say in the handoff which account to return with, because the successor can't tell what you ran on.
 
 ## Other devices
 

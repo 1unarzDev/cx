@@ -1273,7 +1273,10 @@ mod tests {
     #[test]
     fn prewarm_honours_refused_edges_and_records_its_owner_first() {
         use std::os::unix::fs::PermissionsExt;
-        let home = tempfile::tempdir().unwrap();
+        // A short base keeps the expanded ControlPath under the state dir (a long
+        // TMPDIR would push it to the runtime dir); the runtime dir is pointed at a
+        // missing path so the test can never write outside its HOME.
+        let home = tempfile::tempdir_in("/tmp").unwrap();
         let state = home.path().join("state");
         let bin = home.path().join("bin");
         let log = home.path().join("ssh.log");
@@ -1302,6 +1305,7 @@ exit 255
                 ("HOME", home.path()),
                 ("XDG_STATE_HOME", &state),
                 ("PATH", &bin),
+                ("XDG_RUNTIME_DIR", &home.path().join("no-runtime")),
             ],
         ) {
             return;

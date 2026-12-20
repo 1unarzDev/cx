@@ -18,6 +18,7 @@ mod orphans;
 mod peer_ssh;
 mod peers;
 mod pins;
+mod questions;
 mod secrets;
 mod session_log;
 mod session_titles;
@@ -244,6 +245,44 @@ enum Cmd {
         /// What to type.
         #[arg(default_value = agent_control::RESUME_TEXT)]
         text: String,
+    },
+    /// The question a waiting agent session asks (Claude's AskUserQuestion dialog), by exact id on this device.
+    ///
+    /// Prints one JSON line, `{"provider", "tool_use", "questions": [{"question", "header",
+    /// "multiSelect", "options": [{"label", "description"}], "answered"}], "current"}`, or
+    /// `{"question": null, "why"}` and exit 1 when there is none it can read. Only the
+    /// question on screen has its text and options.
+    Question {
+        /// The exact session id (`cx sessions`); names never select.
+        id: String,
+    },
+    /// Answer the question `cx question` showed, with the dialog's own keys.
+    ///
+    /// Refused, with nothing typed, unless the session is still on that exact question
+    /// (`--tool-use`), the choice fits it, and it may be typed into as with `cx resume`
+    /// (this device's cx, this user, not this terminal, nobody typing). One key at a time,
+    /// each checked on screen. The last question of a dialog submits it. Prints one JSON
+    /// line, `{"answered", "submitted", "tool_use", "remaining", "why"}`; exit 1 unless
+    /// answered. `tool_use` is the call Claude's log shows answered; null with
+    /// `"submitted": true` means not confirmed: the dialog left the screen, but the log
+    /// showed no answer within 15 s.
+    Answer {
+        /// The exact session id (`cx sessions`); names never select.
+        id: String,
+        /// The `tool_use` that `cx question` printed. (Required; cx checks these
+        /// arguments itself, so a missing or non-numeric one is refused as JSON too.)
+        #[arg(long = "tool-use")]
+        tool_use: Option<String>,
+        /// The option number (1-based); repeat for a multi-select question.
+        /// (Exactly one of --option and --other; refused as JSON otherwise.)
+        #[arg(long = "option", allow_negative_numbers = true)]
+        option: Vec<String>,
+        /// Type this answer into the dialog's free-text row instead.
+        #[arg(long)]
+        other: Option<String>,
+        /// A check: the question number `--tool-use` names (refused if another).
+        #[arg(long, allow_negative_numbers = true)]
+        question: Option<String>,
     },
     /// What a session is doing. One you started with --detach: a digest of its agent's
     /// own log (prompts, what it said, tool calls and results; a call still running is
@@ -2096,6 +2135,17 @@ fn run() -> Result<()> {
             device,
         }) => agent_control::send(&id, text, file, keys, no_enter, device, dry_run, force),
         Some(Cmd::Resume { id, text }) => agent_control::resume(&id, Some(text)),
+        Some(Cmd::Question { id }) => questions::question(&id),
+        Some(Cmd::Answer {
+            id,
+            tool_use,
+            option,
+            other,
+            question,
+        }) => questions::answer(
+            &id,
+            questions::Request::parse(tool_use, &option, other, question),
+        ),
         Some(Cmd::Read {
             id,
             lines,

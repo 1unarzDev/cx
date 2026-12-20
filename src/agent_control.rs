@@ -22,7 +22,7 @@ const TEXT_MAX: usize = 64 * 1024;
 /// Between text and its Enter, so an agent's paste detection cannot swallow the Enter.
 const ENTER_DELAY: Duration = Duration::from_millis(250);
 /// Between polls: a local observe is a few tmux calls, a remote one an SSH round trip.
-fn poll(d: &Device) -> Duration {
+pub(crate) fn poll(d: &Device) -> Duration {
     if d.target.is_none() {
         Duration::from_millis(150)
     } else {
@@ -560,7 +560,7 @@ pub fn require_named_capability(d: &Device, cap: &str, what: &str) -> Result<()>
     Ok(())
 }
 
-fn preview(d: &Device, s: &Session, scrollback: bool) -> Result<serde_json::Value> {
+pub(crate) fn preview(d: &Device, s: &Session, scrollback: bool) -> Result<serde_json::Value> {
     transport::request(
         d,
         Operation::SessionPreview {
@@ -591,7 +591,7 @@ pub fn screen_text(lines: &[String], last: Option<usize>) -> Vec<String> {
     }
     out
 }
-fn is_bidi(c: char) -> bool {
+pub(crate) fn is_bidi(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
 }
 pub(crate) fn lines_of(v: &serde_json::Value) -> Vec<String> {
@@ -645,7 +645,7 @@ pub fn text_bytes(text: &str, bracketed_paste: bool) -> Result<Vec<u8>> {
     })
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -659,7 +659,7 @@ struct Input {
     force: bool,
 }
 /// Someone who typed into a session this recently may still be writing there.
-const TYPING: u64 = 5;
+pub(crate) const TYPING: u64 = 5;
 /// How long `cx send` waits for a person's typing or draft to clear.
 const DRAFT_WAIT: Duration = Duration::from_secs(30);
 
@@ -818,18 +818,22 @@ pub const RESUME_TEXT: &str = "continue where you stopped";
 /// except the caller's own terminal (`own`). `managed`: it runs on this boot's managed
 /// server; `same_user`: its processes are this user's. Never into a busy agent, a question,
 /// someone's typing or their draft; there is no --force.
+/// `waiting`: the session must be on a question instead (`cx answer`), its input box is
+/// the question's, not a draft, and which providers can be answered is the asker's call.
 fn resume_refusal(
     s: &Session,
     view: &serde_json::Value,
     own: bool,
     managed: bool,
     same_user: bool,
+    waiting: bool,
 ) -> Option<String> {
     let id = &s.id;
     if !managed {
         return Some(format!("{id} is not a session of this device's cx"));
     }
-    if s.provider != "claude" {
+    // `cx answer` asks its provider table instead (`questions::ASKERS`).
+    if !waiting && s.provider != "claude" {
         return Some(format!("{id} is a {}, not Claude", s.provider));
     }
     if !same_user {
@@ -839,6 +843,15 @@ fn resume_refusal(
         return Some(format!("{id} is this terminal itself"));
     }
     match (s.activity.as_deref(), settled(s, 1)) {
+        // A dialog redraws as it is answered: no quiet wait; `cx answer` checks the
+        // dialog itself before every key.
+        (Some("waiting"), _) if waiting => {}
+        (Some(other), _) if waiting => {
+            return Some(format!("{id} is not waiting on a question ({other})"))
+        }
+        (None, _) if waiting => {
+            return Some(format!("{id} reports no activity; unknown is not waiting"))
+        }
         (Some("idle"), Some("idle")) => {}
         (Some("idle"), _) => return Some(format!("{id} only just went idle; retry")),
         (Some("waiting"), _) => {
@@ -852,7 +865,7 @@ fn resume_refusal(
     if let Some(age) = view["typed_seconds"].as_u64().filter(|a| *a < TYPING) {
         return Some(format!("someone typed into {id} {age} s ago"));
     }
-    if has_draft(view) {
+    if !waiting && has_draft(view) {
         return Some(format!("{id} has a draft in its input box"));
     }
     None
@@ -885,6 +898,25 @@ pub fn resume(id: &str, text: Option<String>) -> Result<()> {
 }
 fn resume_into(id: &str, text: &str) -> Result<()> {
     text_bytes(text, false)?;
+    let (d, s, _) = drivable(id, false)?;
+    deliver(
+        &d,
+        &s,
+        &Input {
+            text: Some(text.to_string()),
+            keys: Vec::new(),
+            enter: true,
+            force: false,
+        },
+        false,
+    )?;
+    Ok(())
+}
+
+/// A session of this device's cx that `cx resume` (`waiting` false) or `cx answer`
+/// (`waiting` true) may type into, by exact id, with its screen: refused, with nothing
+/// typed, by `resume_refusal`.
+pub(crate) fn drivable(id: &str, waiting: bool) -> Result<(Device, Session, serde_json::Value)> {
     let d = store::local_device();
     let Some(s) = find(&d, id)? else {
         bail!("{id} is not a session on this device; nothing sent");
@@ -905,21 +937,11 @@ fn resume_into(id: &str, text: &str) -> Result<()> {
         is_caller(&s, pane),
         managed,
         run_by_this_user(&s),
+        waiting,
     ) {
         bail!("{why}; nothing sent");
     }
-    deliver(
-        &d,
-        &s,
-        &Input {
-            text: Some(text.to_string()),
-            keys: Vec::new(),
-            enter: true,
-            force: false,
-        },
-        false,
-    )?;
-    Ok(())
+    Ok((d, s, view))
 }
 
 /// The sessions listing of `d` with `launched_by` on each: who started it with
@@ -2730,9 +2752,12 @@ mod tests {
         let quiet = serde_json::json!({"lines": ["❯\u{a0}", ""], "cursor_x": 2, "cursor_y": 0});
         let idle = session(Some("idle"), Some(5));
         // Not owned by this caller (there is no owned record at all): allowed.
-        assert_eq!(resume_refusal(&idle, &quiet, false, true, true), None);
+        assert_eq!(
+            resume_refusal(&idle, &quiet, false, true, true, false),
+            None
+        );
         let why = |s: &Session, view: &serde_json::Value, own: bool, managed: bool, user: bool| {
-            resume_refusal(s, view, own, managed, user).unwrap_or_default()
+            resume_refusal(s, view, own, managed, user, false).unwrap_or_default()
         };
         let mut shell = idle.clone();
         shell.provider = "shell".into();
@@ -2755,10 +2780,70 @@ mod tests {
         typed["typed_seconds"] = 2.into();
         assert!(why(&idle, &typed, false, true, true).contains("someone typed"));
         typed["typed_seconds"] = (TYPING + 1).into();
-        assert_eq!(resume_refusal(&idle, &typed, false, true, true), None);
+        assert_eq!(
+            resume_refusal(&idle, &typed, false, true, true, false),
+            None
+        );
         let draft =
             serde_json::json!({"lines": ["❯\u{a0}half a thought"], "cursor_x": 16, "cursor_y": 0});
         assert!(why(&idle, &draft, false, true, true).contains("draft"));
+    }
+
+    /// `cx answer` shares resume's guards but needs the session on a question;
+    /// the question's own input row is not a draft.
+    #[test]
+    fn answer_types_only_into_a_waiting_session_nobody_is_writing_in() {
+        let quiet = serde_json::json!({"lines": ["❯\u{a0}", ""], "cursor_x": 2, "cursor_y": 0});
+        let waiting = session(Some("waiting"), Some(5));
+        let why = |s: &Session, view: &serde_json::Value, own: bool, managed: bool, user: bool| {
+            resume_refusal(s, view, own, managed, user, true).unwrap_or_default()
+        };
+        assert_eq!(
+            resume_refusal(&waiting, &quiet, false, true, true, true),
+            None
+        );
+        assert!(
+            why(&session(Some("idle"), Some(9)), &quiet, false, true, true)
+                .contains("not waiting on a question (idle)")
+        );
+        assert!(why(
+            &session(Some("running"), Some(9)),
+            &quiet,
+            false,
+            true,
+            true
+        )
+        .contains("not waiting"));
+        assert!(why(&session(None, Some(60)), &quiet, false, true, true).contains("unknown"));
+        assert_eq!(
+            resume_refusal(
+                &session(Some("waiting"), Some(0)),
+                &quiet,
+                false,
+                true,
+                true,
+                true
+            ),
+            None
+        );
+        // The provider is the asker's to refuse ("not supported for codex").
+        let mut codex = waiting.clone();
+        codex.provider = "codex".into();
+        assert_eq!(
+            resume_refusal(&codex, &quiet, false, true, true, true),
+            None
+        );
+        assert!(why(&waiting, &quiet, true, true, true).contains("this terminal itself"));
+        assert!(why(&waiting, &quiet, false, false, true).contains("not a session of this device"));
+        assert!(why(&waiting, &quiet, false, true, false).contains("not run by this user"));
+        let mut typed = quiet.clone();
+        typed["typed_seconds"] = 1.into();
+        assert!(why(&waiting, &typed, false, true, true).contains("someone typed"));
+        let row = serde_json::json!({"lines": ["❯\u{a0}1. Red"], "cursor_x": 9, "cursor_y": 0});
+        assert_eq!(
+            resume_refusal(&waiting, &row, false, true, true, true),
+            None
+        );
     }
 
     /// The pane processes cx observes are checked against this user by /proc.

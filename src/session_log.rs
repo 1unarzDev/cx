@@ -5,7 +5,7 @@
 //! caller asks for it only for sessions it started (`cx read`). The file is found by the
 //! exact conversation id the agent's own record gives, never by folder or recency.
 //! Reads are bounded (the last [`TAIL`] bytes, [`TEXT_MAX`] per entry) and every string
-//! is sanitized.
+//! is sanitized. [`claude_asks`] reads the same log for `cx question`/`cx answer`.
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -202,6 +202,108 @@ fn private_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// The whole lines of an open log from byte `start` to its end, at most the last
+/// [`TAIL`] bytes: (bytes, the offset after them, whether the start was moved up to the
+/// bound). A line cut by the bound is left out; a line still being written is read next
+/// time.
+fn whole_lines(file: &mut File, len: u64, start: u64) -> Result<(Vec<u8>, u64, bool)> {
+    let truncated = len - start > TAIL;
+    // When cut, read one byte before the bound: a newline there means the first line
+    // read is whole.
+    let start = if truncated { len - TAIL - 1 } else { start };
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    file.take(len - start).read_to_end(&mut bytes)?;
+    let from = if truncated {
+        bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| i + 1)
+    } else {
+        0
+    };
+    let to = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(from, |i| i + 1)
+        .max(from);
+    bytes.truncate(to);
+    bytes.drain(..from);
+    Ok((bytes, start + to as u64, truncated))
+}
+/// The whole lines of a log from byte `from` (None or past its end: the last [`TAIL`]
+/// bytes) and the offset to pass next time.
+pub fn lines_from(path: &Path, from: Option<u64>) -> Result<(Vec<u8>, u64)> {
+    let mut file = private_file(path)?;
+    let len = file.metadata()?.len();
+    let start = from.filter(|o| *o <= len).unwrap_or(0);
+    let (bytes, end, _) = whole_lines(&mut file, len, start)?;
+    Ok((bytes, end))
+}
+
+/// The AskUserQuestion calls and the tool results in Claude log lines, in order. Main
+/// thread only; malformed lines skipped.
+#[derive(Debug, Default, PartialEq)]
+pub struct Asks {
+    /// AskUserQuestion call ids.
+    pub calls: Vec<String>,
+    /// Every tool result: (the call it answers, whether it is an error: Esc rejects).
+    pub results: Vec<(String, bool)>,
+}
+impl Asks {
+    /// The newest call that has a result (an answer, or a rejection).
+    pub fn answered(&self) -> Option<&str> {
+        self.calls
+            .iter()
+            .rev()
+            .find(|id| self.results.iter().any(|(r, _)| r == *id))
+            .map(String::as_str)
+    }
+}
+/// Claude 2.1.353 writes an AskUserQuestion call either together with its result (when
+/// nothing else is logged while its dialog is open) or as soon as anything else is
+/// logged (a queued message, a background task), long before its result. So an open
+/// question is read from the screen (`crate::questions`), and an answer is matched to
+/// its call across reads.
+pub fn claude_asks(bytes: &[u8]) -> Asks {
+    let mut asks = Asks::default();
+    for line in bytes.split(|b| *b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let kind = v.get("type").and_then(Value::as_str);
+        let blocks = v
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array);
+        for b in blocks.into_iter().flatten() {
+            let str_of = |k: &str| {
+                b.get(k)
+                    .and_then(Value::as_str)
+                    .filter(|id| id.len() <= 128)
+                    .map(str::to_owned)
+            };
+            match (kind, b.get("type").and_then(Value::as_str)) {
+                (Some("assistant"), Some("tool_use"))
+                    if b.get("name").and_then(Value::as_str) == Some("AskUserQuestion") =>
+                {
+                    asks.calls.extend(str_of("id"));
+                }
+                (Some("user"), Some("tool_result")) => {
+                    let error = b.get("is_error").and_then(Value::as_bool) == Some(true);
+                    asks.results
+                        .extend(str_of("tool_use_id").map(|id| (id, error)));
+                }
+                _ => {}
+            }
+        }
+    }
+    asks
+}
+
 /// `conversation:offset`.
 fn parse_cursor(cursor: &str) -> Option<(&str, u64)> {
     let (c, o) = cursor.rsplit_once(':')?;
@@ -218,7 +320,7 @@ pub fn digest_file(
     let mut file = private_file(path)?;
     let len = file.metadata()?.len();
     let mut reset = false;
-    let mut start = match since.map(|s| parse_cursor(s).context("not a cursor from cx read")) {
+    let start = match since.map(|s| parse_cursor(s).context("not a cursor from cx read")) {
         Some(Ok((c, offset))) if c == conversation && offset <= len => offset,
         Some(Ok(_)) => {
             reset = true;
@@ -227,31 +329,10 @@ pub fn digest_file(
         Some(Err(e)) => return Err(e),
         None => 0,
     };
-    let mut truncated = false;
-    if len - start > TAIL {
-        start = len - TAIL;
-        truncated = true;
-    }
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::with_capacity((len - start) as usize);
-    file.take(len - start).read_to_end(&mut bytes)?;
-    // Only whole lines: from the first line start (when cut in the middle), to the
-    // last newline (a line still being written is read next time).
-    let mut from = 0;
-    if truncated {
-        from = bytes
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(bytes.len(), |i| i + 1);
-    }
-    let to = bytes
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(from, |i| i + 1)
-        .max(from);
-    let mut d = digest_lines(provider, &bytes[from..to], limit);
+    let (bytes, end, truncated) = whole_lines(&mut file, len, start)?;
+    let mut d = digest_lines(provider, &bytes, limit);
     d.conversation = conversation.to_owned();
-    d.cursor = format!("{conversation}:{}", start + to as u64);
+    d.cursor = format!("{conversation}:{end}");
     d.reset = reset;
     d.truncated |= truncated;
     Ok(d)
@@ -697,6 +778,96 @@ mod tests {
     use super::*;
 
     const ID: &str = "0b5c2f8e-4a51-4f5a-9d0e-1c2d3e4f5a6b";
+
+    fn ask(id: &str, question: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"AskUserQuestion","input":{{"questions":[{{"question":"{question}","header":"H","multiSelect":false,"options":[{{"label":"A","description":"a"}}]}}]}}}}]}}}}"#
+        )
+    }
+    fn result(id: &str) -> String {
+        format!(
+            r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"The user answered"}}]}}}}"#
+        )
+    }
+
+    fn answered(bytes: &[u8]) -> Option<String> {
+        claude_asks(bytes).answered().map(str::to_owned)
+    }
+
+    #[test]
+    fn the_newest_answered_ask_is_the_last_call_with_a_result() {
+        let lines = |l: &[String]| l.join("\n").into_bytes();
+        assert_eq!(
+            answered(&lines(&[ask("q1", "First?"), result("q1")])).as_deref(),
+            Some("q1")
+        );
+        // A later call without a result answers nothing new; a newer answered one wins.
+        let open = lines(&[ask("q1", "A?"), result("q1"), ask("q2", "B?")]);
+        assert_eq!(answered(&open).as_deref(), Some("q1"));
+        let both = lines(&[ask("q1", "A?"), result("q1"), ask("q2", "B?"), result("q2")]);
+        assert_eq!(answered(&both).as_deref(), Some("q2"));
+        // Other tools, sidechains (a subagent's calls), malformed and cut lines are
+        // left out; a result for another call answers nothing.
+        let sidechain = ask("s1", "Sub?").replacen('{', r#"{"isSidechain":true,"#, 1);
+        let other = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{}}]}}"#;
+        let noise = lines(&[
+            ask("q3", "Third?"),
+            sidechain,
+            result("s1"),
+            other.into(),
+            "{not json".into(),
+            result("b1"),
+            r#"{"type":"user","message":{"content":"plain"}}"#.into(),
+            ask("q4", "Cut?")[..40].to_string(),
+        ]);
+        assert_eq!(answered(&noise), None);
+        // A call id past the cap is not an id.
+        let long = "x".repeat(200);
+        assert_eq!(answered(&lines(&[ask(&long, "Q?"), result(&long)])), None);
+    }
+
+    #[test]
+    fn a_rejected_ask_is_told_from_an_answered_one() {
+        // As 2.1.353 writes an Esc: the result carries is_error.
+        let rejected =
+            result("q1").replacen(r#""tool_use_id""#, r#""is_error":true,"tool_use_id""#, 1);
+        let a =
+            claude_asks(format!("{}\n{rejected}\n{}", ask("q1", "A?"), result("b1")).as_bytes());
+        assert_eq!(a.calls, ["q1"]);
+        assert_eq!(
+            a.results,
+            [("q1".to_string(), true), ("b1".to_string(), false)]
+        );
+        assert_eq!(a.answered(), Some("q1"));
+    }
+
+    #[test]
+    fn lines_from_reads_only_whole_lines_within_the_bound() {
+        let dir = std::env::temp_dir().join(format!("cx-tail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log.jsonl");
+        fs::write(&path, b"{\"a\":1}\n{\"b\":2}\n{\"partial").unwrap();
+        let (bytes, end) = lines_from(&path, None).unwrap();
+        assert_eq!(
+            (bytes.as_slice(), end),
+            (&b"{\"a\":1}\n{\"b\":2}\n"[..], 16)
+        );
+        // From an offset: only what came after; past the end: the tail again.
+        assert_eq!(lines_from(&path, Some(8)).unwrap().0, b"{\"b\":2}\n");
+        assert_eq!(lines_from(&path, Some(999)).unwrap().0, bytes);
+        // Larger than the bound: the cut first line is dropped, the rest kept.
+        let mut big = vec![b'x'; TAIL as usize];
+        big.extend_from_slice(b"\n{\"c\":3}\n");
+        fs::write(&path, &big).unwrap();
+        assert_eq!(lines_from(&path, None).unwrap().0, b"{\"c\":3}\n");
+        // A bound that falls exactly on a line start keeps that whole line.
+        let mut exact = b"{\"z\":0}\n".to_vec();
+        exact.extend(vec![b'y'; TAIL as usize - 1]);
+        exact.push(b'\n');
+        fs::write(&path, &exact).unwrap();
+        assert_eq!(lines_from(&path, None).unwrap().0.len(), TAIL as usize);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn claude_log() -> String {
         [

@@ -39,7 +39,9 @@ pub struct LaunchArgs {
     #[arg(long, requires = "detach")]
     pub handoff: Option<String>,
     /// Claude only: start with this claude.ai account through `cdesign` (`default`: the
-    /// device's plain `claude`); remembered for that folder on that device.
+    /// device's plain `claude`). Remembered for that folder on that device, except with
+    /// --detach: an agent's launch (a worker, a --replace hand-off to a design session
+    /// and back) uses it for that session only and leaves the folder's choice as it was.
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
     /// Name the session, e.g. crane-architect: shown in `cx sessions` and the UI, accepted by
@@ -163,7 +165,7 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
     );
     let folder = directory(&d, a.dir.as_deref())?;
     let claude_account = if provider == crate::model::CLAUDE.id {
-        claude_account(&d, &folder, a.account.as_deref())?
+        claude_account(&d, &folder, a.account.as_deref(), !a.detach)?
     } else {
         anyhow::ensure!(a.account.is_none(), "--account applies only to Claude");
         None
@@ -323,12 +325,17 @@ fn handoff_prompt_on(d: &Device, file: &str) -> Result<String> {
     ))
 }
 
-/// The account Claude starts with: `--account` (checked against the device and
-/// remembered for the folder), else what the hub would use there
+/// The account Claude starts with: `--account` (checked against the device, and
+/// remembered for the folder when `remember`), else what the hub would use there
 /// (`store::resolve_launch_account`). A remote device is asked only when an account
 /// could apply, and one whose helper predates accounts is refused rather than started
 /// plain.
-fn claude_account(d: &Device, folder: &str, wanted: Option<&str>) -> Result<Option<String>> {
+fn claude_account(
+    d: &Device,
+    folder: &str,
+    wanted: Option<&str>,
+    remember: bool,
+) -> Result<Option<String>> {
     let wanted = wanted.map(|w| if w == "default" { "" } else { w });
     let remembered = store::launch_accounts()
         .unwrap_or_default()
@@ -336,7 +343,9 @@ fn claude_account(d: &Device, folder: &str, wanted: Option<&str>) -> Result<Opti
         .cloned();
     let local = d.target.is_none();
     if wanted == Some("") {
-        store::set_launch_account(&d.id, folder, None)?;
+        if remember {
+            store::set_launch_account(&d.id, folder, None)?;
+        }
         return Ok(None);
     }
     if !local && wanted.is_none() && remembered.as_deref().unwrap_or_default().is_empty() {
@@ -365,6 +374,17 @@ fn claude_account(d: &Device, folder: &str, wanted: Option<&str>) -> Result<Opti
         let default = info["claude_account_default"].as_str().map(str::to_owned);
         (names, default)
     };
+    pick_account(d, folder, wanted, remember, &accounts, default.as_deref())
+}
+/// `claude_account` once the device's logged-in accounts are known.
+fn pick_account(
+    d: &Device,
+    folder: &str,
+    wanted: Option<&str>,
+    remember: bool,
+    accounts: &[String],
+    default: Option<&str>,
+) -> Result<Option<String>> {
     if let Some(name) = wanted {
         anyhow::ensure!(
             accounts.iter().any(|a| a == name),
@@ -376,15 +396,17 @@ fn claude_account(d: &Device, folder: &str, wanted: Option<&str>) -> Result<Opti
                 format!("; logged in: {}", accounts.join(", "))
             }
         );
-        store::set_launch_account(&d.id, folder, Some(name))?;
+        if remember {
+            store::set_launch_account(&d.id, folder, Some(name))?;
+        }
         return Ok(Some(name.to_owned()));
     }
     Ok(store::resolve_launch_account(
         &d.id,
         folder,
-        local,
-        &accounts,
-        default.as_deref(),
+        d.target.is_none(),
+        accounts,
+        default,
     ))
 }
 
@@ -684,6 +706,53 @@ mod tests {
         .unwrap();
         s.successor = handed_off.then(|| "m:a/k".to_string());
         s
+    }
+
+    #[test]
+    fn a_detached_launch_uses_its_account_once_and_leaves_the_folders_choice() {
+        crate::store::isolate_test_state();
+        let d: Device = serde_json::from_value(serde_json::json!({
+            "id": "t", "name": "here", "target": null, "account": "a", "host": "h",
+            "status": "", "observed_at": 0,
+        }))
+        .unwrap();
+        let site = tempfile::tempdir().unwrap();
+        let folder = crate::files::encode_path(site.path());
+        let accounts = vec!["paxton".to_string()];
+        let remembered = || store::launch_accounts().unwrap();
+        // --detach (remember = false): the session gets the account, the folder keeps none.
+        let once = pick_account(&d, &folder, Some("paxton"), false, &accounts, None).unwrap();
+        assert_eq!(once.as_deref(), Some("paxton"));
+        assert!(remembered().is_empty());
+        assert_eq!(
+            claude_account(&d, &folder, Some("default"), false).unwrap(),
+            None
+        );
+        assert!(remembered().is_empty());
+        // The next plain launch there starts what the folder had: plain Claude.
+        assert_eq!(
+            pick_account(&d, &folder, None, true, &accounts, None).unwrap(),
+            None
+        );
+        // An attached launch still remembers, and a detached `default` doesn't clear it.
+        pick_account(&d, &folder, Some("paxton"), true, &accounts, None).unwrap();
+        assert_eq!(
+            claude_account(&d, &folder, Some("default"), false).unwrap(),
+            None
+        );
+        assert_eq!(
+            pick_account(&d, &folder, None, true, &accounts, None)
+                .unwrap()
+                .as_deref(),
+            Some("paxton")
+        );
+        claude_account(&d, &folder, Some("default"), true).unwrap();
+        assert_eq!(
+            pick_account(&d, &folder, None, true, &accounts, None).unwrap(),
+            None
+        );
+        let err = pick_account(&d, &folder, Some("nobody"), false, &accounts, None);
+        assert!(format!("{:#}", err.unwrap_err()).contains("isn't logged in"));
     }
 
     #[test]

@@ -5,13 +5,14 @@ use std::os::fd::AsRawFd;
 use std::process::Stdio;
 use std::time::Instant;
 
-const LIVE_VIEW_FORMAT: &str = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{?cursor_flag,1,0} #{?bracket_paste_flag,1,0} #{?keypad_cursor_flag,1,0} #{history_size} #{?alternate_on,1,0} #{?mouse_any_flag,1,0} #{?mouse_sgr_flag,1,0}";
+const LIVE_VIEW_FORMAT: &str = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{?cursor_flag,1,0} #{?bracket_paste_flag,1,0} #{?keypad_cursor_flag,1,0} #{history_size} #{?alternate_on,1,0} #{?mouse_any_flag,1,0} #{?mouse_sgr_flag,1,0} #{?pane_in_mode,1,0}";
 /// How long a screen read waits on tmux: a preview is redrawn often, so a slow one is
 /// dropped and read again.
 const PREVIEW_BOUND: Duration = Duration::from_millis(750);
 /// How long a pane input waits on tmux. Its keys may be in already when the client is
-/// slow to end (its check spawns cx, and a loaded machine takes seconds), so stopping
-/// early left a typed prompt whose Enter was never sent.
+/// slow to end (its check spawns cx, and a loaded, swapping machine takes seconds), so
+/// stopping early reports input as failed that did arrive: a typed prompt whose Enter
+/// was then never sent. Long enough for load 50 with swap.
 const INPUT_BOUND: Duration = Duration::from_secs(15);
 fn bounded(mut command: Command, bound: Duration) -> Result<String> {
     let mut child = command
@@ -32,7 +33,7 @@ fn bounded(mut command: Command, bound: Duration) -> Result<String> {
         let end = Instant::now() + bound;
         let mut bytes = Vec::new();
         loop {
-            anyhow::ensure!(Instant::now() < end, "preview timed out");
+            anyhow::ensure!(Instant::now() < end, "tmux did not answer in time");
             let mut buf = [0u8; 4096];
             match pipe.read(&mut buf) {
                 Ok(0) => break,
@@ -65,7 +66,7 @@ fn bounded(mut command: Command, bound: Duration) -> Result<String> {
                 anyhow::ensure!(status.success(), "preview unavailable");
                 return Ok(String::from_utf8_lossy(&bytes).into_owned());
             }
-            anyhow::ensure!(Instant::now() < end, "preview timed out");
+            anyhow::ensure!(Instant::now() < end, "tmux did not answer in time");
             thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_millis(5));
         }
@@ -146,7 +147,7 @@ pub(super) fn preview_with(
         .map(str::parse)
         .collect::<std::result::Result<_, _>>()?;
     anyhow::ensure!(
-        dims.len() == 11 && dims[0] > 0 && dims[0] <= 1000 && dims[1] > 0 && dims[1] <= 300,
+        dims.len() == 12 && dims[0] > 0 && dims[0] <= 1000 && dims[1] > 0 && dims[1] <= 300,
         "terminal dimensions exceed live view limits"
     );
     // Coordinates are retained-history row numbers, not offsets from the cursor.
@@ -198,15 +199,16 @@ pub(super) fn preview_with(
     // Seconds since a person last typed into this session through an attached client
     // that may write (read-only observers excluded): `cx send` holds back while it is
     // recent, so a script never types into what someone is writing.
-    let typed_seconds = run(&[
+    // `typed_unknown`: the clients could not be listed, so a person may have typed.
+    let clients = run(&[
         "list-clients",
         "-t",
         &terminal.session_id,
         "-F",
         "#{client_activity} #{client_readonly}",
-    ])
-    .ok()
-    .and_then(|out| {
+    ]);
+    let typed_unknown = clients.is_err();
+    let typed_seconds = clients.ok().and_then(|out| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -216,13 +218,15 @@ pub(super) fn preview_with(
     verify_attach_generation(&request, after.server_pid, &after.id, &after.created)?;
     anyhow::ensure!(before.pane_id == after.pane_id, "preview pane changed");
     Ok(serde_json::json!({
-        "typed_seconds": typed_seconds,
+        "typed_seconds": typed_seconds, "typed_unknown": typed_unknown,
         "lines": clean_screen(&screen), "styled_lines": styled,
         "pane_id": before.pane_id, "cols": dims[0], "rows": dims[1],
         "cursor_x": dims[2], "cursor_y": dims[3], "cursor_visible": dims[4] != 0,
         "bracketed_paste": dims[5] != 0, "application_cursor": dims[6] != 0,
         "palette8": palette8, "live": true, "history_rows": history,
-        "history_total": history_total, "line_start": line_start, "alternate": dims[8] != 0, "mouse_tracking": dims[9] != 0, "mouse_sgr": dims[10] != 0
+        "history_total": history_total, "line_start": line_start, "alternate": dims[8] != 0, "mouse_tracking": dims[9] != 0, "mouse_sgr": dims[10] != 0,
+        // A person scrolled back (copy-mode): keys go to tmux, not the program.
+        "in_mode": dims[11] != 0
     }))
 }
 
@@ -299,7 +303,8 @@ pub fn session_pane_input(
         &format!("send-keys -t {pane_id} {keys}"),
         "",
     ]);
-    bounded(command, INPUT_BOUND)?;
+    bounded(command, INPUT_BOUND)
+        .context("the input's outcome is unknown: tmux did not finish delivering it")?;
     anyhow::ensure!(guard.passed()?, "terminal changed; input refused");
     Ok(serde_json::json!({"delivered": true}))
 }
@@ -435,10 +440,10 @@ mod tests {
         // tmux expands an unknown variable to nothing but treats it as false in a
         // conditional; bare flags dropped a field on tmux 3.4 (no bracket_paste_flag).
         let fields: Vec<&str> = LIVE_VIEW_FORMAT.split(' ').collect();
-        assert_eq!(fields.len(), 11);
+        assert_eq!(fields.len(), 12);
         for field in fields {
             let name = field.trim_start_matches("#{").trim_end_matches('}');
-            if name.contains("flag") || name == "?alternate_on,1,0" {
+            if name.contains("flag") || name.contains("_on,") || name.contains("_mode,") {
                 assert!(
                     field.starts_with("#{?") && field.ends_with(",1,0}"),
                     "{field} must be a conditional"
@@ -507,7 +512,7 @@ pub(crate) fn fake_shell_preview(
                     Ok(format!("$3\t42\t100\t%7\t0\t{pid}\t1\t1\t0\n"))
                 }
                 ["display-message", "-p", "-t", "%7", _] => Ok(format!(
-                    "80 {} 0 {} 1 0 0 {} 0 0 0\n",
+                    "80 {} 0 {} 1 0 0 {} 0 0 0 0\n",
                     screen.len(),
                     screen.len() - 1,
                     history.len()

@@ -42,7 +42,7 @@ case " $* " in *" --dangerously-skip-permissions "*) touch "$HOME/.bypass-run";;
 exec {tmp}/agent/claude -i
 ''')
 (fake / 'claude').chmod(0o755)
-# The fake agent: native record (pid, procStart, sessionId, status), a "> " prompt, and
+# The fake agent: native record (pid, procStart, sessionId, status), Claude's input row, and
 # replies to the lines cx types. Marker files in HOME show Claude's startup questions
 # first, drawn as Claude draws them: an arrow menu whose cursor starts on "No, exit".
 (home / '.bashrc').write_text(r'''
@@ -70,9 +70,13 @@ START=$(cut -d' ' -f22 /proc/$$/stat)
 SID=$(cat /proc/sys/kernel/random/uuid)
 rec() { printf '{"pid":%d,"procStart":"%s","sessionId":"%s","cwd":"%s","status":"%s"}' \
   $$ "$START" "$SID" "$PWD" "$1" > "$REC.tmp" && mv "$REC.tmp" "$REC"; }
-rec idle; printf '> '
+# Claude's input row (`❯` and a no-break space), drawn with room below for a wrapped
+# line; a submitted line is echoed with a plain space, and the box is back while it works.
+box() { printf '\n\n\n\n\033[4A\033[s\xe2\x9d\xaf\xc2\xa0'; }
+rec idle; box
 while IFS= read -r line; do
-  rec busy
+  printf '\033[u\033[J\xe2\x9d\xaf %s\n' "$line"
+  rec busy; t=0.5
   case "$line" in
     /clear) SID=$(cat /proc/sys/kernel/random/uuid); echo "(no content)";;
     /new) echo "codex-like";;
@@ -81,9 +85,10 @@ while IFS= read -r line; do
     "Write a handoff document to "*) p=${line#Write a handoff document to }; p=${p%% for a fresh*}
        sleep 1; printf '# handoff\nnext: finish\n' > "$p"; echo DONE;;
     "Read "*) echo "READING ${line#Read }";;
+    busy-for-a-moment) echo "GOT: $line"; t=3;;
     *) echo "GOT: $line";;
   esac
-  sleep 0.5; rec idle; printf '> '
+  box; sleep $t; rec idle
 done
 exit
 ''')

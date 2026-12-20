@@ -4,8 +4,10 @@
 //! Writes reach only a session this caller started with `--detach` (the owned list in
 //! `agent-sessions.json`), by exact id, still the terminal and process it was when it
 //! started, and never the caller's own terminal; `cx send|clear|compact` also reach a
-//! named worker (`-n`) that another of this user's terminals started. Reads and waits take any managed
-//! session by exact id. Input is never retried; a lost reply is resolved by `cx read`.
+//! named worker (`-n`) that another of this user's terminals started. Reads and waits take
+//! any managed session by exact id. Text is never typed twice; a lost reply is resolved by `cx read`.
+//! The one repeat: Enter, while the prompt cx typed into Claude still sits in its input
+//! box (`submit`).
 use crate::model::{Device, Operation, Session, TerminalIdentity};
 use crate::{store, transport};
 use anyhow::{bail, Context, Result};
@@ -765,15 +767,27 @@ const READ_WAIT: Duration = Duration::from_secs(10);
 /// The session's screen, read again while tmux answers too slowly (`READ_WAIT`); any
 /// other failure is returned at once.
 pub(crate) fn preview(d: &Device, s: &Session, scrollback: bool) -> Result<serde_json::Value> {
-    let end = Instant::now() + READ_WAIT;
+    preview_within(d, s, scrollback, READ_WAIT)
+}
+fn preview_within(
+    d: &Device,
+    s: &Session,
+    scrollback: bool,
+    wait: Duration,
+) -> Result<serde_json::Value> {
+    let end = Instant::now() + wait;
     loop {
         match preview_once(d, s, scrollback) {
-            Err(e) if Instant::now() < end && format!("{e:#}").contains("preview timed out") => {
-                std::thread::sleep(Duration::from_millis(200))
-            }
+            Err(e) if Instant::now() < end && slow(&e) => std::thread::sleep(poll(d)),
             r => return r,
         }
     }
+}
+/// A read that failed only because tmux answered too slowly (older helpers say "preview
+/// timed out").
+fn slow(e: &anyhow::Error) -> bool {
+    let e = format!("{e:#}");
+    e.contains("did not answer in time") || e.contains("preview timed out")
 }
 fn preview_once(d: &Device, s: &Session, scrollback: bool) -> Result<serde_json::Value> {
     transport::request(
@@ -878,24 +892,19 @@ pub(crate) const TYPING: u64 = 5;
 /// How long `cx send` waits for a person's typing or draft to clear.
 const DRAFT_WAIT: Duration = Duration::from_secs(30);
 
-/// Whether Claude's input box holds text someone wrote: the live input row (`❯` and a
-/// no-break space; echoed prompts above use a plain space) has text after it, and the
-/// cursor is past the prompt (a dim placeholder leaves it at the prompt).
+/// The start of Claude's live input row.
+const INPUT_ROW: &str = "❯\u{a0}";
+/// Whether Claude's input box holds text (`input_box`).
 pub fn has_draft(view: &serde_json::Value) -> bool {
-    let lines = lines_of(view);
-    let Some(row) = lines.iter().rposition(|l| l.starts_with("❯\u{a0}")) else {
-        return false;
-    };
-    let text = lines[row]["❯\u{a0}".len()..].trim();
-    let (x, y) = (view["cursor_x"].as_u64(), view["cursor_y"].as_u64());
-    let cursor_at_prompt = y == Some(row as u64) && x.is_some_and(|x| x <= 2);
-    !text.is_empty() && !cursor_at_prompt
+    input_box(Some(view)) == InputBox::Text
 }
 
 /// Deliver input to a checked session. Returns the bytes sent (for `--dry-run`, the
 /// bytes it would send).
 fn deliver(d: &Device, s: &Session, input: &Input, dry_run: bool) -> Result<Vec<u8>> {
-    let mut view = preview(d, s, false)?;
+    // Nothing is typed yet: a loaded machine's slow reads are waited out as long as a
+    // person's draft is, for every provider (a launch prompt must not fail on them).
+    let mut view = preview_within(d, s, false, DRAFT_WAIT)?;
     let pane = view["pane_id"]
         .as_str()
         .context("the session shows no pane")?
@@ -908,23 +917,37 @@ fn deliver(d: &Device, s: &Session, input: &Input, dry_run: bool) -> Result<Vec<
     // A person typing, or a draft they left in Claude's input box: wait (bounded) for
     // it to clear rather than typing into or submitting what they wrote.
     let busy = |view: &serde_json::Value| -> Option<String> {
+        if in_mode(view) {
+            // Keys would go to tmux's scroll view, not the program; even with --force.
+            return Some(format!(
+                "the pane is in scroll/copy mode (someone scrolled back in {})",
+                s.id
+            ));
+        }
+        if input.force {
+            return None;
+        }
         if let Some(age) = view["typed_seconds"].as_u64().filter(|a| *a < TYPING) {
             return Some(format!("someone typed into {} {age} s ago", s.id));
         }
         (s.provider == "claude" && s.activity.as_deref() != Some("waiting") && has_draft(view))
             .then(|| format!("{} has a draft in its input box", s.id))
     };
-    if !input.force && !dry_run {
+    if !dry_run {
         let start = Instant::now();
         while let Some(why) = busy(&view) {
             anyhow::ensure!(
                 start.elapsed() < DRAFT_WAIT,
-                "{why} (waited {} s): the person there may still be writing; retry later, \
-                 or --force; nothing sent",
-                DRAFT_WAIT.as_secs()
+                "{why} (waited {} s): the person there may still be {}; nothing sent",
+                DRAFT_WAIT.as_secs(),
+                if in_mode(&view) {
+                    "reading; retry once they leave it"
+                } else {
+                    "writing; retry later, or --force"
+                }
             );
             std::thread::sleep(Duration::from_secs(1));
-            view = preview(d, s, false)?;
+            view = preview_within(d, s, false, DRAFT_WAIT)?;
             anyhow::ensure!(
                 view["pane_id"].as_str() == Some(pane.as_str()),
                 "{}: its pane changed; nothing sent",
@@ -954,6 +977,26 @@ fn deliver(d: &Device, s: &Session, input: &Input, dry_run: bool) -> Result<Vec<
     if dry_run {
         return Ok(all);
     }
+    // A prompt for Claude: typed, then submitted and confirmed (`submit`).
+    if let (Some(text), "claude", true, true) = (
+        &input.text,
+        s.provider.as_str(),
+        input.enter,
+        input.keys.is_empty(),
+    ) {
+        // A prompt over one request goes as one paste, so Claude takes its parts as one
+        // (else the first is a `[Pasted text #N]` and the rest typed after it).
+        let bytes = if view["bracketed_paste"] == true
+            && parts[0].len() > CHUNK
+            && !parts[0].starts_with(PASTE.0)
+        {
+            [PASTE.0, &parts[0], PASTE.1].concat()
+        } else {
+            parts[0].clone()
+        };
+        submit(d, s, &pane, text, &bytes, input.force)?;
+        return Ok(all);
+    }
     let last = parts.len() - 1;
     for (i, part) in parts.iter().enumerate() {
         if i > 0 && input.enter && i == last {
@@ -971,6 +1014,631 @@ fn deliver(d: &Device, s: &Session, input: &Input, dry_run: bool) -> Result<Vec<
         }
     }
     Ok(all)
+}
+
+/// A prompt cx typed that did not become a turn. `draft_left`: cx's own text may still be
+/// in the input box. It is false only on evidence: cx cleared its text and saw the box
+/// empty, or typed nothing, or read the box empty after typing that surely went in.
+#[derive(Debug)]
+pub struct NotSubmitted {
+    pub why: String,
+    pub draft_left: bool,
+}
+impl std::fmt::Display for NotSubmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+impl std::error::Error for NotSubmitted {}
+
+/// How long a Claude that says it is ready may take to draw its input box, and how long
+/// cx re-reads the screen for one that shows the box empty with the typing state known.
+const BOX_WAIT: Duration = Duration::from_secs(5);
+/// After each Enter, how long the box may still hold the prompt before Enter is pressed
+/// again: Claude drops an Enter while it starts up, and a loaded machine lags.
+/// The first wait is long enough that a Claude starved of CPU after the first Enter
+/// does not get a second one with it (both could submit).
+const ENTER_WAITS: [Duration; 5] = [
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+];
+/// Other rows in the box after an Enter, read again this much later, before cx takes
+/// them as other text (not a frame caught mid-redraw).
+const CHANGED_HOLD: Duration = Duration::from_millis(300);
+/// How long Claude's log may lag the screen before cx says a prompt may not be in it.
+const LOG_LAG: Duration = Duration::from_secs(3);
+/// A box read empty for this long after an Enter took the prompt (not a redraw caught
+/// midway).
+const EMPTY_HOLD: Duration = Duration::from_secs(1);
+/// All of `submit`'s typing and waiting; clearing cx's own text after it is bounded apart.
+const SUBMIT_DEADLINE: Duration = Duration::from_secs(60);
+/// After this long, `submit` says on stderr that it is still at it.
+const SUBMIT_NOTE: Duration = Duration::from_secs(10);
+/// A bracketed paste's start and end.
+const PASTE: (&[u8], &[u8]) = (b"\x1b[200~", b"\x1b[201~");
+
+/// Claude's input box on one screen read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputBox {
+    /// The screen could not be read now: it proves nothing.
+    Unread,
+    /// No input box shows (a question or a menu, or a box not drawn yet).
+    Hidden,
+    Empty,
+    /// It holds text, whoever's: what it is does not matter, only who typed since it was
+    /// empty (Claude scrolls a long prompt and collapses pastes to `[Pasted text #N]`).
+    Text,
+}
+
+/// Claude's input box as `view` shows it: the live input row (`❯` and a no-break space;
+/// echoed prompts above use a plain space) and the rows under it down to the box's bottom
+/// rule. A dim placeholder leaves the cursor at the prompt; that box is empty. A box
+/// scrolled past its first row says so in its top rule (`─── ↑ 3 more ───`).
+fn input_box(view: Option<&serde_json::Value>) -> InputBox {
+    let Some(view) = view else {
+        return InputBox::Unread;
+    };
+    let lines = lines_of(view);
+    let rule = |l: &str| l.starts_with('\u{2500}');
+    let Some(row) = lines.iter().rposition(|l| l.starts_with(INPUT_ROW)) else {
+        let scrolled = lines
+            .iter()
+            .any(|l| rule(l) && l.trim_start_matches('\u{2500}').trim().starts_with('↑'));
+        return if scrolled {
+            InputBox::Text
+        } else {
+            InputBox::Hidden
+        };
+    };
+    let first = lines[row][INPUT_ROW.len()..].trim();
+    let below = &lines[row + 1..];
+    let more = below
+        .iter()
+        .position(|l| rule(l))
+        .is_some_and(|end| below[..end].iter().any(|l| !l.trim().is_empty()));
+    let (x, y) = (view["cursor_x"].as_u64(), view["cursor_y"].as_u64());
+    let cursor_at_prompt = y == Some(row as u64) && x.is_some_and(|x| x <= 2);
+    if more || (!first.is_empty() && !cursor_at_prompt) {
+        InputBox::Text
+    } else {
+        InputBox::Empty
+    }
+}
+
+/// The rows of Claude's input box as `view` shows them (from its `❯` row, or from a
+/// scrolled box's top rule, down to its bottom rule), to tell whether it changed.
+fn box_rows(view: &serde_json::Value) -> Vec<String> {
+    let lines = lines_of(view);
+    let rule = |l: &str| l.starts_with('\u{2500}');
+    let top = lines.iter().rposition(|l| {
+        l.starts_with(INPUT_ROW)
+            || (rule(l) && l.trim_start_matches('\u{2500}').trim().starts_with('↑'))
+    });
+    let Some(top) = top else {
+        return Vec::new();
+    };
+    let end = lines[top + 1..]
+        .iter()
+        .position(|l| rule(l))
+        .map_or(lines.len(), |e| top + 1 + e);
+    lines[top..end]
+        .iter()
+        .map(|l| l.trim_end().to_string())
+        .collect()
+}
+
+/// What Claude's input box shows (`box_rows`), without its `❯`, its rules' lines or any
+/// whitespace: the same when the box only re-wraps (the pane was resized), different once
+/// someone types. A scrolled box keeps its `↑ N more`, so it never equals a whole prompt.
+fn box_text(view: &serde_json::Value) -> String {
+    let rows: Vec<String> = box_rows(view)
+        .into_iter()
+        // The `❯` row, its no-break space trimmed off when it holds nothing.
+        .map(|r| match r.strip_prefix('\u{276f}') {
+            Some(rest) => rest.to_string(),
+            None => r.replace('\u{2500}', ""),
+        })
+        .collect();
+    squeeze(&rows.concat())
+}
+
+/// What `box_text` gives a box scrolled past its first rows whose visible rows end cx's
+/// text (`mine`, squeezed): the same however far it scrolled or how the pane re-wraps.
+fn scrolled_mine(mine: &str) -> String {
+    format!("\u{2191}{mine}")
+}
+
+/// `box_text`, except that a box scrolled past its first rows whose visible rows end cx's
+/// text (`mine`) gives `scrolled_mine(mine)`: what it hides is not known, what it shows is
+/// cx's. Text typed after cx's shows at the end, so it never gives that.
+fn box_seen(view: &serde_json::Value, mine: &str) -> String {
+    let rows = box_rows(view);
+    let scrolled = rows.first().is_some_and(|r| {
+        r.starts_with('\u{2500}') && r.trim_start_matches('\u{2500}').trim().starts_with('↑')
+    });
+    if scrolled {
+        let shown = squeeze(&rows[1..].concat());
+        if !shown.is_empty() && mine.ends_with(&shown) {
+            return scrolled_mine(mine);
+        }
+    }
+    box_text(view)
+}
+
+/// Whether a box's text (`box_text`) is one collapsed paste and nothing else
+/// (`[Pasted text #1 +3 lines]`).
+fn one_paste(seen: &str) -> bool {
+    seen.starts_with("[Pastedtext#")
+        && seen.ends_with(']')
+        && seen.matches('[').count() == 1
+        && seen.matches(']').count() == 1
+}
+
+/// Whether the pane is in tmux's scroll/copy mode (a person scrolled back): keys typed
+/// there go to tmux, not the program, and a `q` in them ends the person's view.
+fn in_mode(view: &serde_json::Value) -> bool {
+    view["in_mode"] == true
+}
+
+/// Whether a person typed into the session (by `view`) in the last `secs` seconds; None:
+/// unknown (tmux did not list its clients in time), so read again.
+fn typed_within(view: &serde_json::Value, secs: u64) -> Option<bool> {
+    (view["typed_unknown"] != true)
+        .then(|| view["typed_seconds"].as_u64().is_some_and(|a| a <= secs))
+}
+
+/// Text without whitespace, to find a prompt in Claude's log however it was wrapped.
+fn squeeze(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Type `text` (as `bytes`) into Claude's input box and submit it, on evidence:
+/// - before typing, a read must show the box empty and nobody typing (within `TYPING`
+///   seconds unless `force`); a draft is never typed into, even with `force`;
+/// - the text is typed once; a part that fails stops the rest and no Enter is pressed;
+/// - from then on the box holds only cx's text as long as no person typed since: client
+///   input (known; an unknown read is read again) counts as typing only with the box's
+///   text changed (a re-wrap or scroll is no change), or, before it settled, with the box
+///   holding anything but cx's text alone (`box_seen`: all of it, or, when no key can be
+///   hidden inside it, its end in a scrolled box or one collapsed paste), since a wheel, a
+///   click or focus is input too. Input while a paste went in parts, with a box that does
+///   not show all of it, is not known to be harmless: no Enter. Enter goes only on a read
+///   that shows cx's text settled and no input newer than the last read; it repeats with backoff
+///   (`ENTER_WAITS`), never the text, and only while the box shows what it showed at the
+///   last Enter (other text there is not known to be cx's: it is neither submitted nor
+///   cleared);
+/// - nothing is typed or pressed while the pane is in scroll/copy mode;
+/// - submitted: Claude's log gains this prompt (the strongest evidence), or the box is
+///   empty again for `EMPTY_HOLD` after an Enter;
+/// - otherwise cx clears its own text (Ctrl+C) on the same evidence, Claude idle, and
+///   says whether anything is left (`NotSubmitted`).
+fn submit(
+    d: &Device,
+    s: &Session,
+    pane: &str,
+    text: &str,
+    bytes: &[u8],
+    force: bool,
+) -> Result<()> {
+    let started = Instant::now();
+    let deadline = started + SUBMIT_DEADLINE;
+    let id = &s.id;
+    let key = |b: &[u8]| {
+        transport::request(
+            d,
+            Operation::SessionPaneInput {
+                session: s.clone(),
+                pane_id: pane.to_string(),
+                hex: hex(b),
+            },
+        )
+    };
+    let noted = std::cell::Cell::new(false);
+    // One screen read: the box, and the raw view for the typing state.
+    let read = || {
+        if !noted.get() && started.elapsed() >= SUBMIT_NOTE {
+            noted.set(true);
+            eprintln!(
+                "{id}: still making sure Claude takes the prompt (a loaded machine is slow; \
+                 at most {} s more)",
+                SUBMIT_DEADLINE.saturating_sub(started.elapsed()).as_secs()
+            );
+        }
+        let v = preview_once(d, s, false)
+            .ok()
+            .filter(|v| v["pane_id"].as_str() == Some(pane));
+        (input_box(v.as_ref()), v)
+    };
+    let not = |why: String, draft_left: bool| -> Result<()> {
+        Err(NotSubmitted { why, draft_left }.into())
+    };
+
+    // Claude's log, where a submitted prompt shows (before typing: only what comes after
+    // counts; no log yet on a first prompt: one written from now on, on this device). Read
+    // before step 1, so cx types right after the read that saw nobody typing.
+    let baseline = log_of(d, s, None, Some(1))
+        .ok()
+        .and_then(|v| v["cursor"].as_str().map(str::to_owned));
+    let since = transport::now().saturating_sub(2);
+
+    // 1. Before typing: the box empty, nobody typing and the pane not scrolled back, by
+    // evidence. A person typing or reading scrollback is waited for (as `deliver` does),
+    // a draft refused.
+    let box_end = started + BOX_WAIT;
+    let person_end = started + DRAFT_WAIT;
+    let began = loop {
+        let at = Instant::now();
+        let (b, v) = read();
+        let typed = v
+            .as_ref()
+            .and_then(|v| typed_within(v, if force { 0 } else { TYPING - 1 }));
+        let scrolled = v.as_ref().is_some_and(in_mode);
+        match (b, typed) {
+            _ if scrolled => {}
+            (InputBox::Text, _) => {
+                let how = if force {
+                    " (--force never types into a draft)"
+                } else {
+                    ""
+                };
+                return not(
+                    format!("{id} has a draft in its input box{how}; nothing typed"),
+                    false,
+                );
+            }
+            (InputBox::Empty, Some(false)) => break at,
+            _ => {}
+        }
+        let person = scrolled || (b == InputBox::Empty && typed == Some(true));
+        let (end, wait) = if person {
+            (person_end, DRAFT_WAIT)
+        } else {
+            (box_end, BOX_WAIT)
+        };
+        if Instant::now() >= end {
+            let why = if scrolled {
+                "the pane is in scroll/copy mode (someone scrolled back to read)"
+            } else if person {
+                "someone was typing there"
+            } else if b == InputBox::Empty {
+                "cx could not tell whether someone is typing there (tmux answered slowly)"
+            } else if b == InputBox::Unread {
+                "its screen could not be read"
+            } else {
+                "its input box did not show"
+            };
+            return not(
+                format!("{id}: {why} for {} s; nothing typed", wait.as_secs()),
+                false,
+            );
+        }
+        std::thread::sleep(poll(d));
+    };
+    // Client input since cx's first read of the empty box: None when unknown. tmux counts
+    // a wheel, a click or focus as input too, so it means a person typed only together
+    // with the box's text changing (a printable key changes it). Ages are whole
+    // seconds, so one more is allowed: input just after `began` must never read as before
+    // it (step 1 saw none for `TYPING` s, so nothing older is taken in).
+    let typed_since = |v: &Option<serde_json::Value>| {
+        v.as_ref()
+            .and_then(|v| typed_within(v, began.elapsed().as_secs() + 1))
+    };
+
+    let want: String = squeeze(text).chars().take(48).collect();
+    // The user turns since then: (any, one of them this prompt).
+    let turns = || {
+        if baseline.is_none() && d.target.is_some() {
+            return (false, false);
+        }
+        let Ok(v) = log_of(d, s, baseline.clone(), Some(20)) else {
+            return (false, false);
+        };
+        let new: Vec<&serde_json::Value> = v["entries"]
+            .as_array()
+            .map(|e| {
+                e.iter()
+                    .filter(|e| {
+                        e["kind"] == "prompt"
+                            && (baseline.is_some()
+                                || e["at"]
+                                    .as_str()
+                                    .and_then(crate::session_log::epoch)
+                                    .is_some_and(|at| at >= since))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ours = new.iter().any(|e| {
+            e["text"]
+                .as_str()
+                .is_some_and(|t| squeeze(t).contains(&want))
+        });
+        (!new.is_empty(), ours)
+    };
+    // The log can lag the screen on a loaded machine: read it a few times.
+    let logged = || {
+        let end = Instant::now() + LOG_LAG;
+        loop {
+            if turns().1 {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+
+    // 2. Type it, once. A paste's end marker goes in its own request when the paste takes
+    // several, so it is never split across two (a lone ESC could read as Escape).
+    let (body, end_marker) = if bytes.len() > CHUNK && bytes.ends_with(PASTE.1) {
+        (&bytes[..bytes.len() - PASTE.1.len()], Some(PASTE.1))
+    } else {
+        (bytes, None)
+    };
+    let mut failed: Option<String> = None;
+    // Whether no key of anyone else's can be inside cx's text unseen: it went in one
+    // request, or a read right before a paste's last part showed no input since `began`.
+    // Keys among a paste's parts are part of the paste: a collapsed or scrolled box
+    // hides them, and tmux tells a key from a wheel, a click or focus by nothing.
+    let parts = body.chunks(CHUNK).count() + usize::from(end_marker.is_some());
+    let mut clean = parts == 1;
+    for (i, chunk) in body.chunks(CHUNK).chain(end_marker).enumerate() {
+        if parts > 1 && i == parts - 1 && end_marker.is_some() {
+            clean = typed_since(&read().1) == Some(false);
+        }
+        if Instant::now() >= deadline {
+            failed = Some(format!(
+                "gave up typing after {} s",
+                SUBMIT_DEADLINE.as_secs()
+            ));
+            break;
+        }
+        if let Err(e) = key(chunk) {
+            failed = Some(format!("{e:#}"));
+            break;
+        }
+    }
+    if failed.is_some() && bytes.starts_with(PASTE.0) {
+        // Ends a paste cut short, so what went in lands in the box to be cleared.
+        let _ = key(PASTE.1);
+    }
+
+    // 3. Enter, until the prompt is taken. The box must first hold still with cx's text
+    // (`settled`); the first Enter goes then, a repeat only after `ENTER_WAITS` while it
+    // still shows exactly what it showed at the last Enter (that Enter was lost) and the
+    // log has no new turn (a starved Claude could take two Enters at once). Text that
+    // differs from the last Enter's for `CHANGED_HOLD` ends it: other text there is not
+    // known to be cx's, so it is neither submitted nor cleared. No Enter while the pane is
+    // scrolled back (it would go to tmux).
+    let mut presses = 0;
+    let mut waits = ENTER_WAITS.iter();
+    let mut next = Instant::now() + ENTER_DELAY;
+    let mut empty_since: Option<Instant> = None;
+    let mut scrolled_since: Option<Instant> = None;
+    let mut person = false;
+    // Input came while cx typed its text in parts, so cx cannot tell whether a person's
+    // keys are inside it (a box that does not show all of it).
+    let mut during = false;
+    let mut unknown = false;
+    let mut changed = false;
+    // The box's text (`box_seen`) as cx saw it: a re-wrap or a scroll is no change.
+    let mine = squeeze(text);
+    // A box that holds only cx's text: all of it, or, when no key can be hidden inside
+    // it (`clean`), its end in a scrolled box or one collapsed paste.
+    let alone = |r: &str| r == mine || (clean && (r == scrolled_mine(&mine) || one_paste(r)));
+    let mut read_at: Option<Instant> = None;
+    let mut seen: Option<String> = None;
+    let mut settled: Option<String> = None;
+    let mut at_enter: Option<String> = None;
+    let mut other: Option<(String, Instant)> = None;
+    if failed.is_none() {
+        loop {
+            let (any_turn, ours) = if presses > 0 { turns() } else { (false, false) };
+            if ours {
+                return Ok(());
+            }
+            let at = Instant::now();
+            let (b, v) = read();
+            let now = Instant::now();
+            // Input newer than the last read: the screen is read before the clients are,
+            // so a key just before this read's client list may not show on its screen yet.
+            // No Enter on this read.
+            let fresh = v.as_ref().and_then(|v| {
+                typed_within(v, read_at.map_or(u64::MAX, |r| (at - r).as_secs() + 1))
+            }) != Some(false);
+            read_at = Some(at);
+            if presses > 0 && b == InputBox::Empty {
+                if now - *empty_since.get_or_insert(now) >= EMPTY_HOLD {
+                    return Ok(());
+                }
+            } else {
+                empty_since = None;
+            }
+            let typed = typed_since(&v);
+            unknown = v.is_some() && typed.is_none();
+            if v.as_ref().is_some_and(in_mode) {
+                if now - *scrolled_since.get_or_insert(now) >= DRAFT_WAIT {
+                    break;
+                }
+            } else {
+                scrolled_since = None;
+            }
+            let rows = v.as_ref().map(|v| box_seen(v, &mine));
+            let still = rows.is_some() && rows == seen;
+            seen = rows.clone();
+            if presses == 0 && b == InputBox::Text && still && typed.is_some() && rows != settled {
+                // Input since cx typed, and the box changed, or, settling now, holds
+                // anything but cx's text alone (a wheel, a click or focus leaves it so;
+                // keys before, among or after cx's do not): a person typed. Input while cx
+                // typed in parts, with a box that does not show all of it, cannot be told
+                // from keys inside it.
+                if typed == Some(true) && (settled.is_some() || !rows.as_deref().is_some_and(alone))
+                {
+                    let ours_shown = rows
+                        .as_deref()
+                        .is_some_and(|r| r == scrolled_mine(&mine) || one_paste(r));
+                    if settled.is_none() && !clean && ours_shown {
+                        during = true;
+                    } else {
+                        person = true;
+                    }
+                    break;
+                }
+                settled = rows.clone();
+            }
+            if presses > 0 && b == InputBox::Text && rows.is_some() && rows != at_enter {
+                match &other {
+                    Some((r, t)) if rows.as_ref() == Some(r) => {
+                        if now - *t >= CHANGED_HOLD {
+                            if typed == Some(true) {
+                                person = true;
+                            } else {
+                                changed = true;
+                            }
+                            break;
+                        }
+                    }
+                    _ => other = rows.clone().map(|r| (r, now)),
+                }
+            } else {
+                other = None;
+            }
+            if b == InputBox::Text
+                && still
+                && typed.is_some()
+                && !fresh
+                && scrolled_since.is_none()
+                && settled.is_some()
+                && rows == *(if presses == 0 { &settled } else { &at_enter })
+                && !any_turn
+                && now >= next
+            {
+                let Some(wait) = waits.next() else { break };
+                let _ = key(b"\r");
+                presses += 1;
+                at_enter = rows.clone();
+                next = Instant::now() + *wait;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(poll(d));
+        }
+    }
+
+    let why = if let Some(e) = &failed {
+        format!("{id}: only part of the prompt went in ({e}), so cx pressed no Enter")
+    } else if person {
+        format!("{id}: someone typed into it while cx was submitting, so cx pressed no more Enter")
+    } else if during {
+        format!("{id}: there was input there (a key, the mouse or focus) while cx typed its long prompt in parts, and its input box does not show all of it, so cx cannot tell whether it holds someone's keys and pressed no Enter")
+    } else if changed {
+        format!("{id}: after cx pressed Enter its input box showed other text, so cx pressed no more Enter")
+    } else if scrolled_since.is_some() {
+        format!("{id}: the pane is in scroll/copy mode (someone scrolled back to read), so cx pressed no more Enter")
+    } else if presses > 0 {
+        format!(
+            "{id}: the prompt is in its input box but {presses} Enter presses did not submit it"
+        )
+    } else if unknown {
+        format!("{id}: cx could not tell whether someone was typing there (tmux answered slowly), so it pressed no Enter")
+    } else {
+        format!(
+            "{id}: the prompt did not show in its input box within {} s; not submitted",
+            SUBMIT_DEADLINE.as_secs()
+        )
+    };
+    if presses > 0 && logged() {
+        return Ok(());
+    }
+    if changed {
+        // Not known to be cx's text: neither submitted nor cleared.
+        return not(
+            format!("{why}: the prompt may have been submitted and that text be someone else's; check `cx read {id} --screen` before sending it again"),
+            true,
+        );
+    }
+    // 4. Not submitted: a fresh read decides what is left, right before any Ctrl+C.
+    let (mut now, mut v) = read();
+    for _ in 0..8 {
+        if now != InputBox::Unread && typed_since(&v).is_some() {
+            break;
+        }
+        std::thread::sleep(poll(d));
+        (now, v) = read();
+    }
+    let unsure = failed.is_some();
+    let late = if unsure {
+        format!(" A typing request's outcome is unknown, so text may still arrive (`cx read {id} --screen`).")
+    } else {
+        String::new()
+    };
+    // Someone else's words may be there: a person typed, or there was input (or it is
+    // unknown) and the box differs from what cx last saw of its own text.
+    let ours = at_enter.as_ref().or(settled.as_ref());
+    let theirs = person
+        || during
+        || match typed_since(&v) {
+            None => true,
+            Some(false) => false,
+            Some(true) => ours.is_none() || v.as_ref().map(|v| box_seen(v, &mine)).as_ref() != ours,
+        };
+    if v.as_ref().is_some_and(in_mode) && now != InputBox::Empty {
+        return not(
+            format!("{why}; left there (the pane is in scroll/copy mode: Ctrl+C would go to tmux){late}"),
+            true,
+        );
+    }
+    match now {
+        InputBox::Empty if presses > 0 => not(
+            format!("{why}, yet its input box is empty now: it may have been submitted; check `cx read {id}` before sending it again"),
+            unsure,
+        ),
+        InputBox::Empty => not(format!("{why}; its input box is empty.{late}"), unsure),
+        InputBox::Hidden => not(
+            format!("{why}; no input box shows now (a question or a menu may be up): check `cx read {id} --screen`"),
+            true,
+        ),
+        InputBox::Unread => not(
+            format!("{why}, and its input box cannot be read now (`cx read {id} --screen`)"),
+            true,
+        ),
+        InputBox::Text if theirs => not(
+            format!("{why}; left there (it may hold someone else's words too)"),
+            true,
+        ),
+        InputBox::Text => {
+            let activity = find(d, id).ok().flatten().and_then(|l| l.activity);
+            if activity.as_deref() != Some("idle") {
+                return not(
+                    format!(
+                        "{why}; left there (Claude is {}: Ctrl+C would interrupt it)",
+                        activity.as_deref().unwrap_or("in an unknown state")
+                    ),
+                    true,
+                );
+            }
+            let _ = key(key_bytes("c-c")?);
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end {
+                if read().0 == InputBox::Empty {
+                    std::thread::sleep(poll(d));
+                    if read().0 == InputBox::Empty {
+                        return not(format!("{why}; cx cleared its own text from the box.{late}"), unsure);
+                    }
+                }
+                std::thread::sleep(poll(d));
+            }
+            not(
+                format!("{why}, and clearing it failed: it is still there (`cx send {id} --key c-c --force`)"),
+                true,
+            )
+        }
+    }
 }
 
 fn show_bytes(b: &[u8]) -> String {
@@ -1106,15 +1774,23 @@ fn run_by_this_user(s: &Session) -> bool {
 }
 
 /// `cx resume ID [TEXT]`: type TEXT (then Enter) into an idle Claude session of this
-/// device's cx, by exact id, whoever started it. Prints `{"sent", "why"}`; exits 1 when
-/// refused. Delivery is `cx send`'s.
+/// device's cx, by exact id, whoever started it. Prints `{"sent", "why"}`, with `draft_left`
+/// when not sent; exits 1 when refused. Delivery is `cx send`'s.
 pub fn resume(id: &str, text: Option<String>) -> Result<()> {
     let text = text.unwrap_or_else(|| RESUME_TEXT.to_string());
-    let outcome = resume_into(id, &text);
-    let why = outcome.as_ref().err().map(|e| format!("{e:#}"));
-    println!("{}", serde_json::json!({"sent": why.is_none(), "why": why}));
-    if why.is_some() {
-        std::process::exit(1);
+    match resume_into(id, &text) {
+        Ok(()) => println!("{}", serde_json::json!({"sent": true, "why": null})),
+        Err(e) => {
+            // draft_left: cx's own text may still be in the box (a refusal typed nothing).
+            let draft_left = e
+                .downcast_ref::<NotSubmitted>()
+                .is_some_and(|n| n.draft_left);
+            println!(
+                "{}",
+                serde_json::json!({"sent": false, "why": format!("{e:#}"), "draft_left": draft_left})
+            );
+            std::process::exit(1);
+        }
     }
     Ok(())
 }
@@ -1238,6 +1914,16 @@ fn session_log(
     if !owns(d, &s.id) {
         return Err("not started here with --detach".into());
     }
+    log_of(d, s, since, limit)
+}
+/// `session_log` for any session: only `submit` uses it unowned, to see whether the
+/// prompt it typed became a turn (`cx resume`), never to show the log.
+fn log_of(
+    d: &Device,
+    s: &Session,
+    since: Option<String>,
+    limit: Option<usize>,
+) -> std::result::Result<serde_json::Value, String> {
     if !matches!(s.provider.as_str(), "claude" | "codex") {
         return Err(format!("{} keeps no log", s.provider));
     }
@@ -2620,7 +3306,16 @@ pub fn first_prompt(
         let Some(live) = find(d, &s.id)? else {
             bail!("{} ended before its first prompt", s.id);
         };
-        let screen = screen_text(&lines_of(&preview(d, &live, false)?), None);
+        // A loaded machine's slow screen read is read again until the ready timeout, for
+        // every provider: it is not a failed launch.
+        let view = match preview(d, &live, false) {
+            Err(e) if slow(&e) && start.elapsed() < timeout => {
+                std::thread::sleep(poll(d));
+                continue;
+            }
+            v => v?,
+        };
+        let screen = screen_text(&lines_of(&view), None);
         let still = last.as_ref() == Some(&screen);
         last = Some(screen.clone());
         if let Some(dialog) = startup_dialog(&screen) {
@@ -2818,6 +3513,101 @@ pub fn install_skill(force: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scrolled box whose visible rows end cx's text is cx's however far it scrolled or
+    /// how it re-wraps (N1, N2); anything typed or pasted after cx's text shows at its end
+    /// and never is. One collapsed paste is told from a paste next to text or another.
+    #[test]
+    fn agent_control_box_seen_keeps_a_scrolled_box_of_cxs_text() {
+        let mine = squeeze("one two three four five six seven eight nine ten");
+        let seen = |l: &[&str]| box_seen(&serde_json::json!({"lines": l}), &mine);
+        let at80 = seen(&[
+            "earlier output",
+            "─── ↑ 2 more ──────── name ─",
+            "  six seven eight",
+            "  nine ten",
+            "────────",
+            "  ⏵⏵ bypass permissions on",
+        ]);
+        assert_eq!(at80, scrolled_mine(&mine));
+        // Resized: more hidden rows, others shown.
+        assert_eq!(
+            seen(&["─── ↑ 5 more ─ name ─", "  eight ni", "  ne ten", "──"]),
+            at80
+        );
+        // Their keys or a paste after cx's text, or cx's text still going in: not cx's.
+        for other in [
+            ["─── ↑ 2 more ─", "  nine ten and mine", "──"],
+            ["─── ↑ 2 more ─", "  nine ten[Pasted text #2]", "──"],
+            ["─── ↑ 2 more ─", "  five six seven", "──"],
+        ] {
+            assert_ne!(seen(&other), at80, "{other:?}");
+            assert_ne!(seen(&other), mine, "{other:?}");
+        }
+        // An unscrolled box is its text, as before.
+        assert_eq!(
+            seen(&[
+                "❯\u{a0}one two three four five six",
+                "  seven eight nine ten",
+                "──"
+            ]),
+            mine
+        );
+        assert!(one_paste(&squeeze("[Pasted text #3 +12 lines]")));
+        assert!(one_paste(&squeeze("[Pasted text #1]")));
+        for not in [
+            "[Pasted text #1][Pasted text #2]",
+            "MINE[Pasted text #1]",
+            "[Pasted text #1] and mine",
+            "plain words",
+        ] {
+            assert!(!one_paste(&squeeze(not)), "{not}");
+        }
+    }
+
+    /// After client input that came before cx's text settled, the box counts as cx's
+    /// only if it shows cx's whole text (R1); a re-wrap keeps it the same (R2).
+    #[test]
+    fn agent_control_box_text_is_cxs_whole_text_however_wrapped() {
+        let text = squeeze("a prompt for the box, ending in the words it ends in");
+        let of = |l: &[&str]| box_text(&serde_json::json!({"lines": l}));
+        let at80 = of(&[
+            "❯\u{a0}a prompt for the box, ending in the",
+            "  words it ends in",
+            "────",
+        ]);
+        assert_eq!(at80, text);
+        // Re-wrapped at another width: the same text.
+        assert_eq!(
+            of(&[
+                "❯\u{a0}a prompt for the box,",
+                "  ending in the words it",
+                "  ends in",
+                "──"
+            ]),
+            at80
+        );
+        // Their words after, before (keys between cx's read and its text) or a paste after.
+        assert_ne!(
+            of(&["❯\u{a0}a prompt for the box, ending in the words it ends in and mine"]),
+            text
+        );
+        assert_ne!(
+            of(&["❯\u{a0}MINEa prompt for the box, ending in the words it ends in"]),
+            text
+        );
+        // A collapsed paste or a scrolled box is never cx's whole text.
+        assert_ne!(of(&["❯\u{a0}[Pasted text #1]"]), text);
+        assert_ne!(
+            of(&[
+                "─── ↑ 1 more ─── name ─",
+                "  ending in the words it ends in",
+                "──"
+            ]),
+            squeeze("ending in the words it ends in")
+        );
+        assert_eq!(of(&["❯\u{a0}"]), "");
+    }
 
     /// `cx exit` and `--replace` act on the caller's session only when the caller runs
     /// in it: a forged `$TMUX` or `$TMUX_PANE` from outside is refused.
@@ -3300,6 +4090,83 @@ mod tests {
         assert!(!has_draft(
             &serde_json::json!({"lines": ["$ ls"], "cursor_x": 4, "cursor_y": 0})
         ));
+    }
+
+    #[test]
+    fn the_input_box_is_read_as_real_claude_draws_it() {
+        let view = |rows: &[&str], cursor_y: u64| {
+            let mut lines = vec!["❯ an echoed prompt", "──────── name ─"];
+            lines.extend_from_slice(rows);
+            lines.extend(["────────", "  ⏵⏵ bypass permissions on"]);
+            input_box(Some(
+                &serde_json::json!({"lines": lines, "cursor_x": 30, "cursor_y": cursor_y}),
+            ))
+        };
+        assert_eq!(input_box(None), InputBox::Unread);
+        assert_eq!(
+            input_box(Some(&serde_json::json!({"lines": ["$ ls"]}))),
+            InputBox::Hidden
+        );
+        let empty = serde_json::json!({"lines": ["❯\u{a0}"], "cursor_x": 2, "cursor_y": 0});
+        assert_eq!(input_box(Some(&empty)), InputBox::Empty);
+        // The box's rules and the footer under it are not text.
+        assert_eq!(view(&["❯\u{a0}"], 2), InputBox::Empty);
+        assert_eq!(view(&["❯\u{a0}one line"], 2), InputBox::Text);
+        assert_eq!(
+            view(&["❯\u{a0}[Pasted text #2]3 abc123"], 2),
+            InputBox::Text
+        );
+        // A first row left empty, text on the next.
+        assert_eq!(view(&["❯\u{a0}", "  more"], 3), InputBox::Text);
+        // A long prompt scrolls the box past its `❯` row (N1).
+        let scrolled = serde_json::json!({"lines": [
+            "─── ↑ 3 more ──────── name ─", "  abc123 abc123", "  abc123", "────────",
+        ], "cursor_x": 10, "cursor_y": 2});
+        assert_eq!(input_box(Some(&scrolled)), InputBox::Text);
+        assert!(has_draft(&scrolled), "the draft check sees it too (N7)");
+        // The box's rows, to tell a lost Enter (same rows) from other text after it.
+        assert_eq!(
+            box_rows(&scrolled),
+            [
+                "─── ↑ 3 more ──────── name ─",
+                "  abc123 abc123",
+                "  abc123"
+            ]
+        );
+        let rows = |l: &[&str]| box_rows(&serde_json::json!({"lines": l}));
+        assert_eq!(
+            rows(&[
+                "❯ echoed",
+                "── name ─",
+                "❯\u{a0}cx's text  ",
+                "────",
+                "  footer"
+            ]),
+            ["❯\u{a0}cx's text"]
+        );
+        assert_eq!(rows(&["❯\u{a0}half a thought"]), ["❯\u{a0}half a thought"]);
+        assert!(rows(&["$ ls"]).is_empty());
+    }
+
+    #[test]
+    fn only_a_read_tmux_was_too_slow_for_is_read_again() {
+        assert!(slow(&anyhow::anyhow!("tmux did not answer in time")));
+        assert!(slow(
+            &anyhow::anyhow!("preview timed out").context("cx-1 on old helper")
+        ));
+        assert!(!slow(&anyhow::anyhow!("preview pane changed")));
+    }
+
+    #[test]
+    fn typing_unknown_is_neither_yes_nor_no() {
+        let v = |j: serde_json::Value| typed_within(&j, 3);
+        assert_eq!(v(serde_json::json!({"typed_seconds": null})), Some(false));
+        assert_eq!(v(serde_json::json!({"typed_seconds": 9})), Some(false));
+        assert_eq!(v(serde_json::json!({"typed_seconds": 2})), Some(true));
+        assert_eq!(
+            v(serde_json::json!({"typed_seconds": null, "typed_unknown": true})),
+            None
+        );
     }
 
     #[test]

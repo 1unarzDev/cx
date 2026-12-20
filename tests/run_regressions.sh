@@ -78,6 +78,7 @@ CORE=(
     "agent_resume||BIN"
     "agent_question||BIN"
     "resume_id||BIN"
+    "agent_submit||BIN"
     "trust_answer_live||BIN"
     "succession_pty|pyte|BIN"
     "map_grid_pty|pyte|BIN"

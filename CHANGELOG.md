@@ -2,6 +2,22 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.24
+
+A prompt cx types into Claude is submitted, or cx says it was not.
+
+### Fixes
+- **A prompt cx types into Claude is submitted, or cx says it was not.** Since 0.8.21 tmux gets time on a loaded machine, but a TUI that dropped the Enter, or a prompt Claude collapsed into `[Pasted text]`, could still sit in the input box (`--replace` successors that never started) and then block every later send as a draft.
+- How it works now: pane input waits up to 15 s for tmux, and a screen read that tmux is too slow for is read again for up to 10 s instead of failing with "preview timed out" (`cx send`, `cx resume`, `--detach --prompt`, `--replace`). cx types only into an input box it reads empty, with tmux's evidence that nobody is typing there (a read that cannot tell is read again; if none can tell within 5 s, nothing is typed). A person's draft is never typed into, even with `--force`. It types the prompt once (never again; a prompt over 4 KiB goes as one paste) and presses Enter while the box holds text and nobody has typed since (a mouse wheel, a click or focus in an attached viewer is not typing: only input that changes the box is), again after at least 2 s with backoff while it shows what it showed at the last Enter (other text there is neither submitted nor cleared). Input that comes before cx's text has settled passes only while the box holds cx's text alone: all of it, or, for a prompt that went in as one request, the end of it in a box Claude scrolled, or a single collapsed `[Pasted text #N]` (anything typed after cx's text shows at the box's end). Input while a prompt over 4 KiB is still going in, in parts, with a box that does not show all of it, cannot be told from keys inside it, so cx presses no Enter and says there was input there. A resize that re-wraps or re-scrolls the box is no change. The submit is confirmed by Claude's own log gaining the prompt, or else by the box staying empty after an Enter. Nothing is typed or pressed while the pane is in scroll/copy mode (someone scrolled back to read): cx waits up to 30 s for them to leave it, then says so. The whole attempt takes at most about a minute, and cx says on stderr when it is still at it after 10 s.
+- If the prompt is not submitted, cx clears its own text (only when nobody typed since and Claude is idle) and reports it. A person's text is never submitted or cleared. `cx resume` prints `{"sent": false, "why": …, "draft_left": …}`, where `draft_left` is false only when cx saw the box without its text. The interactive view's keystrokes to the pane it watches are unchanged; other pane input may now wait up to 15 s for a stuck tmux instead of failing after 0.75 s.
+
+## v0.8.23
+
+Board replies reach Claude sessions that are waiting while background shells run.
+
+### Fixes
+- **A Claude session waiting at its prompt while background shell tasks run counts as idle.** Claude reports that state as `shell`, which cx showed as unknown activity, so `cx resume` and `cx send` refused it ("unknown is not idle") and a board reply to it was held.
+
 ## v0.8.22
 
 Named workers take input from any of your sessions.

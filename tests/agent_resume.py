@@ -31,7 +31,7 @@ shutil.copy2(shutil.which('bash'), tmp / 'agent/claude')
 exec {tmp}/agent/claude -i
 ''')
 (fake / 'claude').chmod(0o755)
-# The fake agent: native record (pid, procStart, sessionId, status) and a "> " prompt.
+# The fake agent: native record (pid, procStart, sessionId, status) and Claude's input row.
 # "slow" keeps it busy for a while; "leave a draft" draws Claude's input row with text a
 # person left in it (the cursor past it), as cx's draft check reads it.
 (home / '.bashrc').write_text(r'''
@@ -41,17 +41,21 @@ START=$(cut -d' ' -f22 /proc/$$/stat)
 SID=$(cat /proc/sys/kernel/random/uuid)
 rec() { printf '{"pid":%d,"procStart":"%s","sessionId":"%s","cwd":"%s","status":"%s"}' \
   $$ "$START" "$SID" "$PWD" "$1" > "$REC.tmp" && mv "$REC.tmp" "$REC"; }
-prompt='> '
-rec idle; printf '%s' "$prompt"
+# Claude's input row (`❯` and a no-break space), drawn with room below for a wrapped
+# line; a submitted line is echoed with a plain space, and the box is back while it works.
+box() { printf '\n\n\n\n\033[4A\033[s\xe2\x9d\xaf\xc2\xa0%s' "$1"; }
+draft=''
+rec idle; box ''
 while IFS= read -r line; do
-  rec busy
+  printf '\033[u\033[J\xe2\x9d\xaf %s\n' "$line"
+  rec busy; t=0.5
   case "$line" in
-    slow*) echo "SLOW: $line"; sleep 8;;
-    /clear) SID=$(cat /proc/sys/kernel/random/uuid); echo "(no content)"; prompt='> ';;
-    "leave a draft") prompt=$'\xe2\x9d\xaf\xc2\xa0half a thought';;
-    *) echo "GOT: $line"; prompt='> ';;
+    slow*) echo "SLOW: $line"; t=8;;
+    /clear) SID=$(cat /proc/sys/kernel/random/uuid); echo "(no content)"; draft='';;
+    "leave a draft") draft='half a thought';;
+    *) echo "GOT: $line"; draft='';;
   esac
-  sleep 0.5; rec idle; printf '%s' "$prompt"
+  box "$draft"; sleep $t; rec idle
 done
 exit
 ''')

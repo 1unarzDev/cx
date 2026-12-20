@@ -789,7 +789,9 @@ fn normalized_activity(status: Option<&str>) -> Option<&'static str> {
     match status? {
         "running" | "working" | "busy" => Some("running"),
         "waiting" | "waiting_for_input" => Some("waiting"),
-        "idle" => Some("idle"),
+        // "shell": Claude at its prompt with only background shell tasks running; it
+        // takes typed input as when idle.
+        "idle" | "shell" => Some("idle"),
         "output" => Some("output"),
         _ => None,
     }
@@ -7085,6 +7087,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             Some("waiting")
         );
         assert_eq!(normalized_activity(Some("idle")), Some("idle"));
+        assert_eq!(normalized_activity(Some("shell")), Some("idle"));
         assert_eq!(normalized_activity(None), None);
         assert_eq!(normalized_activity(Some("unrecognized")), None);
     }

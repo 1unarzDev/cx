@@ -273,7 +273,7 @@ impl Replacing {
                 // Handed off already (`moved`): the viewers are on it; only the prompt is due.
                 Err(e) => {
                     out["error"] = serde_json::json!(format!(
-                        "handed off, but the first prompt was not typed ({e:#}); send it with \
+                        "handed off, but the first prompt was not submitted ({e:#}); send it with \
                          `cx send {}`",
                         s.id
                     ))

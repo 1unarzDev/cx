@@ -21,6 +21,7 @@ mod peers;
 mod pins;
 mod questions;
 mod secrets;
+mod self_clear;
 mod session_log;
 mod session_titles;
 mod sessions;
@@ -336,11 +337,39 @@ enum Cmd {
     /// Start a fresh conversation in an idle agent started here with --detach, then
     /// have it read a handoff (or --discard its context). A named worker (-n): from any of
     /// your terminals.
+    ///
+    /// --self (or this terminal's own session id): cycle your own context in place, as
+    /// your last action. It returns at once; a detached waiter clears this Claude once
+    /// its turn has ended (or it only waits on background subagents), its log has been
+    /// quiet a moment, nobody is typing and no question or /btw is open (30 min at most,
+    /// else nothing is typed), saves the pane's history first, then has the new
+    /// conversation read the handoff. Background tasks and subagents keep running. A
+    /// prompt, message or report that comes after the request delays the clear until
+    /// that turn is over; the new conversation is then told to read the old transcript
+    /// from where the request was made. `--prompt TEXT` types TEXT instead of the
+    /// handoff prompt (a `/goal …` line, typed as given). `--self --status` says how it
+    /// went, `--self --cancel` withdraws it (too late once /clear is typed).
     Clear {
-        id: String,
+        #[arg(required_unless_present = "own")]
+        id: Option<String>,
+        /// Clear this terminal's own Claude once its turn is over (with --handoff).
+        #[arg(long = "self", conflicts_with_all = ["id", "discard", "dry_run", "device"])]
+        own: bool,
+        /// With --self: withdraw this session's waiting self-clear (nothing more is typed).
+        #[arg(long, requires = "own", conflicts_with_all = ["handoff", "status"])]
+        cancel: bool,
+        /// Print the session's self-clear record (with --self, or of session ID) as JSON.
+        /// (A local record: it refuses --device.)
+        #[arg(long, conflicts_with_all = ["handoff", "discard", "dry_run", "device"])]
+        status: bool,
         /// The handoff file it continues from (must exist and hold something).
-        #[arg(long, required_unless_present = "discard")]
+        #[arg(long, required_unless_present_any = ["discard", "cancel", "status"])]
         handoff: Option<String>,
+        /// Type this after the clear instead of the prompt to read the handoff (one line,
+        /// as given: `--prompt "/goal Continue from the handoff at FILE. COND"`). Unless it
+        /// starts with `/`, a self-clear adds where the old transcript is.
+        #[arg(long, requires = "handoff")]
+        prompt: Option<String>,
         /// Clear without a handoff, losing its context.
         #[arg(long, conflicts_with = "handoff")]
         discard: bool,
@@ -348,6 +377,12 @@ enum Cmd {
         dry_run: bool,
         #[arg(short, long)]
         device: Option<String>,
+    },
+    /// (Started by `cx clear --self`: waits for the safe point, then clears.)
+    #[command(hide = true)]
+    ClearWait {
+        id: String,
+        token: String,
     },
     /// Compact an idle agent's conversation (optionally with what to focus on) and wait.
     /// Yours, or a named worker (-n) any of your terminals started.
@@ -2182,12 +2217,27 @@ fn run() -> Result<()> {
             device,
         }) => agent_control::wait(ids, all, quiet, timeout, text, device),
         Some(Cmd::Clear {
+            own: true,
+            cancel: true,
+            ..
+        }) => self_clear::cancel(),
+        Some(Cmd::Clear {
             id,
+            own,
+            status: true,
+            ..
+        }) => self_clear::status(if own { None } else { id.as_deref() }),
+        Some(Cmd::Clear {
+            id,
+            own,
             handoff,
+            prompt,
             discard,
             dry_run,
             device,
-        }) => agent_control::clear(&id, handoff, discard, device, dry_run),
+            ..
+        }) => agent_control::clear(id, own, handoff, prompt, discard, device, dry_run),
+        Some(Cmd::ClearWait { id, token }) => self_clear::wait(&id, &token),
         Some(Cmd::Compact {
             id,
             focus,

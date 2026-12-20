@@ -866,17 +866,7 @@ impl<'a> Cx<'a> {
         slots(self.s.devices.iter().map(|d| d.hotkey))
     }
     pub fn by_attention(&self) -> Vec<&'a LabSession> {
-        let mut v: Vec<&LabSession> = self.s.sessions.iter().collect();
-        let rank = |x: &LabSession| match x.state {
-            SessionState::AwaitingInput => 0,
-            SessionState::Working => 1,
-            SessionState::Running => 2,
-            SessionState::Idle => 3,
-            SessionState::Unknown => 4,
-            SessionState::Exited => 5,
-        };
-        v.sort_by_key(|x| (x.key.is_none(), rank(x), x.last_activity_secs));
-        v
+        by_attention(&self.s.sessions)
     }
 
     /// Small-caps section label (`NETWORK`, plain letters so it copies and reads aloud
@@ -1171,4 +1161,20 @@ pub(super) fn inset(r: Rect, dx: u16, dy: u16) -> Rect {
         r.width.saturating_sub(2 * dx),
         r.height.saturating_sub(2 * dy),
     )
+}
+
+/// The hub's session order (its fleet columns and peek's strip of the others): what
+/// needs you first, then live work, then by recency; a session past the key pool last.
+pub fn by_attention(sessions: &[LabSession]) -> Vec<&LabSession> {
+    let mut v: Vec<&LabSession> = sessions.iter().collect();
+    let rank = |x: &LabSession| match x.state {
+        SessionState::AwaitingInput => 0,
+        SessionState::Working => 1,
+        SessionState::Running => 2,
+        SessionState::Idle => 3,
+        SessionState::Unknown => 4,
+        SessionState::Exited => 5,
+    };
+    v.sort_by_key(|x| (x.key.is_none(), rank(x), x.last_activity_secs));
+    v
 }

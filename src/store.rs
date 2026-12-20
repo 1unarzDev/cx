@@ -142,6 +142,8 @@ fn private_state_name(name: &str) -> Result<()> {
                 | "launch-accounts.json"
                 | "helper-capabilities.json"
                 | "exit-failed.json"
+                | "self-clear.json"
+                | "clear-chain.json"
         ),
         "invalid private state name"
     );

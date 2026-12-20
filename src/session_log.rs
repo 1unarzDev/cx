@@ -29,7 +29,8 @@ pub struct Entry {
     /// When the agent wrote it (its own timestamp, RFC 3339).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
-    /// prompt, said, tool or result.
+    /// prompt, said, tool, result, or command (a slash command typed into Claude, as
+    /// `/name args`: Claude logs it as its own bookkeeping, not as a prompt).
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
@@ -524,7 +525,9 @@ fn claude_line(v: &Value, out: &mut Vec<Entry>) {
     };
     if let Some(s) = content.as_str() {
         if kind == Some("user") {
-            if let Some(p) = claude_prompt(s) {
+            if let Some(c) = claude_command(s) {
+                out.push(entry("command", c));
+            } else if let Some(p) = claude_prompt(s) {
                 out.push(entry("prompt", p));
             }
         } else {
@@ -541,6 +544,8 @@ fn claude_line(v: &Value, out: &mut Vec<Entry>) {
                     if !t.is_empty() {
                         out.push(entry("said", t));
                     }
+                } else if let Some(c) = claude_command(text) {
+                    out.push(entry("command", c));
                 } else if let Some(p) = claude_prompt(text) {
                     out.push(entry("prompt", p));
                 }
@@ -598,6 +603,33 @@ fn peer_message(s: &str) -> Option<String> {
         .and_then(|r| r.split('"').next())
         .unwrap_or("another session");
     Some(clean(&format!("(from {from}) {}", body.trim()), true))
+}
+
+/// A slash command Claude logged (`<command-name>/goal</command-name>…<command-args>x
+/// </command-args>`, Claude Code 2.1.353) as `/goal x`: what was typed, so a typed
+/// command can be found in the log like a prompt.
+fn claude_command(s: &str) -> Option<String> {
+    let t = s.trim_start();
+    if !(t.starts_with("<command-name>") || t.starts_with("<command-message>")) {
+        return None;
+    }
+    let tag = |name: &str| {
+        let open = format!("<{name}>");
+        let start = t.find(&open)? + open.len();
+        let end = t[start..].find(&format!("</{name}>"))?;
+        Some(t[start..start + end].trim())
+    };
+    let name = tag("command-name")?;
+    let name = if name.starts_with('/') {
+        name.to_owned()
+    } else {
+        format!("/{name}")
+    };
+    let line = match tag("command-args").filter(|a| !a.is_empty()) {
+        Some(args) => format!("{name} {args}"),
+        None => name,
+    };
+    Some(clean(&line, true))
 }
 
 /// A user message that is a person's (or orchestrator's) prompt, not Claude's own
@@ -905,6 +937,39 @@ mod tests {
         assert!(edit.pending, "no result written yet: still running");
         assert_eq!(edit.text, "/r/src/a.rs");
         assert_eq!(d.last_said.as_deref(), Some("On it.[31m"));
+    }
+
+    /// A slash command is logged as Claude's bookkeeping: it shows as what was typed
+    /// (`/goal x`), a command, never as a prompt; its output and caveat not at all.
+    #[test]
+    fn a_slash_command_is_a_command_entry_with_its_arguments() {
+        let log = [
+            r#"{"type":"user","isMeta":true,"message":{"content":"<local-command-caveat>Caveat: ...</local-command-caveat>"}}"#,
+            r#"{"type":"user","message":{"content":"<command-name>/goal</command-name>\n            <command-message>goal</command-message>\n            <command-args>Continue from the handoff at /h.md. Done when x.</command-args>"}}"#,
+            r#"{"type":"user","message":{"content":"<local-command-stdout>Goal set: Continue</local-command-stdout>"}}"#,
+            r#"{"type":"user","message":{"content":"<command-name>/clear</command-name>\n            <command-message>clear</command-message>\n            <command-args></command-args>"}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"text","text":"<command-message>compact</command-message>\n<command-name>compact</command-name>"}]}}"#,
+            r#"{"type":"user","message":{"content":"Please run <command-name>/x</command-name>"}}"#,
+        ]
+        .join("\n");
+        let d = digest_lines("claude", log.as_bytes(), 10);
+        let got: Vec<(&str, &str)> = d
+            .entries
+            .iter()
+            .map(|e| (e.kind, e.text.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "command",
+                    "/goal Continue from the handoff at /h.md. Done when x."
+                ),
+                ("command", "/clear"),
+                ("command", "/compact"),
+                ("prompt", "Please run <command-name>/x</command-name>"),
+            ]
+        );
     }
 
     #[test]

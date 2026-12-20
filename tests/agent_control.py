@@ -67,7 +67,9 @@ if [ -e "$HOME/login-question" ]; then echo " Select login method:"; echo " ❯ 
 [ -e "$HOME/bypass-question" ] && [ -e "$HOME/.bypass-run" ] && { menu "WARNING: Claude Code running in Bypass Permissions mode" "Yes, I accept"; echo accepted; }
 REC=$HOME/.claude/sessions/$$.json; mkdir -p "$HOME/.claude/sessions"
 START=$(cut -d' ' -f22 /proc/$$/stat)
-SID=$(cat /proc/sys/kernel/random/uuid)
+# The conversation id, also in a file the fake's background jobs read (`newsid`).
+newsid() { SID=$(cat /proc/sys/kernel/random/uuid); printf '%s' "$SID" > "$HOME/fake-sid-$$"; }
+newsid
 # A name a person gave (`--name`, `/rename`) is recorded as Claude does: nameSource "user".
 NAME=$(sed -n '/^--name$/{n;p;q}' "$HOME/claude-argv" 2>/dev/null)
 rec() { nm=; [ -n "$NAME" ] && nm=$(printf ',"name":"%s","nameSource":"user"' "$NAME")
@@ -76,27 +78,115 @@ rec() { nm=; [ -n "$NAME" ] && nm=$(printf ',"name":"%s","nameSource":"user"' "$
 # Claude's input row (`❯` and a no-break space), drawn with room below for a wrapped
 # line; a submitted line is echoed with a plain space, and the box is back while it works.
 box() { printf '\n\n\n\n\033[4A\033[s\xe2\x9d\xaf\xc2\xa0'; }
+# Claude's own log (projects/*/<session id>.jsonl), written once ~/fake-log exists: the
+# prompts it took, its tool calls and results (AskUserQuestion's answer too), its words.
+logj() { [ -e "$HOME/fake-log" ] || return 0; mkdir -p "$HOME/.claude/projects/-proj"
+  printf '%s\n' "$1" >> "$HOME/.claude/projects/-proj/$SID.jsonl"; }
+esc() { local v=${1//\\/\\\\}; printf '%s' "${v//\"/\\\"}"; }
+prompt() { logj "{\"type\":\"user\",\"message\":{\"content\":\"$(esc "$1")\"}}"; }
+said() { logj "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$(esc "$1")\"}]}}"; }
+tool() { logj "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"$1\",\"name\":\"$2\",\"input\":{\"command\":\"x\"}}]}}"; }
+result() { logj "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$1\",\"content\":\"$(esc "$2")\"}]}}"; }
+# A slash command, logged as Claude logs it (its own bookkeeping, not a prompt).
+cmd() { n=${1%% *}; a=; [ "$n" != "$1" ] && a=${1#* }
+  logj "{\"type\":\"user\",\"message\":{\"content\":\"<command-name>$(esc "$n")</command-name>\\n<command-message>${n#/}</command-message>\\n<command-args>$(esc "$a")</command-args>\"}}"; }
+# Background subagents (Claude Code 2.1.353, seen live): while they run, Claude's record
+# says busy even with its turn over; the turn's end shows the spinner row
+# `✻ Waiting for N background agent(s) to finish` over the box (not after a /clear), and
+# the status line has no `esc to interrupt`. `bgstart WHAT SECS`: they run SECS seconds.
+BG=$HOME/bg-on-$$
+bgstart() { printf '%s' "$1" > "$BG"; local gen=$RANDOM; printf '%s' $gen > "$BG.gen"
+  ( sleep "$2"; [ "$(cat "$BG.gen")" = $gen ] || exit 0; rm -f "$BG"
+    [ -e "$HOME/in-turn-$$" ] || { SID=$(cat "$HOME/fake-sid-$$"); rec idle; } ) & }
+bgbox() { [ "$1" = spin ] && printf '\n\xe2\x9c\xbb Waiting for %s to finish\n' "$(cat "$BG" 2>/dev/null)"
+  printf '\n────\n\n\n\n\n\n\n\033[6A\033[s\xe2\x9d\xaf\xc2\xa0\n────\n  ⏵⏵ bypass permissions on · ← 3 agents · ↓ to manage\n\n  ◯ general-purpose  sleeper  5s\n\033[u\033[2C'; }
 rec idle; box
 while IFS= read -r line; do
   printf '\033[u\033[J\xe2\x9d\xaf %s\n' "$line"
-  rec busy; t=0.5
+  touch "$HOME/in-turn-$$"; rec busy; t=0.5; nosaid=
+  case "$line" in /clear) ;; /*) cmd "$line";; *) prompt "$line";; esac
   case "$line" in
-    /clear) SID=$(cat /proc/sys/kernel/random/uuid); echo "(no content)";;
+    /clear) newsid; cmd /clear; echo "(no content)";;
+    "/goal "*) echo "GOAL-SET: ${line#/goal }";;
+    # Its turn ends with a background subagent running (`cx clear ID` meets it so).
+    "bgwait "*) tool t9 Agent; result t9 "Async agent launched"; said "LAUNCHED"
+       bgstart "1 background agent" "${line#bgwait }";;
     "/rename "*) NAME=${line#/rename }; echo "renamed";;
-    "run: "*) eval "${line#run: }"; echo "RAN-$?";;
+    # Claude's box shows while it works, so --replace's safe point sees it.
+    "run: "*) printf '────\n\xe2\x9d\xaf\xc2\xa0\n────\n'; eval "${line#run: }"; echo "RAN-$?";;
     /new) echo "codex-like";;
     /compact*) sleep 2; echo "Compacted: ${line#/compact}";;
     slow*) sleep 6; echo "GOT: $line";;
     "Write a handoff document to "*) p=${line#Write a handoff document to }; p=${p%% for a fresh*}
        sleep 1; printf '# handoff\nnext: finish\n' > "$p"; echo DONE;;
     "Read "*) echo "READING ${line#Read }";;
+    # The agent cycles its own context as its last action (`cx clear --self`), then its
+    # turn goes on a while; MODE leaves a question dialog or a /btw side chat open after.
+    # A --replace while its status line counts a background shell: refused, nothing starts.
+    "replacebg") printf '────\n\xe2\x9d\xaf\xc2\xa0\n────\n  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage\n'
+       @CX@ claude --detach --replace --prompt REPLACED-BG > "$HOME/replace.out" 2>&1
+       echo "RC $?" >> "$HOME/replace.out";;
+    # MODE cancel withdraws it in the same turn; resume moves the pane to another
+    # conversation (as /resume does) while it waits.
+    "replacedraft") printf '────\n\xe2\x9d\xaf\xc2\xa0half a thought\n────\n'
+       ( @CX@ claude --detach --replace --prompt REPLACED-DRAFT > "$HOME/replace.out" 2>&1
+         echo "RC $?" >> "$HOME/replace.out" ) &
+       sleep 4; printf '\033[2A\r\033[K\xe2\x9d\xaf\xc2\xa0\n\n'; wait;;
+    "selfclear "*) set -- ${line#selfclear }; f=$1; mode=${2:-}; secs=${3:-}
+       t0=${EPOCHREALTIME/./}; tool t1 Bash; pause=; [ "$mode" = late ] && pause=4
+       set -- clear --self --handoff "$f"
+       [ "$mode" = goal ] && set -- "$@" --prompt "/goal Continue from the handoff GOAL-MARK"
+       CX_TEST_SELF_CLEAR_SECS=$secs CX_TEST_SELF_CLEAR_PAUSE=$pause @CX@ "$@" > "$HOME/selfclear.out" 2>&1
+       echo "TOOK-MS $(( (${EPOCHREALTIME/./} - t0) / 1000 ))" >> "$HOME/selfclear.out"
+       result t1 "pending"
+       [ "$mode" = twice ] && @CX@ clear --self --handoff "$f" >> "$HOME/selfclear.out" 2>&1
+       [ "$mode" = cancel ] && { @CX@ clear --self --cancel; @CX@ clear --self --status; } >> "$HOME/selfclear.out" 2>&1
+       [ "$mode" = resume ] && { newsid; said "resumed another"; }
+       sleep 3; echo TURN-OVER
+       SC=$HOME/.local/state/cx/self-clear.json
+       case "$mode" in
+         # A person's prompt in the window between the waiter's last look and its first key
+         # (the test pause stands in for a wait on someone typing): taken, and worked on.
+         late) ( until grep -q 'history saved' "$SC" 2>/dev/null; do sleep 0.05; done
+                 prompt "LATE-PROMPT from the person"; rec busy; sleep 6; said "late done"; rec idle ) &;;
+         # A subagent's report just after the turn: the old conversation takes it in.
+         report) ( sleep 1; rec busy; prompt "<task-notification>W1 finished</task-notification>"
+                   sleep 2; said "W1 noted"; rec idle ) &;;
+         # Reports every few seconds for a while, each a short turn; then quiet.
+         chatty) ( for i in 1 2 3 4 5 6; do sleep 2.5; SID=$(cat "$HOME/fake-sid-$$"); rec busy
+                     prompt "<task-notification>W$i finished</task-notification>"; sleep 0.5
+                     said "W$i noted"; rec idle; done ) &;;
+         # Its turn over with subagents running (2 of them for bgdraft); bgpending: a call
+         # still waits for its result, so the turn is not over.
+         bg) tool t2 Agent; result t2 "Async agent launched"; said "LAUNCHED"
+             bgstart "1 background agent" 30;;
+         bgdraft) tool t2 Agent; result t2 "Async agent launched"; said "LAUNCHED"
+                  bgstart "2 background agents" 40;;
+         bgpending) tool t2 Agent; result t2 "Async agent launched"; tool t3 Bash; nosaid=1
+                    bgstart "1 background agent" 20;;
+         # A cancel once /clear is being typed, or was: too late.
+         latecancel) ( until grep -Eq '"state": *"clear' "$SC" 2>/dev/null; do sleep 0.05; done
+                       @CX@ clear --self --cancel > "$HOME/latecancel.out" 2>&1
+                       echo "RC $?" >> "$HOME/latecancel.out" ) &;;
+         ask) printf '────\n  Ask · Color\n  Pick a color\n  ❯ 1. Red\n    2. Blue\n'
+              printf '  ↑/↓ to navigate · enter to select · esc to cancel\n'
+              rec waiting; IFS= read -r ans; echo "ANSWER: $ans"
+              tool q1 AskUserQuestion; result q1 "$ans";;
+         btw) rec idle; printf '\n▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n  /btw a side question\n\n    an answer\n\n'
+              printf '  c to copy · f to fork · esc to close\n'
+              IFS= read -rsn1 k; printf '\033[7A\r\033[J' # closed: gone from the screen
+              [ "$k" = $'\e' ] && echo BTW-CLOSED || echo "BTW-GOT: $k";;
+       esac;;
     busy-for-a-moment) echo "GOT: $line"; t=3;;
     *) echo "GOT: $line";;
   esac
-  box; sleep $t; rec idle
+  [ -n "$nosaid" ] || said "done"
+  if [ -e "$BG" ]; then case "$line" in /clear) bgbox;; *) bgbox spin;; esac; rec busy
+  else box; sleep $t; rec idle; fi
+  rm -f "$HOME/in-turn-$$"
 done
 exit
-''')
+'''.replace('@CX@', str(CX)))
 env = dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(home / '.local/state'),
            XDG_CONFIG_HOME=str(home / '.config'), XDG_CACHE_HOME=str(home / '.cache'),
            TMUX_TMPDIR=str(tmp / 'tmux'), SHELL='/bin/sh', TERM='xterm-256color',
@@ -425,6 +515,9 @@ def local():
     check('compact waits until done', r.returncode == 0 and 'Compacted:  keep the api' in screen(cid)
           and json.loads(r.stdout)['state'] == 'idle', r.stdout + r.stderr + screen(cid))
 
+    self_clear(cid)
+    replace_after_draft(cid)
+
     # Stop: kill forgets it; afterwards writes say it ended / is not owned.
     r = cx('kill', cid, '--yes')
     check('kill the captured id', r.returncode == 0, r.stderr)
@@ -455,6 +548,8 @@ def replace_keeps_claude_name():
     """A Claude the user named in Claude itself (`/rename`, no -n) hands off with
     `--replace` and no -n: its successor takes that name (Claude's own `--name` too), so
     peers' messages to the name reach it. Before 0.8.26 it got Claude's AI title."""
+    # Its screen, not Claude's log (the self-clear cases turned the fake's log on).
+    screen = lambda sid: cx('read', sid, '--screen').stdout
     a = detach('claude', '--detach', str(proj))['id']
     check('the unnamed claude is idle', until(lambda: session(a) and session(a).get('activity') == 'idle', 30))
     r = cx('send', a, '/rename Coordinator Alpha')
@@ -478,6 +573,329 @@ def replace_keeps_claude_name():
     for sid in (b, a):
         if sid:
             cx('kill', sid, '--yes')
+
+
+def self_clear(cid):
+    """`cx clear --self`: the agent asks as its last action; a detached waiter clears it
+    only at the safe point (turn over, its log quiet, no draft, no question, no /btw); what
+    is said after the request delays it until that turn is over and is carried over (the
+    new conversation is told to read the old transcript from the request on); it saves the
+    pane's history first and submits the handoff prompt once. The fake writes Claude's log
+    from here on (the waiter reads it)."""
+    (home / 'fake-log').touch()
+    STATE = home / '.local/state/cx/self-clear.json'
+    CHAIN = home / '.local/state/cx/clear-chain.json'
+    out = home / 'selfclear.out'
+    target = lambda: session(cid)['terminal']['session_id']
+    log = lambda: ''.join(p.read_text(errors='replace') for p in logs.glob('*.log'))
+    count = lambda m: log().count(m)
+    record = lambda: json.loads(STATE.read_text()).get(cid, {}) if STATE.exists() else {}
+    activity = lambda: (session(cid) or {}).get('activity')
+    events = lambda: ' | '.join(e[1] for e in record().get('events', []))
+    shown = lambda: cx('read', cid, '--screen').stdout
+    h = tmp / 'self.md'
+    h.write_text('# handoff\ncarry on\n')
+    clears = lambda: count('❯ /clear')
+    reads = lambda: count(f'READING {h} and continue')
+    # The handoff prompt's sentence about what came after the request (A2).
+    carries = lambda: count('before you act, since that is not in the handoff')
+
+    r = cx('clear', '--self', '--handoff', str(h))
+    check('--self outside a cx session is refused', r.returncode != 0 and '$TMUX' in r.stderr, r.stderr)
+    empty = tmp / 'self-empty.md'
+    empty.write_text('')
+    cx('send', cid, f'selfclear {empty}')
+    check('--self with an empty handoff is refused, nothing waits', until(
+        lambda: out.exists() and 'missing or empty' in out.read_text(), 20) and not record(),
+        out.read_text() if out.exists() else 'no output')
+    cx('wait', cid, '--timeout', '20')
+
+    def run(mode='', secs=''):
+        """The agent runs `cx clear --self` mid-turn; its printed JSON."""
+        out.unlink(missing_ok=True)
+        cx('send', cid, f'selfclear {h} {mode} {secs}'.rstrip())
+        until(lambda: out.exists() and 'TOOK-MS' in out.read_text(), 30)
+        text = out.read_text() if out.exists() else ''
+        res = next((json.loads(l) for l in text.splitlines() if l.startswith('{')), {})
+        took = next((int(l.split()[1]) for l in text.splitlines() if l.startswith('TOOK-MS')), 10 ** 6)
+        # It returned while the turn was running, well before anything was typed.
+        res['returned_mid_turn'] = took < 5000
+        return res, text
+
+    def cleared(name, base, read, res, before):
+        check(f'{name}: cleared once it was safe', until(lambda: record().get('state') == 'cleared', 60),
+              json.dumps(record()))
+        time.sleep(2)
+        check(f'{name}: /clear typed once', clears() == base + 1, f'{clears()} vs {base}')
+        check(f'{name}: the handoff prompt submitted once', reads() == read + 1, str(reads()))
+        check(f'{name}: it names the old transcript',
+              f"transcript is {home}/.claude/projects/-proj/{before}.jsonl" in log(), log()[-400:])
+        hist = pathlib.Path(res.get('history', '/nonexistent'))
+        check(f'{name}: the history file was written first', hist.exists() and '\x1b' not in hist.read_text()
+              and 'TURN-OVER' in hist.read_text(), str(hist))
+        chain = json.loads(CHAIN.read_text()).get(cid, []) if CHAIN.exists() else []
+        last = chain[-1] if chain else {}
+        check(f'{name}: the chain records old and new conversations with the history',
+              last.get('from') == before and last.get('to') not in (None, before)
+              and last.get('history') == str(hist)
+              and (last.get('transcript') or '').endswith(f"{before}.jsonl"), json.dumps(chain))
+        # cx's identity follows the new conversation (the agent's own record of it).
+        recs = [json.loads(p.read_text()) for p in (home / '.claude/sessions').glob('*.json')]
+        check(f'{name}: the session now reports the new conversation',
+              until(lambda: (session(cid) or {}).get('conversation') == last.get('to'), 10)
+              and any(r.get('sessionId') == last.get('to') for r in recs), str(session(cid)))
+        cx('wait', cid, '--timeout', '20')
+
+    def carried(name, base, read, res, before, after=None):
+        """Cleared after what came, which is named in the record and the prompt."""
+        cr = carries()
+        cleared(name, base, read, res, before)
+        check(f'{name}: carried over in the record', 'carried over' in events(), events())
+        check(f'{name}: the prompt says to read the old transcript from the request on',
+              carries() > cr and 'read it from byte' in log().split('❯ /clear')[-1], log()[-600:])
+        if after:
+            check(f'{name}: the clear came after it', log().rfind('❯ /clear') > log().rfind(after),
+                  log()[-600:])
+
+    def gave_up(name, says, base, read, res):
+        check(f'{name}: gave up', until(lambda: record().get('state') in ('gave-up', 'failed'), 40)
+              and says in (record().get('why') or ''), json.dumps(record()))
+        time.sleep(2)
+        check(f'{name}: typed nothing, saved no history', clears() == base and reads() == read
+              and not pathlib.Path(res.get('history', '/x')).exists(), f'{clears()} vs {base}')
+        cx('wait', cid, '--timeout', '20')
+
+    def now():
+        return clears(), reads(), session(cid)['conversation']
+
+    cx('send', cid, 'before HIST-MARK')
+    cx('wait', cid, '--timeout', '20')
+
+    # 1. The turn goes on after the call; a draft left after it is waited out, never typed
+    # over; once the person deletes it, the clear goes ahead.
+    base, read, before = now()
+    res, text = run('twice')
+    check('--self returns at once with the pending JSON', res.get('pending') is True
+          and res.get('id') == cid and res.get('history', '').endswith('.txt') and res['returned_mid_turn'],
+          text)
+    check('a second --self while one waits is refused', 'already waiting' in text, text)
+    check('nothing typed while its turn runs', until(lambda: 'TURN-OVER' in shown(), 15)
+          and clears() == base, shown())
+    until(lambda: activity() == 'idle', 10)
+    tm('send-keys', '-t', target(), '-l', 'my draft')
+    time.sleep(6)
+    check('a draft left after the turn: nothing typed, it waits', clears() == base
+          and record().get('state') == 'waiting' and 'draft' in events(), events())
+    s = cx('clear', cid, '--status')
+    check('--status shows it waiting and why', json.loads(s.stdout or '{}').get('state') == 'waiting'
+          and 'draft' in s.stdout, s.stdout + s.stderr)
+    tm('send-keys', '-t', target(), 'C-u')
+    cleared('after a deleted draft', base, read, res, before)
+    check('the clear came after the turn', log().rfind('❯ /clear') > log().rfind('TURN-OVER'))
+    check('the history keeps what was on screen before the clear',
+          'HIST-MARK' in pathlib.Path(res['history']).read_text())
+
+    # 2. Someone writes to it after the request: the clear waits for that turn, then goes
+    # ahead; the new conversation is told to read what came after the handoff.
+    base, read, before = now()
+    res, text = run()
+    until(lambda: activity() == 'idle', 15)
+    tm('send-keys', '-t', target(), '-l', 'wait, also check X')
+    tm('send-keys', '-t', target(), 'Enter')
+    check('the person\'s prompt is taken', until(lambda: 'GOT: wait, also check X' in log(), 10))
+    carried('a prompt after the request', base, read, res, before, 'GOT: wait, also check X')
+
+    # 3. A question open after its turn: it waits; once the person answers, that turn
+    # ends and it clears, carrying the answer over.
+    base, read, before = now()
+    res, text = run('ask')
+    check('the question shows', until(lambda: activity() == 'waiting', 15), str(session(cid)))
+    time.sleep(6)
+    check('a question: nothing typed, it waits', clears() == base and 'ANSWER' not in log()
+          and record().get('state') == 'waiting' and 'question' in events(), events())
+    tm('send-keys', '-t', target(), '-l', 'blue')
+    tm('send-keys', '-t', target(), 'Enter')
+    check('the person answers it', until(lambda: 'ANSWER: blue' in log(), 10), log()[-300:])
+    carried('an answer after the request', base, read, res, before, 'ANSWER: blue')
+
+    # 4. A /btw side chat open over an idle prompt: it waits; closed, the clear goes ahead.
+    base, read, before = now()
+    res, text = run('btw')
+    check('the side chat shows', until(lambda: 'esc to close' in shown(), 15), shown())
+    # (Its log ends in a tool result here: the turn counts as over after the grace.)
+    until(lambda: 'side chat' in events(), 20)
+    time.sleep(3)
+    check('a /btw side chat: nothing typed, it waits', clears() == base and 'BTW-GOT' not in log()
+          and record().get('state') == 'waiting' and 'side chat' in events(), events())
+    tm('send-keys', '-t', target(), 'Escape')
+    check('the person closes it', until(lambda: 'BTW-CLOSED' in log(), 10), log()[-300:])
+    cleared('after a side chat', base, read, res, before)
+
+    # 5. Cancelled in the same turn: nothing typed, and the status says so.
+    base, read, before = now()
+    res, text = run('cancel')
+    said = lambda: out.read_text().replace(' ', '') if out.exists() else ''
+    check('--cancel withdraws it', until(lambda: '"state":"cancelled"' in said(), 15)
+          and '"cancelled":true' in said(), said())
+    time.sleep(10)
+    check('cancelled: typed nothing', clears() == base and reads() == read
+          and record().get('state') == 'cancelled', json.dumps(record()))
+    cx('wait', cid, '--timeout', '20')
+
+    # 6. Another conversation in the pane while it waits (/resume): never typed into.
+    base, read, before = now()
+    res, text = run('resume')
+    gave_up('another conversation', 'conversation changed', base, read, res)
+
+    # 8. A person's prompt sent after the waiter's last look but before its first key
+    # (while it waits on someone typing): seen right before the key, nothing typed then;
+    # it clears once that turn is over, carrying the prompt over.
+    base, read, before = now()
+    res, text = run('late')
+    check('the late prompt is taken while it waits', until(
+        lambda: 'LATE-PROMPT' in (home / f'.claude/projects/-proj/{before}.jsonl').read_text(), 40))
+    check('not typed while that turn ran', until(lambda: 'late done' in pathlib.Path(
+        home / f'.claude/projects/-proj/{before}.jsonl').read_text(), 20) and clears() == base,
+        f'{clears()} vs {base}')
+    carried('a prompt just before the first key', base, read, res, before)
+    check('the late prompt is named in the record', 'LATE-PROMPT' in events(), events())
+
+    # 9. A background task's or subagent's report after the request: the old conversation
+    # took it in; it clears after that turn, and the new one is told where to read it.
+    base, read, before = now()
+    res, text = run('report')
+    carried('a report after the request', base, read, res, before)
+    check('the report is named in the record', 'W1 finished' in events(), events())
+
+    # 9b. Reports keep coming every few seconds (a busy orchestrator): it still clears,
+    # once its log is quiet for a moment, within its bound, after the last one.
+    base, read, before = now()
+    res, text = run('chatty', '90')
+    old_log = home / f'.claude/projects/-proj/{before}.jsonl'
+    check('reports keep coming: not cleared meanwhile', until(
+        lambda: 'W3 noted' in old_log.read_text(), 30) and clears() == base, f'{clears()} vs {base}')
+    carried('reports every few seconds', base, read, res, before)
+    check('each report carried over, all before the clear', all(
+        f'W{i} finished' in events() for i in range(1, 7)), events())
+
+    # 10. A cancel once /clear is being typed: too late, said so; the clear goes through.
+    base, read, before = now()
+    res, text = run('latecancel')
+    lc = home / 'latecancel.out'
+    cleared('a late cancel', base, read, res, before)
+    check('a late --cancel says it is too late', until(lambda: lc.exists() and 'RC ' in lc.read_text(), 20)
+          and 'too late' in lc.read_text() and 'RC 0' not in lc.read_text(),
+          lc.read_text() if lc.exists() else 'no output')
+    check('and the record says cleared', record().get('state') == 'cleared', json.dumps(record()))
+    check('the late cancel is recorded, not thrown away', record().get('cancel_asked') is True
+          and 'cancel asked' in events(), json.dumps(record()))
+
+    # 7. No safe point within its bound: it gives up having typed nothing.
+    base, read, before = now()
+    res, text = run('ask', '8')
+    check('given up after its bound', until(lambda: record().get('state') == 'gave-up', 30)
+          and 'no safe point' in (record().get('why') or ''), json.dumps(record()))
+    check('having typed nothing and saved no history', clears() == base and 'ANSWER' not in
+          log().split('TURN-OVER')[-1] and not pathlib.Path(res.get('history', '/x')).exists())
+    tm('send-keys', '-t', target(), '-l', 'red')
+    tm('send-keys', '-t', target(), 'Enter')
+    cx('wait', cid, '--timeout', '20')
+    time.sleep(2)
+    check('nor anything after', clears() == base and reads() == read)
+
+    # 11. Its turn over while a background subagent runs: Claude's record still says busy
+    # (and cx still reports it running), the spinner row is over its box; it clears, and
+    # the subagent's work goes on.
+    base, read, before = now()
+    res, text = run('bg')
+    check('waiting on a subagent: shown running', until(
+        lambda: activity() == 'running' and 'Waiting for 1 background agent' in shown(), 15),
+        shown())
+    w = cx('wait', cid, '--timeout', '2')
+    check('cx wait still says it is not done', w.returncode == 2, w.stdout + w.stderr)
+    cleared('a turn waiting on a subagent', base, read, res, before)
+
+    # 12. A draft typed while it waits on subagents: waited out, never typed over.
+    base, read, before = now()
+    res, text = run('bgdraft')
+    check('two subagents: spinner row', until(lambda: 'Waiting for 2 background agents' in shown(), 15),
+          shown())
+    tm('send-keys', '-t', target(), '-l', 'my bg draft')
+    time.sleep(10)
+    check('a draft during the background wait: nothing typed, it waits', clears() == base
+          and record().get('state') == 'waiting' and 'draft' in events(), events())
+    tm('send-keys', '-t', target(), 'C-u')
+    cleared('after a draft in the background wait', base, read, res, before)
+
+    # 13. The same row, but a call still waits for its result in its log: the turn is not
+    # over, so it never clears (given up at its bound, typing nothing).
+    base, read, before = now()
+    res, text = run('bgpending', '12')
+    check('a pending call: the spinner row shows', until(
+        lambda: 'Waiting for 1 background agent' in shown(), 15), shown())
+    gave_up('a pending call under the spinner row', 'no safe point', base, read, res)
+
+    # 14. --prompt: the caller's own line is typed after the clear instead, once, as given
+    # (a /goal stays a slash command); the handoff prompt is not typed.
+    base, read, before = now()
+    goal = '❯ /goal Continue from the handoff GOAL-MARK'
+    goals = count(goal)
+    res, text = run('goal')
+    check('--prompt is in the request', res.get('prompt') == '/goal Continue from the handoff GOAL-MARK', text)
+    check('--prompt: cleared', until(lambda: record().get('state') == 'cleared', 60), json.dumps(record()))
+    time.sleep(2)
+    check('--prompt: /clear once, the prompt once, as given, no handoff prompt',
+          clears() == base + 1 and count(goal) == goals + 1 and reads() == read
+          and 'GOAL-SET: Continue from the handoff GOAL-MARK' in log(), f'{clears()} {count(goal)} {reads()}')
+    chain = json.loads(CHAIN.read_text()).get(cid, [])
+    check('--prompt: the chain records it and where the request was',
+          chain and chain[-1].get('prompt', '').startswith('/goal') and chain[-1].get('after'), json.dumps(chain[-1:]))
+    r = cx('clear', '--self', '--handoff', str(h), '--prompt', 'two\nlines')
+    check('--prompt of several lines is refused', r.returncode != 0, r.stderr)
+    cx('wait', cid, '--timeout', '20')
+
+    # 15. `cx clear ID` (the shared safe point): a worker waiting on its subagents is
+    # cleared and given the handoff.
+    until(lambda: activity() == 'idle', 40)
+    cx('send', cid, 'bgwait 30')
+    check('bgwait: spinner row', until(lambda: 'Waiting for 1 background agent' in shown(), 15), shown())
+    base, read, before = now()
+    r = cx('clear', cid, '--handoff', str(h))
+    check('cx clear of a worker waiting on subagents', r.returncode == 0 and '"cleared":true' in r.stdout
+          and '"confirmed":true' in r.stdout, r.stdout + r.stderr)
+    time.sleep(2)
+    check('and it read the handoff once', clears() == base + 1 and reads() == read + 1,
+          f'{clears()} {reads()}')
+    until(lambda: activity() == 'idle', 40)
+
+    # --replace while its status line counts a background shell: refused before anything
+    # starts.
+    rep = home / 'replace.out'
+    ids = {x['id'] for x in json.loads(cx('sessions').stdout)}
+    cx('send', cid, 'replacebg')
+    check('--replace with a background shell is refused', until(
+        lambda: rep.exists() and 'RC ' in rep.read_text(), 30) and 'background shell' in rep.read_text()
+        and 'nothing handed off' in rep.read_text() and 'RC 1' in rep.read_text(),
+        rep.read_text() if rep.exists() else 'no output')
+    check('and nothing started', {x['id'] for x in json.loads(cx('sessions').stdout)} == ids
+          and not (session(cid) or {}).get('successor') and nowhere('REPLACED-BG'))
+    cx('wait', cid, '--timeout', '20')
+
+
+def replace_after_draft(cid):
+    """--replace with a draft in the box waits for it (bounded) instead of refusing at
+    once; the draft cleared, it hands off. Last: it moves `cid`'s viewers away."""
+    rep = home / 'replace.out'
+    rep.unlink(missing_ok=True)
+    cx('send', cid, 'replacedraft')
+    check('--replace waits out a draft, then hands off', until(
+        lambda: rep.exists() and 'RC ' in rep.read_text(), 120) and '"moved":true' in rep.read_text()
+        and 'RC 0' in rep.read_text(), rep.read_text() if rep.exists() else 'no output')
+    res = next((json.loads(l) for l in rep.read_text().splitlines() if l.startswith('{')), {}) \
+        if rep.exists() else {}
+    if res.get('id'):
+        cx('kill', res['id'], '--yes')
+
 
 
 @contextlib.contextmanager

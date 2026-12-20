@@ -84,6 +84,17 @@ impl App {
             self.apply_highlight_reply(reply);
             return;
         }
+        // A stopped tile still fading is still selected: a listing of its device that
+        // no longer has it would find the selection gone and select nothing. Its fade
+        // ends first, so its row leaves the way a stop takes it (the selection moving
+        // to its neighbour).
+        if matches!(
+            reply.op,
+            Operation::Sessions | Operation::ExternalSessions | Operation::Containers
+        ) && self.leaving.as_ref().is_some_and(|l| l.d == reply.device)
+        {
+            self.finish_leave();
+        }
         self.note_unreachable(&reply);
         if let Operation::SessionPaneInput {
             pane_id, session, ..

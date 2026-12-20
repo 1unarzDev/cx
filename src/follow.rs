@@ -189,6 +189,8 @@ impl Replacing {
             old.successor.is_none(),
             "this session has handed off already; its viewers are on its successor"
         );
+        // Refused before anything starts; checked again before the viewers move.
+        crate::agent_control::replace_safe(&old)?;
         let device_id = if to.target.is_none() {
             this_device_id()
         } else {
@@ -229,7 +231,8 @@ impl Replacing {
         crate::agent_control::named_worker(&crate::store::local_device().id, &self.old.id)
     }
     /// The new session `s` on `d` takes this one's place, in this order: it is made
-    /// ready (its startup questions answered), it is marked as the successor, this
+    /// ready (its startup questions answered), this one is checked again at a safe point
+    /// to be replaced (`agent_control::replace_safe`), it is marked as the successor, this
     /// session is marked and its viewers move, and only then is `first` typed into it.
     /// A successor that could not be marked is stopped (by the id just created), so
     /// nothing runs on beside this session; one that is not ready is left unprompted.
@@ -257,7 +260,11 @@ impl Replacing {
                 return;
             }
         }
-        if let Err(e) = self.mark(d, s).and_then(|()| self.hand_off(d, &s.id)) {
+        let ready = crate::agent_control::replace_safe(&self.old);
+        if let Err(e) = ready
+            .and_then(|()| self.mark(d, s))
+            .and_then(|()| self.hand_off(d, &s.id))
+        {
             not_handed_off(out, &format!("{e:#}"), &s.id, stop(d, &s.id));
             return;
         }

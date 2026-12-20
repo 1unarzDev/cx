@@ -2162,6 +2162,49 @@ pub(crate) fn session_panes(session_id: &str) -> Result<Vec<(String, u32)>> {
         })
         .collect())
 }
+/// Managed pane `pane`'s (`%N`) whole history and screen as plain text (tmux's own
+/// `capture-pane -J -S - -E -`, no escapes; wrapped rows joined), its last `max` bytes
+/// at most, control characters other than line breaks and tabs removed. tmux writes it
+/// to `scratch` (a new private file, removed by the caller) within `timeout`, or this
+/// fails. A self-clear keeps it before `/clear`, which wipes the pane's history too.
+pub(crate) fn pane_history(
+    pane: &str,
+    max: usize,
+    scratch: &std::path::Path,
+    timeout: Duration,
+) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    anyhow::ensure!(
+        pane.len() > 1 && pane.starts_with('%') && pane[1..].bytes().all(|b| b.is_ascii_digit()),
+        "not a pane id: {pane:?}"
+    );
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(scratch)
+        .with_context(|| format!("{}", scratch.display()))?;
+    let mut c = tmux(true)?;
+    c.args(["capture-pane", "-p", "-J", "-S", "-", "-E", "-", "-t", pane]);
+    anyhow::ensure!(
+        bounded_run(c, timeout, Stdio::from(file.try_clone()?)),
+        "tmux did not give the history within {} s",
+        timeout.as_secs()
+    );
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(max as u64)))?;
+    let mut bytes = Vec::new();
+    file.take(max as u64).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text
+        .chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || is_bidi_control(*c)))
+        .collect())
+}
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
+}
 /// The managed session (its name, the cx id) that holds pane `pane` (`%N`), and when
 /// that session was created; `None` when the pane is gone or the server is not running.
 pub(crate) fn pane_session(pane: &str) -> Option<(String, u64)> {

@@ -1,6 +1,6 @@
 ---
 name: cx-orchestrate
-description: Start and drive other agent sessions (Claude, Codex, shells) through cx, on this device or others - spawn a worker with a task, model and name, wait on several at once, send it messages, read what it is doing (its own log), rotate its context, move it to another device, sync folders there, stop it, or replace yourself with a fresh session that your viewers follow. Use when orchestrating parallel workers or handing work to a fresh session.
+description: Start and drive other agent sessions (Claude, Codex, shells) through cx, on this device or others - spawn a worker with a task, model and name, wait on several at once, send it messages, read what it is doing (its own log), rotate its context or your own in place, move it to another device, sync folders there, stop it, or replace yourself with a fresh session that your viewers follow. Use when orchestrating parallel workers or handing work to a fresh session.
 ---
 
 # Orchestrating sessions with cx
@@ -21,7 +21,7 @@ If `cx move --help` fails, the `cx` on PATH is too old for this skill. Tell the 
 
 ```sh
 cx claude --detach ~/repo/worktrees/feat-x -n feat-x --prompt "Implement X; see PLAN.md"
-cx claude --detach DIR -n W2-review -m claude-sonnet-5-5 -e low --handoff /tmp/h.md
+cx claude --detach DIR -n W2-review -m claude-sonnet-5-5 -e low --handoff "$TMPDIR/h.md"
 cx codex  --detach DIR -n W3 --prompt "…"
 cx shell  --detach DIR -n tests --prompt "make test"     # a shell; the command is typed once its prompt shows
 ```
@@ -148,16 +148,36 @@ P=$(cx handoff W1)                         # it writes a handoff; prints the pat
 cx clear W1 --handoff "$P"                 # fresh conversation that reads P
 ```
 
-- These need the agent idle, so run `cx wait W1` first. `cx clear` takes `--handoff FILE`, or `--discard` only when the user wants the context thrown away.
+- These need the agent idle, so run `cx wait W1` first. `cx clear` also refuses while a question, a `/btw` side chat or another overlay is open on its screen (it waits up to 30 s for someone's draft or typing). `cx clear` takes `--handoff FILE`, or `--discard` only when the user wants the context thrown away.
 - If cx refuses because the agent reports no status (a Codex without a thread), tell the user. Don't type `/clear` with `cx send`.
 
+## Cycle your own context in place
+
+When your context is full and you stay on this device with the same model, account and folder:
+
+```sh
+# 1. Write your handoff yourself (goal, state, next steps, ids of workers you started),
+#    somewhere that lasts: the project, or $TMPDIR (the new conversation reads it later).
+cx clear --self --handoff "$TMPDIR/h.md"   # 2. your last action; then end your turn
+```
+
+- It returns one JSON line at once (`"pending": true`, the `"history"` file it will save) and you end your turn. Once your turn is over, cx saves your pane's history, types `/clear` into your own Claude and then has the new conversation read the handoff (the prompt also names your old conversation's transcript, for anything the handoff missed). The same pane and process carry on, so the user loses nothing: their draft, open questions and `/btw` side chats are waited out (a clear wipes the screen, so cx keeps the history file), and background tasks and subagents keep running and report to the new conversation. Workers you started stay yours.
+- If the user (or a peer) writes to you, answers a question, or a report arrives (a background task or subagent finishing) after you asked, the clear still happens once that turn is over and your log has been quiet a few seconds; the new conversation is told to read your old transcript from where you asked, since the handoff doesn't hold it. Don't ask again: the handoff is read only when the prompt is typed, so update it in place if that turn changed things. It types nothing while someone has a draft, a question or `/btw` is open, or your turn is still running (waiting only on background subagents counts as over), and gives up after 30 min.
+- In a goal run, give the goal line: `cx clear --self --handoff "$TMPDIR/h.md" --prompt "/goal Continue from the handoff at $TMPDIR/h.md. <condition>"` (a `/goal` does not survive `/clear`; this line is typed as given, so have the handoff say to check the old transcript's tail).
+- `cx clear --self --status` says what happened (waiting and why, cleared, gave up and why). `cx clear --self --cancel` withdraws it, when the user says not to clear; once `/clear` is being typed it says it is too late.
+- Run it in the foreground (not `run_in_background`), as the last thing you do, and say nothing after it that the handoff doesn't hold: the new conversation starts from the handoff alone.
+- **Never from a subagent.** A subagent runs in its parent's pane, so `--self` would clear the parent with the subagent's handoff. Only the session the user talks to cycles itself.
+- `cx clear W1` with your own id means the same.
+
 ## Replace yourself with a fresh session
+
+Use `--replace` only to move to another device (`-d`) or to change model, account or folder; to cycle your context, use `cx clear --self` above. A replaced session's process ends: anything typed in it, its questions and `/btw` side chats and its scrollback stay behind, and its background tasks and subagents end with it, so cx refuses `--replace` while any of those is open or running (wait for them, or stop them, then retry). A draft or a scroll in your pane is waited out for 30 s first.
 
 When you (an orchestrator in a cx session) should hand your work to a fresh session that takes your place:
 
 ```sh
 # 1. Write your handoff yourself (goal, state, next steps, ids of workers you started).
-cx claude --detach DIR --handoff /tmp/h.md --replace       # 2. it starts, reads it, takes your place
+cx claude --detach DIR --handoff "$TMPDIR/h.md" --replace  # 2. it starts, reads it, takes your place
 cx wait NEW_ID                                             # 3. optional: watch it get going
 cx exit                                                    # 4. you end yourself
 ```

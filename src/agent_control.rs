@@ -394,7 +394,7 @@ fn is_caller(s: &Session, pane: &str) -> bool {
 /// (its socket and session number, this boot), by runtime identity alone.
 pub fn own_session() -> Result<Session> {
     let (socket, pid, number) =
-        tmux_env().context("--replace runs inside a cx session; $TMUX is not set here")?;
+        tmux_env().context("run this inside a cx session; $TMUX is not set here")?;
     let boot = crate::sessions::boot_id();
     let mine: Vec<Session> = crate::sessions::list()?
         .into_iter()
@@ -902,6 +902,19 @@ pub fn has_draft(view: &serde_json::Value) -> bool {
 /// Deliver input to a checked session. Returns the bytes sent (for `--dry-run`, the
 /// bytes it would send).
 fn deliver(d: &Device, s: &Session, input: &Input, dry_run: bool) -> Result<Vec<u8>> {
+    deliver_guarded(d, s, input, dry_run, &|| Ok(()))
+}
+
+/// `deliver`, with `guard` called right before the first key goes in, after every wait
+/// for a person (its error ends it, nothing typed): the self-clear waiter's own check
+/// that the session is still idle and nobody spoke since its request.
+fn deliver_guarded(
+    d: &Device,
+    s: &Session,
+    input: &Input,
+    dry_run: bool,
+    guard: &dyn Fn() -> Result<()>,
+) -> Result<Vec<u8>> {
     // Nothing is typed yet: a loaded machine's slow reads are waited out as long as a
     // person's draft is, for every provider (a launch prompt must not fail on them).
     let mut view = preview_within(d, s, false, DRAFT_WAIT)?;
@@ -994,9 +1007,10 @@ fn deliver(d: &Device, s: &Session, input: &Input, dry_run: bool) -> Result<Vec<
         } else {
             parts[0].clone()
         };
-        submit(d, s, &pane, text, &bytes, input.force)?;
+        submit(d, s, &pane, text, &bytes, input.force, guard)?;
         return Ok(all);
     }
+    guard()?;
     let last = parts.len() - 1;
     for (i, part) in parts.iter().enumerate() {
         if i > 0 && input.enter && i == last {
@@ -1203,6 +1217,364 @@ fn untyped_after(reply: &serde_json::Value, secs: u64) -> bool {
     t["typed_unknown"] == false && typed_within(t, secs) == Some(false)
 }
 
+/// What cycling a session's context does to the process: `Clear` types the agent's clear
+/// into the same process (background tasks and subagents survive it, seen live with
+/// Claude Code 2.1.353), `Replace` moves the viewers to a new session and the old process
+/// exits (its background work ends with it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cycle {
+    Clear,
+    Replace,
+}
+
+/// Why a session is not at a safe point to cycle its context (`safe_point`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Unsafe {
+    /// Not idle and settled (its activity, or "unknown").
+    Working(String),
+    /// A question or another dialog of the agent's is open.
+    Question,
+    /// A `/btw` side chat is open over the prompt.
+    SideChat,
+    /// No input box shows and nothing cx recognises does: an overlay or menu.
+    Overlay,
+    /// The input box holds text (a person's draft, or a command being typed).
+    Draft,
+    /// A person typed into it this many seconds ago.
+    Typing(u64),
+    /// Whether a person typed lately is unknown (tmux did not list its clients in time).
+    TypingUnknown,
+    /// A person scrolled back in the pane (tmux's copy mode).
+    ScrollMode,
+    /// Its screen could not be read.
+    Unread,
+    /// Background tasks or subagents run, which a replaced process takes down with it.
+    Background(String),
+}
+impl Unsafe {
+    /// The reason, for a refusal or a waiter's record.
+    pub(crate) fn why(&self) -> String {
+        match self {
+            Unsafe::Working(a) => format!("it is {a}, not idle and settled"),
+            Unsafe::Question => "a question or dialog is open on its screen".into(),
+            Unsafe::SideChat => "a /btw side chat is open on its screen".into(),
+            Unsafe::Overlay => {
+                "its input box does not show (an overlay or menu cx does not recognise)".into()
+            }
+            Unsafe::Draft => "its input box holds a draft".into(),
+            Unsafe::Typing(age) => format!("someone typed into it {age} s ago"),
+            Unsafe::TypingUnknown => "cannot tell whether someone is typing into it".into(),
+            Unsafe::ScrollMode => "someone scrolled back in its pane (copy mode)".into(),
+            Unsafe::Unread => "its screen could not be read".into(),
+            Unsafe::Background(what) => {
+                format!("{what} would end with this process")
+            }
+        }
+    }
+    /// A person at the keyboard (typing, a draft, scrolled back): `deliver` waits a
+    /// while for these to clear rather than refusing at once.
+    fn person(&self) -> bool {
+        matches!(
+            self,
+            Unsafe::Draft | Unsafe::Typing(_) | Unsafe::TypingUnknown | Unsafe::ScrollMode
+        )
+    }
+}
+
+/// Whether `s` (its screen `view`, read just now) is at a safe point to cycle its
+/// context, the one check `cx clear`, the self-clear waiter and `--replace` share.
+/// `settled`: the caller's evidence that its turn ended (unused for `Replace`, whose
+/// caller is the agent's own turn running the command). Safe only on evidence:
+/// - `Clear`: idle (its own report) and settled; never waiting on a question. A Claude
+///   whose own record says busy counts as idle when its turn is over and it waits only
+///   on background subagents: `settled` (the caller's evidence from its log: the turn
+///   ended, `turn_over`) and that state's spinner row over its box (`waits_on_agents`);
+///   a `/clear` keeps the subagents, and the new conversation gets their reports;
+/// - the pane is not scrolled back (tmux's copy mode);
+/// - Claude: its input box shows and is empty, no question dialog and no `/btw` side
+///   chat are open; a hidden box with nothing recognised is an unknown overlay. Its box
+///   is the evidence of typing: client input with the box empty is a click, a wheel or
+///   focus, not typing (the rule `submit` keeps, which checks typing again before it
+///   types anything);
+/// - other agents (their box is unknown to cx): nobody typed within `TYPING` seconds,
+///   and that is known;
+/// - `Replace`, Claude: no background tasks or subagents in its status line (they end
+///   with the process; a `/clear` keeps them, so `Clear` does not ask).
+///
+/// `Replace` checks nothing for other agents and shells (a shell's caller typed the
+/// command into it; other agents' screens are unknown).
+pub(crate) fn safe_point(
+    cycle: Cycle,
+    s: &Session,
+    view: Option<&serde_json::Value>,
+    settled: bool,
+) -> std::result::Result<(), Unsafe> {
+    if cycle == Cycle::Replace && s.provider != "claude" {
+        return Ok(());
+    }
+    let mut on_agents = false;
+    if cycle == Cycle::Clear {
+        match s.activity.as_deref() {
+            Some("waiting") => return Err(Unsafe::Question),
+            Some("idle") if settled => {}
+            Some("running") if settled && s.provider == "claude" => on_agents = true,
+            Some("idle") => return Err(Unsafe::Working("finishing its turn".into())),
+            other => {
+                return Err(Unsafe::Working(
+                    other.unwrap_or("of unknown activity").into(),
+                ))
+            }
+        }
+    }
+    let Some(view) = view else {
+        return Err(Unsafe::Unread);
+    };
+    if in_mode(view) {
+        return Err(Unsafe::ScrollMode);
+    }
+    if s.provider != "claude" {
+        return match typed_within(view, TYPING.saturating_sub(1)) {
+            None => Err(Unsafe::TypingUnknown),
+            Some(true) => Err(Unsafe::Typing(view["typed_seconds"].as_u64().unwrap_or(0))),
+            Some(false) => Ok(()),
+        };
+    }
+    if cycle == Cycle::Replace && s.activity.as_deref() == Some("waiting") {
+        return Err(Unsafe::Question);
+    }
+    let rows = plain_rows(view);
+    if on_agents && waits_on_agents(&rows).is_none() {
+        return Err(Unsafe::Working("running".into()));
+    }
+    if side_chat(&rows) {
+        return Err(Unsafe::SideChat);
+    }
+    match input_box(Some(view)) {
+        InputBox::Empty => {}
+        InputBox::Text => return Err(Unsafe::Draft),
+        InputBox::Unread => return Err(Unsafe::Unread),
+        InputBox::Hidden if rows.iter().any(|r| r.contains("esc to cancel")) => {
+            return Err(Unsafe::Question)
+        }
+        InputBox::Hidden => return Err(Unsafe::Overlay),
+    }
+    if cycle == Cycle::Replace {
+        if let Some(what) = background(&rows) {
+            return Err(Unsafe::Background(what));
+        }
+    }
+    Ok(())
+}
+
+/// A screen's rows without control or bidi characters. Not trimmed: an empty input row
+/// ends in its no-break space (`INPUT_ROW`).
+fn plain_rows(view: &serde_json::Value) -> Vec<String> {
+    lines_of(view)
+        .iter()
+        .map(|l| {
+            l.chars()
+                .filter(|c| !c.is_control() && !is_bidi(*c))
+                .collect()
+        })
+        .collect()
+}
+
+/// The glyphs Claude Code's spinner row starts with (2.1.353; `●` starts its messages,
+/// never a spinner row).
+const SPINNER: &[char] = &['·', '✢', '✳', '✶', '✻', '✽', '*'];
+
+/// How many background subagents Claude waits on with its turn over, only where Claude
+/// draws that state (Claude Code 2.1.353, seen live): the row `✻ Waiting for N background
+/// agent(s) to finish` is the nearest one above its input box's top rule, with only blank
+/// rows and Claude's `◎ /goal active (…)` row between, and the status line under the box
+/// does not say `esc to interrupt` (it does while a turn works). The same words in the
+/// transcript, or with anything else between them and the box, are not that state; nor
+/// is `Waiting for background work to finish` or any other "Waiting for" text (in
+/// Claude's strings, not seen in this state).
+fn waits_on_agents(rows: &[String]) -> Option<u32> {
+    let (top, _, bottom) = box_frame(rows)?;
+    if rows[bottom + 1..]
+        .iter()
+        .any(|r| r.contains("esc to interrupt"))
+    {
+        return None;
+    }
+    let mut goal = false;
+    let row = rows[..top]
+        .iter()
+        .rev()
+        .map(|r| r.trim())
+        .filter(|r| !r.is_empty())
+        .find(|r| {
+            let skip = !goal && r.starts_with("◎ /goal active");
+            goal |= skip;
+            !skip
+        })?;
+    let mut chars = row.chars();
+    if !chars.next().is_some_and(|c| SPINNER.contains(&c)) {
+        return None;
+    }
+    let rest = chars.as_str().trim_start().strip_prefix("Waiting for ")?;
+    let (n, rest) = rest.split_once(' ')?;
+    let n = n.parse::<u32>().ok().filter(|n| *n > 0)?;
+    let rest = rest.strip_prefix("background ")?;
+    let rest = rest
+        .strip_prefix("agents")
+        .or_else(|| rest.strip_prefix("agent"))?;
+    let rest = rest.strip_prefix(" to finish")?;
+    (rest.is_empty() || rest.starts_with(" (") || rest.starts_with(" ·")).then_some(n)
+}
+
+/// Whether Claude `s` (its record says busy) shows its turn over and waits only on
+/// background subagents (`waits_on_agents`). Whether its log agrees is the caller's
+/// (`turn_over`). Its activity is not changed: `cx sessions` and `cx wait` still show it
+/// at work, so an orchestrator waiting on it does not take it for done.
+pub(crate) fn waiting_on_agents(s: &Session, view: Option<&serde_json::Value>) -> bool {
+    s.provider == "claude"
+        && s.activity.as_deref() == Some("running")
+        && view.is_some_and(|v| waits_on_agents(&plain_rows(v)).is_some())
+}
+
+/// Whether busy Claude `s` shows no turn at work: its input box shows and its status
+/// line does not say `esc to interrupt`. After a `/clear` while subagents run, Claude's
+/// record stays busy and the spinner row is gone until a turn ends (seen live, Claude
+/// Code 2.1.353); the caller pairs this with its log (`turn_over`, or nothing but
+/// commands logged).
+pub(crate) fn between_turns(s: &Session, view: Option<&serde_json::Value>) -> bool {
+    s.provider == "claude"
+        && s.activity.as_deref() == Some("running")
+        && view.is_some_and(|v| {
+            let rows = plain_rows(v);
+            box_frame(&rows).is_some_and(|(_, _, bottom)| {
+                !rows[bottom + 1..]
+                    .iter()
+                    .any(|r| r.contains("esc to interrupt"))
+            })
+        })
+}
+
+/// Whether a log digest shows a turn over: its last entry is something the agent said
+/// and no tool call in it waits for its result.
+pub(crate) fn turn_over(log: &serde_json::Value) -> bool {
+    let entries = log["entries"].as_array();
+    turn_ended(log) == Some(true)
+        && !entries
+            .into_iter()
+            .flatten()
+            .any(|e| e["kind"] == "tool" && e["pending"] == true)
+}
+
+/// Whether text cx typed shows in a log digest: Some(true) when a prompt or command
+/// there is it (whitespace aside, by its first 48 characters); Some(false) when it is
+/// not, but something else happened (a prompt, a turn: a person or a report may have
+/// taken over); None when nothing did (commands alone, such as the `/clear` that
+/// started the conversation, are nothing).
+pub(crate) fn typed_in(log: &serde_json::Value, text: &str) -> Option<bool> {
+    let want: String = squeeze(text).chars().take(48).collect();
+    let mut other = false;
+    for e in log["entries"].as_array().into_iter().flatten() {
+        let kind = e["kind"].as_str().unwrap_or("");
+        let t = e["text"].as_str().unwrap_or("");
+        if matches!(kind, "prompt" | "command") && squeeze(t).contains(&want) {
+            return Some(true);
+        }
+        other |= kind != "command";
+    }
+    other.then_some(false)
+}
+
+/// Claude's input box on screen rows: its top rule, its live input row and its bottom
+/// rule (rows that start with `─`), when all three show.
+fn box_frame(rows: &[String]) -> Option<(usize, usize, usize)> {
+    let rule = |r: &String| r.starts_with('\u{2500}');
+    let input = rows.iter().rposition(|r| r.starts_with(INPUT_ROW))?;
+    let top = rows[..input].iter().rposition(rule)?;
+    let bottom = input + 1 + rows[input + 1..].iter().position(rule)?;
+    Some((top, input, bottom))
+}
+
+/// Whether Claude's `/btw` side chat shows, only where Claude draws it (Claude Code
+/// 2.1.353): in place of the input box, a row of `▔` as the panel's top with no live
+/// input row under it and `esc to close` on the screen's last row; or, while Claude works,
+/// beside the chat, its hint (`/btw to hide`, `ctrl+x x to close`) in the status line
+/// under the input box (that form is known from Claude's own strings, not seen live).
+/// The same words anywhere else (the transcript) are not a side chat.
+fn side_chat(rows: &[String]) -> bool {
+    let last = rows.iter().rposition(|r| !r.trim().is_empty());
+    let panel = rows.iter().rposition(|r| {
+        let t = r.trim();
+        t.chars().count() >= 8 && t.chars().all(|c| c == '\u{2594}')
+    });
+    if let (Some(top), Some(last)) = (panel, last) {
+        if top < last
+            && rows[last].contains("esc to close")
+            && !rows[top..].iter().any(|r| r.starts_with(INPUT_ROW))
+        {
+            return true;
+        }
+    }
+    box_frame(rows).is_some_and(|(_, _, bottom)| {
+        rows[bottom + 1..]
+            .iter()
+            .any(|r| r.contains("/btw to hide") || r.contains("ctrl+x x to close"))
+    })
+}
+
+/// Background work Claude's screen shows, only where Claude draws it (Claude Code
+/// 2.1.353, seen live): its status line, under the input box's bottom rule, counts
+/// `1 shell`, `N shells`, `N background tasks` or agents (`← N agents` is a way to
+/// another view, not work of this session's); and a turn that waits on them has its
+/// spinner row just above the box's top rule: a glyph, then `Waiting for N background…`.
+/// The same words in the transcript are not background work.
+fn background(rows: &[String]) -> Option<String> {
+    if let Some(n) = waits_on_agents(rows) {
+        return Some(format!("waiting for {n} background agent(s)"));
+    }
+    let (top, _, bottom) = box_frame(rows)?;
+    let spinner = rows[..top]
+        .iter()
+        .rev()
+        .take(3)
+        .find(|r| !r.trim().is_empty())
+        .map(|r| r.trim());
+    if let Some(row) = spinner {
+        let mut chars = row.chars();
+        let glyph = chars
+            .next()
+            .is_some_and(|c| !c.is_alphanumeric() && !c.is_ascii());
+        let rest = chars.as_str().trim_start();
+        let counted = rest
+            .strip_prefix("Waiting for ")
+            .and_then(|r| r.split_whitespace().next())
+            .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 0));
+        if glyph && counted && rest.contains("background") {
+            return Some(rest.to_string());
+        }
+    }
+    for row in &rows[bottom + 1..] {
+        for pill in row.split('\u{b7}').map(str::trim) {
+            let mut words = pill.split_whitespace();
+            let (Some(n), Some(what)) = (words.next(), words.next()) else {
+                continue;
+            };
+            let Ok(n) = n.parse::<u32>() else {
+                continue;
+            };
+            let what = match what {
+                "shell" | "shells" => "background shell",
+                "background" | "local" | "agent" | "agents" | "task" | "tasks" => {
+                    "background task or agent"
+                }
+                _ => continue,
+            };
+            if n > 0 {
+                return Some(format!("{pill} ({what}s)"));
+            }
+        }
+    }
+    None
+}
+
 /// Text without whitespace, to find a prompt in Claude's log however it was wrapped.
 fn squeeze(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
@@ -1236,6 +1608,7 @@ fn submit(
     text: &str,
     bytes: &[u8],
     force: bool,
+    guard: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let started = Instant::now();
     let deadline = started + SUBMIT_DEADLINE;
@@ -1314,7 +1687,11 @@ fn submit(
                     false,
                 );
             }
-            (InputBox::Empty, Some(false)) => break at,
+            // The caller's guard last, right before the keys (its error: nothing typed).
+            (InputBox::Empty, Some(false)) => {
+                guard()?;
+                break at;
+            }
             _ => {}
         }
         let person = scrolled || (b == InputBox::Empty && typed == Some(true));
@@ -1366,7 +1743,7 @@ fn submit(
             .map(|e| {
                 e.iter()
                     .filter(|e| {
-                        e["kind"] == "prompt"
+                        (e["kind"] == "prompt" || e["kind"] == "command")
                             && (baseline.is_some()
                                 || e["at"]
                                     .as_str()
@@ -2762,11 +3139,15 @@ pub fn handoff_prompt(path: &str) -> String {
 }
 
 /// `cx clear ID (--handoff FILE | --discard)`: the agent's clear, then (with a handoff)
-/// the prompt to read it. Only an idle owned agent; confirmed by its conversation id
-/// changing where the agent reports one.
+/// the prompt to read it. Only an idle owned agent at a safe point (`safe_point`);
+/// confirmed by its conversation id changing where the agent reports one.
+/// `cx clear --self --handoff FILE` (or the caller's own session id): the same for the
+/// caller's own session, by a detached waiter once its turn is over (`self_clear`).
 pub fn clear(
-    id: &str,
+    id: Option<String>,
+    own: bool,
     handoff: Option<String>,
+    prompt: Option<String>,
     discard: bool,
     device: Option<String>,
     dry_run: bool,
@@ -2775,6 +3156,28 @@ pub fn clear(
         handoff.is_some() != discard,
         "give --handoff FILE (what it continues from) or --discard (lose its context)"
     );
+    if let Some(p) = &prompt {
+        check_prompt(p)?;
+    }
+    // The caller's own session, by --self or by its id: it is cleared once its turn ends.
+    let own = own
+        || (device.is_none()
+            && tmux_env().is_some()
+            && id
+                .as_deref()
+                .is_some_and(|id| id_shaped(id) && own_session().is_ok_and(|s| s.id == id)));
+    if own {
+        anyhow::ensure!(
+            !dry_run && device.is_none(),
+            "--self clears this terminal's own session (no --device or --dry-run)"
+        );
+        let handoff = handoff.context(
+            "clearing your own session needs --handoff FILE: the new conversation reads it",
+        )?;
+        return crate::self_clear::start(&handoff, prompt.as_deref());
+    }
+    let id = id.context("give the session to clear (ID), or --self")?;
+    let id = id.as_str();
     let (d, id) = target(id, device)?;
     let id = id.as_str();
     require_capability(&d)?;
@@ -2791,24 +3194,139 @@ pub fn clear(
         }
         None => None,
     };
-    require_idle(&s, "clearing")?;
+    // Idle by its own report and settled (a moment's wait for a turn just ending), or its
+    // turn over and waiting only on background subagents (seen twice, `AGENTS_HOLD`
+    // apart); then the shared safe point; a person at its keyboard is waited for by
+    // `deliver`.
+    let (s, on_agents) = match on_agents(&d, &s) {
+        true => {
+            std::thread::sleep(AGENTS_HOLD);
+            let s = checked_worker(&d, id)?;
+            let again = on_agents(&d, &s);
+            (s, again)
+        }
+        false => (s, false),
+    };
+    let s = if on_agents {
+        s
+    } else {
+        require_idle(&s, "clearing")?;
+        let s = if settled(&s, 2).is_some() {
+            s
+        } else {
+            match wait_settled(&d, id, 2, Duration::from_secs(3))? {
+                Waited::Done(s, _) | Waited::Timeout(Some(s)) => s,
+                Waited::Gone | Waited::Timeout(None) => bail!("{id} ended"),
+            }
+        };
+        require_idle(&s, "clearing")?;
+        s
+    };
+    let view = preview(&d, &s, false).ok();
+    if let Err(u) = safe_point(Cycle::Clear, &s, view.as_ref(), true) {
+        anyhow::ensure!(
+            u.person(),
+            "{id} is not at a safe point to clear: {}; nothing sent",
+            u.why()
+        );
+    }
     let input = |text: String| Input {
         text: Some(text),
         keys: Vec::new(),
         enter: true,
         force: false,
     };
+    let text = handoff
+        .as_deref()
+        .map(|path| prompt.clone().unwrap_or_else(|| handoff_prompt(path)));
     if dry_run {
         let sent = deliver(&d, &s, &input(command.into()), true)?;
         println!("would send to {}: {}", label(&s), show_bytes(&sent));
-        if let Some(path) = &handoff {
-            println!("then: {}", handoff_prompt(path));
+        if let Some(text) = &text {
+            println!("then: {text}");
         }
         return Ok(());
     }
+    let confirmed = clear_in_place(&d, &s, command, on_agents)?;
+    if !confirmed {
+        eprintln!("cx: {id} reports no conversation id: the clear is sent but unconfirmed");
+    }
+    if let Some(text) = text {
+        let s = checked_worker(&d, id)?;
+        deliver(&d, &s, &input(text), false)?;
+    }
+    println!(
+        "{}",
+        serde_json::json!({"cleared": true, "confirmed": confirmed, "handoff": handoff})
+    );
+    Ok(())
+}
+
+/// How long a Claude waiting only on background subagents must still show it before
+/// `cx clear` takes its turn as over (assumed: 2 s, two reads of its screen and log).
+const AGENTS_HOLD: Duration = Duration::from_secs(2);
+
+/// Whether checked Claude `s`'s turn is over and it waits only on background subagents:
+/// its screen (`waiting_on_agents`) and its own log (`turn_over`) agree.
+fn on_agents(d: &Device, s: &Session) -> bool {
+    waiting_on_agents(s, preview(d, s, false).ok().as_ref())
+        && session_log(d, s, None, Some(20)).is_ok_and(|log| turn_over(&log))
+}
+
+/// The most of a custom prompt typed after a clear (`--prompt`; assumed: 4 KiB, a long
+/// `/goal` line fits).
+const PROMPT_MAX: usize = 4096;
+
+/// A custom prompt to type after a clear: one line of printable text.
+pub(crate) fn check_prompt(text: &str) -> Result<()> {
+    anyhow::ensure!(
+        !text.trim().is_empty(),
+        "--prompt is empty; nothing started"
+    );
+    anyhow::ensure!(
+        !text.chars().any(|c| c.is_control() || is_bidi(c)),
+        "--prompt must be one line of printable text (a line break would be typed as \
+         Enter); nothing started"
+    );
+    anyhow::ensure!(
+        text.len() <= PROMPT_MAX,
+        "--prompt is over {PROMPT_MAX} bytes; nothing started"
+    );
+    Ok(())
+}
+
+/// Type the agent's clear `command` into checked session `s` (by `deliver`, which waits
+/// for a person at its keyboard and never types over a draft), wait for it to settle,
+/// and confirm a new conversation: Err when the conversation id stayed the same.
+/// `on_agents`: Claude waits on background subagents, so its record stays busy after the
+/// clear; the new conversation id is the evidence then.
+fn clear_in_place(d: &Device, s: &Session, command: &str, on_agents: bool) -> Result<bool> {
+    let id = s.id.as_str();
     let before = s.conversation.clone();
-    deliver(&d, &s, &input(command.into()), false)?;
-    let s = match wait_settled(&d, id, 2, Duration::from_secs(60))? {
+    let input = Input {
+        text: Some(command.into()),
+        keys: Vec::new(),
+        enter: true,
+        force: false,
+    };
+    deliver(d, s, &input, false)?;
+    if on_agents && before.is_some() {
+        let start = Instant::now();
+        loop {
+            match find(d, id)? {
+                None => bail!("{id} ended while clearing"),
+                Some(now) if now.conversation.is_some() && now.conversation != before => {
+                    return Ok(true)
+                }
+                Some(_) if start.elapsed() >= Duration::from_secs(60) => bail!(
+                    "{id}: {command} did not start a new conversation within 60 s; check it \
+                     with `cx read {id}`"
+                ),
+                Some(_) => std::thread::sleep(poll(d)),
+            }
+        }
+    }
+    let s = match wait_settled(d, id, 2, Duration::from_secs(60))? {
         Waited::Done(s, _) => s,
         Waited::Gone => bail!("{id} ended while clearing"),
         Waited::Timeout(_) => {
@@ -2823,18 +3341,69 @@ pub fn clear(
         (Some(_), Some(_)) => true,
         _ => false,
     };
-    if !confirmed {
-        eprintln!("cx: {id} reports no conversation id: the clear is sent but unconfirmed");
-    }
-    if let Some(path) = &handoff {
-        let s = checked_worker(&d, id)?;
-        deliver(&d, &s, &input(handoff_prompt(path)), false)?;
-    }
-    println!(
-        "{}",
-        serde_json::json!({"cleared": true, "confirmed": confirmed, "handoff": handoff})
-    );
-    Ok(())
+    Ok(confirmed)
+}
+
+/// Type `text` and Enter into checked session `s` (for Claude, submitted and confirmed
+/// by `submit`); a person's draft or typing is waited for, then refused.
+/// `guard` runs right before the first key, after any wait (`deliver_guarded`).
+pub(crate) fn type_prompt(
+    d: &Device,
+    s: &Session,
+    text: &str,
+    guard: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let input = Input {
+        text: Some(text.into()),
+        keys: Vec::new(),
+        enter: true,
+        force: false,
+    };
+    deliver_guarded(d, s, &input, false, guard).map(|_| ())
+}
+
+/// A digest of the agent's own log after `since` (a cursor from an earlier digest), for
+/// any session: the self-clear waiter reads what was said after its request.
+pub(crate) fn log_digest(
+    d: &Device,
+    s: &Session,
+    since: Option<String>,
+    limit: Option<usize>,
+) -> std::result::Result<serde_json::Value, String> {
+    log_of(d, s, since, limit)
+}
+
+/// `--replace` from the caller's own session `old`: refused (with the reason) unless it
+/// is at a safe point to be replaced, its process about to end (`safe_point`).
+/// A person at the keyboard (a draft, scrolled back) is waited for up to `DRAFT_WAIT`,
+/// as `deliver` waits, before the refusal: a successor already started is not given up
+/// over a moment's scroll. Anything else refuses at once.
+pub(crate) fn replace_safe(old: &Session) -> Result<()> {
+    let d = store::local_device();
+    let start = Instant::now();
+    let checked = loop {
+        let s = find(&d, &old.id)?.context("this session ended")?;
+        let view = preview(&d, &s, false).ok();
+        match safe_point(Cycle::Replace, &s, view.as_ref(), false) {
+            Err(u) if u.person() && start.elapsed() < DRAFT_WAIT => {
+                std::thread::sleep(Duration::from_secs(1))
+            }
+            other => break other,
+        }
+    };
+    checked.map_err(|u| {
+        anyhow::anyhow!(
+            "this session is not at a safe point to be replaced: {}; nothing handed off{}",
+            u.why(),
+            match u {
+                Unsafe::Background(_) =>
+                    " (wait for them, or stop them, then retry; to cycle \
+                     your context on this device use `cx clear --self --handoff FILE`, which \
+                     keeps them)",
+                _ => " (retry once it clears)",
+            }
+        )
+    })
 }
 
 /// `cx compact ID [FOCUS…]`: the agent's compact, then wait for it to settle.
@@ -3953,6 +4522,460 @@ mod tests {
         }))
         .unwrap()
     }
+    /// Claude Code 2.1.353's screens, seen live (2026-12-20): idle with its placeholder,
+    /// its `/btw` side chat in place of the box, and status lines with background work.
+    const IDLE: &[&str] = &[
+        "❯ /btw say ok",
+        "─────────────────────",
+        "❯\u{a0}Try \"how do I log an error?\"",
+        "─────────────────────",
+        "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 3 agents",
+    ];
+    const BTW: &[&str] = &[
+        "❯ earlier prompt",
+        "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+        "  /btw say ok",
+        "",
+        "    ok",
+        "",
+        "  c to copy · f to fork · esc to close",
+    ];
+    fn screen(rows: &[&str], typed: Option<u64>) -> serde_json::Value {
+        let input = rows.iter().rposition(|r| r.starts_with(INPUT_ROW));
+        serde_json::json!({"lines": rows, "cursor_x": 2, "cursor_y": input.unwrap_or(0),
+            "typed_seconds": typed, "typed_unknown": false, "pane_id": "%1"})
+    }
+    fn with_footer(footer: &str) -> Vec<&str> {
+        let mut rows = IDLE.to_vec();
+        rows[4] = footer;
+        rows
+    }
+
+    /// The safe point blocks each thing it must, for each cycle, and passes an idle,
+    /// settled Claude with an empty box, nobody typing and only the footer's own pills.
+    #[test]
+    fn agent_control_safe_point_decision_table() {
+        let idle = session(Some("idle"), Some(5));
+        let busy = session(Some("running"), Some(0));
+        let ok = screen(IDLE, None);
+        use Cycle::{Clear, Replace};
+        assert_eq!(safe_point(Clear, &idle, Some(&ok), true), Ok(()));
+        // The replaced caller runs the command itself: its own turn is no refusal.
+        assert_eq!(safe_point(Replace, &busy, Some(&ok), false), Ok(()));
+        // Clear: not idle, not settled, unknown, or waiting on a question.
+        assert!(matches!(
+            safe_point(Clear, &busy, Some(&ok), true),
+            Err(Unsafe::Working(_))
+        ));
+        assert!(matches!(
+            safe_point(Clear, &idle, Some(&ok), false),
+            Err(Unsafe::Working(_))
+        ));
+        assert!(matches!(
+            safe_point(Clear, &session(None, None), Some(&ok), true),
+            Err(Unsafe::Working(_))
+        ));
+        let waiting = session(Some("waiting"), Some(5));
+        for cycle in [Clear, Replace] {
+            assert_eq!(
+                safe_point(cycle, &waiting, Some(&ok), true),
+                Err(Unsafe::Question)
+            );
+        }
+        // Whoever is at the keyboard, for both. Claude's box is the evidence of typing:
+        // client input with an empty box is a click, a wheel or focus (`submit` checks
+        // typing again before it types).
+        let typed = screen(IDLE, Some(1));
+        let mut unknown = screen(IDLE, None);
+        unknown["typed_unknown"] = true.into();
+        let mut scrolled = screen(IDLE, None);
+        scrolled["in_mode"] = true.into();
+        let mut draft = screen(&["─", "❯\u{a0}half a thought", "─"], None);
+        draft["cursor_x"] = 16.into();
+        for cycle in [Clear, Replace] {
+            let s = if cycle == Clear { &idle } else { &busy };
+            assert_eq!(safe_point(cycle, s, Some(&typed), true), Ok(()));
+            assert_eq!(safe_point(cycle, s, Some(&unknown), true), Ok(()));
+            assert_eq!(
+                safe_point(cycle, s, Some(&scrolled), true),
+                Err(Unsafe::ScrollMode)
+            );
+            assert_eq!(safe_point(cycle, s, Some(&draft), true), Err(Unsafe::Draft));
+            assert_eq!(safe_point(cycle, s, None, true), Err(Unsafe::Unread));
+            // Overlays: the side chat, a question dialog, anything else without a box.
+            assert_eq!(
+                safe_point(cycle, s, Some(&screen(BTW, None)), true),
+                Err(Unsafe::SideChat)
+            );
+            let side = screen(
+                &[
+                    "❯ a prompt",
+                    "─",
+                    "❯\u{a0}",
+                    "─",
+                    "  side chat · /btw to hide · esc to go back",
+                ],
+                None,
+            );
+            assert_eq!(
+                safe_point(cycle, s, Some(&side), true),
+                Err(Unsafe::SideChat)
+            );
+            // A side chat left above a live input box is not open there, nor are its
+            // words or its rule in the transcript.
+            let mut stale = BTW.to_vec();
+            stale.extend(["─", "❯\u{a0}", "─"]);
+            let prose = [
+                "● The panel says /btw to hide, or ctrl+x x to close; esc to close it.",
+                "▔▔▔▔▔▔▔▔▔▔▔▔",
+                "  /btw is a side chat",
+                "─",
+                "❯\u{a0}",
+                "─",
+                "  ⏵⏵ bypass permissions on",
+            ];
+            for v in [stale.as_slice(), &prose] {
+                assert_eq!(safe_point(cycle, s, Some(&screen(v, None)), true), Ok(()));
+            }
+            let dialog = screen(
+                &[
+                    "────",
+                    "  Ask · Color",
+                    "  Pick a color",
+                    "  ❯ 1. Red",
+                    "    2. Green",
+                    "  ↑/↓ to navigate · enter to select · esc to cancel",
+                ],
+                None,
+            );
+            assert_eq!(
+                safe_point(cycle, s, Some(&dialog), true),
+                Err(Unsafe::Question)
+            );
+            let menu = screen(&["  Select model", "  ❯ 1. Default", "  2. Opus"], None);
+            assert_eq!(
+                safe_point(cycle, s, Some(&menu), true),
+                Err(Unsafe::Overlay)
+            );
+        }
+        // Background work ends with a replaced process, not with a clear.
+        for footer in [
+            "  ⏵⏵ bypass permissions on · 1 shell · ← 3 agents · ↓ to manage",
+            "  ⏵⏵ bypass permissions on · 2 background tasks · ← 3 agents · ↓ to manage",
+            "  ⏵⏵ accept edits on · 3 shells",
+            "  ⏵⏵ accept edits on · 1 local agent",
+        ] {
+            let mut empty = with_footer(footer);
+            empty[2] = "❯\u{a0}";
+            for v in [screen(&with_footer(footer), None), screen(&empty, None)] {
+                assert!(
+                    matches!(
+                        safe_point(Replace, &busy, Some(&v), false),
+                        Err(Unsafe::Background(_))
+                    ),
+                    "{footer}"
+                );
+                assert_eq!(safe_point(Clear, &idle, Some(&v), true), Ok(()), "{footer}");
+            }
+        }
+        let mut waits = IDLE.to_vec();
+        waits.insert(1, "✻ Waiting for 1 background agent to finish");
+        assert!(matches!(
+            safe_point(Replace, &busy, Some(&screen(&waits, None)), false),
+            Err(Unsafe::Background(_))
+        ));
+        // The same words in the transcript (not the spinner row over the box, not the
+        // status line under it) are not background work.
+        for prose in [
+            &[
+                "● Waiting for the background build; handing off now",
+                "─",
+                "❯\u{a0}",
+                "─",
+            ][..],
+            &[
+                "● Waiting for 1 background agent, I said.",
+                "",
+                "",
+                "",
+                "● Done.",
+                "─",
+                "❯\u{a0}",
+                "─",
+            ],
+            &[
+                "  3 shells and 2 background tasks ran earlier",
+                "─",
+                "❯\u{a0}",
+                "─",
+                "  ⏵⏵ on",
+            ],
+        ] {
+            assert_eq!(
+                safe_point(Replace, &busy, Some(&screen(prose, None)), false),
+                Ok(()),
+                "{prose:?}"
+            );
+        }
+        // Other agents: activity and keyboard only for a clear; a replace checks nothing
+        // (a shell's caller typed the command into it).
+        let mut codex = idle.clone();
+        codex.provider = "codex".into();
+        let blank = screen(&["› "], None);
+        assert_eq!(safe_point(Clear, &codex, Some(&blank), true), Ok(()));
+        assert_eq!(
+            safe_point(Clear, &codex, Some(&screen(&["› "], Some(0))), true),
+            Err(Unsafe::Typing(0))
+        );
+        let mut shell = busy.clone();
+        shell.provider = "shell".into();
+        assert_eq!(
+            safe_point(Replace, &shell, Some(&screen(&["$ cx"], Some(0))), false),
+            Ok(())
+        );
+        // Only the keyboard reasons are left to `deliver`'s wait; the rest refuse.
+        assert!(Unsafe::Draft.person() && Unsafe::Typing(1).person());
+        assert!(!Unsafe::SideChat.person() && !Unsafe::Question.person());
+        assert!(!Unsafe::Overlay.person());
+    }
+
+    /// Claude Code 2.1.353, seen live: a turn over while a background subagent runs (its
+    /// record says busy), and the same with a `/goal` active (its row between).
+    const ON_AGENTS: &[&str] = &[
+        "● LAUNCHED",
+        "",
+        "✻ Waiting for 1 background agent to finish",
+        "",
+        "───────────────────────────────── live-sc4 ─",
+        "❯\u{a0}",
+        "────────────────────────────────────────────",
+        "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 3 agents · ↓ to manage",
+        "",
+        "  ● main",
+        "  ◯ general-purpose  Sleeping for 240 seconds             37s · ↓ 30.6k tokens",
+    ];
+    fn on_agents_with(above: &[&str], footer: &str) -> Vec<String> {
+        let mut rows: Vec<String> = above.iter().map(|r| r.to_string()).collect();
+        rows.extend(["─────", "❯\u{a0}", "─────", footer].map(String::from));
+        rows
+    }
+
+    /// The background-wait state is that spinner row as the nearest row over the box (only
+    /// blank rows and the `/goal` row between), any count and its plural, and no turn at
+    /// work in the status line; the same words anywhere else are not it.
+    #[test]
+    fn agent_control_waits_on_agents_only_where_claude_draws_it() {
+        let rows = |v: &[&str]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        assert_eq!(waits_on_agents(&rows(ON_AGENTS)), Some(1));
+        let foot = "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 3 agents · ↓ to manage";
+        let mut goal = vec![
+            "✻ Waiting for 1 background agent to finish",
+            "",
+            "● GOALY",
+            "",
+            "✻ Waiting for 1 background agent to finish",
+        ];
+        goal.extend([""; 11]);
+        goal.push("                                     ◎ /goal active (19s)");
+        assert_eq!(waits_on_agents(&on_agents_with(&goal, foot)), Some(1));
+        for (row, n) in [
+            ("✻ Waiting for 2 background agents to finish", 2),
+            ("✽ Waiting for 12 background agents to finish", 12),
+            ("· Waiting for 3 background agents to finish (1m 2s)", 3),
+        ] {
+            assert_eq!(
+                waits_on_agents(&on_agents_with(&[row, ""], foot)),
+                Some(n),
+                "{row}"
+            );
+        }
+        for (why, above, footer) in [
+            (
+                "a turn at work",
+                vec!["✻ Waiting for 1 background agent to finish", ""],
+                "  ⏵⏵ bypass permissions on · esc to interrupt · ↓ to manage",
+            ),
+            (
+                "a message bullet, not a spinner",
+                vec!["● Waiting for 1 background agent to finish"],
+                foot,
+            ),
+            (
+                "prose with no glyph",
+                vec!["Waiting for 1 background agent to finish"],
+                foot,
+            ),
+            (
+                "not the nearest row",
+                vec!["✻ Waiting for 1 background agent to finish", "", "● Done."],
+                foot,
+            ),
+            (
+                "two goal rows",
+                vec![
+                    "✻ Waiting for 1 background agent to finish",
+                    "◎ /goal active (1s)",
+                    "◎ /goal active (1s)",
+                ],
+                foot,
+            ),
+            (
+                "no count",
+                vec!["✻ Waiting for background work to finish"],
+                foot,
+            ),
+            (
+                "zero",
+                vec!["✻ Waiting for 0 background agents to finish"],
+                foot,
+            ),
+            (
+                "other work",
+                vec!["✻ Waiting for 1 background task to finish"],
+                foot,
+            ),
+            (
+                "other wording",
+                vec!["✻ Waiting for 1 background agent to finish up the rest"],
+                foot,
+            ),
+            ("other waits", vec!["✻ Waiting for your answer"], foot),
+            ("in the box", vec![], foot),
+        ] {
+            assert_eq!(
+                waits_on_agents(&on_agents_with(&above, footer)),
+                None,
+                "{why}"
+            );
+        }
+        // The words typed into the box, or no box at all.
+        let mut typed = rows(ON_AGENTS);
+        typed[2] = "● ok".into();
+        typed[5] = "❯\u{a0}✻ Waiting for 1 background agent to finish".into();
+        assert_eq!(waits_on_agents(&typed), None);
+        assert_eq!(waits_on_agents(&rows(&ON_AGENTS[..4])), None, "no box");
+    }
+
+    /// A busy Claude counts as idle for a clear only with the caller's log evidence
+    /// (`settled`) and that screen; a replace still refuses it (its subagents would end).
+    #[test]
+    fn agent_control_a_clear_takes_a_turn_waiting_on_subagents_as_over() {
+        let busy = session(Some("running"), Some(0));
+        let view = |rows: &[&str]| {
+            let input = rows.iter().rposition(|r| r.starts_with(INPUT_ROW));
+            serde_json::json!({"lines": rows, "cursor_x": 2, "cursor_y": input.unwrap_or(0),
+                "typed_seconds": null, "typed_unknown": false, "pane_id": "%1"})
+        };
+        let on = view(ON_AGENTS);
+        assert_eq!(safe_point(Cycle::Clear, &busy, Some(&on), true), Ok(()));
+        assert!(waiting_on_agents(&busy, Some(&on)));
+        assert!(matches!(
+            safe_point(Cycle::Clear, &busy, Some(&on), false),
+            Err(Unsafe::Working(_))
+        ));
+        assert!(matches!(
+            safe_point(Cycle::Replace, &busy, Some(&on), false),
+            Err(Unsafe::Background(_))
+        ));
+        // At work (no spinner row over the box), or a draft in the box: not safe.
+        let mut working = ON_AGENTS.to_vec();
+        working[2] = "· Manifesting… (5s · ↓ 86 tokens)";
+        assert!(matches!(
+            safe_point(Cycle::Clear, &busy, Some(&view(&working)), true),
+            Err(Unsafe::Working(_))
+        ));
+        let mut draft = view(ON_AGENTS);
+        draft["lines"][5] = "❯\u{a0}half a thought".into();
+        draft["cursor_x"] = 16.into();
+        assert_eq!(
+            safe_point(Cycle::Clear, &busy, Some(&draft), true),
+            Err(Unsafe::Draft)
+        );
+        let mut codex = busy.clone();
+        codex.provider = "codex".into();
+        assert!(!waiting_on_agents(&codex, Some(&on)));
+        assert!(!waiting_on_agents(
+            &session(Some("idle"), Some(5)),
+            Some(&on)
+        ));
+        // After its own /clear: busy, no spinner row, no turn at work.
+        let cleared = [
+            " ▝▝   ▝▝   /p",
+            "",
+            "─────",
+            "❯\u{a0}",
+            "─────",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 3 agents · ↓ to manage",
+        ];
+        assert!(between_turns(&busy, Some(&view(&cleared))));
+        let mut at_work = cleared;
+        at_work[5] =
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ↓ to manage";
+        assert!(!between_turns(&busy, Some(&view(&at_work))));
+        assert!(!between_turns(&busy, None));
+    }
+
+    /// A turn is over when its last entry is said and no call waits for its result.
+    #[test]
+    fn agent_control_turn_over_needs_the_last_word_and_no_pending_call() {
+        let log = |e: serde_json::Value| serde_json::json!({ "entries": e });
+        assert!(turn_over(&log(serde_json::json!([
+            {"kind": "tool", "tool": "Agent", "text": "w"},
+            {"kind": "result", "text": "launched"},
+            {"kind": "said", "text": "LAUNCHED"},
+        ]))));
+        for not in [
+            serde_json::json!([]),
+            serde_json::json!([{"kind": "said", "text": "a"}, {"kind": "tool", "text": "t"}]),
+            serde_json::json!([{"kind": "tool", "text": "t", "pending": true}, {"kind": "said", "text": "a"}]),
+            serde_json::json!([{"kind": "said", "text": "a"}, {"kind": "result", "text": "r"}]),
+            serde_json::json!([{"kind": "said", "text": "a"}, {"kind": "command", "text": "/model"}]),
+        ] {
+            assert!(!turn_over(&log(not.clone())), "{not}");
+        }
+    }
+
+    /// Text cx typed is found as a prompt or a command; anything else that happened says
+    /// it may not be cx's turn; commands alone are nothing.
+    #[test]
+    fn agent_control_typed_in_finds_a_prompt_or_command() {
+        let log = |e: serde_json::Value| serde_json::json!({ "entries": e });
+        let goal = "/goal Continue from the handoff at /h.md. Done when x.";
+        assert_eq!(typed_in(&log(serde_json::json!([])), goal), None);
+        assert_eq!(
+            typed_in(
+                &log(serde_json::json!([{"kind": "command", "text": "/clear"}])),
+                goal
+            ),
+            None
+        );
+        assert_eq!(
+            typed_in(
+                &log(serde_json::json!([{"kind": "command", "text": goal}])),
+                goal
+            ),
+            Some(true)
+        );
+        let read = "Read /h.md and continue from it. The previous conversation's transcript is /p.";
+        assert_eq!(
+            typed_in(
+                &log(
+                    serde_json::json!([{"kind": "prompt", "text": "Read /h.md and continue\nfrom it. The previous conversation's transcript is /p."}])
+                ),
+                read
+            ),
+            Some(true),
+            "however it was wrapped"
+        );
+        for other in [
+            serde_json::json!([{"kind": "prompt", "text": "a person's words"}]),
+            serde_json::json!([{"kind": "prompt", "text": "<task-notification>x"}, {"kind": "said", "text": "ok"}]),
+            serde_json::json!([{"kind": "said", "text": "ok"}]),
+        ] {
+            assert_eq!(typed_in(&log(other.clone()), read), Some(false), "{other}");
+        }
+    }
+
     fn owned(s: &Session) -> Owned {
         Owned {
             device: "local".into(),

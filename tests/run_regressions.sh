@@ -8,7 +8,7 @@
 # python3 and, for viewer/PTY screens, pyte. Nothing contacts a real device.
 #   --quick        Rust: only the black-box regression binary and the updater
 #                  member guard instead of the whole suite.
-#   --no-rust      Skip cargo fmt/test (still builds target/debug/cx).
+#   --no-rust      Skip cargo fmt/test (still builds cx into $CARGO_TARGET_DIR, default target/).
 #   --with-ssh     Also run fixtures that start a disposable loopback sshd.
 #   --with-docker  Also run fixtures that create owned network-none containers.
 #   --only NAME    Run only the named fixtures (as --list prints them).
@@ -49,7 +49,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-# name|requirements|arguments (BIN = target/debug/cx). Requirements are
+# name|requirements|arguments (BIN = $CARGO_TARGET_DIR/debug/cx, default target/). Requirements are
 # space-separated: pyte, pillow, fish, poppler, sshd, docker, node, userns, and
 # hostids (always met: a fixture that checks root-owned files such as
 # /etc/ssh/ssh_config, which a user namespace shows as nobody's, so it runs
@@ -221,7 +221,7 @@ if grep -q '^warning' "$private/logs/build.log"; then
     grep -E '^warning' -A5 "$private/logs/build.log" | head -40
     exit 1
 fi
-BIN="$ROOT/target/debug/cx"
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug/cx"
 
 if [ $rust = 1 ]; then
     echo "== rust"

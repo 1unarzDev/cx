@@ -523,27 +523,62 @@ impl App {
             .iter()
             .position(|s| runtime_key(s) == key)?;
         let selected = self.selected_session().map(|(i, s)| (i, runtime_key(&s)));
-        // Its neighbour on screen (the next tile, else the one before): where the
-        // selection goes when it was on the one that ended.
-        let tiles: Vec<String> = self
-            .slot_sessions(d)
+        // Its neighbour in the order the view shows (the next row, else the one
+        // before): where the selection goes when it was on the one that ended. On its
+        // device's screen that is its panel's order (SESSIONS tiles, or OUTSIDE CX rows
+        // for an outside terminal); on the hub (peek), the hub's order across devices,
+        // as its columns and peek's strip of the others draw it. Only rows the filter
+        // shows: a hidden one cannot hold it.
+        let device_screen = self.view == View::Work && self.device == d + 1;
+        let external = is_discovered_external(&self.work[d].sessions[at]);
+        let shown: Vec<(usize, String)> = self
+            .session_rows()
             .iter()
-            .map(|s| runtime_key(s))
+            .map(|(i, s)| (*i, runtime_key(s)))
             .collect();
-        let neighbour = tiles.iter().position(|k| k == key).and_then(|i| {
-            tiles
-                .get(i + 1)
-                .or_else(|| i.checked_sub(1).and_then(|j| tiles.get(j)))
-                .cloned()
-        });
+        let order: Vec<(usize, String)> = if device_screen {
+            let rows = if external {
+                self.outside_rows(d)
+            } else {
+                self.slot_sessions(d)
+            };
+            rows.iter()
+                .map(|s| (d, runtime_key(s)))
+                .filter(|(_, k)| k == key || shown.contains(&(d, k.clone())))
+                .collect()
+        } else {
+            let vm = viewmodel::ViewModel::from(&*self);
+            super::views::mission::by_attention(&vm.state.sessions)
+                .into_iter()
+                .filter_map(|x| Some((viewmodel::dev_index(&x.device)?, x.id.clone())))
+                .filter(|(i, k)| (*i, k.as_str()) == (d, key) || shown.contains(&(*i, k.clone())))
+                .collect()
+        };
+        let neighbour = order
+            .iter()
+            .position(|(i, k)| *i == d && k == key)
+            .and_then(|i| {
+                order
+                    .get(i + 1)
+                    .or_else(|| i.checked_sub(1).and_then(|j| order.get(j)))
+                    .cloned()
+            });
         let gone = self.work[d].sessions.remove(at);
         match selected {
             Some((i, k)) if (i, k.as_str()) != (d, key) => {
                 self.reconcile_session_selection(Some((i, k)))
             }
             _ => match neighbour {
-                Some(k) => self.reconcile_session_selection(Some((d, k))),
-                None => self.selected = self.session_rows().len(),
+                Some(n) => self.reconcile_session_selection(Some(n)),
+                // Its panel is empty now: on its device's screen the other panel takes
+                // the focus (OUTSIDE CX after the last tile, the tiles after the last
+                // outside row); elsewhere nothing is left to select.
+                None => {
+                    self.selected = self.session_rows().len();
+                    if device_screen && (external || !self.focus_outside(d, false)) {
+                        self.focus_sessions(d);
+                    }
+                }
             },
         }
         Some(gone)

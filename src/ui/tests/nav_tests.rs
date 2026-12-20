@@ -4072,3 +4072,296 @@ fn the_picker_shows_every_devices_sessions_at_once() {
         workspaces::runtime_key(&s)
     ));
 }
+
+/// After `⌫ ⌫` a session stays selected whenever one is left: the stopped tile's
+/// neighbour (the next, else the one before; with a filter, the next one it shows),
+/// whether the listing without it lands after its fade, during it (a watch pushes
+/// the change at once), only after the stop answers, or first still lists it.
+#[test]
+fn a_stop_leaves_its_neighbour_selected() {
+    let mut fails = vec![];
+    for filtered in [false, true] {
+        for n in 1..=4usize {
+            for i in 0..n {
+                // 0: listing after the fade; 1: during it; 2: the stop answers, then the
+                // listing, both during it; 3: listings still have it, it goes later.
+                for order in 0..4 {
+                    for reduced in [false, true] {
+                        let (mut a, rx) = queued_app();
+                        a.motion = motion::Clock::new(reduced);
+                        sessions(&mut a, 0, n);
+                        // Filtered: even tiles match `alpha`, odd ones are hidden.
+                        if filtered {
+                            for (j, s) in a.work[0].sessions.iter_mut().enumerate() {
+                                s.name = format!("{}{j}", ["alpha", "beta"][j % 2]);
+                            }
+                        }
+                        a.open_device(0);
+                        let tiles: Vec<Session> = a.slot_sessions(0).into_iter().cloned().collect();
+                        if filtered {
+                            a.search = "alpha".into();
+                            if !tiles[i].name.starts_with("alpha") {
+                                continue;
+                            }
+                        }
+                        let shown: Vec<&Session> = tiles
+                            .iter()
+                            .filter(|s| !filtered || s.name.starts_with("alpha"))
+                            .collect();
+                        let at = shown.iter().position(|s| s.id == tiles[i].id).unwrap();
+                        let want = shown
+                            .get(at + 1)
+                            .or_else(|| at.checked_sub(1).and_then(|j| shown.get(j)))
+                            .map(|s| s.id.clone());
+                        a.reconcile_session_selection(Some((
+                            0,
+                            workspaces::runtime_key(&tiles[i]),
+                        )));
+                        let all = a.work[0].sessions.clone();
+                        let rest: Vec<Session> = all
+                            .iter()
+                            .filter(|s| s.id != tiles[i].id)
+                            .cloned()
+                            .collect();
+                        let _ = rx.try_iter().count();
+                        bksp(&mut a);
+                        bksp(&mut a);
+                        let op = rx
+                            .try_iter()
+                            .map(|t| t.op)
+                            .find(|o| matches!(o, Operation::StopSession { id, .. } if *id == tiles[i].id))
+                            .expect("stop sent");
+                        let list = |a: &mut App, l: &Vec<Session>| {
+                            a.apply(reply(a, 0, Operation::Sessions, Ok(serde_json::json!(l))))
+                        };
+                        match order {
+                            0 => {
+                                a.finish_leave();
+                                list(&mut a, &rest);
+                            }
+                            1 => {
+                                list(&mut a, &rest);
+                                a.finish_leave();
+                            }
+                            2 => {
+                                a.apply(reply(&a, 0, op, Ok(serde_json::json!({}))));
+                                list(&mut a, &rest);
+                                a.finish_leave();
+                            }
+                            _ => {
+                                list(&mut a, &all);
+                                a.apply(reply(&a, 0, op, Ok(serde_json::json!({}))));
+                                list(&mut a, &all);
+                                a.finish_leave();
+                                list(&mut a, &rest);
+                            }
+                        }
+                        let got = a.selected_session().map(|(_, s)| s.id);
+                        if got != want {
+                            fails.push(format!(
+                                "filtered={filtered} n={n} stopped={i} order={order} \
+                                 reduced={reduced}: selected {got:?}, want {want:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// An outside-cx agent terminal (an OUTSIDE CX row), `k` apart from the others.
+fn outside_terminal(k: u64) -> Session {
+    serde_json::from_value(serde_json::json!({
+        "id": format!("ext-{k:016x}"), "name": format!("claude · p{k}"),
+        "directory": format!("/p{k}"), "provider": "claude",
+        "host": "laptop", "account": "bob", "pid": 700 + k,
+        "started": format!("ext:{}", 900 + k), "boot_id": "boot",
+        "external": true, "socket": null,
+        "origin": {"kind": "terminal", "tty": format!("/dev/pts/{k}"),
+                   "leader": {"pid": 700 + k, "start_ticks": format!("{}", 900 + k)},
+                   "holder": {"pid": 600 + k, "start_ticks": "899"}}
+    }))
+    .unwrap()
+}
+
+/// `⌫ ⌫` on the selected session, and the stop it sent.
+fn stop_selected(a: &mut App, rx: &mpsc::Receiver<Task>) -> Operation {
+    let _ = rx.try_iter().count();
+    bksp(a);
+    bksp(a);
+    rx.try_iter()
+        .map(|t| t.op)
+        .find(|o| {
+            matches!(
+                o,
+                Operation::StopSession { .. } | Operation::StopExternal { .. }
+            )
+        })
+        .expect("stop sent")
+}
+
+/// Stopping an OUTSIDE CX row keeps a row selected: the next one (else the one
+/// before), and with none left, the device's tiles.
+#[test]
+fn stopping_an_outside_row_selects_its_neighbour() {
+    let (mut a, rx) = queued_app();
+    a.motion = motion::Clock::new(true);
+    sessions(&mut a, 1, 1);
+    a.work[1].sessions.extend([
+        outside_terminal(1),
+        outside_terminal(2),
+        outside_terminal(3),
+    ]);
+    a.providers
+        .insert(1, (vec!["stop-external-v1".into()], transport::now()));
+    a.open_device(1);
+    press(&mut a, 'U');
+    // Newest first: p3, p2, p1. Stop the middle one, then the last, then the only one.
+    let order: Vec<String> = a.outside_rows(1).iter().map(|s| s.id.clone()).collect();
+    for (stop, want) in [
+        (&order[1], Some(order[2].clone())),
+        (&order[2], Some(order[0].clone())),
+        (&order[0], Some("nav-1-00".to_string())),
+    ] {
+        let s = a.work[1]
+            .sessions
+            .iter()
+            .find(|s| &s.id == stop)
+            .unwrap()
+            .clone();
+        a.reconcile_session_selection(Some((1, workspaces::runtime_key(&s))));
+        let op = stop_selected(&mut a, &rx);
+        assert!(matches!(op, Operation::StopExternal { ref id, .. } if id == stop));
+        assert_eq!(
+            a.selected_session().map(|(_, s)| s.id),
+            want,
+            "stopped {stop}"
+        );
+    }
+}
+
+/// Stopping a device's last tile while its outside terminals are listed selects the
+/// first OUTSIDE CX row (its panel open), whether the panel was open or not.
+#[test]
+fn stopping_the_last_tile_selects_an_outside_row() {
+    for open in [true, false] {
+        for reduced in [true, false] {
+            let (mut a, rx) = queued_app();
+            a.motion = motion::Clock::new(reduced);
+            sessions(&mut a, 0, 1);
+            a.work[0]
+                .sessions
+                .extend([outside_terminal(1), outside_terminal(2)]);
+            a.open_device(0);
+            if open {
+                press(&mut a, 'U');
+                assert_eq!(a.outside_open, Some(0));
+            }
+            let tile = a.work[0].sessions[0].clone();
+            a.reconcile_session_selection(Some((0, workspaces::runtime_key(&tile))));
+            let op = stop_selected(&mut a, &rx);
+            assert!(matches!(op, Operation::StopSession { ref id, .. } if *id == tile.id));
+            a.finish_leave();
+            let first = a.outside_rows(0)[0].id.clone();
+            assert_eq!(
+                a.selected_session().map(|(_, s)| s.id),
+                Some(first),
+                "open={open} reduced={reduced}"
+            );
+            assert_eq!(a.outside_open, Some(0), "open={open} reduced={reduced}");
+        }
+    }
+}
+
+/// On the hub, `⌫ ⌫` in peek keeps a session selected: the stopped one's neighbour in
+/// the order the hub draws (its fleet columns, peek's strip of the others), across
+/// devices; never nothing while one is listed, never one far from it in that order.
+#[test]
+fn a_stop_from_the_hub_selects_its_neighbour_in_the_hubs_order() {
+    // Device 0 runs two (in /z), device 1 one (in /a): the hub's order is device 0's
+    // then device 1's; the list's own order (by folder) would put device 1's first.
+    let setup = |reduced: bool| {
+        let (mut a, rx) = queued_app();
+        a.motion = motion::Clock::new(reduced);
+        sessions(&mut a, 0, 2);
+        sessions(&mut a, 1, 1);
+        for s in &mut a.work[0].sessions {
+            s.directory = "/z".into();
+        }
+        a.work[1].sessions[0].directory = "/a".into();
+        a.providers.insert(
+            1,
+            (
+                vec!["stop-session-v1".into(), "stop-agent-session-v1".into()],
+                transport::now(),
+            ),
+        );
+        a.open_picker();
+        (a, rx)
+    };
+    let (a, _rx) = setup(true);
+    let id_of = |key: &str| -> String {
+        a.work
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .find(|s| workspaces::runtime_key(s) == key)
+            .map(|s| s.id.clone())
+            .unwrap()
+    };
+    let vm = viewmodel::ViewModel::from(&a);
+    let hub: Vec<String> = super::super::views::mission::by_attention(&vm.state.sessions)
+        .into_iter()
+        .map(|x| id_of(&x.id))
+        .collect();
+    assert_eq!(hub, ["nav-0-00", "nav-0-01", "nav-1-00"]);
+    let list: Vec<String> = a.session_rows().iter().map(|(_, s)| s.id.clone()).collect();
+    assert_eq!(list, ["nav-1-00", "nav-0-00", "nav-0-01"]);
+    // (stopped, the neighbour the hub shows next to it)
+    for (stop, want) in [
+        // Its device's only session (no tile left there to take it).
+        ("nav-1-00", "nav-0-01"),
+        // Its device's last tile: the next in the hub's order is on device 1.
+        ("nav-0-01", "nav-1-00"),
+        ("nav-0-00", "nav-0-01"),
+    ] {
+        for reduced in [true, false] {
+            for during_fade in [false, true] {
+                let (mut a, rx) = setup(reduced);
+                let d = usize::from(stop.starts_with("nav-1"));
+                let s = a.work[d]
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == stop)
+                    .unwrap()
+                    .clone();
+                a.reconcile_session_selection(Some((d, workspaces::runtime_key(&s))));
+                // (The hub's `peek` command.)
+                a.peek = true;
+                let op = stop_selected(&mut a, &rx);
+                assert!(matches!(op, Operation::StopSession { ref id, .. } if id == stop));
+                if during_fade {
+                    let rest: Vec<Session> = a.work[d]
+                        .sessions
+                        .iter()
+                        .filter(|s| s.id != stop)
+                        .cloned()
+                        .collect();
+                    a.apply(reply(
+                        &a,
+                        d,
+                        Operation::Sessions,
+                        Ok(serde_json::json!(rest)),
+                    ));
+                }
+                a.finish_leave();
+                assert_eq!(
+                    a.selected_session().map(|(_, s)| s.id).as_deref(),
+                    Some(want),
+                    "stopped {stop} reduced={reduced} during_fade={during_fade}"
+                );
+            }
+        }
+    }
+}

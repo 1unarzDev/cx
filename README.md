@@ -87,4 +87,4 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-See [development](docs/development.md) for contribution and release notes and [CHANGELOG](CHANGELOG.md) for release changes.
+See [development](docs/development.md) for contribution and release notes, [ARCHITECTURE](ARCHITECTURE.md) for the codemap, and [CHANGELOG](CHANGELOG.md) for release changes.

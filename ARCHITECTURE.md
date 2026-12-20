@@ -1,6 +1,6 @@
 # Architecture
 
-This is a map of the cx source for someone about to change it. It says what the parts are, how a request travels between them, and which rules hold everywhere. The UI module table, the session watch path, adoption and stopping are described in detail in [docs/development.md](docs/development.md); this file links there rather than repeating it.
+The UI module table, the session watch path, adoption and stopping in detail: [docs/development.md](docs/development.md).
 
 ## The problem
 

@@ -1,6 +1,6 @@
 //! Durable endpoint/relay transfer workers. The viewer never carries file bytes itself.
 use crate::{
-    files::{decode_path, display, encode_path},
+    files::{decode_path, display, encode_path, numbered_name},
     model::{ContainerScope, Operation, TransferSpec},
     transport,
 };
@@ -941,9 +941,7 @@ fn worker_inner(spec: &TransferSpec) -> Result<()> {
             let parent = path.parent().context("destination has no parent")?;
             let mut chosen = None;
             for n in 1..=10000 {
-                let mut next = name.clone();
-                next.push(format!(".copy-{n}"));
-                let next = encode_path(&parent.join(next));
+                let next = encode_path(&parent.join(numbered_name(&name, n, false)));
                 if info(&spec.destination, &spec.destination_container, &next)?["kind"] == "missing"
                 {
                     chosen = Some(next);
@@ -1545,9 +1543,11 @@ fn atomic_cut(spec: &TransferSpec, root: &Path, record: &Path) -> Result<()> {
                     let name = path.file_name().context("destination has no name")?;
                     let mut chosen = None;
                     for n in 1..=10000 {
-                        let mut next = name.to_owned();
-                        next.push(format!(".copy-{n}"));
-                        let next = encode_path(&parent.join(next));
+                        let next = encode_path(&parent.join(numbered_name(
+                            name,
+                            n,
+                            source["kind"] != "directory",
+                        )));
                         if info(&spec.destination, &spec.destination_container, &next)?["kind"]
                             == "missing"
                         {

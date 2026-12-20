@@ -93,7 +93,7 @@ for rows, cols in [(40, 120)]:
             send(b'\x1b[Z')
             send(b'\t')
             send(b'p')
-            target = home/'destination/source.bin.copy-1'
+            target = home/'destination/source-1.bin'
             deadline = time.monotonic()+8
             while not target.exists() and time.monotonic()<deadline:
                 read(.2)

@@ -1,6 +1,7 @@
 //! Plain-terminal session commands: `cx claude|codex|agy|opencode|shell` start a managed session
 //! and attach, `cx kill` stops one, `cx adopt` moves an outside terminal into CX.
 //! The same operations the UI sends; nothing here is UI-only.
+use crate::agent_control::id_shaped;
 use crate::model::{CreateSession, Device, Operation, Session};
 use crate::{sessions, store, transport};
 use anyhow::{bail, Context, Result};
@@ -547,12 +548,60 @@ fn attach_retrying(d: &Device, s: &Session) -> Result<()> {
     }
 }
 
-/// Every session on the device, managed and outside-CX agent terminals alike.
-fn listed(d: &Device) -> Result<Vec<Session>> {
-    let mut all: Vec<Session> =
+/// Every session on the device for `cx kill`, managed and outside-CX agent terminals
+/// alike. A device that can list terminals outside CX and fails to is refused, so a
+/// same-named one is never missed.
+/// By name (`by_name`), a scan of this device's outside terminals that was cut short
+/// (its time or process budget) is refused too: the one meant may be missing from it.
+/// A remote helper doesn't say whether its scan finished.
+fn kill_listed(d: &Device, by_name: bool) -> Result<Vec<Session>> {
+    let managed: Vec<Session> =
         serde_json::from_value(transport::request(d, Operation::Sessions)?)?;
-    if let Ok(v) = transport::request(d, Operation::ExternalSessions) {
-        all.extend(serde_json::from_value::<Vec<Session>>(v).unwrap_or_default());
+    let (external, cut_short) = if d.target.is_none() {
+        match sessions::external_scanned() {
+            Ok((rows, complete)) => (Ok(serde_json::to_value(rows)?), by_name && !complete),
+            Err(e) => (Err(e), false),
+        }
+    } else {
+        (transport::request(d, Operation::ExternalSessions), false)
+    };
+    scan_finished(cut_short, &d.name)?;
+    let lists = external.is_ok()
+        || d.target.is_none()
+        || crate::agent_control::capabilities(d)?
+            .iter()
+            .any(|c| c == "adopt-session-v1");
+    with_external(managed, external, lists, &d.name)
+}
+
+/// Refuse a kill whose outside-terminal scan was cut short (`cut_short`).
+fn scan_finished(cut_short: bool, device: &str) -> Result<()> {
+    anyhow::ensure!(
+        !cut_short,
+        "the scan for terminals outside CX on {} was cut short: nothing stopped \
+         (try again, or give the id)",
+        crate::ui::safe_label(device)
+    );
+    Ok(())
+}
+
+/// Managed sessions plus the outside-CX terminals a listing gave. A failed listing
+/// from a device that has one (`lists`) is an error; from an older one, nothing.
+fn with_external(
+    mut all: Vec<Session>,
+    external: Result<serde_json::Value>,
+    lists: bool,
+    device: &str,
+) -> Result<Vec<Session>> {
+    match external {
+        Ok(v) => all.extend(serde_json::from_value::<Vec<Session>>(v)?),
+        Err(e) if lists => {
+            return Err(e.context(format!(
+                "could not list terminals outside CX on {}: nothing stopped",
+                crate::ui::safe_label(device)
+            )))
+        }
+        Err(_) => {}
     }
     Ok(all)
 }
@@ -580,20 +629,32 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
 }
 
-/// `cx kill SESSION`: by id or name, the stop ⌫ sends, after a confirmation.
+/// `cx kill SESSION`: by id or name, the stop ⌫ sends, after a confirmation. A session
+/// this terminal started finds its own device (as `cx read`/`send`/`wait` do); any
+/// other is looked for on `-d DEVICE`, else this device.
 pub fn kill(session: &str, device: Option<String>, yes: bool) -> Result<()> {
-    let d = crate::device(device)?;
-    let all = listed(&d)?;
-    let matches: Vec<&Session> = all
-        .iter()
-        .filter(|s| s.id == session || s.name == session)
-        .collect();
-    let s = match matches.as_slice() {
-        [s] => *s,
-        [] => bail!("no session {session:?} on {} (ids: `cx sessions`, or `cx adopt` for terminals outside cx)", d.name),
-        _ => bail!("{session:?} names several sessions: use its id"),
-    };
-    if !yes && !confirm(&format!("stop {}?", label(s)))? {
+    anyhow::ensure!(!session.trim().is_empty(), "give a session id or name");
+    let given = device.is_some();
+    let (d, id) = kill_target(session, device)?;
+    let by_name = !id_shaped(session);
+    let s = &kill_pick(
+        session,
+        given,
+        &d,
+        &id,
+        &|d| kill_listed(d, by_name),
+        &|id| Ok(crate::agent_control::find(&d, id)?.is_some()),
+    )?;
+    let what = kill_label(s, &d);
+    let note = crate::agent_control::started(&d.id, &s.id)
+        .and_then(|o| crate::agent_control::changed(&o, s))
+        .map(|what| format!(" ({what} changed since it started)"))
+        .unwrap_or_default();
+    if yes {
+        if !note.is_empty() {
+            eprintln!("cx: {what}:{note}");
+        }
+    } else if !confirm(&format!("stop {what}?{note}"))? {
         bail!("cancelled");
     }
     let (op, cap) = sessions::stop_operation(s)?;
@@ -610,8 +671,161 @@ pub fn kill(session: &str, device: Option<String>, yes: bool) -> Result<()> {
     }
     transport::request(&d, op)?;
     crate::agent_control::forget(&d.id, &s.id);
-    eprintln!("stopped {}", label(s));
+    eprintln!("stopped {what}");
     Ok(())
+}
+
+/// What `cx kill` asks about and reports: name, id and device, then the label.
+fn kill_label(s: &Session, d: &Device) -> String {
+    let who = if s.name.is_empty() {
+        s.id.clone()
+    } else {
+        format!("{} ({})", s.name, s.id)
+    };
+    format!(
+        "{} on {} · {}",
+        crate::ui::safe_label(&who),
+        crate::ui::safe_label(&d.name),
+        label(s)
+    )
+}
+
+/// The one session `cx kill ARG` stops on `d` (where `resolved` is what ARG came to):
+/// found as `kill_find` does, then refused if ARG names any other session there or,
+/// when `d` was found by itself (no -d) on another device, on this one. Which is meant
+/// is the user's call, never a guess, because a wrong kill can't be undone.
+fn kill_pick(
+    arg: &str,
+    device_given: bool,
+    d: &Device,
+    resolved: &str,
+    list: &dyn Fn(&Device) -> Result<Vec<Session>>,
+    present: &dyn Fn(&str) -> Result<bool>,
+) -> Result<Session> {
+    let all = list(d)?;
+    let s = kill_find(d, &all, resolved, present)?;
+    let here = store::local_device();
+    let local = if !device_given && d.target.is_some() {
+        Some(list(&here)?)
+    } else {
+        None
+    };
+    kill_clash(arg, (d, &all), s, local.as_deref().map(|l| (&here, l)))?;
+    Ok(s.clone())
+}
+
+/// Whether a session is the one `arg` names: a `cx-…` or `ext-…` argument is an id only (a
+/// session may carry such a name, but is then stopped by its id); any other matches
+/// an id or a name.
+fn names(x: &Session, arg: &str) -> bool {
+    x.id == arg || (!arg.is_empty() && !id_shaped(arg) && x.name == arg)
+}
+
+/// Refuse when `arg` names any session besides `found`: on the device acted on, and
+/// on this device when given. All are listed with id and device.
+fn kill_clash(
+    arg: &str,
+    acted: (&Device, &[Session]),
+    found: &Session,
+    here: Option<(&Device, &[Session])>,
+) -> Result<()> {
+    let named = |x: &Session| names(x, arg);
+    let others: Vec<String> = acted
+        .1
+        .iter()
+        .filter(|x| x.id != found.id && named(x))
+        .map(|x| kill_label(x, acted.0))
+        .chain(
+            here.into_iter()
+                .flat_map(|(d, l)| l.iter().filter(|x| named(x)).map(move |x| kill_label(x, d))),
+        )
+        .collect();
+    if others.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "{} names {} sessions: {}, {} (stop one by its id, with -d DEVICE)",
+        crate::ui::safe_label(arg),
+        others.len() + 1,
+        kill_label(found, acted.0),
+        others.join(", ")
+    )
+}
+
+/// The session `session` (an exact id or name) is on `d`. An id this terminal's own
+/// record gave matches ids only, never a session's name. Not there, when this
+/// terminal started a session with that id there, it has ended (its record is
+/// forgotten); but a refusal for several matches stays a refusal.
+/// `present(id)` asks for that one session directly (as `cx read`/`send` do): a
+/// listing can leave out a session it failed to inspect, so a worker missing from it
+/// is called ended, and forgotten, only when it is truly gone.
+fn kill_find<'a>(
+    d: &Device,
+    all: &'a [Session],
+    session: &str,
+    present: &dyn Fn(&str) -> Result<bool>,
+) -> Result<&'a Session> {
+    let started = crate::agent_control::started(&d.id, session).is_some();
+    kill_match(all, session, &d.name, started).map_err(|e| {
+        if !started || all.iter().any(|x| x.id == session) {
+            return e;
+        }
+        match present(session) {
+            Ok(false) => crate::agent_control::gone(d, session),
+            Ok(true) => anyhow::anyhow!(
+                "{} is running on {} but missing from its listing: nothing stopped (try again)",
+                crate::ui::safe_label(session),
+                crate::ui::safe_label(&d.name)
+            ),
+            Err(e) => e.context("nothing stopped"),
+        }
+    })
+}
+
+/// The device to stop `session` on and the exact id or name to look for there.
+fn kill_target(session: &str, device: Option<String>) -> Result<(Device, String)> {
+    crate::agent_control::target(session, device)
+}
+
+/// The one session on a device with exactly this id or name; none or several refuse.
+/// `id_only`: match ids, never names (as for any `cx-…` argument).
+fn kill_match<'a>(
+    all: &'a [Session],
+    session: &str,
+    device: &str,
+    id_only: bool,
+) -> Result<&'a Session> {
+    let matches: Vec<&Session> = all
+        .iter()
+        .filter(|s| {
+            if id_only {
+                s.id == session
+            } else {
+                names(s, session)
+            }
+        })
+        .collect();
+    match matches.as_slice() {
+        [s] => Ok(s),
+        [] => bail!(
+            "no session {:?} on {device} ({}ids: `cx sessions`, or `cx adopt` for terminals outside cx)",
+            crate::ui::safe_label(session),
+            if id_shaped(session) {
+                "cx-… and ext-… are matched as ids only, never names; "
+            } else {
+                ""
+            }
+        ),
+        _ => bail!(
+            "{:?} names several sessions on {device}: {} (use its id)",
+            crate::ui::safe_label(session),
+            matches
+                .iter()
+                .map(|s| crate::ui::safe_label(&s.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 /// `cx adopt [PID|TTY]`: move an agent terminal started outside CX into CX and attach.
@@ -706,6 +920,286 @@ mod tests {
         .unwrap();
         s.successor = handed_off.then(|| "m:a/k".to_string());
         s
+    }
+
+    fn remote(id: &str, name: &str) -> Device {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "target": format!("u@{name}"), "account": "u",
+            "host": name, "status": "", "observed_at": 0,
+        }))
+        .unwrap()
+    }
+
+    /// A worker this terminal started on another device is stopped there by its id or
+    /// name alone; a name two of its workers share is refused with both listed; an id
+    /// nobody here owns is looked for on this device only, and not found is an error.
+    #[test]
+    fn kill_finds_the_device_of_a_session_by_its_exact_id_or_name() {
+        crate::store::isolate_test_state();
+        crate::store::save_devices(&[
+            remote("dev-ody", "odyssey"),
+            remote("dev-tra", "tranquility"),
+        ])
+        .unwrap();
+        crate::agent_control::record_owned_for_test("dev-ody", "cx-2ce1", "W5");
+        crate::agent_control::record_owned_for_test("dev-ody", "cx-aaa1", "W6");
+        crate::agent_control::record_owned_for_test("dev-tra", "cx-bbb1", "W6");
+
+        let (d, id) = kill_target("cx-2ce1", None).unwrap();
+        assert_eq!((d.id.as_str(), id.as_str()), ("dev-ody", "cx-2ce1"));
+        let (d, id) = kill_target("W5", None).unwrap();
+        assert_eq!((d.id.as_str(), id.as_str()), ("dev-ody", "cx-2ce1"));
+        // A prefix is not an id.
+        let (d, id) = kill_target("cx-2ce", None).unwrap();
+        assert_eq!((d.id.as_str(), id.as_str()), ("local", "cx-2ce"));
+
+        let e = kill_target("W6", None).unwrap_err().to_string();
+        assert!(
+            e.contains("cx-aaa1 on odyssey") && e.contains("cx-bbb1 on tranquility"),
+            "{e}"
+        );
+        let (d, id) = kill_target("W6", Some("tranquility".into())).unwrap();
+        assert_eq!((d.id.as_str(), id.as_str()), ("dev-tra", "cx-bbb1"));
+
+        let (d, id) = kill_target("cx-none", None).unwrap();
+        assert_eq!((d.id.as_str(), id.as_str()), ("local", "cx-none"));
+        let here = [named("cx-1", "a", false), named("cx-2", "b", false)];
+        let e = kill_match(&here, "cx-none", "innovation", false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("no session \"cx-none\" on innovation"), "{e}");
+        let e = kill_match(&here, "x\u{1b}[2J", "innovation", false)
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains('\u{1b}'), "{e}");
+        assert_eq!(
+            kill_match(&here, "b", "innovation", false).unwrap().id,
+            "cx-2"
+        );
+        let twice = [named("cx-1", "a", false), named("cx-2", "a", false)];
+        let e = kill_match(&twice, "a", "innovation", false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cx-1, cx-2"), "{e}");
+    }
+
+    /// The confirmation and the report name the session's id and device; a worker
+    /// found on another device by itself, whose id or name is also a session here, is
+    /// refused with both listed.
+    #[test]
+    fn kill_names_where_it_acts_and_refuses_a_name_here_and_elsewhere() {
+        let ody = remote("dev-ody", "odyssey");
+        let here = remote("local", "innovation");
+        let w5 = named("cx-2ce1", "W5", false);
+        let what = kill_label(&w5, &ody);
+        assert!(what.starts_with("W5 (cx-2ce1) on odyssey · "), "{what}");
+        assert!(kill_label(&named("cx-9", "", false), &ody).starts_with("cx-9 on odyssey"));
+        let local = [named("cx-1", "W5", false), named("cx-3", "other", false)];
+        let ody_all = [w5.clone(), named("cx-4", "other", false)];
+        let e = kill_clash("W5", (&ody, &ody_all), &w5, Some((&here, &local)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("W5 (cx-2ce1) on odyssey") && e.contains("W5 (cx-1) on innovation"),
+            "{e}"
+        );
+        assert!(kill_clash("cx-2ce1", (&ody, &ody_all), &w5, Some((&here, &local))).is_ok());
+        assert!(kill_clash("W5", (&ody, &ody_all), &w5, Some((&here, &local[1..]))).is_ok());
+        assert!(kill_clash("W5", (&ody, &ody_all), &w5, None).is_ok());
+    }
+
+    /// The device acted on holds this terminal's worker W5 and someone else's W5 (on
+    /// this device, or with -d): the name is refused with both, never the owned one
+    /// picked quietly.
+    #[test]
+    fn kill_refuses_a_name_two_sessions_on_one_device_share() {
+        let here = remote("local", "innovation");
+        let ody = remote("dev-ody", "odyssey");
+        let mine = named("cx-2ce1", "W5", false);
+        let theirs = named("cx-1", "W5", false);
+        let all = [mine.clone(), theirs, named("cx-3", "other", false)];
+        for d in [&here, &ody] {
+            let e = kill_clash("W5", (d, &all), &mine, None)
+                .unwrap_err()
+                .to_string();
+            let on = format!("on {}", d.name);
+            assert!(
+                e.contains(&format!("W5 (cx-2ce1) {on}")) && e.contains(&format!("W5 (cx-1) {on}")),
+                "{e}"
+            );
+        }
+        assert!(kill_clash("cx-2ce1", (&here, &all), &mine, None).is_ok());
+    }
+
+    /// A `cx-…` argument, or an id a worker's record gave, matches ids only: a session
+    /// merely *named* like the worker's id is never the one stopped, while the worker
+    /// lives (it is found) or after it ended (it has ended, record forgotten).
+    #[test]
+    fn an_id_matches_ids_only_never_a_name_like_it() {
+        crate::store::isolate_test_state();
+        let ody = remote("dev-ody", "odyssey");
+        crate::store::save_devices(std::slice::from_ref(&ody)).unwrap();
+        crate::agent_control::record_owned_for_test("dev-ody", "cx-2ce1", "W5");
+        let decoy = named("cx-9", "cx-2ce1", false);
+        let all = [named("cx-2ce1", "W5", false), decoy.clone()];
+        assert_eq!(
+            kill_find(&ody, &all, "cx-2ce1", &|_| Ok(false)).unwrap().id,
+            "cx-2ce1"
+        );
+        assert!(kill_clash("cx-2ce1", (&ody, &all), &all[0], None).is_ok());
+        assert!(crate::agent_control::started("dev-ody", "cx-2ce1").is_some());
+        // The worker ended; only the decoy is left.
+        let list = |_: &Device| Ok(vec![decoy.clone()]);
+        let e = kill_pick("W5", false, &ody, "cx-2ce1", &list, &|_| Ok(false))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("W5 (cx-2ce1) has ended"), "{e}");
+        assert!(crate::agent_control::started("dev-ody", "cx-2ce1").is_none());
+        // Not started here: a `cx-…` id still never matches a name.
+        assert!(kill_match(std::slice::from_ref(&decoy), "cx-2ce1", "odyssey", false).is_err());
+        assert_eq!(
+            kill_match(&[decoy], "cx-9", "odyssey", false).unwrap().id,
+            "cx-9"
+        );
+    }
+
+    /// `cx kill` looks at this device's sessions too only when the device acted on was
+    /// found by itself on another device; with -d, or acting here, only that device.
+    #[test]
+    fn kill_lists_this_device_only_when_it_found_another_by_itself() {
+        crate::store::isolate_test_state();
+        let ody = remote("dev-ody", "odyssey");
+        crate::store::save_devices(std::slice::from_ref(&ody)).unwrap();
+        let here = crate::store::local_device();
+        let list = |d: &Device| {
+            Ok(if d.id == "dev-ody" {
+                vec![named("cx-2ce1", "W5", false)]
+            } else {
+                vec![named("cx-1", "W5", false)]
+            })
+        };
+        let e = kill_pick("W5", false, &ody, "cx-2ce1", &list, &|_| Ok(false))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("W5 (cx-1) on "), "{e}");
+        assert_eq!(
+            kill_pick("W5", true, &ody, "cx-2ce1", &list, &|_| Ok(false))
+                .unwrap()
+                .id,
+            "cx-2ce1"
+        );
+        assert_eq!(
+            kill_pick("W5", false, &here, "W5", &list, &|_| Ok(false))
+                .unwrap()
+                .id,
+            "cx-1"
+        );
+    }
+
+    /// An `ext-…` id (a terminal outside CX) matches ids only, as `cx-…` does; an empty
+    /// argument names nothing; a cut-short scan of outside terminals refuses.
+    #[test]
+    fn ext_ids_and_empty_names_never_match_names() {
+        let decoy = named("cx-9", "ext-0123456789abcdef", false);
+        let unnamed = named("cx-1", "", false);
+        assert!(!names(&decoy, "ext-0123456789abcdef"));
+        assert!(names(
+            &named("ext-0123456789abcdef", "x", false),
+            "ext-0123456789abcdef"
+        ));
+        assert!(!names(&unnamed, ""));
+        assert!(names(&decoy, "cx-9"));
+        let e = kill_match(
+            std::slice::from_ref(&decoy),
+            "ext-0123456789abcdef",
+            "ody",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("matched as ids only"), "{e}");
+        assert!(scan_finished(true, "innovation").is_err());
+        assert!(scan_finished(false, "innovation").is_ok());
+    }
+
+    /// A worker missing from the listing but still answering for its own id is not
+    /// called ended, and its record is kept.
+    #[test]
+    fn a_worker_missing_from_a_listing_is_asked_directly() {
+        crate::store::isolate_test_state();
+        let ody = remote("dev-ody", "odyssey");
+        crate::store::save_devices(std::slice::from_ref(&ody)).unwrap();
+        crate::agent_control::record_owned_for_test("dev-ody", "cx-2ce1", "W5");
+        let e = kill_find(&ody, &[], "cx-2ce1", &|_| Ok(true))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("missing from its listing"), "{e}");
+        let e = kill_find(&ody, &[], "cx-2ce1", &|_| anyhow::bail!("link down")).unwrap_err();
+        assert!(format!("{e:#}").contains("link down"), "{e:#}");
+        assert!(crate::agent_control::started("dev-ody", "cx-2ce1").is_some());
+        let e = kill_find(&ody, &[], "cx-2ce1", &|_| Ok(false))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("has ended"), "{e}");
+        assert!(crate::agent_control::started("dev-ody", "cx-2ce1").is_none());
+    }
+
+    /// A device that can list terminals outside CX and fails to stops the kill; an
+    /// older one without the listing doesn't.
+    #[test]
+    fn a_failed_outside_listing_refuses_the_kill() {
+        let managed = vec![named("cx-1", "W5", false)];
+        let e = with_external(
+            managed.clone(),
+            Err(anyhow::anyhow!("timed out")),
+            true,
+            "ody",
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("nothing stopped"), "{e:#}");
+        let all = with_external(
+            managed.clone(),
+            Err(anyhow::anyhow!("unknown")),
+            false,
+            "ody",
+        );
+        assert_eq!(all.unwrap().len(), 1);
+        let ext = serde_json::to_value(vec![named("ext-1", "W5", false)]).unwrap();
+        assert_eq!(
+            with_external(managed, Ok(ext), true, "ody").unwrap().len(),
+            2
+        );
+    }
+
+    /// With no device inventory at all, a remote worker's record is kept.
+    #[test]
+    fn a_worker_record_survives_a_missing_inventory() {
+        crate::store::isolate_test_state();
+        crate::agent_control::record_owned_for_test("dev-ody", "cx-2ce1", "W5");
+        assert!(kill_target("W5", None).is_err());
+        assert!(crate::agent_control::started("dev-ody", "cx-2ce1").is_some());
+    }
+
+    /// A record of a worker that ended, or whose device is gone, is forgotten when it
+    /// is looked up, and stops shadowing the name.
+    #[test]
+    fn a_stale_worker_record_is_forgotten_and_named() {
+        crate::store::isolate_test_state();
+        let ody = remote("dev-ody", "odyssey");
+        crate::store::save_devices(std::slice::from_ref(&ody)).unwrap();
+        crate::agent_control::record_owned_for_test("dev-ody", "cx-2ce1", "W5");
+        crate::agent_control::record_owned_for_test("dev-gone", "cx-77", "W9");
+        let e = crate::agent_control::gone(&ody, "cx-2ce1").to_string();
+        assert_eq!(e, "W5 (cx-2ce1) has ended (started here on odyssey)");
+        let (d, id) = kill_target("W5", None).unwrap();
+        assert_eq!((d.id.as_str(), id.as_str()), ("local", "W5"));
+        let e = crate::agent_control::gone(&ody, "cx-2ce1").to_string();
+        assert!(e.starts_with("no session cx-2ce1 on odyssey"), "{e}");
+
+        let e = kill_target("W9", None).unwrap_err().to_string();
+        assert!(e.contains("W9 (cx-77) was started on dev-gone"), "{e}");
+        let (d, _) = kill_target("W9", None).unwrap();
+        assert_eq!(d.id, "local");
     }
 
     #[test]

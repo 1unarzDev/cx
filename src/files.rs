@@ -769,6 +769,27 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+/// The name for the `n`th copy beside a taken one: `draft.pdf` -> `draft-1.pdf`.
+/// Files split at the last dot (`a.tar.gz` -> `a.tar-1.gz`); a name with no
+/// extension or a dotfile (`Makefile`, `.env`) gets the number at the end, and so
+/// does a directory (`split_extension` false), whose dots are part of its name.
+pub fn numbered_name(name: &std::ffi::OsStr, n: u32, split_extension: bool) -> std::ffi::OsString {
+    let path = Path::new(name);
+    let mut out;
+    match (split_extension, path.file_stem(), path.extension()) {
+        (true, Some(stem), Some(extension)) => {
+            out = stem.to_os_string();
+            out.push(format!("-{n}."));
+            out.push(extension);
+        }
+        _ => {
+            out = name.to_os_string();
+            out.push(format!("-{n}"));
+        }
+    }
+    out
+}
+
 fn hash_prefix(file: &mut File, length: u64) -> Result<Sha256> {
     file.seek(SeekFrom::Start(0))?;
     let mut remaining = length;
@@ -886,9 +907,7 @@ fn copy_file(
                 let parent = destination.parent().context("destination has no parent")?;
                 let mut found = None;
                 for n in 1..=10000 {
-                    let mut candidate = name.clone();
-                    candidate.push(format!(".copy-{n}"));
-                    let p = parent.join(candidate);
+                    let p = parent.join(numbered_name(&name, n, true));
                     if !p.try_exists()? {
                         found = Some(p);
                         break;
@@ -1878,9 +1897,7 @@ fn receive_prepare(
             let parent = path.parent().context("destination has no parent")?;
             let mut found = None;
             for n in 1..=10000 {
-                let mut candidate = name.clone();
-                candidate.push(format!(".copy-{n}"));
-                let p = parent.join(candidate);
+                let p = parent.join(numbered_name(&name, n, true));
                 if fs::symlink_metadata(&p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                 {
                     found = Some(p);
@@ -2072,9 +2089,7 @@ fn receive_symlink(path: &Path, target: &Path, conflict: &str, key: &str) -> Res
                     let parent = chosen.parent().context("no parent")?;
                     let mut found = None;
                     for n in 1..=10000 {
-                        let mut candidate = name.clone();
-                        candidate.push(format!(".copy-{n}"));
-                        let p = parent.join(candidate);
+                        let p = parent.join(numbered_name(&name, n, true));
                         if fs::symlink_metadata(&p)
                             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                         {
@@ -2477,9 +2492,36 @@ mod tests {
         );
         assert_eq!(fs::read(&t).unwrap(), b"abcdef");
         copy_file(&state, &s, &t, "rename", "third").unwrap();
-        assert_eq!(fs::read(d.path().join("target.copy-1")).unwrap(), b"second");
+        assert_eq!(fs::read(d.path().join("target-1")).unwrap(), b"second");
         copy_file(&state, &s, &t, "overwrite", "fourth").unwrap();
         assert_eq!(fs::read(t).unwrap(), b"second");
+    }
+    #[test]
+    fn numbered_names_put_the_number_before_the_extension() {
+        let name = |n: &str, i, split| numbered_name(n.as_ref(), i, split).into_string().unwrap();
+        assert_eq!(name("draft.pdf", 1, true), "draft-1.pdf");
+        assert_eq!(name("draft.pdf", 2, true), "draft-2.pdf");
+        assert_eq!(name("Makefile", 1, true), "Makefile-1");
+        assert_eq!(name(".env", 1, true), ".env-1");
+        assert_eq!(name(".config.toml", 1, true), ".config-1.toml");
+        assert_eq!(name("a.tar.gz", 1, true), "a.tar-1.gz");
+        assert_eq!(name("photos.2024", 1, false), "photos.2024-1");
+        assert_eq!(name("notes", 3, false), "notes-3");
+    }
+    #[test]
+    fn rename_skips_a_taken_numbered_name() {
+        let d = tempdir().unwrap();
+        let state = d.path().join("jobs");
+        fs::create_dir(&state).unwrap();
+        let s = d.path().join("source.pdf");
+        let t = d.path().join("draft.pdf");
+        fs::write(&s, b"new").unwrap();
+        fs::write(&t, b"old").unwrap();
+        fs::write(d.path().join("draft-1.pdf"), b"older").unwrap();
+        let job = copy_file(&state, &s, &t, "rename", "k").unwrap();
+        assert_eq!(job["status"], "complete");
+        assert_eq!(fs::read(d.path().join("draft-2.pdf")).unwrap(), b"new");
+        assert_eq!(fs::read(d.path().join("draft-1.pdf")).unwrap(), b"older");
     }
     #[test]
     fn same_file_and_symlink_rejected() {

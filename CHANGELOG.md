@@ -2,6 +2,27 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.20
+
+Clean names for duplicate files, and a searchable history of past sessions.
+
+### Changes
+- **Copies that would clash get a clean numbered name.** With Rename, a copy or move onto a taken name is now `draft-1.pdf`, then `draft-2.pdf`, instead of `draft.pdf.copy-1`. A name with no extension, a dotfile and a folder get the number at the end (`Makefile-1`, `.env-1`, `photos.2024-1`). A file is copied into a remote device by that device's cx, so a device still on an older cx names the copy the old way until it updates.
+
+### Known
+- Only the last extension is kept apart: `a.tar.gz` becomes `a.tar-1.gz` (an assumed choice).
+
+## v0.8.19
+
+`cx kill` finds a worker on another device by its id, and `cx read` of a shell includes its scrollback.
+
+### Fixes
+- **`cx kill ID` stops a worker you started on another device without `-d`.** Like `cx read`, `send` and `wait`, it finds the device from the exact id or name of a session this terminal started; before, it looked only on this device ("no session … on innovation"). An id or name that names more than one session, on the device it acts on or (without `-d`) on this one, is refused with each listed by id and device; it never picks your own worker over another session of that name. A `cx-…` or `ext-…` argument is matched against ids only, never names, and an empty one is refused. A device that can list terminals outside CX but fails to is refused rather than stopped blind, and so is a kill by name on this device when its scan for outside terminals was cut short. The confirmation and the "stopped" line name the session's id and device (`stop W5 (cx-…) on odyssey · …?`) and say if its process changed since it started. A worker that has ended is forgotten when it is looked up, so its name no longer hides another session.
+- **`cx read` of a shell includes its scrollback.** Output that scrolled off the screen (the first lines of a long command) was missing unless you asked for `--screen --scrollback`; a plain read now shows the last 120 lines down to the prompt (`-n` changes it, up to 500). Every read ends at the prompt, tall panes included; from a device whose cx is older than 0.1.95, or when the history can't be read, it shows the screen alone. Agents still read from their own log. `--json` says whether scrollback came (`"scrollback"`). `--screen --scrollback` now gives the newest lines too (the last 500, or `-n`); it gave the oldest 60 of its window.
+
+### Known
+- A remote device's scan for terminals outside CX can be cut short by its time or process budget without saying so, so `cx kill NAME -d DEVICE` there may not see a same-named outside terminal. On this device such a kill is refused.
+
 ## v0.8.18
 
 Answer a Claude session's question from elsewhere, and `cx wait` on several sessions no longer crashes.

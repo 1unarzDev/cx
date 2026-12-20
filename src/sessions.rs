@@ -5,6 +5,8 @@ mod preview;
 use crate::model::{CreateSession, Device, ProcessIdentity, RunCommand, Session, TerminalIdentity};
 use anyhow::{bail, Context, Result};
 pub use control::watch;
+#[cfg(test)]
+pub(crate) use preview::fake_shell_preview;
 pub use preview::{preview, session_pane_input};
 use sha2::{Digest, Sha256};
 use std::{
@@ -1350,6 +1352,11 @@ fn origin(terminal: &crate::adoption::Terminal) -> crate::model::ExternalOrigin 
     }
 }
 fn external_terminals() -> Vec<crate::adoption::Terminal> {
+    external_scan().0
+}
+/// Terminals started outside CX, and whether the scan finished (it stops at its time
+/// and process budgets).
+fn external_scan() -> (Vec<crate::adoption::Terminal>, bool) {
     // Debug builds are test builds: they list terminals only inside tests/isolate.sh
     // (a pid namespace not the machine's first one, inode 0xEFFFFFFC, whose private
     // /dev/shm holds its marker; a container's own namespace has none), so a fixture
@@ -1358,7 +1365,7 @@ fn external_terminals() -> Vec<crate::adoption::Terminal> {
         .is_ok_and(|ns| ns != std::path::Path::new("pid:[4026531836]"))
         && std::path::Path::new("/dev/shm/cx-isolated").exists();
     if cfg!(debug_assertions) && !private {
-        return vec![];
+        return (vec![], true);
     }
     // This install, and its replaced copies other viewers may still run after an update.
     let mut executables = vec![];
@@ -1402,7 +1409,6 @@ fn external_terminals() -> Vec<crate::adoption::Terminal> {
         unsafe { libc::geteuid() },
         &exclude,
     )
-    .0
 }
 
 /// The session lock; `wait: false` gives up at once when another holder has it.
@@ -1826,9 +1832,14 @@ fn adopted_origins() -> Vec<(u32, String)> {
 /// the `cx sessions` contract and scripts stay unchanged. tmux-held panes are
 /// omitted here: the default server's panes already appear via `list()`.
 pub fn external_list() -> Result<Vec<Session>> {
+    Ok(external_scanned()?.0)
+}
+/// `external_list`, and whether its scan finished: a scan cut short may miss some.
+pub fn external_scanned() -> Result<(Vec<Session>, bool)> {
     let adopted = adopted_origins();
     let mut rows = vec![];
-    for terminal in external_terminals() {
+    let (terminals, complete) = external_scan();
+    for terminal in terminals {
         if terminal.holder.as_ref().is_some_and(|h| h.kind == "tmux") {
             continue;
         }
@@ -1841,7 +1852,7 @@ pub fn external_list() -> Result<Vec<Session>> {
             rows.push(session);
         }
     }
-    Ok(rows)
+    Ok((rows, complete))
 }
 
 /// One managed session by exact id, without listing the others: the session's own row

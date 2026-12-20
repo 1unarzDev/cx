@@ -218,10 +218,10 @@ fn integrated_tree_and_resume() {
         assert_eq!(dispatch(operation).unwrap()["path"], result["path"]);
         assert_eq!(std::fs::read(&link).unwrap(), b"existing");
         assert_eq!(
-            std::fs::read_link(t.path().join("owned-link.copy-1")).unwrap(),
+            std::fs::read_link(t.path().join("owned-link-1")).unwrap(),
             std::path::Path::new("../../external")
         );
-        assert!(!t.path().join("owned-link.copy-2").exists());
+        assert!(!t.path().join("owned-link-2").exists());
         dispatch(model::Operation::ReceiveSymlink {
             path: link.to_str().unwrap().into(),
             target: "external".into(),
@@ -328,11 +328,11 @@ fn integrated_tree_and_resume() {
     copy.key = format!("{}b", "k".repeat(40));
     transfers::worker(&copy).unwrap();
     assert_eq!(
-        std::fs::read(t.path().join("key-collision-destination.copy-1")).unwrap(),
+        std::fs::read(t.path().join("key-collision-destination-1")).unwrap(),
         b"source"
     );
     assert_eq!(
-        std::fs::read(t.path().join("key-collision-destination.copy-2")).unwrap(),
+        std::fs::read(t.path().join("key-collision-destination-2")).unwrap(),
         b"source"
     );
 
@@ -393,7 +393,7 @@ fn integrated_tree_and_resume() {
     transfers::worker(&cut).unwrap();
     assert!(!local_source.exists());
     assert_eq!(
-        std::fs::read(t.path().join("local-move-conflict-target.copy-1")).unwrap(),
+        std::fs::read(t.path().join("local-move-conflict-target-1")).unwrap(),
         b"source bytes"
     );
     #[cfg(unix)]
@@ -450,7 +450,7 @@ fn integrated_tree_and_resume() {
     transfers::worker(&cut).unwrap();
     assert!(!original.exists());
     assert_eq!(
-        std::fs::read(t.path().join("cut-destination.copy-1")).unwrap(),
+        std::fs::read(t.path().join("cut-destination-1")).unwrap(),
         b"to move"
     );
 
@@ -609,7 +609,16 @@ fn symlinks(t: &std::path::Path, spec: &model::TransferSpec, cut: &model::Transf
     own.destination_path = t.to_str().unwrap().into();
     transfers::worker(&own).unwrap();
     assert_eq!(std::fs::read(t.join("own.txt")).unwrap(), b"own");
-    assert_eq!(std::fs::read(t.join("own.txt.copy-1")).unwrap(), b"own");
+    assert_eq!(std::fs::read(t.join("own-1.txt")).unwrap(), b"own");
+    // A folder's dots are part of its name: the number goes at the end.
+    std::fs::create_dir(t.join("album.2024")).unwrap();
+    std::fs::write(t.join("album.2024/a"), b"a").unwrap();
+    let mut folder = own.clone();
+    folder.key = "own-folder-dir".into();
+    folder.source_path = t.join("album.2024").to_str().unwrap().into();
+    transfers::worker(&folder).unwrap();
+    assert_eq!(std::fs::read(t.join("album.2024-1/a")).unwrap(), b"a");
+    assert!(!t.join("album-1.2024").exists());
     own.key = "own-folder-overwrite".into();
     own.conflict = "overwrite".into();
     assert!(transfers::worker(&own).is_err());

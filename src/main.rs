@@ -286,16 +286,17 @@ enum Cmd {
     },
     /// What a session is doing. One you started with --detach: a digest of its agent's
     /// own log (prompts, what it said, tool calls and results; a call still running is
-    /// marked), ending with a cursor. Any other session: its screen as plain text.
+    /// marked), ending with a cursor. Any other session: its screen as plain text (a
+    /// shell's last 120 lines down to its prompt, scrollback included; -n up to 500).
     Read {
         id: String,
-        /// Only the last N entries (screen: lines).
+        /// Only the last N entries (screen: lines; at most 500 with scrollback).
         #[arg(short = 'n', long)]
         lines: Option<usize>,
         /// Read the screen instead of the log.
         #[arg(long)]
         screen: bool,
-        /// With --screen: include up to 500 lines of scrollback.
+        /// With --screen: the last 500 lines (or -n), scrollback included.
         #[arg(long)]
         scrollback: bool,
         /// Only what came after this cursor (the last line of an earlier read).
@@ -416,6 +417,9 @@ enum Cmd {
         now: bool,
     },
     /// Stop a session by id or name: CX-managed, adopted, or an agent terminal outside CX.
+    /// One this terminal started is found on its own device without -d; an id or name
+    /// that names more than one session is refused, with each listed. A `cx-…` or
+    /// `ext-…` argument is an id only, never a name.
     Kill {
         session: String,
         #[arg(short, long)]

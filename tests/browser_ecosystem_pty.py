@@ -84,8 +84,8 @@ for width, height in [(120, 40), (80, 24), (48, 24)]:
             send(b'dj\r'); wait_for(lambda: not (destination/'renamed.txt').exists())
             filter_name('beta'); send(b'x')
             send(b'h'); filter_name('source'); send(b'l'); send(b'p')
-            wait_for(lambda: not (destination/'beta.txt').exists() and (source/'beta.txt.copy-1').exists())
-            assert (source/'beta.txt.copy-1').read_bytes()==b'beta fixture'
+            wait_for(lambda: not (destination/'beta.txt').exists() and (source/'beta-1.txt').exists())
+            assert (source/'beta-1.txt').read_bytes()==b'beta fixture'
             send(b'f\x15\r'); send(b'vjj'); assert 'range' in text(); capture('visual')
             send(b'\x1b'); assert ' range' not in text()
             send(b'd'); capture('delete-scope')

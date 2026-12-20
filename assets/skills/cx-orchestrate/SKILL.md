@@ -56,7 +56,7 @@ cx read W1 --json -n 50            # the same as JSON: entries, cursor, activity
 cx read W1 --screen -n 40          # its screen as plain text (menus, live command output)
 ```
 
-- For a Claude or Codex worker you started, `cx read` reads the agent's own conversation log, not the screen.
+- For a Claude or Codex worker you started, `cx read` reads the agent's own conversation log, not the screen. For a shell, it reads the screen and the scrollback above it (the last 120 lines down to the prompt; `-n` up to 500), so output that scrolled off is still there.
   - The first line is its state and the call still running, e.g. `W1 · claude · running · Bash: cargo test (42s)`.
   - Then one line per entry: `>` a prompt, `•` what it said (the last one in full), `$` a tool call, then `ok`/`error` with its result's first and last lines.
   - A call with no result yet is marked `(running)`.

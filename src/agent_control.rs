@@ -90,23 +90,14 @@ pub fn target(arg: &str, device: Option<String>) -> Result<(Device, String)> {
         Some(_) => Some(crate::device(device.clone())?),
         None => None,
     };
-    let on_device = |o: &Owned| wanted_device.as_ref().is_none_or(|d| d.id == o.device);
-    if let Some(o) = mine.iter().find(|o| o.id == arg && on_device(o)) {
-        return Ok((device_by_id(&o.device)?, o.id.clone()));
-    }
-    if !arg.starts_with("cx-") {
-        let named: Vec<&Owned> = mine
-            .iter()
-            .filter(|o| !o.name.is_empty() && o.name == arg && on_device(o))
-            .collect();
-        match named.as_slice() {
-            [o] => return Ok((device_by_id(&o.device)?, o.id.clone())),
-            [] => {}
-            _ => bail!(
-                "{arg} names {} sessions you started: use its id (`cx sessions`)",
-                named.len()
-            ),
-        }
+    let found = owned_target(
+        &mine,
+        arg,
+        wanted_device.as_ref().map(|d| d.id.as_str()),
+        device_name,
+    )?;
+    if let Some(o) = found {
+        return Ok((started_device(o)?, o.id.clone()));
     }
     Ok((
         wanted_device.unwrap_or_else(store::local_device),
@@ -114,8 +105,153 @@ pub fn target(arg: &str, device: Option<String>) -> Result<(Device, String)> {
     ))
 }
 
+/// A device's name for messages, its id if it is not enrolled.
+fn device_name(id: &str) -> String {
+    let local = store::local_device();
+    store::devices()
+        .unwrap_or_default()
+        .into_iter()
+        .chain([local])
+        .find(|d| d.id == id)
+        .map_or_else(|| id.to_string(), |d| d.name)
+}
+
+/// The device a session this terminal started runs on. A record whose device is no
+/// longer enrolled is forgotten, so it stops shadowing the same name elsewhere.
+fn started_device(o: &Owned) -> Result<Device> {
+    let local = store::local_device();
+    // Without an inventory file every remote device reads as missing: forget nothing.
+    let enrolled = store::state_dir().join("devices.json").exists();
+    if enrolled && o.device != local.id && !store::devices()?.iter().any(|d| d.id == o.device) {
+        forget(&o.device, &o.id);
+        bail!(
+            "{} was started on {}, which is no longer enrolled (forgotten)",
+            started_label(o),
+            crate::ui::safe_label(&o.device)
+        );
+    }
+    device_by_id(&o.device)
+}
+
+/// `W5 (cx-2ce1)`, or the bare id of an unnamed session.
+fn started_label(o: &Owned) -> String {
+    crate::ui::safe_label(&if o.name.is_empty() {
+        o.id.clone()
+    } else {
+        format!("{} ({})", o.name, o.id)
+    })
+}
+
+/// The record of a session this terminal started, with this id on this device.
+pub(crate) fn started(device: &str, id: &str) -> Option<Owned> {
+    let me = caller();
+    owned_list()
+        .ok()?
+        .into_iter()
+        .find(|o| o.owner == me && o.device == device && o.id == id)
+}
+
+/// The error for an id not found on `d`: a session this terminal started there has
+/// ended (its record is forgotten, so it stops shadowing the name); anything else was
+/// never there.
+pub(crate) fn gone(d: &Device, id: &str) -> anyhow::Error {
+    match started(&d.id, id) {
+        Some(o) => {
+            forget(&d.id, id);
+            anyhow::anyhow!(
+                "{} has ended (started here on {})",
+                started_label(&o),
+                crate::ui::safe_label(&d.name)
+            )
+        }
+        None => anyhow::anyhow!(
+            "no session {} on {} (exact ids: `cx sessions`)",
+            crate::ui::safe_label(id),
+            crate::ui::safe_label(&d.name)
+        ),
+    }
+}
+
+/// An argument shaped like a session id (`cx-…` managed, `ext-…` outside CX): matched
+/// against ids only, never a name, so a copied id can't pick a session named like it.
+pub(crate) fn id_shaped(arg: &str) -> bool {
+    arg.starts_with("cx-") || arg.starts_with("ext-")
+}
+
+/// The session among this terminal's own that `arg` names exactly, by id or (not for
+/// id-shaped `cx-`/`ext-` arguments) by name, on `device` when given. `None` when none does; several are
+/// refused with the candidates listed, never picked by order.
+fn owned_target<'a>(
+    mine: &'a [Owned],
+    arg: &str,
+    device: Option<&str>,
+    device_name: impl Fn(&str) -> String,
+) -> Result<Option<&'a Owned>> {
+    let on_device = |o: &&Owned| device.is_none_or(|d| d == o.device);
+    let mut hits: Vec<&Owned> = mine
+        .iter()
+        .filter(on_device)
+        .filter(|o| o.id == arg)
+        .collect();
+    let by_id = !hits.is_empty();
+    if !by_id && !id_shaped(arg) {
+        hits = mine
+            .iter()
+            .filter(on_device)
+            .filter(|o| !o.name.is_empty() && o.name == arg)
+            .collect();
+    }
+    match hits.as_slice() {
+        [] => Ok(None),
+        [o] => Ok(Some(o)),
+        _ => bail!(
+            "{} names {} sessions you started: {} ({})",
+            crate::ui::safe_label(arg),
+            hits.len(),
+            hits.iter()
+                .map(|o| crate::ui::safe_label(&format!("{} on {}", o.id, device_name(&o.device))))
+                .collect::<Vec<_>>()
+                .join(", "),
+            if by_id {
+                "use -d DEVICE"
+            } else {
+                "use -d DEVICE or the id"
+            }
+        ),
+    }
+}
+
 fn owned_list() -> Result<Vec<Owned>> {
     Ok(store::read_state(OWNED, OWNED_LIMIT as u64)?.unwrap_or_default())
+}
+/// Record a session as started by this terminal (tests only).
+#[cfg(test)]
+pub(crate) fn record_owned_for_test(device: &str, id: &str, name: &str) {
+    change_owned(|l| {
+        l.push(Owned {
+            device: device.into(),
+            id: id.into(),
+            provider: "claude".into(),
+            pid: 1,
+            started: "1:2".into(),
+            boot_id: "b".into(),
+            terminal: TerminalIdentity {
+                server_pid: 1,
+                server_start: "9".into(),
+                session_id: "$1".into(),
+                created: "1".into(),
+            },
+            process: None,
+            owner: caller(),
+            name: name.into(),
+            directory: "/p".into(),
+            yolo: false,
+            model: None,
+            effort: None,
+        });
+        Ok(())
+    })
+    .unwrap();
 }
 /// Change the owned list under its lock.
 fn change_owned<T>(f: impl FnOnce(&mut Vec<Owned>) -> Result<T>) -> Result<T> {
@@ -412,7 +548,7 @@ pub fn exit_own(now: bool) -> Result<()> {
 }
 
 /// What changed between the session as owned and as it is now, if anything.
-fn changed(o: &Owned, s: &Session) -> Option<&'static str> {
+pub(crate) fn changed(o: &Owned, s: &Session) -> Option<&'static str> {
     if s.provider != o.provider {
         return Some("its agent");
     }
@@ -1139,7 +1275,9 @@ pub fn read(
 ) -> Result<()> {
     let (d, id) = target(id, device)?;
     let id = id.as_str();
-    let s = find(&d, id)?.with_context(|| format!("no session {id} (exact ids: `cx sessions`)"))?;
+    let Some(s) = find(&d, id)? else {
+        return Err(gone(&d, id));
+    };
     let name = if s.name.is_empty() {
         s.id.clone()
     } else {
@@ -1172,13 +1310,36 @@ pub fn read(
         "--since reads a log, and {id} has none here ({why})"
     );
     require_capability(&d)?;
-    let screen_lines = screen_text(&lines_of(&preview(&d, &s, scrollback)?), lines);
+    let window = shell_read(&s.provider, screen, scrollback, lines);
+    if let (Some(n), Some(asked)) = (window, lines.filter(|&n| n > SHELL_READ_MAX)) {
+        eprintln!("cx: -n {asked} reads at most {n} lines of a screen and its scrollback");
+    }
+    let (screen_lines, with_history) = match window {
+        Some(want) => last_lines(
+            &|scrollback, history_start| {
+                transport::request(
+                    &d,
+                    Operation::SessionPreview {
+                        session: s.clone(),
+                        scrollback,
+                        history_start,
+                    },
+                )
+            },
+            want,
+        )?,
+        None => (
+            screen_text(&lines_of(&preview(&d, &s, scrollback)?), lines),
+            scrollback,
+        ),
+    };
     if json {
         println!(
             "{}",
             serde_json::json!({
                 "id": s.id, "name": s.name, "activity": s.activity,
-                "source": "screen", "why": why, "lines": screen_lines,
+                "source": "screen", "scrollback": with_history, "why": why,
+                "lines": screen_lines,
             })
         );
         return Ok(());
@@ -1196,6 +1357,182 @@ pub fn read(
         println!("{line}");
     }
     Ok(())
+}
+
+/// Lines a plain `cx read` of a shell shows: its screen and the scrollback above it,
+/// so output that scrolled off (a command's first lines) is still read. `-n` may ask
+/// for up to `SHELL_READ_MAX` (the helper's scrollback window).
+const SHELL_READ_LINES: usize = 120;
+const SHELL_READ_MAX: usize = 500;
+
+/// How many of the newest lines (scrollback included) a read keeps, or `None` to read
+/// the screen alone: a plain read of a shell keeps `SHELL_READ_LINES`, `--scrollback`
+/// up to `SHELL_READ_MAX` (`-n` changes either); `--screen`, and an agent's screen
+/// (read when its log can't be), are the screen.
+fn shell_read(
+    provider: &str,
+    screen: bool,
+    scrollback: bool,
+    lines: Option<usize>,
+) -> Option<usize> {
+    let default = if scrollback {
+        SHELL_READ_MAX
+    } else if !screen && provider == "shell" {
+        SHELL_READ_LINES
+    } else {
+        return None;
+    };
+    Some(lines.unwrap_or(default).clamp(1, SHELL_READ_MAX))
+}
+
+/// A styled screen line as plain text: escape sequences dropped.
+fn plain_line(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']' | 'P' | '_' | '^') => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A preview's screen rows as plain text, trailing blank rows dropped: from its
+/// `styled_lines` (the whole screen), else from `lines` (a helper's top 60 rows).
+fn screen_rows(view: &serde_json::Value) -> Vec<String> {
+    let rows = match view["styled_lines"].as_array() {
+        Some(styled) => styled
+            .iter()
+            .map(|l| plain_line(l.as_str().unwrap_or("")))
+            .collect(),
+        None => lines_of(view),
+    };
+    screen_text(&rows, None)
+}
+
+/// What one history page gave.
+enum Page {
+    /// History and screen from one snapshot: the page reached the screen's last row.
+    Whole(Vec<String>),
+    /// The `k` history rows just above the screen already read (checked against it).
+    Above(Vec<String>),
+    /// Output moved the history since the screen was read: read both again.
+    Moved,
+    /// No page to be had (an older helper): the screen alone.
+    None,
+}
+
+/// The `k` history rows above the screen (`screen`, read just before), as the exact
+/// window starting at row `history - k` (`history_start`), from its `styled_lines`:
+/// the helper's plain `lines` keep only the top of a capture. A window that reaches
+/// the screen's end is taken whole, history and screen from one snapshot; one that
+/// stops inside the screen must show the screen read before, or output moved it (a
+/// full `history-limit` scrolls without growing). A window that fails or comes back
+/// cut short (the helper's size limits) is asked again half as long.
+fn history_page(
+    fetch: &dyn Fn(bool, Option<u32>) -> Result<serde_json::Value>,
+    history: u64,
+    k: u64,
+    screen: &[String],
+) -> Page {
+    // At least one screen row in the window, to check it against.
+    let mut k = k.min(SHELL_READ_MAX as u64 - 1);
+    while k > 0 {
+        let start = history - k.min(history);
+        let page = match fetch(true, Some(start as u32)) {
+            Ok(page) => page,
+            // The helper's own size or time bound: half the window may fit. Anything
+            // else (a dropped link) is not asked again.
+            Err(e) if is_size_bound(&e) => {
+                k /= 2;
+                continue;
+            }
+            Err(_) => return Page::None,
+        };
+        if page["line_start"].as_u64() != Some(start) {
+            return Page::None;
+        }
+        if page["history_total"].as_u64() != Some(history) {
+            return Page::Moved;
+        }
+        let Some(styled) = page["styled_lines"].as_array() else {
+            return Page::None;
+        };
+        let lines: Vec<String> = styled
+            .iter()
+            .map(|l| plain_line(l.as_str().unwrap_or("")))
+            .collect();
+        let need = (history - start) as usize;
+        if lines.len() <= need {
+            k /= 2;
+            continue;
+        }
+        let rows = page["rows"].as_u64().unwrap_or(u64::MAX);
+        if start + lines.len() as u64 >= history.saturating_add(rows) {
+            return Page::Whole(lines);
+        }
+        if !screen.starts_with(&screen_text(&lines[need..], None)) {
+            return Page::Moved;
+        }
+        return Page::Above(lines[..need].to_vec());
+    }
+    Page::None
+}
+
+/// Whether a preview failed on the helper's capture bounds (`preview exceeds screen
+/// limit`, `preview timed out`), not on the way there.
+fn is_size_bound(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    text.contains("preview exceeds screen limit") || text.contains("preview timed out")
+}
+
+/// The last `want` lines of a pane, newest last: its screen down to the last row
+/// written, and the history rows above it, and whether history came.
+/// `fetch(scrollback, history_start)` is one preview. Whatever goes wrong with the
+/// history (an older helper that ignores `history_start`, page errors, output that
+/// keeps arriving), the read is the screen alone, never older or repeated lines.
+fn last_lines(
+    fetch: &dyn Fn(bool, Option<u32>) -> Result<serde_json::Value>,
+    want: usize,
+) -> Result<(Vec<String>, bool)> {
+    let mut tries = 0;
+    loop {
+        let view = fetch(false, None)?;
+        let screen = screen_rows(&view);
+        let history = view["history_total"].as_u64().unwrap_or(0);
+        let k = want.saturating_sub(screen.len()) as u64;
+        if history == 0 || k == 0 {
+            return Ok((screen_text(&screen, Some(want)), false));
+        }
+        tries += 1;
+        match history_page(fetch, history, k, &screen) {
+            Page::Whole(lines) => return Ok((screen_text(&lines, Some(want)), true)),
+            Page::Above(mut lines) => {
+                lines.extend(screen);
+                return Ok((screen_text(&lines, Some(want)), true));
+            }
+            Page::Moved if tries < 3 => continue,
+            Page::Moved | Page::None => return Ok((screen_text(&screen, Some(want)), false)),
+        }
+    }
 }
 
 /// Whether a session has settled: not running, and no output for `quiet` seconds
@@ -2417,6 +2754,277 @@ mod tests {
             "pane tree"
         );
         assert!(ancestors().first() == Some(&std::process::id()));
+    }
+
+    /// Ids and names select only exactly, among this terminal's own sessions, on the
+    /// given device when there is one; two that match are refused and both named.
+    #[test]
+    fn a_target_is_an_exact_owned_id_or_name_and_several_refuse() {
+        let s = session(None, None);
+        let at = |device: &str, id: &str, name: &str| Owned {
+            device: device.into(),
+            id: id.into(),
+            name: name.into(),
+            ..owned(&s)
+        };
+        let mine = [
+            at("ody", "cx-2ce1", "W5"),
+            at("ody", "cx-a", "W6"),
+            at("tra", "cx-b", "W6"),
+            at("ody", "cx-same", ""),
+            at("tra", "cx-same", ""),
+        ];
+        let name = |d: &str| format!("<{d}>");
+        let hit = |arg: &str, d: Option<&str>| {
+            owned_target(&mine, arg, d, name)
+                .unwrap()
+                .map(|o| (o.device.clone(), o.id.clone()))
+        };
+        let pair = |d: &str, id: &str| Some((d.to_string(), id.to_string()));
+        assert_eq!(hit("cx-2ce1", None), pair("ody", "cx-2ce1"));
+        assert_eq!(hit("W5", None), pair("ody", "cx-2ce1"));
+        assert_eq!(hit("cx-2ce", None), None, "a prefix is not an id");
+        assert_eq!(hit("w5", None), None);
+        assert_eq!(hit("cx-2ce1", Some("tra")), None);
+        assert_eq!(hit("W6", Some("tra")), pair("tra", "cx-b"));
+        assert_eq!(hit("cx-same", Some("tra")), pair("tra", "cx-same"));
+        // An outside terminal's id copied from the hub never picks a worker named
+        // like it (the terminal may have closed since).
+        let named_ext = [at("ody", "cx-2ce1", "ext-0123456789abcdef")];
+        let found = owned_target(&named_ext, "ext-0123456789abcdef", Some("ody"), name).unwrap();
+        assert!(found.is_none(), "an ext- id matched a worker's name");
+        for arg in ["W6", "cx-same"] {
+            let e = owned_target(&mine, arg, None, name)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(" on <ody>") && e.contains(" on <tra>"), "{e}");
+            // Two sessions with the typed id differ only by device.
+            assert_eq!(e.ends_with("(use -d DEVICE)"), arg == "cx-same", "{e}");
+        }
+    }
+
+    /// A plain read of a shell is its newest lines: the screen down to the prompt and
+    /// the scrollback above it, through the helper's real preview (whose `lines` keep
+    /// the top of a capture). A helper that ignores history pages gives the screen,
+    /// never older lines in its place.
+    #[test]
+    fn a_shell_read_is_the_screen_and_the_scrollback_above_it() {
+        assert_eq!(
+            shell_read("shell", false, false, None),
+            Some(SHELL_READ_LINES)
+        );
+        assert_eq!(shell_read("shell", false, false, Some(7)), Some(7));
+        assert_eq!(
+            shell_read("shell", false, false, Some(9000)),
+            Some(SHELL_READ_MAX)
+        );
+        assert_eq!(shell_read("shell", true, false, None), None);
+        assert_eq!(shell_read("shell", true, true, None), Some(SHELL_READ_MAX));
+        assert_eq!(shell_read("claude", true, true, Some(40)), Some(40));
+        assert_eq!(shell_read("claude", false, false, None), None);
+        assert_eq!(shell_read("codex", false, false, Some(3)), None);
+
+        let mut history: Vec<String> = (0..600).map(|i| format!("old {i}")).collect();
+        history.push("| \x1b[1m0MiB / 24564MiB\x1b[0m |".into());
+        history.extend((0..40).map(|i| format!("gpu {i}")));
+        let screen: Vec<String> = ["$ uptime", " 10:00 up 3 days", "$ "]
+            .into_iter()
+            .map(String::from)
+            .chain((0..21).map(|_| String::new()))
+            .collect();
+        let fake = crate::sessions::fake_shell_preview(history.clone(), screen.clone(), true);
+        let (out, with_history) = last_lines(&fake, SHELL_READ_LINES).unwrap();
+        assert!(with_history);
+        assert_eq!(out.len(), SHELL_READ_LINES, "{out:?}");
+        assert_eq!(out.last().unwrap(), "$", "{out:?}");
+        assert!(out.contains(&"| 0MiB / 24564MiB |".to_string()), "{out:?}");
+        assert!(out.contains(&"$ uptime".to_string()));
+        let (out, _) = last_lines(&fake, 5).unwrap();
+        assert_eq!(
+            out,
+            ["gpu 38", "gpu 39", "$ uptime", " 10:00 up 3 days", "$"]
+        );
+
+        // A short history comes whole.
+        let fake =
+            crate::sessions::fake_shell_preview(history[595..].to_vec(), screen.clone(), true);
+        let (out, _) = last_lines(&fake, SHELL_READ_LINES).unwrap();
+        assert_eq!(out.first().unwrap(), "old 595");
+        assert_eq!(out.last().unwrap(), "$");
+
+        let old = crate::sessions::fake_shell_preview(history, screen, false);
+        let (out, with_history) = last_lines(&old, SHELL_READ_LINES).unwrap();
+        assert!(!with_history);
+        assert_eq!(out, ["$ uptime", " 10:00 up 3 days", "$"]);
+    }
+
+    /// A pane taller than the helper's 60 `lines` still reads down to its prompt: with
+    /// `-n` under its height, with no history, on an old helper.
+    #[test]
+    fn a_tall_pane_reads_down_to_its_prompt() {
+        use crate::sessions::fake_shell_preview as fake;
+        let tall: Vec<String> = (0..79)
+            .map(|i| format!("row {i}"))
+            .chain(["$ PROMPT".to_string()])
+            .collect();
+        let history: Vec<String> = (0..300).map(|i| format!("old {i}")).collect();
+        let cases = [
+            (fake(history.clone(), tall.clone(), true), 40, 40),
+            (fake(history.clone(), tall.clone(), true), 120, 120),
+            (fake(vec![], tall.clone(), true), 120, 80),
+            (fake(history.clone(), tall.clone(), false), 120, 80),
+        ];
+        for (fetch, want, len) in &cases {
+            let (out, _) = last_lines(fetch, *want).unwrap();
+            assert_eq!(
+                (out.len(), out.last().unwrap().as_str()),
+                (*len, "$ PROMPT")
+            );
+        }
+    }
+
+    /// `--scrollback` gives its full count with blank rows under the prompt.
+    #[test]
+    fn a_scrollback_read_gives_its_count_below_a_short_screen() {
+        use crate::sessions::fake_shell_preview as fake;
+
+        let history: Vec<String> = (0..900).map(|i| format!("old {i}")).collect();
+        let short: Vec<String> = ["$ clear", "$ "]
+            .into_iter()
+            .map(String::from)
+            .chain((0..22).map(|_| String::new()))
+            .collect();
+        let fetch = fake(history.clone(), short.clone(), true);
+        let (out, with_history) = last_lines(&fetch, SHELL_READ_MAX).unwrap();
+        assert!(with_history);
+        assert_eq!(out.len(), SHELL_READ_MAX);
+        assert_eq!(out[0], "old 402");
+        assert_eq!(out.last().unwrap(), "$");
+    }
+
+    /// Output arriving between the screen read and the history page: a history that
+    /// grew is read again; one at its limit (same size, content moved) never repeats
+    /// or drops rows.
+    #[test]
+    fn history_that_moves_between_reads_is_never_joined_wrong() {
+        use crate::sessions::fake_shell_preview as fake;
+        let rows = |from: usize, to: usize| -> Vec<String> {
+            (from..to).map(|i| format!("L{i}")).collect()
+        };
+        let calls = std::cell::Cell::new(0);
+        let a = fake(rows(0, 600), rows(600, 624), true);
+        let b = fake(rows(0, 610), rows(610, 634), true);
+        let grows = |scrollback: bool, start: Option<u32>| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                a(scrollback, start)
+            } else {
+                b(scrollback, start)
+            }
+        };
+        let (out, with_history) = last_lines(&grows, SHELL_READ_LINES).unwrap();
+        assert!(with_history);
+        assert_eq!(out.first().unwrap(), "L514");
+        assert_eq!(out.last().unwrap(), "L633");
+
+        // Blank rows under the prompt make the page stop inside the screen, where it is
+        // checked against the screen read before.
+        let screen = |from: usize, written: usize| -> Vec<String> {
+            rows(from, from + written)
+                .into_iter()
+                .chain((written..24).map(|_| String::new()))
+                .collect()
+        };
+        for (want, written) in [
+            (SHELL_READ_LINES, 24),
+            (SHELL_READ_MAX, 24),
+            (SHELL_READ_MAX, 5),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let a = fake(rows(0, 2000), screen(2000, written), true);
+            let b = fake(rows(10, 2010), screen(2010, written), true);
+            let scrolls = |scrollback: bool, start: Option<u32>| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    a(scrollback, start)
+                } else {
+                    b(scrollback, start)
+                }
+            };
+            let (out, with_history) = last_lines(&scrolls, want).unwrap();
+            assert!(
+                with_history && out.len() == want.min(2000 + written),
+                "{out:?}"
+            );
+            let mut seen = std::collections::HashSet::new();
+            assert!(out.iter().all(|l| seen.insert(l.clone())), "{out:?}");
+            for pair in out.windows(2) {
+                let n = |l: &str| l[1..].parse::<u32>().unwrap();
+                assert_eq!(n(&pair[1]), n(&pair[0]) + 1, "{out:?}");
+            }
+        }
+    }
+
+    /// A history page that fails is asked again half as long before the screen alone.
+    #[test]
+    fn a_failing_history_page_is_halved_first() {
+        use crate::sessions::fake_shell_preview as fake;
+        let history: Vec<String> = (0..900).map(|i| format!("old {i}")).collect();
+        let screen: Vec<String> = (0..24).map(|i| format!("row {i}")).collect();
+        let inner = fake(history, screen, true);
+        let big_fails = |scrollback: bool, start: Option<u32>| {
+            anyhow::ensure!(
+                start.is_none_or(|s| s >= 850),
+                "preview exceeds screen limit"
+            );
+            inner(scrollback, start)
+        };
+        let (out, with_history) = last_lines(&big_fails, SHELL_READ_LINES).unwrap();
+        assert!(with_history);
+        assert_eq!(out.len(), 24 + 48);
+        assert_eq!(out.first().unwrap(), "old 852");
+    }
+
+    /// A history page lost on the way (not the helper's size bound) is not asked
+    /// again: the screen comes at once.
+    #[test]
+    fn a_dropped_link_reads_the_screen_after_one_page() {
+        use crate::sessions::fake_shell_preview as fake;
+        let history: Vec<String> = (0..900).map(|i| format!("old {i}")).collect();
+        let screen: Vec<String> = (0..24).map(|i| format!("row {i}")).collect();
+        let inner = fake(history, screen, true);
+        let pages = std::cell::Cell::new(0);
+        let dropped = |scrollback: bool, start: Option<u32>| {
+            if scrollback {
+                pages.set(pages.get() + 1);
+                anyhow::bail!("connection lost");
+            }
+            inner(scrollback, start)
+        };
+        let (out, with_history) = last_lines(&dropped, SHELL_READ_LINES).unwrap();
+        assert!(!with_history);
+        assert_eq!(out.len(), 24);
+        assert_eq!(pages.get(), 1);
+    }
+
+    /// A failed history page leaves the screen already read.
+    #[test]
+    fn a_failed_history_page_reads_the_screen() {
+        use crate::sessions::fake_shell_preview as fake;
+        let history: Vec<String> = (0..900).map(|i| format!("old {i}")).collect();
+        let short: Vec<String> = ["$ clear", "$ "]
+            .into_iter()
+            .map(String::from)
+            .chain((0..22).map(|_| String::new()))
+            .collect();
+        let inner = fake(history, short, true);
+        let failing = |scrollback: bool, start: Option<u32>| {
+            anyhow::ensure!(!scrollback, "preview exceeds screen limit");
+            inner(scrollback, start)
+        };
+        let (out, with_history) = last_lines(&failing, SHELL_READ_LINES).unwrap();
+        assert!(!with_history);
+        assert_eq!(out, ["$ clear", "$"]);
     }
 
     fn session(activity: Option<&str>, idle: Option<u64>) -> Session {

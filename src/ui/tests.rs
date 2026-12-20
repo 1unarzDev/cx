@@ -1854,7 +1854,7 @@ fn update_menu_and_notices_identify_the_running_binary() {
 #[test]
 fn long_failed_transfer_details_scroll_and_modal_keys_own_footer() {
     let (mut a, _rx) = file_app();
-    let destination = format!("/output/{}/recording.copy-1", "long-path/".repeat(30));
+    let destination = format!("/output/{}/recording-1", "long-path/".repeat(30));
     a.jobs.insert(0, serde_json::json!({"jobs":[{"key":"fixture","status":"failed","error":"Disk full · free space then retry","route":"fixture route","source_host":"tester@workstation","destination_host":"bob@laptop","source_display":format!("/source/{}", "nested/".repeat(30)),"actual_destinations":[destination]}]}));
     a.dialog = Some(Dialog::Jobs);
     for width in [48, 80] {
@@ -1867,7 +1867,7 @@ fn long_failed_transfer_details_scroll_and_modal_keys_own_footer() {
             .contains("Copy / cut"));
         let mut reached = false;
         for _ in 0..30 {
-            if capture_app(&a, width).contains("recording.copy-1") {
+            if capture_app(&a, width).contains("recording-1") {
                 reached = true;
                 break;
             }

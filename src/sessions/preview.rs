@@ -472,6 +472,52 @@ mod tests {
         assert!(bounded(cmd).is_err());
     }
 }
+/// A preview as the helper builds it (`preview_with`, its real cut of `lines` and
+/// `styled_lines`) of a shell pane holding `history` above `screen`, over a fake tmux.
+/// `pages`: whether the helper reads `history_start` (0.1.95 and later).
+#[cfg(test)]
+pub(crate) fn fake_shell_preview(
+    history: Vec<String>,
+    screen: Vec<String>,
+    pages: bool,
+) -> impl Fn(bool, Option<u32>) -> Result<serde_json::Value> {
+    let pid = std::process::id();
+    let session: Session = serde_json::from_value(serde_json::json!({
+        "id": "w5", "name": "W5", "directory": "/", "provider": "shell", "host": "h",
+        "account": "a", "pid": 1, "started": "1:2", "boot_id": identity().2,
+        "external": false,
+        "terminal": {"server_pid": pid, "server_start": process_start_ticks(pid).unwrap(),
+                     "session_id": "$3", "created": "100"},
+    }))
+    .unwrap();
+    move |scrollback, history_start| {
+        let run = |args: &[&str]| -> Result<String> {
+            match args {
+                ["display-message", "-p", "-t", "$3", _] => {
+                    Ok(format!("$3\t42\t100\t%7\t0\t{pid}\t1\t1\t0\n"))
+                }
+                ["display-message", "-p", "-t", "%7", _] => Ok(format!(
+                    "80 {} 0 {} 1 0 0 {} 0 0 0\n",
+                    screen.len(),
+                    screen.len() - 1,
+                    history.len()
+                )),
+                ["capture-pane", .., "-S", from, "-E", to] => {
+                    let base = history.len() as i64;
+                    let from = (base + from.parse::<i64>()?) as usize;
+                    let to = (base + to.parse::<i64>()?) as usize;
+                    Ok(history.iter().chain(&screen).collect::<Vec<_>>()[from..=to]
+                        .iter()
+                        .map(|l| format!("{l}\n"))
+                        .collect())
+                }
+                _ => anyhow::bail!("not faked"),
+            }
+        };
+        preview_with(&run, &session, scrollback, history_start.filter(|_| pages))
+    }
+}
+
 #[cfg(test)]
 mod input_tests {
     #[test]

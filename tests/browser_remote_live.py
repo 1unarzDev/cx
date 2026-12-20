@@ -52,7 +52,7 @@ try:
         assert first['copied']==1
         second=copy(source,remote_dir,dst=alias)
         remote_file=second['actual_destinations'][0]
-        assert remote_file.endswith('.copy-1'),second
+        assert remote_file.endswith("α-1.bin"),second
         remote_info=rpc({'op':'file_info','args':{'path':remote_file}},True)
         chunk=rpc({'op':'read_chunk','args':{'path':remote_file,'offset':0,'limit':len(content),'identity':remote_info['identity']}},True)
         import base64

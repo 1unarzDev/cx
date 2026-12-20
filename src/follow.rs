@@ -216,6 +216,12 @@ impl Replacing {
         let name = name.trim();
         crate::sessions::valid_session_name(name).then(|| name.to_owned())
     }
+    /// Whether the old session is a named worker (started with `-n`, or a successor of
+    /// one), as this device's record of it says: its successor is one too. Nothing else
+    /// about the old session (its name) makes the successor named.
+    pub fn named(&self) -> bool {
+        crate::agent_control::named_worker(&crate::store::local_device().id, &self.old.id)
+    }
     /// The new session `s` on `d` takes this one's place, in this order: it is made
     /// ready (its startup questions answered), it is marked as the successor, this
     /// session is marked and its viewers move, and only then is `first` typed into it.

@@ -191,9 +191,30 @@ def solo_case(D):
     check('and marks the old session', bool((session(solo) or {}).get('successor')))
     check('then types the first prompt', res.get('prompted') is True and until(
         lambda: 'PROMPTED-42' in tm('capture-pane', '-p', '-t', f"={res['id']}:"), 10))
+    # Named (-n): any of the user's terminals may send to it; its successor is named too.
+    check('the successor of a named worker is named', registry(res.get('id')).get('named') is True,
+          str(registry(res.get('id'))))
     for sid, args in ((res.get('id'), D), (solo, [])):
         if sid:
             cx('kill', sid, '--yes', *args)
+    # A session the user named, but not with -n (cx new --name, like a rename in cx): its
+    # successor takes the name and is not named, so it stays owner-only.
+    boss = json.loads(cx('new', '--directory', str(proj), '--name', 'boss').stdout)['id']
+    started(boss)
+    said = inside(boss, f'{CX} shell --detach --replace {" ".join(D)}', tmp / 'boss.out')
+    res = last_json(said)
+    rec = registry(res.get('id'))
+    check('a successor takes a name given later', res.get('moved') is True and res.get('name') == 'boss', said)
+    check('but is not named by it', rec and rec.get('named') is False, str(rec))
+    for sid, args in ((res.get('id'), D), (boss, [])):
+        if sid:
+            cx('kill', sid, '--yes', *args)
+
+
+def registry(sid):
+    path = home / '.local/state/cx/agent-sessions.json'
+    rows = json.loads(path.read_text()) if path.exists() else []
+    return next((o for o in rows if o['id'] == sid), {})
 
 
 def main():
@@ -301,8 +322,10 @@ def main():
         check('--replace says how many workers passed', res.get('workers') == 1, str(res))
         said = inside(b, f'{CX} send w1 "echo FROM-B"', tmp / 'send-b.out')
         check("the successor drives A's worker", 'DONE-0' in said, said)
-        said = inside(a, f'{CX} send w1 "echo FROM-A"', tmp / 'send-a.out')
-        check('A no longer does', 'DONE-1' in said and 'not started with --detach here' in said, said)
+        # w1 is named (-n), so A may still send to it as any terminal may, but A no
+        # longer owns it: what only its starter may do is refused.
+        said = inside(a, f'{CX} handoff w1', tmp / 'send-a.out')
+        check('A no longer owns it', 'DONE-1' in said and 'only that terminal may do this' in said, said)
     # Ending itself: refused where it has not handed off, A only where it has.
     said = inside(b, f'{CX} exit', tmp / 'exit-b.out')
     check('cx exit in a session that has not handed off is refused', 'has not' in said

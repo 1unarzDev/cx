@@ -77,6 +77,7 @@ while IFS= read -r line; do
     /clear) SID=$(cat /proc/sys/kernel/random/uuid); echo "(no content)";;
     /new) echo "codex-like";;
     /compact*) sleep 2; echo "Compacted: ${line#/compact}";;
+    slow*) sleep 6; echo "GOT: $line";;
     "Write a handoff document to "*) p=${line#Write a handoff document to }; p=${p%% for a fresh*}
        sleep 1; printf '# handoff\nnext: finish\n' > "$p"; echo DONE;;
     "Read "*) echo "READING ${line#Read }";;
@@ -208,8 +209,17 @@ def local():
     check('never the unowned one with that name', 'BYNAME-7' not in screen(decoy['id']))
     refused('the name of an unowned session', ['send', 'user-orchestrator', 'echo MARK-3'],
             'not started with --detach', 'MARK-3')
-    refused('another terminal than the starter', ['send', wid, 'echo MARK-4'], 'only that terminal',
-            'MARK-4', extra={'TMUX': f'{SOCKET},1,9', 'TMUX_PANE': '%99'})
+    # Another terminal than the starter: a named worker (-n) takes its input; an unnamed
+    # one is the starter's only.
+    elsewhere = {'TMUX': f'{SOCKET},1,9', 'TMUX_PANE': '%99'}
+    r = cx('send', wid, 'echo PEER-$((5+5))', extra=elsewhere)
+    check('another terminal drives a named worker', r.returncode == 0
+          and until(lambda: 'PEER-10' in screen(wid)), r.stderr + screen(wid))
+    r = cx('send', 'worker-w', 'echo PEERNAME-$((6+5))', extra=elsewhere)
+    check('by its name too', r.returncode == 0
+          and until(lambda: 'PEERNAME-11' in screen(wid)), r.stderr + screen(wid))
+    refused('another terminal than the starter (unnamed)', ['send', v['id'], 'echo MARK-4'],
+            'owner-only', 'MARK-4', extra=elsewhere)
     refused('clear on a shell', ['clear', wid, '--discard'], 'not an agent', 'MARK-none')
     r = cx('clear', wid)
     check('clear needs --handoff or --discard', r.returncode != 0 and '--handoff' in r.stderr, r.stderr)
@@ -347,7 +357,7 @@ def local():
 
     handoff = tmp / 'handoff.md'
     handoff.write_text('# task\ndo the thing\n')
-    c = detach('claude', '--detach', '--handoff', str(handoff))
+    c = detach('claude', '--detach', '-n', 'cw', '--handoff', str(handoff))
     cid = c['id']
     check('detach --handoff types the read prompt',
           until(lambda: f'READING {handoff} and continue from it.' in screen(cid), 30), screen(cid))
@@ -357,10 +367,25 @@ def local():
     check('its conversation id is seen', until(lambda: native() is not None), str(session(cid)))
     pipe_all()
 
-    # Busy: context changes are refused.
-    cx('send', cid, 'busy-for-a-moment')
+    # Busy: context changes are refused, from another terminal too (it is named).
+    cx('send', cid, 'slow-for-a-moment')
     r = cx('clear', cid, '--discard')
     check('clear while it works is refused', r.returncode != 0 and 'needs it idle' in r.stderr, r.stderr)
+    r = cx('clear', cid, '--discard', extra=elsewhere)
+    check('so is a clear from another terminal', r.returncode != 0 and 'needs it idle' in r.stderr, r.stderr)
+    r = cx('compact', cid, 'PEER-BUSY', extra=elsewhere)
+    check('and a compact from another terminal', r.returncode != 0 and 'needs it idle' in r.stderr, r.stderr)
+    cx('wait', cid, '--timeout', '20')
+    check('nothing typed while it was busy', nowhere('/clear') and nowhere('PEER-BUSY'))
+    # Of a named worker another terminal may send, clear and compact; never hand off
+    # (or move, see remote(), or anything else).
+    r = cx('handoff', cid, '--out', str(tmp / 'peer.md'), extra=elsewhere, timeout=120)
+    check('handoff from another terminal is refused', r.returncode != 0
+          and 'only that terminal may do this' in r.stderr and not (tmp / 'peer.md').exists(), r.stderr)
+    check('and no handoff was asked for', nowhere('Write a handoff document'))
+    r = cx('compact', cid, 'PEER', 'FOCUS', extra=elsewhere, timeout=120)
+    check('compact from another terminal', r.returncode == 0 and 'Compacted:  PEER FOCUS' in screen(cid),
+          r.stdout + r.stderr + screen(cid))
     cx('wait', cid, '--timeout', '20')
     empty = tmp / 'empty.md'
     empty.write_text('')
@@ -584,8 +609,14 @@ def remote():
     check('sync needs one side on a device', r.returncode != 0 and 'DEVICE:PATH' in r.stderr, r.stderr)
 
     # cx move: a local worker continues on the device; the old one stops only after.
+    elsewhere = {'TMUX': f'{SOCKET},1,9', 'TMUX_PANE': '%99'}
     m = detach('claude', '--detach', '-n', 'mover', '--prompt', 'start MOVE-1')
     cx('wait', m['id'], '--timeout', '20')
+    pipe_all()
+    r = cx('move', 'mover', '--to', 'fixture', '--dir', str(proj), extra=elsewhere, timeout=120)
+    check('move of a named worker from another terminal is refused', r.returncode != 0
+          and 'only that terminal may do this' in r.stderr and session(m['id']) is not None, r.stdout + r.stderr)
+    check('and no handoff was asked for', 'Write a handoff' not in screen(m['id']), screen(m['id']))
     r = cx('move', 'mover', '--to', 'fixture', '--dir', str(proj), timeout=300)
     steps = [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
     names = [s.get('step') for s in steps]
@@ -595,8 +626,29 @@ def remote():
     check('the new one keeps the name and reads the handoff', new.get('name') == 'mover' and until(
         lambda: 'READING /tmp/cx-in-' in cx('read', new['id'], *D).stdout, 30), str(new))
     check('the old one is stopped', session(m['id']) is None)
+    reg = {o['id']: o for o in json.loads(REGISTRY.read_text())}
+    check('and the new one is still named', reg.get(new.get('id'), {}).get('named') is True, str(reg))
+    # Another terminal reaches it by bare id, as by name, with no -d.
+    r = cx('send', new.get('id', 'none'), 'PEER-MOVED-ID', extra=elsewhere)
+    check('a moved named worker takes a send from another terminal by id', r.returncode == 0 and until(
+        lambda: 'GOT: PEER-MOVED-ID' in cx('read', new['id'], *D).stdout), r.stderr)
     if new.get('id'):
         cx('kill', new['id'], '--yes', *D)
+    # An unnamed worker moved stays unnamed: its derived name is not passed as -n.
+    u = detach('claude', '--detach', '--prompt', 'start MOVE-2')
+    cx('wait', u['id'], '--timeout', '20')
+    r = cx('move', u['id'], '--to', 'fixture', '--dir', str(proj), timeout=300)
+    steps = [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
+    moved = next((s for s in steps if s.get('step') == 'started'), {})
+    check('an unnamed worker moves', r.returncode == 0 and moved.get('id'), r.stdout + r.stderr)
+    reg = {o['id']: o for o in json.loads(REGISTRY.read_text())}
+    check('and stays unnamed', reg.get(moved.get('id'), {}).get('named') is False, str(reg))
+    pipe_all()
+    r = cx('send', moved.get('id', 'none'), 'PEER-UNNAMED', *D, extra=elsewhere)
+    check('another terminal still cannot send to it', r.returncode != 0 and 'owner-only' in r.stderr, r.stderr)
+    check('nothing reached it', nowhere('PEER-UNNAMED'))
+    if moved.get('id'):
+        cx('kill', moved['id'], '--yes', *D)
 
 
 try:

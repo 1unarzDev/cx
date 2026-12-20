@@ -428,11 +428,11 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Span::raw(query.clone()),
         Span::styled(
             if panel.query.is_empty() {
-                "what do you remember? words, a host, in:folder, has:question, 12-16"
+                "search sessions: words, a host, in:folder, has:question, 12-16"
             } else {
                 ""
             },
-            faint(),
+            muted(),
         ),
     ]);
     frame.render_widget(
@@ -556,14 +556,14 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
         };
         lines.push(Line::from(vec![
             Span::raw("  "),
-            Span::styled(fit(&safe_label(&detail), width.saturating_sub(2)), faint()),
+            Span::styled(fit(&safe_label(&detail), width.saturating_sub(2)), muted()),
         ]));
         lines.push(Line::default());
     }
     frame.render_widget(Paragraph::new(lines), list);
     let keys = "Enter resume · ↑↓ move · Ctrl+U clear · Esc back";
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(keys, faint()))),
+        Paragraph::new(Line::from(Span::styled(keys, muted()))),
         Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
     );
 }

@@ -27,6 +27,7 @@ cx shell  --detach DIR -n tests --prompt "make test"     # a shell; the command 
 ```
 
 - `-n NAME` names the worker after its job: 1-64 characters, no quotes. It shows in `cx sessions` and the UI, and Claude uses it as its own session name.
+- A worker started with `-n` can be sent to, cleared and compacted by any of the user's sessions on the device that started it (by id or name), not only by the one that started it, so a peer or your successor can drive it. Handoff, move and the rest stay its starter's. An unnamed one stays its starter's entirely; a name given later does not make it named.
 - `-m MODEL` and `-e EFFORT` set the model and reasoning effort for **this session only**. Never send `/model` to a worker, because that rewrites the user's global default. Pick the model to fit the task: a cheaper or faster one for mechanical or review work, and the strongest one for design and hard debugging.
 - Workers you detach run without permission prompts (bypass mode). Pass `--normal` only when the user wants a worker to ask before acting.
 - cx answers the agent's own startup questions itself (folder trust, the bypass confirmation, theme, notices), then types the prompt. It never answers a sign-in. That comes back as `"error"`, and you tell the user to log in on that device.
@@ -220,7 +221,8 @@ cx kill W1 --yes     # only one you started
 
 Each refusal sends nothing. Don't work around one with tmux or a different id:
 
-- **"was not started with --detach here"** or **"only that terminal drives it"**: it isn't yours. Leave it alone.
+- **"was not started with --detach here"** or **"only that terminal drives it"**: it isn't yours (an unnamed worker is owner-only). Leave it alone.
+- **"only that terminal may do this to it"**: a named worker someone else started. You may send to, clear or compact it, nothing more.
 - **"changed since it started"**: `cx read` it, tell the user, and start a fresh worker if needed.
 - **"is this terminal itself"**: you targeted yourself.
 - **"needs it idle"** or (from `cx resume`) **"is busy"**: `cx wait`, then retry.

@@ -183,6 +183,11 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
         name.is_empty() || crate::sessions::valid_session_name(&name),
         "--name takes 1-64 characters without control characters or quotes"
     );
+    // Named (any of this user's terminals may send to, clear or compact it) only when this
+    // launch was given -n, or it replaces a session that was itself named that way: a name
+    // carried over (a rename, `cx new --name`, a derived label) never makes it one.
+    let named = a.name.as_deref().is_some_and(|n| !n.is_empty())
+        || replacing.as_ref().is_some_and(|r| r.named());
     let folder = directory(&d, a.dir.as_deref())?;
     let claude_account = if provider == crate::model::CLAUDE.id {
         claude_account(&d, &folder, a.account.as_deref(), !a.detach)?
@@ -283,6 +288,7 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
         &session,
         &crate::agent_control::Launch {
             yolo,
+            named,
             model: a.model.clone(),
             effort: a.effort.clone(),
         },

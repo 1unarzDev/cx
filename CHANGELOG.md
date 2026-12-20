@@ -2,6 +2,17 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.22
+
+Named workers take input from any of your sessions.
+
+### Features
+- **Named workers take input from any of your sessions.** `cx send`, `cx clear` and `cx compact` reach a session started with `--detach -n NAME` from any terminal of the same user on the device that started it, by id or by name, not only from the terminal that started it, so a peer or a successor can drive it. The input checks are unchanged: never the caller's own terminal, never over someone's typing or draft, clear and compact only when idle. Only `-n` at launch makes a worker named (a successor from `--replace` or `cx move` keeps what it replaces had; a name given later does not count). An unnamed worker stays owner-only, as do handoff and move of any worker; workers started before this release count as unnamed.
+
+
+### Changes
+- History: each row's second line and the key hints use the readable secondary colour instead of the faint one, and the empty search box reads "search sessions: …".
+
 ## v0.8.21
 
 A prompt cx types is no longer left unsent on a loaded machine.

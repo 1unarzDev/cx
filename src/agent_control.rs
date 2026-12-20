@@ -3,7 +3,8 @@
 //!
 //! Writes reach only a session this caller started with `--detach` (the owned list in
 //! `agent-sessions.json`), by exact id, still the terminal and process it was when it
-//! started, and never the caller's own terminal. Reads and waits take any managed
+//! started, and never the caller's own terminal; `cx send|clear|compact` also reach a
+//! named worker (`-n`) that another of this user's terminals started. Reads and waits take any managed
 //! session by exact id. Input is never retried; a lost reply is resolved by `cx read`.
 use crate::model::{Device, Operation, Session, TerminalIdentity};
 use crate::{store, transport};
@@ -49,6 +50,9 @@ pub struct Owned {
     /// owner can address it by name.
     #[serde(default)]
     pub name: String,
+    /// Started with `-n`: any of this user's terminals may send to, clear or compact it.
+    #[serde(default)]
+    pub named: bool,
     #[serde(default)]
     pub directory: String,
     #[serde(default)]
@@ -63,6 +67,8 @@ pub struct Owned {
 #[derive(Clone, Debug, Default)]
 pub struct Launch {
     pub yolo: bool,
+    /// Started with `-n NAME`.
+    pub named: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
 }
@@ -77,9 +83,11 @@ fn device_by_id(id: &str) -> Result<Device> {
 }
 
 /// What a command's ID argument names: an exact session id (on `-d DEVICE`, else this
-/// device, unless this terminal owns it elsewhere), or the name of a session this
-/// terminal started with `--detach`. Names select only among those, and only when
-/// exactly one has it; a name never picks anyone else's session.
+/// device, unless this terminal owns it, or it is a named worker, elsewhere), or the name
+/// of a session this terminal started with `--detach`, else of a named worker (`-n`) any
+/// of this user's terminals started. Names select only among those, and only when exactly
+/// one has it; a name never picks a session nobody started with `--detach`, nor an
+/// unnamed one another terminal started. Which commands then take it is `checked`'s.
 pub fn target(arg: &str, device: Option<String>) -> Result<(Device, String)> {
     let me = caller();
     let mine: Vec<Owned> = owned_list()?
@@ -98,6 +106,27 @@ pub fn target(arg: &str, device: Option<String>) -> Result<(Device, String)> {
     )?;
     if let Some(o) = found {
         return Ok((started_device(o)?, o.id.clone()));
+    }
+    // Else a named worker (`-n`) another of this user's terminals started: by its exact
+    // id, or (not for id-shaped arguments) by its name when exactly one has it.
+    let on_device = |o: &Owned| wanted_device.as_ref().is_none_or(|d| d.id == o.device);
+    let all = owned_list()?;
+    if let Some(o) = all.iter().find(|o| o.named && o.id == arg && on_device(o)) {
+        return Ok((device_by_id(&o.device)?, o.id.clone()));
+    }
+    if !id_shaped(arg) {
+        let workers: Vec<&Owned> = all
+            .iter()
+            .filter(|o| o.named && !o.name.is_empty() && o.name == arg && on_device(o))
+            .collect();
+        match workers.as_slice() {
+            [o] => return Ok((device_by_id(&o.device)?, o.id.clone())),
+            [] => {}
+            _ => bail!(
+                "{arg} names {} workers: use its id (`cx sessions`)",
+                workers.len()
+            ),
+        }
     }
     Ok((
         wanted_device.unwrap_or_else(store::local_device),
@@ -221,6 +250,14 @@ fn owned_target<'a>(
     }
 }
 
+/// Whether this device's records hold `id` on device `device` as a named worker.
+pub fn named_worker(device: &str, id: &str) -> bool {
+    owned_list().is_ok_and(|l| {
+        l.iter()
+            .any(|o| o.device == device && o.id == id && o.named)
+    })
+}
+
 fn owned_list() -> Result<Vec<Owned>> {
     Ok(store::read_state(OWNED, OWNED_LIMIT as u64)?.unwrap_or_default())
 }
@@ -244,6 +281,7 @@ pub(crate) fn record_owned_for_test(device: &str, id: &str, name: &str) {
             process: None,
             owner: caller(),
             name: name.into(),
+            named: false,
             directory: "/p".into(),
             yolo: false,
             model: None,
@@ -591,6 +629,35 @@ fn label(s: &Session) -> String {
 /// A session this caller may write to, as it is now. Refuses
 /// anything not started by this caller with `--detach`, or changed since.
 fn checked(d: &Device, id: &str) -> Result<Session> {
+    checked_as(d, id, false)
+}
+/// `checked`, but a named worker (`-n`) is also any of this user's terminals' to drive
+/// (`cx send|clear|compact`); the input checks (`deliver`, `require_idle`) are the same.
+fn checked_worker(d: &Device, id: &str) -> Result<Session> {
+    checked_as(d, id, true)
+}
+/// Whether `caller` may write to `o`: its starter, or anyone of this user for a named
+/// worker when `workers`.
+fn may_drive(o: &Owned, caller: Option<&str>, workers: bool) -> Result<()> {
+    if o.owner.as_deref() == caller || (workers && o.named) {
+        return Ok(());
+    }
+    if o.named {
+        bail!(
+            "{} was started from {}; only that terminal may do this to it (any of your \
+             sessions may send to, clear or compact a named worker)",
+            o.id,
+            o.owner.as_deref().unwrap_or("outside tmux")
+        );
+    }
+    bail!(
+        "{} was started from {}; only that terminal drives it (owner-only: named workers, \
+         started with -n NAME, can be driven by any of your sessions)",
+        o.id,
+        o.owner.as_deref().unwrap_or("outside tmux")
+    )
+}
+fn checked_as(d: &Device, id: &str, workers: bool) -> Result<Session> {
     let owned = owned_list()?
         .into_iter()
         .find(|o| o.device == d.id && o.id == id)
@@ -600,12 +667,7 @@ fn checked(d: &Device, id: &str) -> Result<Session> {
                  started for this (attach to type into others yourself)"
             )
         })?;
-    if owned.owner != caller() {
-        bail!(
-            "{id} was started from {}; only that terminal drives it",
-            owned.owner.as_deref().unwrap_or("outside tmux")
-        );
-    }
+    may_drive(&owned, caller().as_deref(), workers)?;
     let Some(s) = find(d, id)? else {
         forget(&d.id, id);
         bail!("{id} has ended");
@@ -943,7 +1005,14 @@ pub fn send(
         }
     };
     let enter = text.is_some() && !no_enter;
-    let s = checked(&d, id)?;
+    // --force skips the draft and typing checks, so it stays the starter's even for a
+    // named worker: another terminal never types over someone's draft.
+    let s = if force {
+        checked(&d, id)
+            .map_err(|e| e.context("--force is only for the terminal that started it"))?
+    } else {
+        checked_worker(&d, id)?
+    };
     let sent = deliver(
         &d,
         &s,
@@ -1986,7 +2055,7 @@ pub fn clear(
     let (d, id) = target(id, device)?;
     let id = id.as_str();
     require_capability(&d)?;
-    let s = checked(&d, id)?;
+    let s = checked_worker(&d, id)?;
     let agent = agent_of(&s)?;
     let command = agent
         .clear
@@ -2035,7 +2104,7 @@ pub fn clear(
         eprintln!("cx: {id} reports no conversation id: the clear is sent but unconfirmed");
     }
     if let Some(path) = &handoff {
-        let s = checked(&d, id)?;
+        let s = checked_worker(&d, id)?;
         deliver(&d, &s, &input(handoff_prompt(path)), false)?;
     }
     println!(
@@ -2056,7 +2125,7 @@ pub fn compact(
     let (d, id) = target(id, device)?;
     let id = id.as_str();
     require_capability(&d)?;
-    let s = checked(&d, id)?;
+    let s = checked_worker(&d, id)?;
     let agent = agent_of(&s)?;
     let command = agent
         .compact
@@ -2361,7 +2430,9 @@ pub fn move_session(
             normal: !owned.yolo,
             detach: true,
             prompt: Some(handoff_prompt(&landed)),
-            name: (!owned.name.is_empty()).then(|| owned.name.clone()),
+            // A named worker keeps its name, and so stays named; an unnamed one's name was
+            // derived, and passing it would make the new one named (peer-drivable).
+            name: (owned.named && !owned.name.is_empty()).then(|| owned.name.clone()),
             model: owned.model.clone(),
             effort: owned.effort.clone(),
             ..Default::default()
@@ -2500,6 +2571,7 @@ pub fn own(d: &Device, s: &Session, launch: &Launch) -> Result<Owned> {
         process: s.process.as_ref().map(|p| (p.pid, p.start_ticks.clone())),
         owner: caller(),
         name: s.name.clone(),
+        named: launch.named,
         directory: crate::files::decode_path(&s.directory)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| s.directory.clone()),
@@ -3066,11 +3138,47 @@ mod tests {
             process: Some((20, "5".into())),
             owner: None,
             name: "w".into(),
+            named: false,
             directory: "/p".into(),
             yolo: true,
             model: None,
             effort: None,
         }
+    }
+
+    /// Who may write: the starter always; for send/clear/compact (`workers`) also any of
+    /// this user's terminals when it was started with `-n`; never anyone else.
+    #[test]
+    fn named_workers_take_input_from_any_caller_unnamed_only_from_the_starter() {
+        let mut o = owned(&session(Some("idle"), Some(5)));
+        o.owner = Some("/s:%1".into());
+        assert!(may_drive(&o, Some("/s:%1"), false).is_ok());
+        assert!(may_drive(&o, Some("/s:%1"), true).is_ok());
+        for caller in [Some("/s:%2"), None] {
+            let why = format!("{:#}", may_drive(&o, caller, true).unwrap_err());
+            assert!(
+                why.contains("owner-only") && why.contains("-n NAME"),
+                "{why}"
+            );
+        }
+        o.named = true;
+        assert!(may_drive(&o, Some("/s:%2"), true).is_ok());
+        assert!(may_drive(&o, None, true).is_ok());
+        // handoff, move and the rest stay the starter's, and the refusal says so without
+        // inviting a retry.
+        let why = format!("{:#}", may_drive(&o, Some("/s:%2"), false).unwrap_err());
+        assert!(
+            why.contains("only that terminal may do this") && !why.contains("owner-only"),
+            "{why}"
+        );
+        // A record from before `named` was kept: owner-only.
+        let old: Owned = serde_json::from_value({
+            let mut v = serde_json::to_value(&o).unwrap();
+            v.as_object_mut().unwrap().remove("named");
+            v
+        })
+        .unwrap();
+        assert!(may_drive(&old, Some("/s:%2"), true).is_err());
     }
 
     /// On a hand-off the old session's workers (from any of its panes) pass to the

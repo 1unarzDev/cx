@@ -211,6 +211,9 @@ enum Cmd {
         replace: bool,
     },
     /// Type into a session started here with --detach (exact id): TEXT then Enter, or keys.
+    ///
+    /// Only the terminal that started it may, unless it was started with -n NAME: a
+    /// named worker takes input from any of this user's terminals (also `clear`, `compact`).
     Send {
         id: String,
         /// The text; several lines go as one paste.
@@ -331,7 +334,8 @@ enum Cmd {
         device: Option<String>,
     },
     /// Start a fresh conversation in an idle agent started here with --detach, then
-    /// have it read a handoff (or --discard its context).
+    /// have it read a handoff (or --discard its context). A named worker (-n): from any of
+    /// your terminals.
     Clear {
         id: String,
         /// The handoff file it continues from (must exist and hold something).
@@ -346,6 +350,7 @@ enum Cmd {
         device: Option<String>,
     },
     /// Compact an idle agent's conversation (optionally with what to focus on) and wait.
+    /// Yours, or a named worker (-n) any of your terminals started.
     Compact {
         id: String,
         focus: Vec<String>,

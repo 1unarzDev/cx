@@ -6,7 +6,8 @@ it sees a real one (tests/agent_control.py's fake, plus a slow turn and a draft)
 
 resume needs no ownership: a Claude the user started themselves, and one another terminal
 started with --detach, are both typed into, from another pane and from outside tmux; `cx
-send` still refuses the second. Every refusal is checked twice: `{"sent": false}` with a
+send` and `cx clear` reach the second only while it is a named worker (-n), and never over
+a draft or someone's typing. Every refusal is checked twice: `{"sent": false}` with a
 non-zero exit, and that no byte reached any pane (each pane's output is logged with
 pipe-pane; a refused marker must appear in none of them).
 
@@ -46,6 +47,7 @@ while IFS= read -r line; do
   rec busy
   case "$line" in
     slow*) echo "SLOW: $line"; sleep 8;;
+    /clear) SID=$(cat /proc/sys/kernel/random/uuid); echo "(no content)"; prompt='> ';;
     "leave a draft") prompt=$'\xe2\x9d\xaf\xc2\xa0half a thought';;
     *) echo "GOT: $line"; prompt='> ';;
   esac
@@ -121,6 +123,11 @@ def nowhere(marker):
     return not any(marker in p.read_text(errors='replace') for p in logs.glob('*.log'))
 
 
+def logged(marker):
+    time.sleep(0.5)
+    return sum(p.read_text(errors='replace').count(marker) for p in logs.glob('*.log'))
+
+
 def resume(*args, extra=None):
     r = cx('resume', *args, extra=extra)
     try:
@@ -177,11 +184,31 @@ def run():
           and (by.get('pane') or '').startswith(f'{SOCKET}:%'), str(by))
     pipe_all()
 
-    # --- send is unchanged: only the starter drives `other` ---
-    r = cx('send', other, 'SEND-MARK')
-    check('cx send still refuses a session another terminal started',
-          r.returncode != 0 and 'only that terminal' in r.stderr, r.stderr)
-    check('cx send typed nothing', nowhere('SEND-MARK'))
+    # --- cx send: a named worker (-n) takes it from any terminal; an unnamed one does not ---
+    r = cx('send', other, 'SEND-NAMED')
+    check('cx send reaches a named worker another terminal started', r.returncode == 0
+          and until(lambda: 'GOT: SEND-NAMED' in screen(other)), r.stderr + screen(other))
+    idle(other)
+
+    # Launched without -n (its name is derived), then owned by another terminal.
+    unnamed = json.loads(cx('claude', '--detach', str(proj)).stdout.splitlines()[0])['id']
+    reg = json.loads(REGISTRY.read_text())
+    for o in reg:
+        if o['id'] == unnamed:
+            o['owner'] = f'{SOCKET}:%998'
+    REGISTRY.write_text(json.dumps(reg))
+    check('a launch without -n is not named', not next(o for o in reg if o['id'] == unnamed)['named'])
+    idle(unnamed)
+    pipe_all()
+    r = cx('send', unnamed, 'SEND-MARK')
+    check('cx send still refuses an unnamed session another terminal started',
+          r.returncode != 0 and 'only that terminal' in r.stderr and 'owner-only' in r.stderr, r.stderr)
+    r = cx('clear', unnamed, '--discard')
+    check('so does cx clear', r.returncode != 0 and 'owner-only' in r.stderr, r.stderr)
+    r = cx('compact', unnamed)
+    check('and cx compact', r.returncode != 0 and 'owner-only' in r.stderr, r.stderr)
+    check('cx send typed nothing', nowhere('SEND-MARK') and nowhere('/clear') and nowhere('/compact'))
+    cx('kill', unnamed, '--yes')
 
     # --- allowed: from outside tmux, default text; from another pane ---
     r, out = resume(user)
@@ -232,8 +259,54 @@ def run():
     try:
         time.sleep(1.5)
         os.write(fd, b'x')
-        time.sleep(0.5)
+        # Past the 1 s output settle (its echo), well inside the 5 s typing window: the
+        # refusal is for the typing, not "only just went idle".
+        time.sleep(1.5)
         refused('someone typed in the last seconds', user, 'someone typed', 'RESUME-TYPED')
+    finally:
+        os.kill(pid, signal.SIGTERM)
+        os.waitpid(pid, 0)
+        os.close(fd)
+
+    # --- a named worker driven from another terminal keeps the input checks ---
+    idle(other)
+    r = cx('clear', other, '--discard')
+    check('cx clear reaches an idle named worker', r.returncode == 0
+          and json.loads(r.stdout.splitlines()[-1]).get('cleared') is True, r.stdout + r.stderr)
+    idle(other)
+    cleared_before = logged('/clear')
+    cx('resume', other, 'leave a draft')
+    check('its draft shows', until(lambda: 'half a thought' in screen(other), 10), screen(other))
+    idle(other)
+    r = cx('send', other, 'SEND-DRAFT', timeout=60)
+    check('cx send waits out, then refuses, its draft', r.returncode != 0 and 'draft' in r.stderr, r.stderr)
+    check('nothing typed over the draft', nowhere('SEND-DRAFT'))
+    r = cx('send', other, 'FORCE-PEER', '--force', timeout=60)
+    check('--force is only the starter\'s', r.returncode != 0 and '--force' in r.stderr, r.stderr)
+    check('nothing forced over the draft', nowhere('FORCE-PEER'))
+    r = cx('clear', other, '--discard', timeout=90)
+    check('cx clear refuses its draft too', r.returncode != 0 and 'draft' in r.stderr, r.stderr)
+    check('no /clear typed over the draft', logged('/clear') == cleared_before, str(cleared_before))
+    o = session(other)
+    opane = tm('display-message', '-p', '-t', o['terminal']['session_id'], '#{pane_id}').strip()
+    tm('send-keys', '-t', opane, 'reset', 'Enter')
+    check('its draft is gone', until(lambda: 'GOT: reset' in screen(other), 10), screen(other))
+    idle(other)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe('tmux', ['tmux', '-S', str(SOCKET), 'attach', '-t', o['terminal']['session_id']],
+                   dict(env, TERM='xterm-256color'))
+    try:
+        time.sleep(1.5)
+        send = subprocess.Popen([str(CX), 'send', other, 'SEND-TYPED'], env=env, cwd=proj,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        while send.poll() is None:  # someone keeps typing
+            os.write(fd, b'x')
+            time.sleep(1)
+        err = send.stderr.read()
+        check('cx send refuses while someone types there', send.returncode != 0
+              and 'someone typed' in err, err)
+        check('nothing typed over their typing', nowhere('SEND-TYPED'))
     finally:
         os.kill(pid, signal.SIGTERM)
         os.waitpid(pid, 0)

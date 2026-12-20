@@ -73,6 +73,7 @@ fn render_hand_off(frame: &mut Frame<'_>, since: Instant, text: &str, now: Insta
 /// search and filter keep the list focused.
 pub(super) fn overlay_owns_input(app: &App) -> bool {
     app.help
+        || app.history.is_some()
         || app.dialog.is_some()
         || app.command_panel.is_some()
         || app.creating
@@ -858,6 +859,7 @@ fn render_frame(
             );
         }
     }
+    history_view::render(frame, app, area);
     hitmap::render_context_menu(frame, app, area);
 }
 /// A list dialog's pane: the popup frame where it has the keys, a quiet one where it

@@ -2,6 +2,7 @@ use super::*;
 use ratatui::backend::TestBackend;
 mod container_agent_tests;
 mod dead_tests;
+mod history_tests;
 mod nav_tests;
 mod palette_capture;
 mod places_tests;
@@ -5781,6 +5782,7 @@ fn terminal_startup_loader_animates_in_files_and_sessions_and_clears_on_failure(
             claude_account: None,
             model: None,
             effort: None,
+            resume_id: None,
         }),
         generation: a.generation,
         result: Err(anyhow::anyhow!("terminal exited during startup")),
@@ -7862,6 +7864,7 @@ fn starting_or_stopping_a_session_runs_next_on_its_lane() {
         claude_account: None,
         model: None,
         effort: None,
+        resume_id: None,
     };
     let mut tasks: VecDeque<Task> = [
         task(0, Operation::Sessions),
@@ -8792,6 +8795,7 @@ fn a_resume_answered_with_an_open_session_attaches_it_with_a_notice() {
             claude_account: None,
             model: None,
             effort: None,
+            resume_id: None,
         }),
         generation: a.generation,
         result: Ok(serde_json::to_value(s).unwrap()),

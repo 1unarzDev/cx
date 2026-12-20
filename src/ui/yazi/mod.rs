@@ -45,7 +45,6 @@ pub(super) enum Y {
     Spot,
     Toggle,
     ToggleAll,
-    Invert,
     Visual,
     VisualUnset,
     Open,
@@ -80,6 +79,8 @@ pub(super) enum Y {
     Help,
     /// `H`: cx's hub key (decision 2026-11-12); yazi's back is Alt+Left.
     Hub,
+    /// `<C-r>`: cx's History panel (yazi's invert selection gives way to it).
+    History,
     /// `Q`: quit cx (yazi's quit without its cwd-file).
     QuitAll,
     /// `'`: the device panel (handled before the table).
@@ -179,7 +180,11 @@ pub(super) fn keymap() -> &'static [Bind] {
             b!(["<A-Right>"], Forward, "Forward to next directory"),
             b!(["<Space>"], Toggle, "Toggle the current selection state"),
             b!(["<C-a>"], ToggleAll, "Select all files"),
-            b!(["<C-r>"], Invert, "Invert selection of all files"),
+            b!(
+                ["<C-r>"],
+                History,
+                "History: past agent sessions (cx's Ctrl+R; yazi's invert selection is not in cx)"
+            ),
             b!(["v"], Visual, "Enter visual mode (selection mode)"),
             b!(["V"], VisualUnset, "Enter visual mode (unset mode)"),
             b!(["K"], Seek(-5), "Seek up 5 units in the preview"),
@@ -922,6 +927,7 @@ impl App {
             }
             QuitAll => self.request_quit(),
             Hub => self.open_picker(),
+            History => self.open_history(),
             CloseTab => {
                 if self.yz.tabs.len() > 1 {
                     self.yz.tabs.remove(self.yz.tab);
@@ -973,15 +979,13 @@ impl App {
             }
             Spot => self.yazi_spot(),
             Toggle => self.execute(Action::Select),
-            ToggleAll | Invert => {
+            ToggleAll => {
                 if let Some(b) = self.browser.as_mut() {
                     let rows: Vec<String> =
                         browser_entries(b).iter().map(|e| e.path.clone()).collect();
                     b.visual_anchor = None;
                     for p in rows {
-                        if run == Invert && b.marked.contains(&p) {
-                            b.marked.remove(&p);
-                        } else if b.marked.len() < 4096 {
+                        if b.marked.len() < 4096 {
                             b.marked.insert(p);
                         }
                     }
@@ -2538,6 +2542,10 @@ desc = "Choose an application"
             (
                 "H",
                 "the hub, the same verb (yazi's history back is Alt+Left)",
+            ),
+            (
+                "<C-r>",
+                "the History panel, the same verb (yazi's invert selection gives way)",
             ),
         ];
         let mut shadowed = Vec::new();

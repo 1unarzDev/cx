@@ -81,6 +81,11 @@ impl App {
             }
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            // Over the History panel, Ctrl+C closes it (as Esc does), never cx.
+            if self.history.is_some() {
+                self.history = None;
+                return;
+            }
             // In Files, yazi's Ctrl+C closes the tab (and Files on the last one).
             if self.yazi_active() && self.context_menu.is_none() && !self.help {
                 self.yazi_key(key);
@@ -108,12 +113,27 @@ impl App {
             }
             return;
         }
+        // The History panel owns every key while open (Esc and Ctrl+R leave).
+        if self.history.is_some() {
+            self.history_key(key);
+            return;
+        }
         if let Some(dialog) = self.dialog.clone().filter(|_| self.input.is_none()) {
             if matches!(key.code, KeyCode::Char('?') | KeyCode::F(1)) {
                 self.help = true;
                 return;
             }
             self.dialog_key(key, dialog);
+            return;
+        }
+        // Ctrl+R opens History from a text field too (the field stays as it was), except
+        // where the launch palette's place picker uses it.
+        if key.code == KeyCode::Char('r')
+            && key.modifiers == KeyModifiers::CONTROL
+            && self.input.is_some()
+            && !(self.input == Some(Input::Palette) && self.launch_where.is_some())
+        {
+            self.open_history();
             return;
         }
         // Input fields own every printable key, including navigation shortcuts.
@@ -160,6 +180,7 @@ impl App {
             Cmd::NextPanel => self.cycle_focus(false),
             Cmd::PrevPanel => self.cycle_focus(true),
             Cmd::Palette => self.open_palette(""),
+            Cmd::History => self.open_history(),
             Cmd::RunCommand => self.execute(Action::Command),
             Cmd::Help => {
                 self.help = true;

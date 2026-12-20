@@ -113,6 +113,32 @@ cx answer cx-… --tool-use ask-…-1-… --other "staging, but skip the cache"
 - `{"question": null, "why": "…"}` (exit 1) means there is nothing cx can answer: the session isn't waiting, it isn't Claude (other agents aren't supported yet), or the dialog isn't one cx can read. Tell the user to answer it in the session.
 - The same rules as `cx resume` apply: this device's cx, this user, never your own terminal, nobody typing in it.
 
+## Find a past session (`cx history`)
+
+When the user asks for "the session where…" (an agent asked them something, published a page, deployed a site), search instead of grepping transcripts:
+
+```sh
+cx history "myproject architecture next steps question artifact"
+cx history docs.example.dev preview --json -n 5
+cx history in:myproject has:artifact yesterday
+```
+
+- It ranks every Claude, Codex and Antigravity conversation on this device and every enrolled device (started in cx or not) by titles, what the user typed, the questions asked, artifacts published, hosts deployed to, and folder. Cron-style repeats collapse into one row; handoff chains are one thread. Each row shows the moment that matched and the exact resume command.
+- `--json` prints `{"query", "results": [...], "devices": [...]}`; a result has `provider, id, device, folder, repo, branch, title, start, end, moment {kind, text, at}, automated, repeats, thread, resume, native`. Fields are only ever added. A device listed as `needs newer cx` was not searched; say so rather than assuming it has nothing.
+- The index holds signals only, never transcript text. Quote titles and moments to the user, nothing more.
+
+## Resume an exact conversation (`--resume-id`)
+
+```sh
+cx claude --resume-id <id> ~/myproject --detach -n assets
+cx codex --resume-id <full-id> ~/other-project
+```
+
+- Runs `claude --resume ID` / `codex resume ID`, never the latest, `--continue` or a fresh one. Combines with `--detach`, `-n`, `--account`, `-m`, `-d DEVICE`.
+- Exit 1 with the reason (as JSON with `--detach`) when the id is not a plain conversation id, its transcript is not in that folder's project directory (Codex: no rollout of that id for that folder), the agent is not Claude or Codex, or the device's cx predates `resume-id-v1`. Nothing starts.
+- With `--detach` the JSON line has `"resumed": "<id>"`. If that conversation already runs in a cx session, you get that session instead (`"already_open": true`); without `--detach` it is attached. If it is still running outside cx, it is refused (exit 1) until it ends. No second copy starts.
+- Take ids from `cx history --json` (or the user), never by guessing.
+
 ## Context (Claude and Codex)
 
 ```sh

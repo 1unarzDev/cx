@@ -152,7 +152,35 @@ fn private_file(path: &Path) -> Option<File> {
 #[cfg(target_os = "linux")]
 fn claude_metadata(pid: u32, start: u64) -> Option<NativeMetadata> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
-    let record = read_record(&home.join(".claude/sessions").join(format!("{pid}.json")))?;
+    // A design account's or `CLAUDE_CONFIG_DIR`'s Claude keeps its record (and its
+    // tasks) in that config, not in `~/.claude`.
+    claude_session_dirs(&home).iter().find_map(|sessions| {
+        let (record, mut metadata) = claude_live_record(sessions, pid, start)?;
+        let id = record.get("sessionId")?.as_str()?;
+        metadata.agents = claude_tasks(&sessions.parent()?.join("tasks").join(id));
+        Some(metadata)
+    })
+}
+
+/// Every Claude config's `sessions/` folder here: the default, `CLAUDE_CONFIG_DIR`'s and
+/// each design account's (`~/.claude-design/<account>`, as `cdesign` runs Claude).
+#[cfg(target_os = "linux")]
+pub(crate) fn claude_session_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![home.join(".claude/sessions")];
+    if let Some(c) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        dirs.push(PathBuf::from(c).join("sessions"));
+    }
+    if let Ok(rd) = fs::read_dir(home.join(".claude-design")) {
+        dirs.extend(rd.flatten().take(64).map(|e| e.path().join("sessions")));
+    }
+    dirs
+}
+
+/// `pid`'s session record in the Claude config folder `sessions` when it is this very
+/// process: same pid, start time and, when the record names one, pid namespace.
+#[cfg(target_os = "linux")]
+fn claude_live_record(sessions: &Path, pid: u32, start: u64) -> Option<(Value, NativeMetadata)> {
+    let record = read_record(&sessions.join(format!("{pid}.json")))?;
     if let Some(domain) = record.get("pidDomain") {
         let machine = fs::read_to_string("/etc/machine-id").ok()?;
         let namespace = fs::read_link(format!("/proc/{pid}/ns/pid")).ok()?;
@@ -161,10 +189,18 @@ fn claude_metadata(pid: u32, start: u64) -> Option<NativeMetadata> {
             return None;
         }
     }
-    let mut metadata = claude_record_metadata(&record, pid, start)?;
-    let id = record.get("sessionId")?.as_str()?;
-    metadata.agents = claude_tasks(&home.join(".claude/tasks").join(id));
-    Some(metadata)
+    let metadata = claude_record_metadata(&record, pid, start)?;
+    Some((record, metadata))
+}
+
+/// The conversation a live Claude process runs, from its session record in a Claude
+/// config's `sessions/` folder (`<pid>.json`), checked as `claude_metadata` does. None
+/// when the record is stale, foreign or unreadable.
+#[cfg(target_os = "linux")]
+pub(crate) fn claude_live_conversation(sessions: &Path, pid: u32) -> Option<String> {
+    let start = process_start(pid)?;
+    let id = claude_live_record(sessions, pid, start)?.1.conversation;
+    (process_start(pid)? == start).then_some(id).flatten()
 }
 
 #[cfg(target_os = "linux")]
@@ -922,6 +958,32 @@ mod tests {
         );
         assert!(title("\x1b]52;c;secret\x07").is_none());
         assert_eq!(title(&"界".repeat(150)).unwrap().chars().count(), 97);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_conversation_needs_the_record_of_this_very_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let start = process_start(pid).unwrap();
+        let write = |extra: serde_json::Value| {
+            let mut record =
+                serde_json::json!({"pid":pid,"procStart":start.to_string(),"sessionId":ID});
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            fs::write(temp.path().join(format!("{pid}.json")), record.to_string()).unwrap();
+        };
+        write(serde_json::json!({}));
+        assert_eq!(
+            claude_live_conversation(temp.path(), pid).as_deref(),
+            Some(ID)
+        );
+        // The same pid number in another pid namespace is another process.
+        write(serde_json::json!({"pidDomain":"linux:another-machine:pid:[4026531836]"}));
+        assert!(claude_live_conversation(temp.path(), pid).is_none());
+        write(serde_json::json!({"procStart":(start + 1).to_string()}));
+        assert!(claude_live_conversation(temp.path(), pid).is_none());
     }
     #[test]
     fn exact_writer_identity_rejects_daemon_ambiguity() {

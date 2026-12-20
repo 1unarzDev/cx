@@ -113,6 +113,11 @@ impl App {
             self.vitals_replied(reply.device, reply.result);
             return;
         }
+        if let Operation::History { query, .. } = &reply.op {
+            let query = query.clone();
+            self.history_replied(reply.device, &query, reply.result);
+            return;
+        }
         if reply.generation < self.device_generation_floor {
             return;
         }

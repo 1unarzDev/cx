@@ -1859,7 +1859,17 @@ fn apply_reply(app: &mut App, reply: Reply) -> (bool, bool) {
             | Operation::ListPage { .. }
             | Operation::ContainerFiles { .. }
     ) && reply.result.is_ok();
+    let info = matches!(reply.op, Operation::Info).then(|| {
+        (
+            reply.device,
+            reply.result.as_ref().err().map(|e| format!("{e:#}")),
+        )
+    });
     app.apply(reply);
+    // A device's capabilities (or that it can't be reached): the History panel may ask it now.
+    if let Some((device, error)) = info {
+        app.history_info(device, error);
+    }
     (
         !preview || app.session_preview_revision() != revision,
         cached,
@@ -2603,6 +2613,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
         dirty |= app.poll_following();
         dirty |= app.poll_invite();
         dirty |= app.poll_secret_job();
+        dirty |= app.poll_history();
         let was_encoding = native_preview.pending();
         let size = screen.terminal.size()?;
         prepare_native_preview(

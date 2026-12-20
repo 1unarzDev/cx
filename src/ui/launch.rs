@@ -1419,6 +1419,7 @@ impl App {
             claude_account: claude_account.clone(),
             model: None,
             effort: None,
+            resume_id: None,
         };
         self.creating = self.send(
             d,

@@ -42,6 +42,7 @@ mod dialogs;
 use dialogs::*;
 mod actions;
 mod containers_view;
+mod history_view;
 pub(super) mod hotkeys;
 mod input;
 mod keyboard;
@@ -611,6 +612,8 @@ struct Stopping {
 }
 
 struct App {
+    /// The History panel (Ctrl+R), while open.
+    history: Option<history_view::HistoryPanel>,
     session_preview: session_preview::Snapshot,
     session_list: activity::State,
     devices: Vec<Device>,
@@ -920,6 +923,7 @@ impl App {
             })
             .collect();
         let mut app = Self {
+            history: None,
             session_preview: session_preview::Snapshot::default(),
             session_list: activity::State::default(),
             devices,

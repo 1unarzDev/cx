@@ -16,6 +16,8 @@ pub(super) enum Cmd {
     NextPanel,
     PrevPanel,
     Palette,
+    /// The History panel: past sessions on every device.
+    History,
     RunCommand,
     Help,
     Quit,
@@ -645,6 +647,14 @@ pub(super) const BINDINGS: &[Binding] = &[
         Cmd::Palette,
         "Actions, sessions, devices and folders",
         hint("Actions")
+    ),
+    bind!(
+        Global,
+        [ctrl('r')],
+        "Ctrl+R",
+        Cmd::History,
+        "History: past agent sessions on every device, type to search, Enter resumes one",
+        hint("History")
     ),
     bind!(
         Global,

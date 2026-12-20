@@ -789,6 +789,7 @@ fn reconnectable_observation(op: &Operation) -> bool {
             | Operation::SessionLog { .. }
             | Operation::ExternalSessions
             | Operation::RecentFolders
+            | Operation::History { .. }
     )
 }
 fn retry_observation<T>(op: &Operation, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
@@ -2453,6 +2454,7 @@ mod tests {
                 claude_account: None,
                 model: None,
                 effort: None,
+                resume_id: None,
             }),
             Operation::StopSession {
                 id: "fixture".into(),

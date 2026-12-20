@@ -26,6 +26,12 @@ pub struct LaunchArgs {
     /// Choose which conversation to resume.
     #[arg(short, long, conflicts_with = "resume")]
     pub pick: bool,
+    /// Claude and Codex: resume exactly this conversation (an id from `cx history`). Its
+    /// transcript must exist for the folder, else it is refused (exit 1); never the latest
+    /// or a fresh one. Already open in cx: that session is attached (with --detach, its
+    /// id with "already_open": true).
+    #[arg(long, value_name = "ID", conflicts_with_all = ["resume", "pick"])]
+    pub resume_id: Option<String>,
     /// When the session ends or you detach, return to the shell instead of cx.
     #[arg(long)]
     pub no_ui: bool,
@@ -134,6 +140,19 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
         agent || !(a.yolo || a.normal || a.resume || a.pick),
         "--yolo, --normal, --resume and --pick apply only to agents"
     );
+    if let Some(id) = &a.resume_id {
+        anyhow::ensure!(
+            provider == crate::model::CLAUDE.id || provider == "codex",
+            "--resume-id applies only to Claude and Codex"
+        );
+        anyhow::ensure!(
+            crate::sessions::valid_conversation_id(id),
+            "--resume-id takes a conversation id (letters, digits, '-' and '_'), not {id:?}"
+        );
+        if d.target.is_some() {
+            crate::agent_control::require_named_capability(&d, "resume-id-v1", "--resume-id")?;
+        }
+    }
     if a.pick {
         if let Some(hint) = crate::model::agent(provider)
             .filter(|a| a.resume_pick.is_none())
@@ -176,11 +195,12 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
         directory: folder,
         provider: provider.into(),
         name,
-        resume: a.resume || a.pick,
+        resume: a.resume || a.pick || a.resume_id.is_some(),
         resume_pick: a.pick,
         claude_account,
         model: a.model.clone(),
         effort: a.effort.clone(),
+        resume_id: a.resume_id.clone(),
     };
     if spec.model.is_some() || spec.effort.is_some() {
         for w in spec.model.iter().chain(spec.effort.iter()) {
@@ -228,7 +248,7 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
     }
     // A resume whose conversation is already open in cx gets that session back (the
     // device never starts a second copy): it is listed already.
-    let before: Vec<String> = if a.resume && !a.pick {
+    let before: Vec<String> = if (a.resume && !a.pick) || a.resume_id.is_some() {
         transport::request(&d, Operation::Sessions)
             .ok()
             .and_then(|v| serde_json::from_value::<Vec<Session>>(v).ok())
@@ -242,8 +262,11 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
     let session: Session = serde_json::from_value(transport::request(&d, op)?)?;
     if before.contains(&same_runtime(&session)) {
         if a.detach {
-            let out = serde_json::json!({"id": session.id, "name": session.name,
+            let mut out = serde_json::json!({"id": session.id, "name": session.name,
                 "provider": session.provider, "device": d.name, "already_open": true});
+            if let Some(id) = &a.resume_id {
+                out["resumed"] = serde_json::json!(id);
+            }
             return Ok(Some(out));
         }
         eprintln!(
@@ -269,6 +292,9 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
         "model": a.model, "effort": a.effort,
         "directory": crate::files::decode_path(&session.directory)
             .map(|p| p.display().to_string()).unwrap_or(session.directory.clone())});
+    if let Some(id) = &a.resume_id {
+        out["resumed"] = serde_json::json!(id);
+    }
     if let Some(r) = &replacing {
         r.take_over(&d, &session, first.as_deref(), yolo, &mut out);
         return Ok(Some(out));

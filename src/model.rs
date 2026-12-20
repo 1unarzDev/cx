@@ -139,6 +139,12 @@ pub struct CreateSession {
     /// Claude and Codex: the reasoning effort for this session only. Same gate as `model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Claude and Codex: resume exactly this conversation (`claude --resume <id>`, `codex
+    /// resume <id>`), with `resume` set and `resume_pick` not. Its transcript must exist
+    /// for this folder; never a fallback to the latest or a fresh one. Sent only to a
+    /// helper with `resume-id-v1`: an older one would drop it and resume the latest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", content = "args", rename_all = "snake_case")]
@@ -275,6 +281,17 @@ pub enum Operation {
     AgentHistory {
         provider: String,
         dirs: Vec<String>,
+    },
+    /// Search this device's index of past agent conversations (`history::Reply`): a
+    /// bounded index update first, so a first build fills in over a few calls
+    /// (`complete` false meanwhile). Signals only, never transcript text. Helper
+    /// capability `history-v1`.
+    History {
+        query: String,
+        #[serde(default)]
+        limit: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
     },
     /// Move a terminal started outside CX into the managed tmux server.
     AdoptSession {

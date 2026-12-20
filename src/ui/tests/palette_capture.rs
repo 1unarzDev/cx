@@ -11,7 +11,7 @@ fn session(id: &str, name: &str, provider: &str, dir: &str) -> Session {
     .unwrap()
 }
 
-fn dump(dir: &std::path::Path, stem: &str, a: &App, cols: u16, rows: u16) {
+pub(super) fn dump(dir: &std::path::Path, stem: &str, a: &App, cols: u16, rows: u16) {
     let mut terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
     terminal.draw(|f| render(f, a)).unwrap();
     let buffer = terminal.backend().buffer();

@@ -7,6 +7,7 @@ mod containers;
 mod edges;
 mod files;
 mod follow;
+mod history;
 mod markdown_links;
 mod markdown_math;
 mod markdown_tables;
@@ -443,6 +444,9 @@ enum Cmd {
         #[arg(long)]
         device: Option<String>,
     },
+    /// Past agent sessions (Claude, Codex, Antigravity; started in cx or not) on this and
+    /// every enrolled device, best match first, each with the command that resumes it.
+    History(history::HistoryArgs),
     /// The sessions as a JSON array (each with `launched_by`: who started it with
     /// --detach, or null).
     Sessions {
@@ -771,6 +775,8 @@ fn info() -> Result<serde_json::Value> {
     caps.push("session-log-v1");
     caps.push(succession::CAPABILITY);
     caps.push("pins-v1");
+    caps.push(history::CAPABILITY);
+    caps.push("resume-id-v1");
     if trust_answer::enabled() {
         caps.push(trust_answer::CAPABILITY);
     }
@@ -917,6 +923,7 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
         ),
         Operation::ExternalSessions => Ok(serde_json::to_value(sessions::external_list()?)?),
         Operation::RecentFolders => Ok(serde_json::to_value(files::recent_folders())?),
+        Operation::History { query, limit, all } => history::handle(&query, limit, all),
         Operation::AgentHistory { provider, dirs } => Ok(serde_json::to_value(
             sessions::agent_history(&provider, &dirs)?,
         )?),
@@ -1813,6 +1820,7 @@ fn run() -> Result<()> {
                 claude_account: None,
                 model: None,
                 effort: None,
+                resume_id: None,
             };
             println!(
                 "{}",
@@ -2348,6 +2356,7 @@ fn run() -> Result<()> {
             );
             Ok(())
         }
+        Some(Cmd::History(a)) => history::cli(a),
         Some(Cmd::Sessions { device: d, json: _ }) => {
             let d = device(d)?;
             let listing = transport::request(&d, Operation::Sessions)?;
@@ -2378,6 +2387,7 @@ fn run() -> Result<()> {
                 claude_account: None,
                 model: None,
                 effort: None,
+                resume_id: None,
             };
             let op = if yolo {
                 Operation::CreateYolo(spec)

@@ -3722,6 +3722,9 @@ fn claude_latest_conversation(
 /// id (never folder, recency or title). Claude only: which thread Codex's `resume
 /// --last` takes is not resolved here, and the agents' own pickers choose after launch.
 fn already_open(request: &CreateSession, folder: &std::path::Path) -> Option<Session> {
+    if let Some(id) = &request.resume_id {
+        return open_conversation(list().ok()?, &request.provider, id);
+    }
     if !request.resume || request.resume_pick || request.provider != crate::model::CLAUDE.id {
         return None;
     }
@@ -3816,10 +3819,237 @@ fn provider_command(provider: &str, yolo: bool, resume: bool, pick: bool) -> Res
     if yolo {
         words.extend(agent.yolo);
     }
+    Ok(launch_line(&words))
+}
+/// Whether an id is safe to hand to an agent's resume flag (`CreateSession::resume_id`):
+/// a conversation id's letters, digits, `-` and `_`, nothing a shell reads, and never
+/// starting like a flag (`--dangerously-…` is not an id).
+pub fn valid_conversation_id(id: &str) -> bool {
+    (8..=64).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+/// Whether an agent's argv resumes exactly `id` (`claude --resume ID`, `codex resume ID`):
+/// only an agent's own command line (its program, or the script node runs), never a
+/// `grep -r ID` or cx's `--resume-id`.
+fn resumes_id<S: AsRef<str>>(args: &[S], id: &str) -> bool {
+    let agent = args.iter().take(2).any(|a| {
+        let name = a.as_ref().rsplit('/').next().unwrap_or_default();
+        name.starts_with("claude") || name.starts_with("codex")
+    });
+    agent
+        && args
+            .windows(2)
+            .any(|w| matches!(w[0].as_ref(), "--resume" | "-r" | "resume") && w[1].as_ref() == id)
+}
+/// A process of this user still running `provider`'s conversation `id`, in cx or
+/// outside it: a live Claude whose session record (any Claude config's, pid and start
+/// time checked) names it now, an agent launched to resume exactly that id (unless its
+/// own record says it has moved on), or a Codex holding that rollout open. Its pid. A
+/// resume waits for it to end: two agents appending to one conversation corrupt it.
+#[cfg(not(target_os = "linux"))]
+fn running_conversation(_provider: &str, _id: &str) -> Option<u32> {
+    None
+}
+#[cfg(target_os = "linux")]
+fn running_conversation(provider: &str, id: &str) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    // Claude pids with a live record, and the conversation each runs now.
+    let mut live: std::collections::HashMap<u32, String> = Default::default();
+    for dir in crate::session_titles::claude_session_dirs(&home) {
+        for e in fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .take(4096)
+        {
+            let name = e.file_name();
+            let Some(pid) = name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".json"))
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if let Some(c) = crate::session_titles::claude_live_conversation(&dir, pid) {
+                live.insert(pid, c);
+            }
+        }
+    }
+    if provider == crate::model::CLAUDE.id {
+        if let Some((pid, _)) = live.iter().find(|(_, c)| c.as_str() == id) {
+            return Some(*pid);
+        }
+    }
+    let me = std::process::id();
+    let uid = unsafe { libc::geteuid() };
+    let rollout = format!("-{id}.jsonl");
+    for e in fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(1 << 16)
+    {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        // A Claude's own record says what it runs now (it may have moved on with
+        // /clear or /resume since its launch line).
+        if pid == me || live.contains_key(&pid) || e.metadata().map_or(true, |m| m.uid() != uid) {
+            continue;
+        }
+        let Some(raw) = read_capped(&e.path().join("cmdline"), 64 << 10) else {
+            continue;
+        };
+        let args: Vec<String> = raw
+            .split(|b| *b == 0)
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        if resumes_id(&args, id) {
+            return Some(pid);
+        }
+        if provider == "codex" && args.iter().take(2).any(|a| a.contains("codex")) {
+            let open = fs::read_dir(e.path().join("fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .take(4096)
+                .filter_map(|f| fs::read_link(f.path()).ok())
+                .any(|l| l.to_string_lossy().ends_with(&rollout));
+            if open {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+fn read_capped(p: &std::path::Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    fs::File::open(p).ok()?.take(max).read_to_end(&mut b).ok()?;
+    Some(b)
+}
+/// `claude --resume <id>` / `codex resume <id>`: exactly that conversation. Refused for
+/// an agent without an exact resume, and for an id that isn't a plain conversation id.
+fn exact_resume_command(provider: &str, yolo: bool, id: &str) -> Result<String> {
+    anyhow::ensure!(
+        valid_conversation_id(id),
+        "--resume-id takes a conversation id (letters, digits, '-' and '_'), not {id:?}"
+    );
+    let agent = crate::model::agent(provider).context("unsupported launch profile")?;
+    let base = match agent.resume_pick {
+        Some(pick) if provider == crate::model::CLAUDE.id || provider == "codex" => pick,
+        _ => bail!("--resume-id applies only to Claude and Codex"),
+    };
+    let mut words = base.to_vec();
+    words.push(id);
+    if yolo {
+        words.extend(agent.yolo);
+    }
+    Ok(launch_line(&words))
+}
+/// Where `resume_id`'s transcript is, for `folder`: Claude's in the folder's project
+/// directory (of any Claude config on this device), Codex's rollout (a full id, matched
+/// exactly) whose recorded folder is this one. With it, the design account whose own
+/// projects folder holds it (a resume must run as that account to find it). An error
+/// says why there is nothing to resume.
+pub(crate) fn resume_id_transcript(
+    provider: &str,
+    id: &str,
+    folder: &std::path::Path,
+) -> Result<(std::path::PathBuf, Option<String>)> {
+    anyhow::ensure!(valid_conversation_id(id), "not a conversation id: {id:?}");
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .context("HOME is not set")?;
+    if provider == crate::model::CLAUDE.id {
+        let name = claude_project_name(folder).context("folder name too long to look up")?;
+        let mut roots = vec![(home.join(".claude/projects"), None)];
+        if let Some(c) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+            roots.insert(0, (std::path::PathBuf::from(c).join("projects"), None));
+        }
+        if let Ok(rd) = fs::read_dir(home.join(".claude-design")) {
+            roots.extend(rd.flatten().take(64).map(|e| {
+                let account = e.file_name().to_string_lossy().into_owned();
+                (e.path().join("projects"), Some(account))
+            }));
+        }
+        // (A design account linked to the default folder matches the default first.)
+        for (r, account) in roots {
+            let p = r.join(&name).join(format!("{id}.jsonl"));
+            if fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                return Ok((p, account));
+            }
+        }
+        bail!(
+            "no Claude conversation {id} in {} on this device",
+            folder.display()
+        );
+    }
+    anyhow::ensure!(
+        provider == "codex",
+        "--resume-id applies only to Claude and Codex"
+    );
+    anyhow::ensure!(
+        crate::session_titles::uuid(id),
+        "a Codex conversation id is its full id (8-4-4-4-12), not {id:?}"
+    );
+    let sessions = std::env::var_os("CODEX_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+        .join("sessions");
+    let want = format!("-{id}.jsonl");
+    let mut stack = vec![(sessions, 0)];
+    let mut seen = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > 200_000 {
+                bail!("too many Codex sessions to look through");
+            }
+            let p = e.path();
+            if depth < 3 && e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push((p, depth + 1));
+            } else if p
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(&want))
+            {
+                let cwd = codex_rollout_cwd(&p)
+                    .with_context(|| format!("Codex conversation {id} has no recorded folder"))?;
+                let same = fs::canonicalize(&cwd)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&cwd))
+                    == folder;
+                anyhow::ensure!(
+                    same,
+                    "Codex conversation {id} belongs to {cwd}, not {}",
+                    folder.display()
+                );
+                return Ok((p, None));
+            }
+        }
+    }
+    bail!("no Codex conversation {id} on this device")
+}
+/// A rollout's recorded folder (its first line, `session_meta`).
+fn codex_rollout_cwd(p: &std::path::Path) -> Option<String> {
+    use std::io::{BufRead, Read};
+    let f = fs::File::open(p).ok()?;
+    let mut line = Vec::new();
+    std::io::BufReader::new(f.take(4 << 20))
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&line).ok()?;
+    v["payload"]["cwd"].as_str().map(str::to_owned)
+}
+/// One launch line from agent words.
+fn launch_line(words: &[&str]) -> String {
     // The login shell parses this line: a word with anything but plain flag characters
     // (agy's JSON settings) is single-quoted, the same in sh, bash, zsh and fish. Plain
     // words stay bare, so a user's `claude` alias or function still applies.
-    Ok(words
+    words
         .iter()
         .map(|w| {
             if !w.is_empty()
@@ -3832,7 +4062,7 @@ fn provider_command(provider: &str, yolo: bool, resume: bool, pick: bool) -> Res
             }
         })
         .collect::<Vec<_>>()
-        .join(" "))
+        .join(" ")
 }
 pub fn create_container(
     request: &CreateSession,
@@ -3877,6 +4107,8 @@ struct LaunchIntent {
     container: Option<crate::model::ContainerScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume_id: Option<String>,
 }
 fn read_launch_record<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
     use std::io::Read;
@@ -3924,6 +4156,7 @@ fn validate_launch_intent(
                 directory: original.directory,
                 container: original.container,
                 claude_account: None,
+                resume_id: None,
             }
         }
         Err(error) => return Err(error),
@@ -3948,8 +4181,20 @@ fn create_with_permissions(
         }
         last = std::time::Instant::now();
     };
-    let mut agent_command =
-        provider_command(&request.provider, yolo, request.resume, request.resume_pick)?;
+    let mut agent_command = match &request.resume_id {
+        Some(id) => {
+            anyhow::ensure!(
+                container.is_none(),
+                "--resume-id isn't available inside containers"
+            );
+            anyhow::ensure!(
+                request.resume && !request.resume_pick,
+                "--resume-id resumes one conversation: not with a picker"
+            );
+            exact_resume_command(&request.provider, yolo, id)?
+        }
+        None => provider_command(&request.provider, yolo, request.resume, request.resume_pick)?,
+    };
     if let Some(account) = &request.claude_account {
         agent_command = with_claude_account(&agent_command, &request.provider, container, account)?;
     }
@@ -3982,8 +4227,21 @@ fn create_with_permissions(
         bail!("execution location is not a directory");
     }
     if container.is_none() {
+        if let Some(id) = &request.resume_id {
+            let (_, account) = resume_id_transcript(&request.provider, id, &directory)?;
+            if let Some(a) = account.filter(|a| request.claude_account.as_ref() != Some(a)) {
+                bail!("conversation {id} belongs to design account {a} · resume it with --account {a}");
+            }
+        }
         if let Some(open) = already_open(request, &directory) {
             return Ok(open);
+        }
+        if let Some(id) = &request.resume_id {
+            if let Some(pid) = running_conversation(&request.provider, id) {
+                bail!(
+                    "conversation {id} is still running (pid {pid}, not a session cx lists) · adopt it instead, or resume it once it ends"
+                );
+            }
         }
     }
     let display_name = if request.name.is_empty() {
@@ -4026,6 +4284,7 @@ fn create_with_permissions(
             .unwrap_or_else(|| directory.to_string_lossy().into_owned()),
         container: container.cloned(),
         claude_account: request.claude_account.clone(),
+        resume_id: request.resume_id.clone(),
     };
     let mut exists = tmux(true)?;
     exists.args(["has-session", "-t", &format!("={name}")]);
@@ -5949,6 +6208,7 @@ mod tests {
             claude_account: None,
             model: None,
             effort: None,
+            resume_id: None,
         };
         let value: serde_json::Value = serde_json::from_slice(
             &base64::engine::general_purpose::STANDARD
@@ -6070,6 +6330,7 @@ esac
                     claude_account: None,
                     model: None,
                     effort: None,
+                    resume_id: None,
                 };
                 assert!(
                     create(&request).is_err(),
@@ -6363,6 +6624,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             directory: "/work".into(),
             container: None,
             claude_account: None,
+            resume_id: None,
         };
         fs::write(
             fixture.path().join("fixture.launch"),
@@ -8036,5 +8298,42 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         // leader identity matches none.)
         let e = stop_external("ext-0123456789abcdef", &origin, &boot).unwrap_err();
         assert!(e.to_string().contains("terminal changed or closed"), "{e}");
+    }
+
+    #[test]
+    fn a_resume_id_is_a_whole_conversation_id_never_a_flag_or_a_fragment() {
+        use super::{resume_id_transcript, valid_conversation_id};
+        use std::path::Path;
+        assert!(!valid_conversation_id("--dangerously-skip-permissions"));
+        assert!(!valid_conversation_id("-r12345678"));
+        assert!(valid_conversation_id(
+            "5f0c2a7e-1b9d-4c3e-8a6f-2d4b7e9c1a03"
+        ));
+        // Codex: the tail of a rollout's id is not that conversation.
+        let e = resume_id_transcript("codex", "1b9d-4c3e-8a6f-2d4b7e9c1a03", Path::new("/w"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("full id"), "{e}");
+    }
+
+    #[test]
+    fn an_agent_resuming_that_exact_id_is_recognised_by_its_argv() {
+        use super::resumes_id;
+        let id = "5f0c2a7e-1b9d-4c3e-8a6f-2d4b7e9c1a03";
+        assert!(resumes_id(
+            &["claude", "--resume", id, "--dangerously-skip-permissions"],
+            id
+        ));
+        assert!(resumes_id(&["node", "/usr/bin/codex", "resume", id], id));
+        // cx's own command line, another id, the id as some other argument: no.
+        assert!(!resumes_id(&["cx", "claude", "--resume-id", id], id));
+        assert!(!resumes_id(&["claude", "--resume", "5f0c2a7e"], id));
+        assert!(!resumes_id(&["grep", id], id));
+        assert!(!resumes_id(
+            &["grep", "-r", id, "/home/u/.claude/projects"],
+            id
+        ));
+        assert!(!resumes_id(&["rg", "--resume", id], id));
+        assert!(resumes_id(&["/home/u/.local/bin/claude", "-r", id], id));
     }
 }

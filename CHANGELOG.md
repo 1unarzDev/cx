@@ -6,10 +6,18 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 Clean names for duplicate files, and a searchable history of past sessions.
 
+### Features
+- **History: find a past session and resume it.** `Ctrl+R` on every screen opens the History panel: type what you remember (words, a host such as `docs.example.dev`, `in:<folder>`, `has:question`, `has:artifact`, `dev:<device>`, `today`, `12-16`), results update as you type across every device, and Enter resumes that exact conversation in a cx session on its device. `cx history [QUERY] [--json] [-n N] [--all] [--here]` is the same for agents and the shell. Every Claude, Codex and Antigravity conversation counts, started in cx or not. Ranking (docs/design/history.md) weighs titles, what you typed, the questions agents asked and your answers, artifacts they published, hosts they deployed to and the folder; injected system and skill text is never searched, cron-style repeats collapse into one row, handoff chains into one thread, and each row shows the moment that matched. The index lives in cx's state folder, reads only what transcripts appended since, and builds in the background at low priority.
+- **`cx claude|codex --resume-id ID [DIR]`** resumes exactly that conversation (`claude --resume ID`, `codex resume ID`), with `--detach` too (`"resumed": ID`). An id without a transcript in that folder is refused with exit 1, never a fresh or latest one; a conversation already open in cx is attached (`"already_open": true`) instead of a second copy. One still running outside cx (Claude's live session record, or an agent started on that id) is refused until it ends: adopt it instead.
+- **Optional summaries.** `cx history --summaries on` writes a 1–2 line summary of each finished session with the local `claude` CLI and a small model, from the index's signals only; `cx history --summarize` runs one pass. Off by default; the ranking does not need them.
+
 ### Changes
+- In Files, `Ctrl+R` opens History; yazi's invert-selection binding gives way to it (`Ctrl+A` still selects all).
+- Helpers advertise `history-v1` (`Operation::History`) and `resume-id-v1` (`CreateSession.resume_id`). Older devices show as "needs newer cx" in History and refuse `--resume-id`.
 - **Copies that would clash get a clean numbered name.** With Rename, a copy or move onto a taken name is now `draft-1.pdf`, then `draft-2.pdf`, instead of `draft.pdf.copy-1`. A name with no extension, a dotfile and a folder get the number at the end (`Makefile-1`, `.env-1`, `photos.2024-1`). A file is copied into a remote device by that device's cx, so a device still on an older cx names the copy the old way until it updates.
 
 ### Known
+- opencode sessions are not indexed yet (its store was not available to check against). Antigravity sessions are listed but resume only through its own `/resume`.
 - Only the last extension is kept apart: `a.tar.gz` becomes `a.tar-1.gz` (an assumed choice).
 
 ## v0.8.19

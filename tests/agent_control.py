@@ -371,9 +371,13 @@ def local():
     native = lambda: (session(cid) or {}).get('conversation')
     check('its conversation id is seen', until(lambda: native() is not None), str(session(cid)))
     pipe_all()
+    # This stand-in takes no bracketed paste: a line break typed into it would be Enter and
+    # submit the first line alone, so a prompt of several lines is not typed at all.
+    refused('a prompt of several lines into a pane that takes no paste',
+            ['send', cid, 'first line\nMARK-ML second line'], 'bracketed paste', 'MARK-ML')
 
     # Busy: context changes are refused, from another terminal too (it is named).
-    cx('send', cid, 'slow-for-a-moment')
+    cx('send', cid, 'busy-for-a-moment')
     r = cx('clear', cid, '--discard')
     check('clear while it works is refused', r.returncode != 0 and 'needs it idle' in r.stderr, r.stderr)
     r = cx('clear', cid, '--discard', extra=elsewhere)
@@ -592,6 +596,10 @@ def remote():
     res = json.loads(r.stdout.splitlines()[0]) if r.stdout else {}
     check('a local handoff is copied to the device', r.returncode == 0 and until(
         lambda: 'READING /tmp/cx-in-' in cx('read', res['id'], *D).stdout, 30), r.stdout + r.stderr)
+    # One prompt, the --with note in it (a line break would have been typed as Enter).
+    check('the --with note is in the same prompt', res.get('id') and until(
+        lambda: 'Copiedhereforyou' in ''.join(cx('read', res['id'], *D).stdout.split('READING', 1)[-1].split()), 10),
+        res.get('id') and cx('read', res['id'], *D).stdout[-600:])
     landed = [p for p in pathlib.Path('/tmp').glob('cx-in-*-notes.txt')]
     check('--with lands next to it, checked', landed and landed[0].read_text() == 'notes\n', str(landed))
     cx('kill', res['id'], '--yes', *D)

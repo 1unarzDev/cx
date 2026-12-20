@@ -255,6 +255,14 @@ pub enum Operation {
         session: Session,
         pane_id: String,
         hex: String,
+        /// Also say who typed: the reply's `typing` holds `typed_seconds` and
+        /// `typed_unknown` (as `SessionPreview` has them) from the session's clients
+        /// listed in the same tmux command list right after the keys went in. A key
+        /// from a terminal attached to tmux that reached the pane before them shows
+        /// there; keys sent through cx's own view stamp no client activity and do not.
+        /// Old helpers ignore it and reply without `typing`: unknown.
+        #[serde(default, skip_serializing_if = "is_false")]
+        typing: bool,
     },
     /// Subscribe this channel to pushed events (capability `watch-v1`); replaces
     /// the channel's previous watch, and neither field set ends it. The reply is

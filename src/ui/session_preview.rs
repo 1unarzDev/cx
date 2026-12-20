@@ -244,6 +244,7 @@ impl App {
                         session,
                         pane_id,
                         hex,
+                        typing: false,
                     },
                 ) {
                     self.set_notice("Terminal scroll was not queued".into());
@@ -464,6 +465,7 @@ impl App {
             session: s.clone(),
             pane_id,
             hex: "1c".into(),
+            typing: false,
         };
         if !self.send(d, input) {
             self.set_notice("Terminal input was not queued".into());
@@ -517,6 +519,7 @@ impl App {
                     session,
                     pane_id,
                     hex,
+                    typing: false,
                 },
             ) {
                 self.input_sent();
@@ -678,6 +681,7 @@ impl App {
                 session,
                 pane_id,
                 hex,
+                typing: false,
             },
         ) {
             self.input_sent();

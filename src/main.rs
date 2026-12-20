@@ -901,7 +901,8 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
             ref session,
             ref pane_id,
             ref hex,
-        } => sessions::session_pane_input(session, pane_id, hex),
+            typing,
+        } => sessions::session_pane_input(session, pane_id, hex, typing),
         Operation::Sessions => Ok(serde_json::to_value(sessions::list()?)?),
         Operation::PinSet {
             ref session,

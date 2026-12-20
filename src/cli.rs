@@ -246,7 +246,9 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
                 "--with copies files to another device (-d)"
             );
             let there = crate::agent_control::push_file(&d, std::path::Path::new(extra))?;
-            text.push_str(&format!("\n(Copied here for you: {extra} is at {there}.)"));
+            // On the same line: a pane that takes no bracketed paste would submit a line
+            // break as Enter, and cx types none into a prompt (`submit`).
+            text.push_str(&format!(" (Copied here for you: {extra} is at {there}.)"));
         }
     } else {
         anyhow::ensure!(a.with.is_empty(), "--with goes with --prompt or --handoff");

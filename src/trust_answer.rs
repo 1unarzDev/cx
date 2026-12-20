@@ -210,7 +210,7 @@ fn watch(start: &Session) {
                     |key| {
                         let hex: String =
                             key_bytes(key)?.iter().map(|b| format!("{b:02x}")).collect();
-                        crate::sessions::session_pane_input(&live, &pane, &hex).map(|_| ())
+                        crate::sessions::session_pane_input(&live, &pane, &hex, false).map(|_| ())
                     },
                     POLL,
                 );

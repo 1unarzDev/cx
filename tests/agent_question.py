@@ -255,13 +255,17 @@ LOG=$HOME/.claude/projects/-proj/$SID.jsonl
 printf '{{"type":"user","message":{{"role":"user","content":"hello"}}}}\n' > "$LOG"
 rec() {{ printf '{{"pid":%d,"procStart":"%s","sessionId":"%s","cwd":"%s","status":"%s"}}' \
   $$ "$START" "$SID" "$PWD" "$1" > "$REC.tmp" && mv "$REC.tmp" "$REC"; }}
-rec idle; printf '> '
+# Claude's input row (`❯` and a no-break space) with room below; a submitted line is
+# echoed with a plain space.
+box() {{ printf '\n\n\n\n\033[4A\033[s\xe2\x9d\xaf\xc2\xa0'; }}
+rec idle; box
 while IFS= read -r line; do
+  printf '\033[u\033[J\xe2\x9d\xaf %s\n' "$line"
   case "$line" in
     ask\ *) rec waiting; python3 {tmp}/tui.py "${{line#ask }}" {KEYS} {ANSWERS} "$LOG";;
     *) rec busy; echo "GOT: $line"; sleep 0.3;;
   esac
-  rec idle; printf '> '
+  rec idle; box
 done
 exit
 ''')
@@ -519,14 +523,14 @@ def run():
     check('closed after the first tick: "1 key sent", not "part-answered"',
           why.startswith('1 key sent; its dialog closed') and 'part-answered' not in why, why)
     settled(sid, 'idle')
-    check('closed after the first tick: its prompt is untouched', prompt_line() == '>',
+    check('closed after the first tick: its prompt is untouched', prompt_line() == '❯\xa0',
           repr(prompt_line()))
     ask('one!close')
     _, p, _ = question(sid)
     refused('closed at the device before the typed answer', sid, 'cancelled at the device',
             '--tool-use', p.get('tool_use', ''), '--other', 'hello', sent=(DOWN,))
     settled(sid, 'idle')
-    check('closed before the typed answer: its prompt is untouched', prompt_line() == '>',
+    check('closed before the typed answer: its prompt is untouched', prompt_line() == '❯\xa0',
           repr(prompt_line()))
 
     # --- m6: Esc at the device as cx's answering key arrives: a rejection, not an answer ---

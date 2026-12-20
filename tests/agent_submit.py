@@ -22,7 +22,11 @@ submitted prompt goes to the transcript verbatim, placeholders expanded.
 A loaded machine is made with tmux itself, not a hook in cx: an `after-send-keys` hook on
 the fixture's server runs `sleep` after the keys went in (`load()`), so each pane input's
 tmux client ends late, the way it does at load 50: a client cx stops waiting on still
-delivers its keys (the original code gives up: "preview timed out"). An
+delivers its keys (the original code gives up: "preview timed out"). A pane input that
+also lists the clients (`send-keys ; list-clients ; display-message -p cx-typing-listed`
+in one command list) sleeps in an `after-display-message` hook instead, after the whole
+list: tmux runs a client's command list without pausing between its commands, however
+loaded the machine, so a sleep between them would be the fixture's own. An
 `after-list-clients` hook makes listing the clients slow (`slow()`), so a screen read cannot
 tell whether someone typed, and an `after-capture-pane` hook makes a screen read fail now and
 then (the peers' "preview timed out" on `cx send`, `cx resume` and `--replace`). A person types through an attached tmux client (`person()`),
@@ -307,8 +311,14 @@ def fake(**conf):
 
 
 LOAD = tmp / 'load'
+# $1: S (after send-keys) or D (after display-message). A pane input that lists the
+# clients with its keys (its tmux client's arguments end with the marker) sleeps after
+# the whole list (D), any other after its keys (S).
 (tmp / 'hook.sh').write_text(f'''f={LOAD}
 [ -s "$f" ] || exit 0
+listed=$(pgrep -f -- "{home}/.local/state/cx/managed.sock if-shell .*cx-typing-listed" >/dev/null && echo 1)
+[ "$1" = S ] && [ -n "$listed" ] && exit 0
+[ "$1" = D ] && [ -z "$listed" ] && exit 0
 set -- $(cat "$f")
 d=$1
 [ $# -gt 1 ] && {{ shift; echo "$*" > "$f"; }}
@@ -396,9 +406,12 @@ def run():
     fake()
     a = launch('plain')
     check('the fake Claude is listed and idle', until(lambda: session(a), 30) and idle(a))
-    tm('set-hook', '-g', 'after-send-keys', f'run-shell "sh {tmp}/hook.sh"')
-    tm('set-hook', '-g', 'after-list-clients', f'run-shell "sh {tmp}/every.sh {SLOW}"')
-    tm('set-hook', '-g', 'after-capture-pane', f'run-shell "sh {tmp}/every.sh {SLOW_CAPTURE}"')
+    def hooks():
+        tm('set-hook', '-g', 'after-send-keys', f'run-shell "sh {tmp}/hook.sh S"')
+        tm('set-hook', '-g', 'after-display-message', f'run-shell "sh {tmp}/hook.sh D"')
+        tm('set-hook', '-g', 'after-list-clients', f'run-shell "sh {tmp}/every.sh {SLOW}"')
+        tm('set-hook', '-g', 'after-capture-pane', f'run-shell "sh {tmp}/every.sh {SLOW_CAPTURE}"')
+    hooks()
 
     # --- a loaded machine: each pane input's tmux client outlasts the old 750 ms bound;
     # and prompts the way real Claude shows them: a 700-char line scrolls the box past its
@@ -499,6 +512,15 @@ def run():
         before, r = poke(name, text, (3,), scrolled, keys)
         sent_once(name, a, text, r, before)
         clear_box(a)
+    # A 2000-char line goes in one request, not as a paste, yet Claude collapses it (one big
+    # read): a lone `[Pasted text #N]` is cx's then too (R1).
+    collapsed = lambda: until(lambda: '[Pasted text' in tm('capture-pane', '-p', '-t', ts), 15) and time.sleep(0.3)
+    for name, keys in (('W4: a wheel after a collapsed 2000-char line', WHEEL),
+                       ('W5: focus-in after a collapsed 2000-char line', '\x1b[I')):
+        text = single(2000, name[:2])
+        before, r = poke(name, text, (3,), collapsed, keys)
+        sent_once(name, a, text, r, before)
+        clear_box(a)
     # W1: a wheel while a 4.6 KiB line is between its parts: tmux tells it from B's keys by
     # nothing, and the collapsed box hides both, so it is not submitted (a known limit), but
     # cx says there was input, not that someone typed, and leaves the text.
@@ -514,6 +536,65 @@ def run():
     check('W1: nothing submitted, the text left there', prompts(a)[before:] == []
           and input_row(a, ts) != '', repr(input_row(a, ts)[:60]))
     clear_box(a)
+
+    # --- a person's key lands just before cx's text (K1) or just before a long paste's end
+    # marker (K2), after the last look cx took before that: a scrolled box hides it in front
+    # of cx's text, a collapsed paste swallows it. The clients listed with cx's last part
+    # show it, so no Enter and their key stays there. Traced with tmux's own hooks: each
+    # `list-clients` (L) ends 0.5 s late, as on a loaded machine (under cx's 750 ms bound),
+    # and the person types `Z` as one starts.
+    TRACE = tmp / 'trace'
+    (tmp / 'trace.sh').write_text(f'''echo "$1" >> {TRACE}
+[ "$1" = L ] && sleep 0.5
+exit 0
+''')
+    tm('set-hook', '-g', 'after-list-clients', f'run-shell "sh {tmp}/trace.sh L"')
+    tm('set-hook', '-g', 'after-send-keys', f'run-shell "sh {tmp}/trace.sh S"')
+    tm('set-hook', '-gu', 'after-display-message')
+
+    def hidden(name, text, when):
+        """`when(trace)`: whether the person types now, from the hooks seen so far."""
+        them = person(ts)
+        try:
+            time.sleep(6)
+            before = len(prompts(a))
+            TRACE.write_text('')
+            hit = []
+            def watch():
+                end = time.monotonic() + 60
+                while time.monotonic() < end:
+                    t = TRACE.read_text().split()
+                    if when(t):
+                        them.type('Z'); hit.append(''.join(t)); return
+                    time.sleep(0.01)
+            threading.Thread(target=watch, daemon=True).start()
+            p = subprocess.Popen([str(CX), 'resume', a, text], env=env, cwd=proj,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            out, err = p.communicate(timeout=120)
+            time.sleep(3)  # a late Enter would have submitted by now
+        finally:
+            them.leave()
+        got = prompts(a)[before:]
+        trace = ''.join(TRACE.read_text().split())
+        check(f'{name}: the person typed during the trace', hit != [], trace)
+        check(f'{name}: their key is not submitted, cx says not sent',
+              not got and last_json(subprocess.CompletedProcess(p.args, p.returncode, out, err))
+              .get('sent') is False,
+              f'trace {trace} typed at {hit} submitted ' + repr([g[:40] for g in got]) + out + err)
+        check(f'{name}: their key is not cleared', input_row(a, ts) != '',
+              repr(input_row(a, ts)[:60]))
+        clear_box(a)
+    # K1: `Z` during step 1's read (the third L, the one that saw nobody typing), so it
+    # reaches the pane before cx's 700-char line, which scrolls it out of view.
+    hidden('K1: a key just before a scrolled 700-char line', single(700, 'K1'),
+           lambda t: t.count('L') >= 3)
+    # K2: `Z` during the first L after the paste's parts began: the old code's look right
+    # before the end marker, so it reached the pane inside the paste; now the clients
+    # listed with the end marker, so it lands after the paste (B and W1 have keys between
+    # the parts).
+    hidden('K2: a key just before a long paste\'s end marker', single(4600, 'K2'),
+           lambda t: 'S' in t and 'L' in t[t.index('S'):])
+    hooks()
 
     # --- the pane is in copy-mode (someone scrolled back to read; F2): cx types nothing
     # into it and waits; it never ends their view ---

@@ -785,7 +785,7 @@ fn shell_activity(managed: bool, id: &str) -> Option<String> {
     None
 }
 
-fn normalized_activity(status: Option<&str>) -> Option<&'static str> {
+pub(crate) fn normalized_activity(status: Option<&str>) -> Option<&'static str> {
     match status? {
         "running" | "working" | "busy" => Some("running"),
         "waiting" | "waiting_for_input" => Some("waiting"),

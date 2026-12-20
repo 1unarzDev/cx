@@ -245,7 +245,13 @@ fn claude_record_metadata(record: &Value, pid: u32, start: u64) -> Option<Native
             .filter(|s| {
                 matches!(
                     *s,
-                    "idle" | "working" | "running" | "busy" | "waiting" | "waiting_for_input"
+                    "idle"
+                        | "shell"
+                        | "working"
+                        | "running"
+                        | "busy"
+                        | "waiting"
+                        | "waiting_for_input"
                 )
             })
             .map(str::to_owned),
@@ -1024,6 +1030,13 @@ mod tests {
         assert_eq!(metadata.activity.as_deref(), Some("working"));
         // The current conversation, which a /clear replaces in the same process.
         assert_eq!(metadata.conversation.as_deref(), Some(ID));
+        // At its prompt with background shells running: Claude takes input, so idle.
+        record["status"] = serde_json::json!("shell");
+        let metadata = claude_record_metadata(&record, 7, 42).unwrap();
+        assert_eq!(
+            crate::sessions::normalized_activity(metadata.activity.as_deref()),
+            Some("idle")
+        );
         record["cwd"] = serde_json::json!("relative/path");
         record["status"] = serde_json::json!("invented");
         let metadata = claude_record_metadata(&record, 7, 42).unwrap();

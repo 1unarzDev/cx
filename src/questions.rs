@@ -759,6 +759,7 @@ impl Driver<'_> {
                 session: self.s.clone(),
                 pane_id: self.pane.clone(),
                 hex: hex(bytes),
+                typing: false,
             },
         )?;
         self.pressed += 1;

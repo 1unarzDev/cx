@@ -198,7 +198,8 @@ pub(super) fn preview_with(
     });
     // Seconds since a person last typed into this session through an attached client
     // that may write (read-only observers excluded): `cx send` holds back while it is
-    // recent, so a script never types into what someone is writing.
+    // recent, so a script never types into what someone is writing. Keys sent through
+    // cx's own view (`send-keys`) stamp no client activity, so they do not count here.
     // `typed_unknown`: the clients could not be listed, so a person may have typed.
     let clients = run(&[
         "list-clients",
@@ -249,6 +250,7 @@ pub fn session_pane_input(
     session: &Session,
     pane_id: &str,
     hex: &str,
+    typing: bool,
 ) -> Result<serde_json::Value> {
     anyhow::ensure!(
         pane_id
@@ -263,7 +265,12 @@ pub fn session_pane_input(
             && hex.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid input"
     );
-    if let Some(sent) = super::control::input(session, pane_id, hex) {
+    // Who typed is listed in the same tmux command list as the keys, so the watching
+    // UI's control client (keys only) does not carry it.
+    if let Some(sent) = (!typing)
+        .then(|| super::control::input(session, pane_id, hex))
+        .flatten()
+    {
         sent?;
         return Ok(serde_json::json!({"delivered": true}));
     }
@@ -294,19 +301,55 @@ pub fn session_pane_input(
     } else {
         legacy_key_names(hex)?
     };
+    // `typing`: the session's clients, listed right after the keys in the same command
+    // list, then a marker (no clients lists nothing; no marker: the list did not run).
+    // A person's key goes through tmux's key callback, which stamps the client's
+    // activity before it writes the key to the pane, so a key that reached the pane
+    // before these keys shows in the list; tmux runs one client's command list without
+    // taking other clients' input between its commands, so a key after them does not.
+    // Only terminal clients' keys go through that callback: keys sent through cx's own
+    // view (a control client's or a command's `send-keys`) stamp nothing (a known gap).
+    let target = &terminal.session_id;
+    let listed = typing
+        && target.len() > 1
+        && target.starts_with('$')
+        && target[1..].bytes().all(|b| b.is_ascii_digit());
+    let mut commands = format!("send-keys -t {pane_id} {keys}");
+    if listed {
+        commands.push_str(&format!(
+            " ; list-clients -t '{target}' -F '#{{client_activity}} #{{client_readonly}}' ; \
+             display-message -p {TYPING_MARK}"
+        ));
+    }
     let mut command = tmux(!session.external)?;
-    command.args([
-        "if-shell",
-        "-t",
-        &terminal.session_id,
-        &predicate,
-        &format!("send-keys -t {pane_id} {keys}"),
-        "",
-    ]);
-    bounded(command, INPUT_BOUND)
+    command.args(["if-shell", "-t", target, &predicate, &commands, ""]);
+    let out = bounded(command, INPUT_BOUND)
         .context("the input's outcome is unknown: tmux did not finish delivering it")?;
     anyhow::ensure!(guard.passed()?, "terminal changed; input refused");
-    Ok(serde_json::json!({"delivered": true}))
+    if !typing {
+        return Ok(serde_json::json!({"delivered": true}));
+    }
+    Ok(serde_json::json!({"delivered": true, "typing": typing_after(&out, listed)}))
+}
+
+/// The line that ends the clients listed with a pane input's keys.
+const TYPING_MARK: &str = "cx-typing-listed";
+
+/// `typed_seconds` and `typed_unknown` (as a screen read has them) from what a pane input
+/// with `typing` printed: unknown unless the clients were listed and the marker followed.
+fn typing_after(out: &str, listed: bool) -> serde_json::Value {
+    let mut lines: Vec<&str> = out.lines().collect();
+    let marked = listed && lines.pop().map(str::trim) == Some(TYPING_MARK);
+    if !marked {
+        return serde_json::json!({"typed_seconds": null, "typed_unknown": true});
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    serde_json::json!({
+        "typed_seconds": typed_age(&lines.join("\n"), now),
+        "typed_unknown": false,
+    })
 }
 
 fn hex_pairs(hex: &str) -> String {
@@ -543,6 +586,28 @@ mod input_tests {
         assert_eq!(typed_age("140 1\n", 150), None);
         assert_eq!(typed_age("", 150), None);
         assert_eq!(typed_age("garbage\n", 150), None);
+    }
+
+    #[test]
+    fn typing_after_input_is_unknown_without_the_marker() {
+        use super::{typing_after, TYPING_MARK};
+        let unknown = serde_json::json!({"typed_seconds": null, "typed_unknown": true});
+        // Not listed, or the list did not finish (no marker): unknown, never "nobody".
+        assert_eq!(typing_after("", false), unknown);
+        assert_eq!(typing_after("", true), unknown);
+        assert_eq!(typing_after("1 0\n", true), unknown);
+        assert_eq!(typing_after(&format!("{TYPING_MARK}\n"), false), unknown);
+        // No clients attached: nobody typed.
+        let none = typing_after(&format!("{TYPING_MARK}\n"), true);
+        assert_eq!(none["typed_unknown"], false);
+        assert!(none["typed_seconds"].is_null());
+        // A writable client's activity just now.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let typed = typing_after(&format!("{now} 0\n{TYPING_MARK}\n"), true);
+        assert!(typed["typed_seconds"].as_u64().is_some_and(|a| a <= 1));
     }
 
     use super::*;

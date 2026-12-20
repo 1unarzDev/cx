@@ -2,6 +2,13 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.26
+
+A `--replace` successor keeps the name you gave the session in Claude.
+
+### Fixes
+- **A `--replace` successor keeps the name the session was given in Claude itself.** `cx claude --detach DIR --handoff F --replace` without `-n` kept only a name given in cx (`-n`, a rename in cx). A name given in Claude (`claude --name`, `/rename`, which Claude records as chosen by the user) was dropped, so the successor got Claude's AI title from its first task, and peers' messages to the old name, and the user looking for it, missed it. The successor now takes that name, as cx's name and Claude's own `--name`. Claude's AI titles are still not carried over.
+
 ## v0.8.25
 
 A prompt cx types into Claude is submitted, or cx says it was not.

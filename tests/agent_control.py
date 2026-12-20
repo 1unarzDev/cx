@@ -68,8 +68,11 @@ if [ -e "$HOME/login-question" ]; then echo " Select login method:"; echo " ❯ 
 REC=$HOME/.claude/sessions/$$.json; mkdir -p "$HOME/.claude/sessions"
 START=$(cut -d' ' -f22 /proc/$$/stat)
 SID=$(cat /proc/sys/kernel/random/uuid)
-rec() { printf '{"pid":%d,"procStart":"%s","sessionId":"%s","cwd":"%s","status":"%s"}' \
-  $$ "$START" "$SID" "$PWD" "$1" > "$REC.tmp" && mv "$REC.tmp" "$REC"; }
+# A name a person gave (`--name`, `/rename`) is recorded as Claude does: nameSource "user".
+NAME=$(sed -n '/^--name$/{n;p;q}' "$HOME/claude-argv" 2>/dev/null)
+rec() { nm=; [ -n "$NAME" ] && nm=$(printf ',"name":"%s","nameSource":"user"' "$NAME")
+  printf '{"pid":%d,"procStart":"%s","sessionId":"%s","cwd":"%s","status":"%s"%s}' \
+  $$ "$START" "$SID" "$PWD" "$1" "$nm" > "$REC.tmp" && mv "$REC.tmp" "$REC"; }
 # Claude's input row (`❯` and a no-break space), drawn with room below for a wrapped
 # line; a submitted line is echoed with a plain space, and the box is back while it works.
 box() { printf '\n\n\n\n\033[4A\033[s\xe2\x9d\xaf\xc2\xa0'; }
@@ -79,6 +82,8 @@ while IFS= read -r line; do
   rec busy; t=0.5
   case "$line" in
     /clear) SID=$(cat /proc/sys/kernel/random/uuid); echo "(no content)";;
+    "/rename "*) NAME=${line#/rename }; echo "renamed";;
+    "run: "*) eval "${line#run: }"; echo "RAN-$?";;
     /new) echo "codex-like";;
     /compact*) sleep 2; echo "Compacted: ${line#/compact}";;
     slow*) sleep 6; echo "GOT: $line";;
@@ -432,6 +437,8 @@ def local():
     for marker in ('MARK-1', 'MARK-2', 'MARK-3', 'MARK-4', 'MARK-6', 'MARK-7', 'MARK-8', 'MARK-9'):
         check(f'{marker} never typed anywhere', nowhere(marker))
 
+    replace_keeps_claude_name()
+
     # The skill.
     r = cx('skill', 'install')
     skill = home / '.claude/skills/cx-orchestrate/SKILL.md'
@@ -442,6 +449,35 @@ def local():
     check('an edited skill is kept without --force', r.returncode != 0 and 'local edit' in skill.read_text())
     check('--force replaces it', cx('skill', 'install', '--force').returncode == 0
           and 'local edit' not in skill.read_text())
+
+
+def replace_keeps_claude_name():
+    """A Claude the user named in Claude itself (`/rename`, no -n) hands off with
+    `--replace` and no -n: its successor takes that name (Claude's own `--name` too), so
+    peers' messages to the name reach it. Before 0.8.26 it got Claude's AI title."""
+    a = detach('claude', '--detach', str(proj))['id']
+    check('the unnamed claude is idle', until(lambda: session(a) and session(a).get('activity') == 'idle', 30))
+    r = cx('send', a, '/rename Coordinator Alpha')
+    check('renamed in Claude', r.returncode == 0 and until(lambda: 'renamed' in screen(a)), r.stderr)
+    h = tmp / 'replace-handoff.md'
+    h.write_text('# handoff\n')
+    out = tmp / 'replace-name.out'
+    r = cx('send', a, f"run: {CX} claude --detach {proj} --handoff {h} --replace > {out} 2>&1")
+    check('the replace ran inside the claude', r.returncode == 0 and until(
+        lambda: 'RAN-' in screen(a), 90), r.stderr + screen(a))
+    text = out.read_text() if out.exists() else ''
+    res = next((json.loads(l) for l in text.splitlines() if l.startswith('{')), {})
+    b = res.get('id')
+    check('handed off', res.get('moved') is True, text)
+    check('the successor has the name given in Claude', b and until(
+        lambda: (session(b) or {}).get('name') == 'Coordinator Alpha', 20),
+        str(b and session(b)))
+    argv = (home / 'claude-argv').read_text().splitlines()
+    check("and Claude's own name (--name)", '--name' in argv
+          and argv[argv.index('--name') + 1] == 'Coordinator Alpha', str(argv))
+    for sid in (b, a):
+        if sid:
+            cx('kill', sid, '--yes')
 
 
 @contextlib.contextmanager

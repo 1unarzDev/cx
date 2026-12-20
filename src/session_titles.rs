@@ -203,6 +203,32 @@ pub(crate) fn claude_live_conversation(sessions: &Path, pid: u32) -> Option<Stri
     (process_start(pid)? == start).then_some(id).flatten()
 }
 
+/// The name a person gave a live Claude process's session (`claude --name`, `/rename`),
+/// from its session record; None for a name Claude derived itself (its AI title) or when
+/// the record is stale, foreign or unreadable.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // test crates include this module without `follow`
+pub(crate) fn claude_chosen_name(pid: u32) -> Option<String> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let start = process_start(pid)?;
+    let name = claude_session_dirs(&home).iter().find_map(|sessions| {
+        let (record, _) = claude_live_record(sessions, pid, start)?;
+        record_chosen_name(&record)
+    })?;
+    (process_start(pid)? == start).then_some(name)
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn claude_chosen_name(_pid: u32) -> Option<String> {
+    None
+}
+
+/// A record's name when its `nameSource` says a person chose it ("user"), not Claude.
+fn record_chosen_name(record: &Value) -> Option<String> {
+    (record.get("nameSource")?.as_str()? == "user")
+        .then(|| record.get("name")?.as_str().and_then(title))
+        .flatten()
+}
+
 #[cfg(target_os = "linux")]
 fn read_record(path: &Path) -> Option<Value> {
     let file = private_file(path)?;
@@ -914,6 +940,23 @@ fn index_names(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_name_a_person_chose_is_chosen() {
+        let user = serde_json::json!({"name": "Harness coordinator", "nameSource": "user"});
+        assert_eq!(
+            record_chosen_name(&user).as_deref(),
+            Some("Harness coordinator")
+        );
+        let auto =
+            serde_json::json!({"name": "Scene renders current vs v1 page", "nameSource": "auto"});
+        assert_eq!(record_chosen_name(&auto), None);
+        assert_eq!(record_chosen_name(&serde_json::json!({"name": "x"})), None);
+        assert_eq!(
+            record_chosen_name(&serde_json::json!({"nameSource": "user"})),
+            None
+        );
+    }
+
     use super::*;
     const ID: &str = "01a10f4e-85f4-7c00-a244-67a78928c221";
     #[test]

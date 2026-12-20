@@ -696,7 +696,24 @@ pub fn require_named_capability(d: &Device, cap: &str, what: &str) -> Result<()>
     Ok(())
 }
 
+/// How long a screen read that tmux was too slow for is read again: each tmux call of a
+/// read is bounded at 750 ms, and on a loaded machine some go past that now and then.
+const READ_WAIT: Duration = Duration::from_secs(10);
+
+/// The session's screen, read again while tmux answers too slowly (`READ_WAIT`); any
+/// other failure is returned at once.
 pub(crate) fn preview(d: &Device, s: &Session, scrollback: bool) -> Result<serde_json::Value> {
+    let end = Instant::now() + READ_WAIT;
+    loop {
+        match preview_once(d, s, scrollback) {
+            Err(e) if Instant::now() < end && format!("{e:#}").contains("preview timed out") => {
+                std::thread::sleep(Duration::from_millis(200))
+            }
+            r => return r,
+        }
+    }
+}
+fn preview_once(d: &Device, s: &Session, scrollback: bool) -> Result<serde_json::Value> {
     transport::request(
         d,
         Operation::SessionPreview {

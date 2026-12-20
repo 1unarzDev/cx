@@ -6,7 +6,14 @@ use std::process::Stdio;
 use std::time::Instant;
 
 const LIVE_VIEW_FORMAT: &str = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{?cursor_flag,1,0} #{?bracket_paste_flag,1,0} #{?keypad_cursor_flag,1,0} #{history_size} #{?alternate_on,1,0} #{?mouse_any_flag,1,0} #{?mouse_sgr_flag,1,0}";
-fn bounded(mut command: Command) -> Result<String> {
+/// How long a screen read waits on tmux: a preview is redrawn often, so a slow one is
+/// dropped and read again.
+const PREVIEW_BOUND: Duration = Duration::from_millis(750);
+/// How long a pane input waits on tmux. Its keys may be in already when the client is
+/// slow to end (its check spawns cx, and a loaded machine takes seconds), so stopping
+/// early left a typed prompt whose Enter was never sent.
+const INPUT_BOUND: Duration = Duration::from_secs(15);
+fn bounded(mut command: Command, bound: Duration) -> Result<String> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -22,7 +29,7 @@ fn bounded(mut command: Command) -> Result<String> {
         bail!("preview pipe unavailable");
     }
     let result = (|| -> Result<String> {
-        let end = Instant::now() + Duration::from_millis(750);
+        let end = Instant::now() + bound;
         let mut bytes = Vec::new();
         loop {
             anyhow::ensure!(Instant::now() < end, "preview timed out");
@@ -72,11 +79,11 @@ fn bounded(mut command: Command) -> Result<String> {
 /// Runs one tmux command on the session's server and returns its output:
 /// a bounded process, or the control client.
 pub(super) type Run<'a> = &'a dyn Fn(&[&str]) -> Result<String>;
-fn spawned(managed: bool) -> impl Fn(&[&str]) -> Result<String> {
+fn spawned(managed: bool, bound: Duration) -> impl Fn(&[&str]) -> Result<String> {
     move |args| {
         let mut command = tmux(managed)?;
         command.args(args);
-        bounded(command)
+        bounded(command, bound)
     }
 }
 fn observe(run: Run, id: &str) -> Result<SessionSnapshot> {
@@ -101,7 +108,7 @@ pub fn preview(
         }
     }
     preview_with(
-        &spawned(!session.external),
+        &spawned(!session.external, PREVIEW_BOUND),
         session,
         scrollback,
         history_start,
@@ -264,7 +271,10 @@ pub fn session_pane_input(
     };
     let mut request = parse_attach_payload(&attach_payload(&request)?)?;
     let terminal = request.session.terminal.clone().unwrap();
-    let current = observe(&spawned(!session.external), &terminal.session_id)?;
+    let current = observe(
+        &spawned(!session.external, INPUT_BOUND),
+        &terminal.session_id,
+    )?;
     verify_attach_generation(&request, current.server_pid, &current.id, &current.created)?;
     anyhow::ensure!(
         current.pane_id == pane_id,
@@ -289,7 +299,7 @@ pub fn session_pane_input(
         &format!("send-keys -t {pane_id} {keys}"),
         "",
     ]);
-    bounded(command)?;
+    bounded(command, INPUT_BOUND)?;
     anyhow::ensure!(guard.passed()?, "terminal changed; input refused");
     Ok(serde_json::json!({"delivered": true}))
 }
@@ -465,11 +475,11 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "exec sleep 10"]);
         let start = Instant::now();
-        assert!(bounded(cmd).is_err());
+        assert!(bounded(cmd, PREVIEW_BOUND).is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "head -c 270000 /dev/zero"]);
-        assert!(bounded(cmd).is_err());
+        assert!(bounded(cmd, PREVIEW_BOUND).is_err());
     }
 }
 /// A preview as the helper builds it (`preview_with`, its real cut of `lines` and

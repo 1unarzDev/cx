@@ -2,6 +2,16 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.21
+
+A prompt cx types is no longer left unsent on a loaded machine.
+
+### Fixes
+- **Prompts are no longer left typed but not submitted under load.** Typing into a pane waits up to 15 s for tmux instead of 750 ms, and a screen read that tmux is too slow for is read again for up to 10 s, instead of failing with "preview timed out". Before, on a loaded machine a `--detach --prompt`, a `--replace` hand-off, `cx send` or `cx resume` could type the text and then stop before Enter, leaving it in the box (or not type it at all).
+
+### Known
+- A TUI that drops an Enter, or a prompt Claude collapses into `[Pasted text]`, is not yet confirmed and retried; that comes in the next release.
+
 ## v0.8.20
 
 Clean names for duplicate files, and a searchable history of past sessions.

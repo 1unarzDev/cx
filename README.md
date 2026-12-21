@@ -1,6 +1,6 @@
 # cx
 
-<img src="docs/mark.svg" alt="cx, drawn so one strand of the x passes over the other" width="184">
+<img src="docs/mark.svg" alt="cx, drawn as one thread that sweeps round the c and flows up through the x, a second thread crossing over it, with small planets at the thread ends" width="300">
 
 **Context, woven across your machines.**
 

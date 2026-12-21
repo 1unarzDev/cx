@@ -7382,12 +7382,22 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         let module = dir.path().join("lib/node_modules/@opencode/cli/bin");
         fs::create_dir_all(&module).unwrap();
         let wrapper = module.join("opencode.cjs");
+        // (Copied by `cp`: with the file open for writing in this process, a child another
+        // test forks holds it open too, and running it fails with "Text file busy".)
+        let copy = |from: &str, to: &std::path::Path| {
+            assert!(Command::new("cp")
+                .arg(from)
+                .arg(to)
+                .status()
+                .unwrap()
+                .success());
+        };
         // A stand-in `node` (a copied sh) running the wrapper's path as its script, which
         // starts a stand-in native `opencode` (a copied sleep).
         let node = dir.path().join("node");
-        fs::copy("/bin/sh", &node).unwrap();
+        copy("/bin/sh", &node);
         let native = dir.path().join("opencode");
-        fs::copy("/bin/sleep", &native).unwrap();
+        copy("/bin/sleep", &native);
         for f in [&node, &native] {
             fs::set_permissions(f, fs::Permissions::from_mode(0o700)).unwrap();
         }

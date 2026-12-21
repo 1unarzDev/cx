@@ -81,8 +81,12 @@ serde_json="1"
 sha2="0.10"
 base64="0.22"
 ''')
+    # (cx's own lock file: offline, only the versions its build downloaded exist.)
+    shutil.copy(source/'Cargo.lock', harness/'Cargo.lock')
     modules = '\n'.join(f'#[path={json.dumps(str(source/"src"/(name+".rs")))}] mod {name};' for name in ['auth','model','store','peer_ssh'])
     (harness/'src/main.rs').write_text(modules + r'''
+// store's folder names go through files; this probe never decodes one.
+mod files{pub fn decode_path(p:&str)->anyhow::Result<std::path::PathBuf>{Ok(p.into())}}
 use anyhow::{bail,Result};
 use std::{process::{Command,Stdio},os::unix::process::CommandExt,fs};
 fn self_exe()->Result<std::path::PathBuf>{Ok(std::env::current_exe()?)}

@@ -68,8 +68,8 @@ def main():
         if 'welcome' in viewer.screen.display[0]:
             press(b'\x1b', lambda: 'welcome' not in viewer.screen.display[0], 'Esc kept the welcome page')
         # The only device, nothing running: cx opens on its screen (v0.6.0), whose launch
-        # panel says its keys (`start c claude x codex s shell n new…`).
-        settle(lambda: 'start' in text() and 'claude' in text()
+        # panel says its keys (`start s shell n new…`, before them the agents this host has).
+        settle(lambda: 'start' in text() and 'shell' in text()
                and 'network' not in viewer.screen.display[0], 'no launch row on this device', 15)
         press(b'f', lambda: 'NOR' in text(), 'files did not open')  # yazi's mode pill
         press(b'!\r', lambda: card() and selected(), '! Enter did not open the New card')

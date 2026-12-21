@@ -212,7 +212,9 @@ os.execv({ssh!r},[{ssh!r},'-F',os.environ['CX_MX_CONFIG'],*args])
             _, timings[f"{name}_off_second"] = cx("sessions", "--device", name, multiplex=False)
             _, timings[f"{name}_off_attach"] = cx("attach", "$1", "--device", name, multiplex=False)
         assert not sockets(), "multiplexing opt-out must not create masters"
-        assert all("ControlPath=none" in a and "ControlMaster=no" in a for a in argv())
+        # (`ssh -G` only reads the configuration.)
+        connects = [a for a in argv() if "-G" not in a]
+        assert connects and all("ControlPath=none" in a and "ControlMaster=no" in a for a in connects), connects
 
         # After: first contact creates one detached master per route.
         log_path.write_text("")

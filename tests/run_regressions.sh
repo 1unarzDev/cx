@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build cx and run the offline regression set.
 #
-#   tests/run_regressions.sh [--quick] [--no-rust] [--with-ssh] [--with-docker] [--only NAME...] [--list]
+#   tests/run_regressions.sh [--quick] [--no-rust] [--with-ssh] [--with-docker] [--only NAME...] [--shard I/N] [--list]
 #
 # Default: cargo fmt --check, the full locked Rust suite (it holds most unit
 # guards), then every Python fixture that needs only this machine: tmux,
@@ -12,6 +12,7 @@
 #   --with-ssh     Also run fixtures that start a disposable loopback sshd.
 #   --with-docker  Also run fixtures that create owned network-none containers.
 #   --only NAME    Run only the named fixtures (as --list prints them).
+#   --shard I/N    Run the I-th (from 1) of N parts of the selection, to split it over CI jobs.
 #   --list         Print the selected fixtures and exit.
 # pyte: if `import pyte` fails, set CX_PYTHONPATH to a directory holding pyte
 # and wcwidth (for example an unpacked wheel cache); otherwise pyte fixtures
@@ -29,7 +30,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 2
 ROOT=$(pwd)
 
-quick=0 rust=1 ssh=0 docker=0 list=0
+quick=0 rust=1 ssh=0 docker=0 list=0 shard=
 only=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -38,12 +39,13 @@ while [ $# -gt 0 ]; do
     --with-ssh) ssh=1 ;;
     --with-docker) docker=1 ;;
     --list) list=1 ;;
+    --shard) shift; shard=${1:-} ;;
     --only)
         shift
         while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do only+=("$1"); shift; done
         continue
         ;;
-    -h | --help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -136,6 +138,7 @@ CORE=(
     "probe_isolation|hostids|BIN"
     "capture_matrix|pyte pillow|--self-test"
     "files_bench|pyte|--self-test"
+    "agent_control@cycle||BIN --cycle"
 )
 SSH=(
     "jump_routes_cli|sshd hostids|BIN"
@@ -187,6 +190,15 @@ if [ ${#only[@]} -gt 0 ]; then
             { echo "unknown fixture: $want" >&2; exit 2; }
     done
     selected=("${filtered[@]}")
+fi
+if [ -n "$shard" ]; then
+    [[ "$shard" =~ ^([1-9][0-9]?)/([1-9][0-9]?)$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] ||
+        { echo "--shard takes I/N, such as 1/4" >&2; exit 2; }
+    part=()
+    for i in "${!selected[@]}"; do
+        [ $((i % BASH_REMATCH[2])) -eq $((BASH_REMATCH[1] - 1)) ] && part+=("${selected[$i]}")
+    done
+    selected=("${part[@]}")
 fi
 if [ $list = 1 ]; then
     printf '%s\n' "${selected[@]}" | cut -d'|' -f1
@@ -289,12 +301,14 @@ for entry in "${selected[@]}"; do
     esac
     # Docker fixtures follow container processes in the host's /proc.
     case " $needs " in *" docker "* | *" hostids "*) ;; *) run=(tests/isolate.sh "${run[@]}") ;; esac
-    if env "${extra_env[@]}" timeout 600 "${run[@]}" "${argv[@]}" >"$log" 2>&1 </dev/null; then
+    if env "${extra_env[@]}" timeout 900 "${run[@]}" "${argv[@]}" >"$log" 2>&1 </dev/null; then
         report PASS "$name" "$(($(date +%s) - start))s"; pass=$((pass + 1))
     else
         code=$?
         report FAIL "$name" "exit $code, $(($(date +%s) - start))s"; fail=$((fail + 1)); failed+=("$name")
         # Fixtures print only synthetic data; still bound what reaches the terminal.
+        # A message that ends in a whole screen pushes its first line out of the tail.
+        grep -E '^([A-Za-z_.]+Error|FAIL)\b' "$log" | head -n 3 | cut -c1-240 | sed 's/^/    > /'
         tail -n 25 "$log" | cut -c1-240 | sed 's/^/      /'
     fi
 done

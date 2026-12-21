@@ -1,6 +1,7 @@
 import re,os,sys,json,pathlib,tempfile,subprocess,pty,fcntl,termios,struct,select,time,base64
 binary=str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-clipboard-') as tmp:
+# (The killed server's shell may still write its last file while the tree goes.)
+with tempfile.TemporaryDirectory(prefix='cx-clipboard-',ignore_cleanup_errors=True) as tmp:
  env=dict(os.environ,HOME=tmp,XDG_STATE_HOME=tmp+'/state',SHELL='/bin/bash',TERM='xterm-256color')
  for k in ('TMUX','TMUX_PANE'):env.pop(k,None)
  s=json.loads(subprocess.check_output([binary,'new','--directory',tmp,'--key','clipboard-fixture'],env=env))

@@ -24,17 +24,35 @@ jobs:
       # suite and the fixtures sandbox discovery with unshare (tests/isolate.sh).
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo fmt --check && cargo test --locked && cargo build --locked
-      - run: sudo apt-get update && sudo apt-get install -y shellcheck fish zsh tmux sqlite3 python3-pyte python3-pil poppler-utils openssh-server iproute2 iputils-ping ncurses-bin
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck
       - run: shellcheck install.sh tests/run_regressions.sh tests/distro_smoke.sh scripts/build-portable-tmux.sh scripts/enroll-tmux.sh scripts/build-portable-reptyr.sh scripts/enable-ptrace.sh
+  # tests/run_regressions.sh is the one list; it no longer fits one job's 30 min.
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt
+      # Ubuntu 24.04 runners block unprivileged user namespaces through AppArmor; the Rust
+      # suite and the fixtures sandbox discovery with unshare (tests/isolate.sh).
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck fish zsh tmux sqlite3 python3-pyte python3-pil poppler-utils openssh-server iproute2 iputils-ping ncurses-bin
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22.20.0 # node:sqlite, for the mesh Worker's in-memory D1
-      - name: Regression fixtures (tests/run_regressions.sh is the one list; any SKIP fails CI)
+      - name: Regression fixtures (any FAIL or SKIP fails CI)
         run: |
+          # (Without pipefail `tee` hides failed fixtures.)
+          set -o pipefail
           docker pull ubuntu:24.04
-          tests/run_regressions.sh --no-rust --with-ssh --with-docker | tee "$RUNNER_TEMP/regressions.log"
+          tests/run_regressions.sh --no-rust --with-ssh --with-docker --shard ${{ matrix.shard }}/5 | tee "$RUNNER_TEMP/regressions.log"
           ! grep '^SKIP' "$RUNNER_TEMP/regressions.log"
       - name: Fixture variants outside the list
+        if: matrix.shard == 1
         run: |
           CX_TEST_SHELL=/usr/bin/zsh python3 tests/native_command_pty.py target/debug/cx
           CX_TEST_SHELL=/usr/bin/fish python3 tests/folder_command_ui_pty.py target/debug/cx /usr/bin/fish
@@ -43,7 +61,7 @@ jobs:
   portable:
     uses: ./.github/workflows/portable.yml
   publish:
-    needs: [checks, portable]
+    needs: [checks, fixtures, portable]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

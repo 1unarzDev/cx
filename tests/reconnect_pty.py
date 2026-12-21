@@ -90,7 +90,8 @@ def kill(pids):
             pass
 
 
-tmp = tempfile.TemporaryDirectory(prefix='cx-rc-', dir='/tmp')
+# (A helper that outlives sshd for a moment may still write there while the tree goes.)
+tmp = tempfile.TemporaryDirectory(prefix='cx-rc-', dir='/tmp', ignore_cleanup_errors=True)
 root = pathlib.Path(tmp.name)
 root.chmod(0o700)
 device = root / 'd'

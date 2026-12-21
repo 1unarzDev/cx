@@ -23,6 +23,7 @@ isolation.isolate()
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ARGS = [a for a in sys.argv[1:]]
 SSH = '--ssh' in ARGS
+CYCLE = '--cycle' in ARGS  # only the context cycles and hand-overs (local_cycles)
 HELPER = ARGS[ARGS.index('--helper') + 1] if '--helper' in ARGS else None
 POS = [a for i, a in enumerate(ARGS) if not a.startswith('--') and (i == 0 or ARGS[i - 1] != '--helper')]
 CX = pathlib.Path(POS[0] if POS else ROOT / 'target/debug/cx').resolve()
@@ -548,6 +549,20 @@ def local():
     check('compact waits until done', r.returncode == 0 and 'Compacted:  keep the api' in screen(cid)
           and json.loads(r.stdout)['state'] == 'idle', r.stdout + r.stderr + screen(cid))
 
+    # Decoys untouched to the end.
+    check('the decoys are still running', session(decoy['id']) and session(decoy2['id']))
+    for marker in ('MARK-1', 'MARK-2', 'MARK-3', 'MARK-4', 'MARK-6', 'MARK-7', 'MARK-8', 'MARK-9'):
+        check(f'{marker} never typed anywhere', nowhere(marker))
+
+
+def local_cycles():
+    handoff = tmp / 'handoff.md'
+    handoff.write_text('# task\ndo the thing\n')
+    cid = detach('claude', '--detach', '-n', 'cw', '--handoff', str(handoff))['id']
+    check('the agent to cycle is ready', until(lambda: f'READING {handoff} and continue from it.' in screen(cid), 30)
+          and until(lambda: (session(cid) or {}).get('activity') == 'idle'
+                    and (session(cid) or {}).get('conversation')), str(session(cid)))
+    pipe_all()
     compact_on_agents(cid)
     self_clear(cid)
     replace_after_draft(cid)
@@ -558,11 +573,6 @@ def local():
     check('kill forgets it', all(o['id'] != cid for o in json.loads(REGISTRY.read_text())))
     r = cx('wait', cid, '--timeout', '5')
     check('wait on a gone session exits 3', r.returncode == 3, str(r.returncode))
-
-    # Decoys untouched to the end.
-    check('the decoys are still running', session(decoy['id']) and session(decoy2['id']))
-    for marker in ('MARK-1', 'MARK-2', 'MARK-3', 'MARK-4', 'MARK-6', 'MARK-7', 'MARK-8', 'MARK-9'):
-        check(f'{marker} never typed anywhere', nowhere(marker))
 
     replace_keeps_claude_name()
 
@@ -1334,6 +1344,8 @@ try:
     if SSH:
         with loopback():
             remote()
+    elif CYCLE:
+        local_cycles()
     else:
         local()
 finally:

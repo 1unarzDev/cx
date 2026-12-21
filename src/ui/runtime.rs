@@ -2000,6 +2000,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
         cache.restore(&mut app);
     }
     let navigation_writer = workspaces::cache_writer();
+    let preferences = store::save_in_background();
     // Off the input thread (a folder listing waited seconds under disk load, 12-21);
     // it removes only handoffs past their 300 s window, so a restore below is safe.
     let state = store::state_dir();
@@ -2103,6 +2104,13 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
                 authentication_modal(&mut screen, prompt).unwrap_or(crate::auth::Answer::Cancel);
             pending.answer(answer);
             last_interaction = Instant::now();
+            dirty = true;
+        }
+        if let Some(error) = preferences.failure() {
+            app.set_notice_as(
+                NoticeKind::Warning,
+                format!("Not saved: {}", safe_text(&error)),
+            );
             dirty = true;
         }
         if core_rx.try_iter().next().is_some()
@@ -2222,6 +2230,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
                             continue;
                         }
                         use std::os::unix::process::CommandExt;
+                        preferences.flush();
                         cleanup_native_preview(&mut screen, &mut native_preview)?;
                         screen.suspend(true)?;
                         let error = std::process::Command::new(path)

@@ -7,6 +7,9 @@ mod model;
 mod peer_ssh;
 #[path = "../src/store.rs"]
 mod store;
+#[allow(dead_code)]
+#[path = "../src/succession.rs"]
+mod succession;
 #[path = "../src/transfers.rs"]
 mod transfers;
 #[path = "../src/transport.rs"]

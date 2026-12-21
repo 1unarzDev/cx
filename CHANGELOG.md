@@ -2,6 +2,16 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.34
+
+Pinning a session or changing how agents start no longer holds up typing while the disk is busy. This public release also includes v0.8.33.
+
+### Fixes
+- **`--replace` hands over at once, even with background work running** (v0.8.33). The old session stays until its shells, tasks and subagents are done, and `cx exit` refuses while they run unless given `--force`.
+- **Pins, launch modes and Claude accounts are saved by another thread.** 0.8.31 stopped the pins file from being rewritten on every listing, but a change you made was still written on the thread that reads keys, and under heavy disk load that took seconds. The change now shows at once and is saved behind it; quitting waits until it is on disk. If it can't be saved while cx is open, a notice says so.
+- A pin change no longer fails with `pins busy; retry` when another cx is saving pins at that moment.
+- A listing from a device that keeps pins no longer writes to the disk when no pin changed.
+
 ## v0.8.33
 
 A session with background work running can hand over at once, and stays until that work is done.

@@ -7,6 +7,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// (The path is spelled out for the test crates that include this file by path.)
+#[path = "store/preferences.rs"]
+mod preferences;
+pub use preferences::save_in_background;
+
 /// A bookmark retains a runtime reference; it never authorizes restarting it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionPin {
@@ -320,13 +325,34 @@ pub fn via(target: &str) -> Option<String> {
     addresses(target).via
 }
 
+static PINS: preferences::File = preferences::File {
+    name: "session-pins.json",
+    lock: "session-pins.lock",
+    limit: 512 * 1024,
+};
+static LAUNCH_MODES: preferences::File = preferences::File {
+    name: "launch-modes.json",
+    lock: "launch-modes.lock",
+    limit: 64 * 1024,
+};
+static LAUNCH_MODES_KNOWN: preferences::File = preferences::File {
+    name: "launch-modes-known.json",
+    lock: "launch-modes.lock",
+    limit: 64 * 1024,
+};
+static LAUNCH_ACCOUNTS: preferences::File = preferences::File {
+    name: "launch-accounts.json",
+    lock: "launch-accounts.lock",
+    limit: 128 * 1024,
+};
+
 pub fn session_pins() -> Result<Vec<SessionPin>> {
-    let pins: Vec<SessionPin> = read_state("session-pins.json", 512 * 1024)?.unwrap_or_default();
+    let pins: Vec<SessionPin> = preferences::read(&PINS)?;
     anyhow::ensure!(pins.len() <= 128, "too many pinned sessions");
     Ok(pins)
 }
 
-/// Merge a single explicit pin change under a private lock so simultaneous viewers do not lose pins.
+/// Pin one session, or remove its pin.
 pub fn change_session_pin(
     pin: &SessionPin,
     remove: bool,
@@ -342,12 +368,11 @@ pub fn change_session_pin(
     })
 }
 
-/// Edit the pins under the same lock (several changes in one write).
+/// Edit the pins (several changes in one write). Only the pins `change` touched are
+/// saved, so simultaneous viewers do not lose each other's.
 pub fn change_session_pins(
     change: impl FnOnce(&mut Vec<SessionPin>) -> Result<()>,
 ) -> Result<Vec<SessionPin>> {
-    let dir = ensure()?;
-    let _lock = private_lock(&dir, "session-pins.lock", false)?.context("pins busy; retry")?;
     // A pin keeps who the session is, not how it is doing: what changes from one
     // listing to the next is not stored, so a listing that changes nothing writes nothing.
     // The file as read is normalized too, so one an older cx wrote (with idle times)
@@ -359,54 +384,95 @@ pub fn change_session_pins(
             pin.session.idle_seconds = None;
         }
     };
+    let keyed = |pins: &[SessionPin]| -> Result<Vec<(String, Vec<u8>)>> {
+        pins.iter()
+            .map(|p| Ok((pin_key(p), serde_json::to_vec(p)?)))
+            .collect()
+    };
     let mut before = session_pins()?;
     normalize(&mut before);
     let mut pins = before.clone();
     change(&mut pins)?;
     anyhow::ensure!(pins.len() <= 128, "pin limit reached");
     normalize(&mut pins);
-    // The viewer calls this on every listing, on its input thread, and a write fsyncs
-    // the file and the folder: under heavy disk load that froze keys for seconds.
-    if serde_json::to_vec(&pins)? != serde_json::to_vec(&before)? {
-        write_state_at(&dir, "session-pins.json", &pins, 512 * 1024)?;
+    let (old, new) = (keyed(&before)?, keyed(&pins)?);
+    let gone: Vec<String> = old
+        .iter()
+        .map(|(key, _)| key)
+        .filter(|key| !new.iter().any(|(k, _)| k == *key))
+        .cloned()
+        .collect();
+    let set: Vec<(String, SessionPin)> = new
+        .into_iter()
+        .zip(&pins)
+        .filter(|(entry, _)| !old.contains(entry))
+        .map(|((key, _), pin)| (key, pin.clone()))
+        .collect();
+    if gone.is_empty() && set.is_empty() {
+        return Ok(pins);
     }
-    Ok(pins)
+    preferences::edit(&PINS, move |saved: &mut Vec<SessionPin>| {
+        saved.retain(|p| !gone.contains(&pin_key(p)));
+        for (key, pin) in &set {
+            match saved.iter_mut().find(|p| pin_key(p) == *key) {
+                Some(p) => *p = pin.clone(),
+                None => saved.push(pin.clone()),
+            }
+        }
+        anyhow::ensure!(saved.len() <= 128, "pin limit reached");
+        normalize(saved);
+        Ok(())
+    })
+}
+/// Which session on which device a pin is for.
+fn pin_key(p: &SessionPin) -> String {
+    let d = &p.device;
+    format!(
+        "{:?}",
+        (
+            &d.id,
+            &d.target,
+            &d.account,
+            &d.host,
+            crate::succession::runtime_key(&p.session)
+        )
+    )
 }
 
 /// (device id, agent) pairs whose last launch was YOLO: new sessions (hub and device
 /// keys, Files `!`, the CLI) reuse that mode, and the chooser preselects it.
 pub fn launch_yolo() -> Result<std::collections::BTreeSet<(String, String)>> {
-    Ok(read_state("launch-modes.json", 64 * 1024)?.unwrap_or_default())
+    preferences::read(&LAUNCH_MODES)
 }
 
 /// (device id, agent) pairs launched at least once since cx kept this list: with
 /// `launch_yolo` (older YOLO launches), the pairs whose mode is remembered.
 pub fn launch_modes_known() -> Result<std::collections::BTreeSet<(String, String)>> {
-    Ok(read_state("launch-modes-known.json", 64 * 1024)?.unwrap_or_default())
+    preferences::read(&LAUNCH_MODES_KNOWN)
 }
 
-/// Record one launch's mode under a private lock, so simultaneous viewers keep each other's.
+/// Record one launch's mode, keeping what simultaneous viewers record.
 pub fn set_launch_yolo(device: &str, provider: &str, yolo: bool) -> Result<()> {
-    let dir = ensure()?;
-    let _lock = private_lock(&dir, "launch-modes.lock", true)?;
-    let mut modes = launch_yolo()?;
+    type Modes = std::collections::BTreeSet<(String, String)>;
     let key = (device.to_string(), provider.to_string());
+    let known = key.clone();
     // (Every launch also marks the mode as known: the New card asks only before the first.)
-    let mut known = launch_modes_known()?;
-    if !known.contains(&key) && known.len() < 512 {
-        known.insert(key.clone());
-        write_state_at(&dir, "launch-modes-known.json", &known, 64 * 1024)?;
-    }
-    if yolo == modes.contains(&key) {
-        return Ok(());
-    }
-    if yolo {
-        anyhow::ensure!(modes.len() < 512, "too many remembered launch modes");
-        modes.insert(key);
-    } else {
-        modes.remove(&key);
-    }
-    write_state_at(&dir, "launch-modes.json", &modes, 64 * 1024)
+    preferences::edit(&LAUNCH_MODES_KNOWN, move |modes: &mut Modes| {
+        if modes.len() < 512 {
+            modes.insert(known.clone());
+        }
+        Ok(())
+    })?;
+    preferences::edit(&LAUNCH_MODES, move |modes: &mut Modes| {
+        if !yolo {
+            modes.remove(&key);
+        } else if !modes.contains(&key) {
+            anyhow::ensure!(modes.len() < 512, "too many remembered launch modes");
+            modes.insert(key.clone());
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Claude's account per (device id, folder): `Some(name)` starts through `cdesign @name`,
@@ -414,7 +480,7 @@ pub fn set_launch_yolo(device: &str, provider: &str, yolo: bool) -> Result<()> {
 /// every viewer and the CLI, like the launch modes. Folders are keyed by
 /// `account_folder_key`.
 pub fn launch_accounts() -> Result<std::collections::BTreeMap<String, String>> {
-    Ok(read_state("launch-accounts.json", 128 * 1024)?.unwrap_or_default())
+    preferences::read(&LAUNCH_ACCOUNTS)
 }
 /// The key for a launch folder: `~` for the home however it was spelled, else the
 /// folder as sent (`~/…`, or an encoded absolute path).
@@ -429,25 +495,20 @@ pub fn account_folder_key(device: &str, folder: &str) -> String {
     };
     format!("{device}\n{folder}")
 }
-/// Record Claude's account for a folder under a private lock (`None`: plain Claude).
+/// Record Claude's account for a folder (`None`: plain Claude).
 pub fn set_launch_account(device: &str, folder: &str, account: Option<&str>) -> Result<()> {
-    let dir = ensure()?;
-    let _lock = private_lock(&dir, "launch-accounts.lock", true)?;
-    let mut accounts = launch_accounts()?;
+    type Accounts = std::collections::BTreeMap<String, String>;
     let key = account_folder_key(device, folder);
     let value = account.unwrap_or_default().to_string();
-    if accounts.get(&key) == Some(&value) {
-        return Ok(());
-    }
-    if !accounts.contains_key(&key) && accounts.len() >= 512 {
-        // The oldest choices are not tracked; forget an arbitrary one rather than refuse.
-        let first = accounts.keys().next().cloned();
-        if let Some(first) = first {
-            accounts.remove(&first);
+    preferences::edit(&LAUNCH_ACCOUNTS, move |accounts: &mut Accounts| {
+        if !accounts.contains_key(&key) && accounts.len() >= 512 {
+            // The oldest choices are not tracked; forget an arbitrary one rather than refuse.
+            accounts.pop_first();
         }
-    }
-    accounts.insert(key, value);
-    write_state_at(&dir, "launch-accounts.json", &accounts, 128 * 1024)
+        accounts.insert(key.clone(), value.clone());
+        Ok(())
+    })?;
+    Ok(())
 }
 /// Which account Claude starts with in `folder` on `device`: the remembered choice when
 /// that account is still logged in there; otherwise, on this device, the default design
@@ -547,6 +608,50 @@ mod ui_state_tests {
         assert_ne!(inode(), written);
         assert_eq!(session_pins().unwrap()[0].session.name, "renamed");
         assert_eq!(pins.len(), 1);
+    }
+    /// Two viewers with changes waiting: each saves only its own, on top of the other's.
+    #[test]
+    fn a_waiting_pin_change_keeps_the_pins_another_viewer_changed() {
+        isolate_test_state();
+        let pin = |id: &str, at: u64| -> SessionPin {
+            let session = serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "directory": "/w", "provider": "claude",
+                "host": "h", "account": "u", "pid": 1, "started": "1", "boot_id": "b",
+                "external": false, "socket": "cx"
+            }))
+            .unwrap();
+            SessionPin {
+                device: local_device(),
+                session,
+                pinned_at: at,
+                shared: false,
+            }
+        };
+        let all = |_: &SessionPin| false;
+        for (id, at) in [("cx-a", 1), ("cx-b", 2)] {
+            change_session_pin(&pin(id, at), false, all).unwrap();
+        }
+        let dir = state_dir();
+        let saver = save_in_background();
+        let busy = private_lock(&dir, "session-pins.lock", true).unwrap();
+        // Here: unpin a, pin c. The other viewer meanwhile: unpin b, pin d.
+        let mine = change_session_pins(|p| {
+            p.retain(|p| p.session.id != "cx-a");
+            p.push(pin("cx-c", 3));
+            Ok(())
+        })
+        .unwrap();
+        let ids = |pins: &[SessionPin]| -> Vec<String> {
+            let mut ids: Vec<String> = pins.iter().map(|p| p.session.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&mine), ["cx-b", "cx-c"]);
+        let theirs = vec![pin("cx-a", 1), pin("cx-d", 4)];
+        write_state_at(&dir, "session-pins.json", &theirs, 512 * 1024).unwrap();
+        drop(busy);
+        drop(saver);
+        assert_eq!(ids(&session_pins().unwrap()), ["cx-c", "cx-d"]);
     }
     #[test]
     fn ui_state_survives_reopen_and_refuses_links_permissions_and_oversize() {
@@ -753,7 +858,9 @@ pub fn state_dir() -> PathBuf {
         .join("cx")
 }
 pub fn ensure() -> Result<PathBuf> {
-    let p = state_dir();
+    ensure_at(state_dir())
+}
+fn ensure_at(p: PathBuf) -> Result<PathBuf> {
     fs::create_dir_all(&p)?;
     use std::os::unix::fs::MetadataExt;
     let m = fs::symlink_metadata(&p)?;
@@ -761,7 +868,10 @@ pub fn ensure() -> Result<PathBuf> {
         m.is_dir() && m.uid() == unsafe { libc::geteuid() },
         "unsafe cx state directory"
     );
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
+    // (Even an unchanged chmod waits on the filesystem journal when the disk is busy.)
+    if m.mode() & 0o7777 != 0o700 {
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
+    }
     Ok(p)
 }
 pub fn local_device() -> Device {

@@ -1487,10 +1487,12 @@ impl App {
     }
     fn reconcile_session_selection(&mut self, identity: Option<(usize, String)>) {
         if let Some((device, id)) = identity {
-            let at = self
-                .session_rows()
-                .iter()
-                .position(|(d, s)| *d == device && workspaces::runtime_key(s) == id);
+            // (On the hub, only a row its view model lists: one it leaves out counts as gone.)
+            let at = self.session_rows().iter().position(|(d, s)| {
+                *d == device
+                    && workspaces::runtime_key(s) == id
+                    && (self.view != View::Network || self.hub_lists(*d, s))
+            });
             match at {
                 Some(i) => self.selected = i,
                 // Gone from a device's screen: its tiles keep the focus (the last one
@@ -1524,9 +1526,12 @@ impl App {
             self.dialog_selected = self.dialog_selected.min(count.saturating_sub(1));
         }
     }
+    /// The selected row; on the hub only one its view model lists (`hub_lists`), so peek,
+    /// stop and attach all act on the session peek draws.
     fn selected_session(&self) -> Option<(usize, Session)> {
         self.session_rows()
             .get(self.selected)
+            .filter(|(i, s)| self.view != View::Network || self.hub_lists(*i, s))
             .map(|(i, s)| (*i, (*s).clone()))
     }
     fn request_quit(&mut self) {

@@ -336,6 +336,11 @@ impl App {
     /// The device picker (`H`): the map of every device, the one you came from
     /// selected; a letter or `⏎` opens one, Esc goes back where you were.
     pub(super) fn open_picker(&mut self) {
+        // The selection, by id: the hub's list holds every device's rows, so the same
+        // index there is another session.
+        let selected = self
+            .selected_session()
+            .map(|(d, s)| (d, workspaces::runtime_key(&s)));
         self.close_screens();
         self.input = None;
         self.help = false;
@@ -352,6 +357,16 @@ impl App {
         self.device = 0;
         self.search.clear();
         self.focus = Focus::Workspace;
+        // It stays where the hub's view model lists it; else the first that lists in
+        // the hub's order (peek's session), else none.
+        self.reconcile_session_selection(selected);
+        if self.selected_session().is_none() {
+            let vm = viewmodel::ViewModel::from(&*self);
+            let first = super::views::mission::by_attention(&vm.state.sessions)
+                .into_iter()
+                .find_map(|x| Some((viewmodel::dev_index(&x.device)?, x.id.clone())));
+            self.reconcile_session_selection(first);
+        }
     }
     /// Esc on the picker: the device it was opened from, else this one.
     fn close_picker(&mut self) {
@@ -402,6 +417,21 @@ impl App {
         };
         v.sort_by(|a, b| ticks(b).cmp(&ticks(a)).then_with(|| a.id.cmp(&b.id)));
         v
+    }
+    /// Whether the hub's view model lists device `d`'s session `s` (`viewmodel::sessions`,
+    /// what peek and its strip of the others draw): a live session's tile, or an outside
+    /// terminal's row while its OUTSIDE CX is open. (The fleet board shows tiles only,
+    /// not those rows.) The list (`session_rows`) holds more (outside terminals with
+    /// OUTSIDE CX closed, pinned sessions not running); on the hub none of those is ever
+    /// selected, so what peek draws and what `⌫ ⌫` stops are one session.
+    pub(super) fn hub_lists(&self, d: usize, s: &Session) -> bool {
+        let key = workspaces::runtime_key(s);
+        let live = self
+            .work
+            .get(d)
+            .is_some_and(|w| w.sessions.iter().any(|x| workspaces::runtime_key(x) == key));
+        live && (!super::is_discovered_external(s)
+            || (self.outside_open == Some(d) && self.movable(d, s)))
     }
     /// The device screen's focused panel: its LINKS, an OUTSIDE CX row, else SESSIONS.
     pub(super) fn panel(&self) -> Panel {

@@ -92,7 +92,8 @@ cmd() { n=${1%% *}; a=; [ "$n" != "$1" ] && a=${1#* }
   logj "{\"type\":\"user\",\"message\":{\"content\":\"<command-name>$(esc "$n")</command-name>\\n<command-message>${n#/}</command-message>\\n<command-args>$(esc "$a")</command-args>\"}}"; }
 # Background subagents (Claude Code 2.1.353, seen live): while they run, Claude's record
 # says busy even with its turn over; the turn's end shows the spinner row
-# `✻ Waiting for N background agent(s) to finish` over the box (not after a /clear), and
+# `✻ Waiting for N background agent(s) to finish` over the box (not after a /clear or a
+# /compact, until a turn ends), and
 # the status line has no `esc to interrupt`. `bgstart WHAT SECS`: they run SECS seconds.
 BG=$HOME/bg-on-$$
 bgstart() { printf '%s' "$1" > "$BG"; local gen=$RANDOM; printf '%s' $gen > "$BG.gen"
@@ -104,7 +105,7 @@ rec idle; box
 while IFS= read -r line; do
   printf '\033[u\033[J\xe2\x9d\xaf %s\n' "$line"
   touch "$HOME/in-turn-$$"; rec busy; t=0.5; nosaid=
-  case "$line" in /clear) ;; /*) cmd "$line";; *) prompt "$line";; esac
+  case "$line" in /clear|/compact*) ;; /*) cmd "$line";; *) prompt "$line";; esac
   case "$line" in
     /clear) newsid; cmd /clear; echo "(no content)";;
     "/goal "*) echo "GOAL-SET: ${line#/goal }";;
@@ -115,7 +116,26 @@ while IFS= read -r line; do
     # Claude's box shows while it works, so --replace's safe point sees it.
     "run: "*) printf '────\n\xe2\x9d\xaf\xc2\xa0\n────\n'; eval "${line#run: }"; echo "RAN-$?";;
     /new) echo "codex-like";;
-    /compact*) sleep 2; echo "Compacted: ${line#/compact}";;
+    # Logged as Claude Code 2.1.353 logs it (seen live): only once it is done, its
+    # boundary, the summary (a user entry), then the command; nothing said after. ESC: a
+    # person's Esc while it compacts (its spinner and `esc to interrupt` drawn): nothing
+    # logged (Claude also puts /compact back in the box, which this fake leaves empty).
+    # EMPTY: nothing to compact, the command logged with no summary.
+    /compact*ESC*) printf '\xe2\x9c\xbd Compacting conversation\xe2\x80\xa6\n────\n\xe2\x9d\xaf\xc2\xa0\n────\n  ⏵⏵ bypass permissions on · esc to interrupt\n'
+       sleep 2; printf '\033[5A\r\033[J'; nosaid=1; echo "Interrupted compact";;
+    # REPORT: done, and a subagent's report then starts a long turn (at work 20 s).
+    /compact*REPORT*) sleep 1; logj '{"type":"system","subtype":"compact_boundary","content":"Conversation compacted"}'
+       logj '{"type":"user","isCompactSummary":true,"message":{"content":"This session is being continued from a previous conversation"}}'
+       cmd "$line"; echo "Compacted: ${line#/compact}"
+       prompt "<task-notification>W7 finished</task-notification>"
+       printf '────\n\xe2\x9d\xaf\xc2\xa0\n────\n  ⏵⏵ bypass permissions on · esc to interrupt\n'
+       sleep 20; printf '\033[4A\r\033[J'; echo "W7 noted";;
+    /compact*EMPTY*) cmd "$line"; nosaid=1
+       logj '{"type":"system","subtype":"local_command","content":"<local-command-stdout>Not enough messages to compact.</local-command-stdout>"}'
+       echo "Not enough messages to compact.";;
+    /compact*) sleep 2; logj '{"type":"system","subtype":"compact_boundary","content":"Conversation compacted"}'
+       logj '{"type":"user","isCompactSummary":true,"message":{"content":"This session is being continued from a previous conversation"}}'
+       cmd "$line"; nosaid=1; echo "Compacted: ${line#/compact}";;
     slow*) sleep 6; echo "GOT: $line";;
     "Write a handoff document to "*) p=${line#Write a handoff document to }; p=${p%% for a fresh*}
        sleep 1; printf '# handoff\nnext: finish\n' > "$p"; echo DONE;;
@@ -133,10 +153,11 @@ while IFS= read -r line; do
          echo "RC $?" >> "$HOME/replace.out" ) &
        sleep 4; printf '\033[2A\r\033[K\xe2\x9d\xaf\xc2\xa0\n\n'; wait;;
     "selfclear "*) set -- ${line#selfclear }; f=$1; mode=${2:-}; secs=${3:-}
-       t0=${EPOCHREALTIME/./}; tool t1 Bash; pause=; [ "$mode" = late ] && pause=4
+       t0=${EPOCHREALTIME/./}; tool t1 Bash; pause=; case "$mode" in late|clearreport) pause=4;; esac
        set -- clear --self --handoff "$f"
        [ "$mode" = goal ] && set -- "$@" --prompt "/goal Continue from the handoff GOAL-MARK"
-       CX_TEST_SELF_CLEAR_SECS=$secs CX_TEST_SELF_CLEAR_PAUSE=$pause @CX@ "$@" > "$HOME/selfclear.out" 2>&1
+       CX_TEST_SELF_CLEAR_SECS=$secs CX_TEST_SELF_CLEAR_PAUSE=$pause CX_TEST_SELF_CLEAR_PERSON_SECS=15 \
+         @CX@ "$@" > "$HOME/selfclear.out" 2>&1
        echo "TOOK-MS $(( (${EPOCHREALTIME/./} - t0) / 1000 ))" >> "$HOME/selfclear.out"
        result t1 "pending"
        [ "$mode" = twice ] && @CX@ clear --self --handoff "$f" >> "$HOME/selfclear.out" 2>&1
@@ -162,6 +183,15 @@ while IFS= read -r line; do
              bgstart "1 background agent" 30;;
          bgdraft) tool t2 Agent; result t2 "Async agent launched"; said "LAUNCHED"
                   bgstart "2 background agents" 40;;
+         # The same, and a subagent's report lands in the new conversation right after
+         # /clear, in the waiter's pause before the handoff prompt: a turn of its own.
+         clearreport) tool t2 Agent; result t2 "Async agent launched"; said "LAUNCHED"
+             bgstart "1 background agent" 60
+             ( until grep -q 'typing the handoff prompt' "$SC" 2>/dev/null; do sleep 0.05; done
+               sleep 1; SID=$(cat "$HOME/fake-sid-$$"); rec busy
+               printf '\033[u\033[J'; echo REPORT-W9-START
+               prompt "<task-notification>W9 finished</task-notification>"; sleep 6
+               said "W9 noted"; echo REPORT-W9-DONE; bgbox spin; rec busy ) &;;
          bgpending) tool t2 Agent; result t2 "Async agent launched"; tool t3 Bash; nosaid=1
                     bgstart "1 background agent" 20;;
          # A cancel once /clear is being typed, or was: too late.
@@ -181,7 +211,7 @@ while IFS= read -r line; do
     *) echo "GOT: $line";;
   esac
   [ -n "$nosaid" ] || said "done"
-  if [ -e "$BG" ]; then case "$line" in /clear) bgbox;; *) bgbox spin;; esac; rec busy
+  if [ -e "$BG" ]; then case "$line" in /clear|/compact*) bgbox;; *) bgbox spin;; esac; rec busy
   else box; sleep $t; rec idle; fi
   rm -f "$HOME/in-turn-$$"
 done
@@ -515,6 +545,7 @@ def local():
     check('compact waits until done', r.returncode == 0 and 'Compacted:  keep the api' in screen(cid)
           and json.loads(r.stdout)['state'] == 'idle', r.stdout + r.stderr + screen(cid))
 
+    compact_on_agents(cid)
     self_clear(cid)
     replace_after_draft(cid)
 
@@ -542,6 +573,128 @@ def local():
     check('an edited skill is kept without --force', r.returncode != 0 and 'local edit' in skill.read_text())
     check('--force replaces it', cx('skill', 'install', '--force').returncode == 0
           and 'local edit' not in skill.read_text())
+
+
+def compact_on_agents(cid, D=()):
+    """`cx compact ID` while the agent's turn is over and it waits on background subagents
+    (its record says busy): typed, and done once its log shows the compact ended and the
+    box is back, not when the subagents end; `cx wait` still says it is at work. A draft
+    in the box is waited out, never typed over; a turn at work is refused. The fake writes
+    Claude's log meanwhile (`cx read` shows it instead of the screen), only here."""
+    flag = home / 'fake-log'
+    had = flag.exists()
+    flag.touch()
+    try:
+        compact_cases(cid, D)
+    finally:
+        if not had:
+            flag.unlink()
+
+
+def compact_cases(cid, D):
+    shown = lambda: cx('read', cid, '--screen', *D).stdout
+    dev = ['--device', 'fixture'] if D else []
+    me = lambda: next((x for x in json.loads(cx('sessions', *dev).stdout) if x['id'] == cid), {})
+    activity = lambda: me().get('activity')
+    cx('wait', cid, '--timeout', '20', *D)
+    # At work (a turn, not only subagents): refused, nothing typed.
+    cx('send', cid, 'run: sleep 15', *D)
+    check('compact: a turn at work', until(lambda: activity() == 'running', 10), str(me()))
+    pipe_all()
+    r = cx('compact', cid, 'MARK-CB1', *D)
+    check('compact of a turn at work is refused', r.returncode != 0 and 'needs it idle' in r.stderr,
+          r.stdout + r.stderr)
+    check('and nothing typed', nowhere('MARK-CB1'))
+    cx('wait', cid, '--timeout', '20', *D)
+
+    cx('send', cid, 'bgwait 40', *D)
+    check('compact: waiting on a subagent', until(
+        lambda: activity() == 'running' and 'Waiting for 1 background agent' in shown(), 15), shown())
+    t0 = time.monotonic()
+    r = cx('compact', cid, 'keep', 'the', 'agents', *D, timeout=120)
+    took = time.monotonic() - t0
+    res = json.loads(r.stdout) if r.returncode == 0 and r.stdout.startswith('{') else {}
+    check('compact goes through while subagents run', r.returncode == 0
+          and 'Compacted:  keep the agents' in shown(), r.stdout + r.stderr + shown())
+    check('and is done without waiting for them', res.get('state') == 'background'
+          and res.get('activity') == 'running' and took < 25 and activity() == 'running',
+          f'{took:.1f}s {r.stdout}')
+    w = cx('wait', cid, '--timeout', '2', *D)
+    check('cx wait still says it is at work', w.returncode == 2, w.stdout + w.stderr)
+    until(lambda: activity() == 'idle', 60)
+
+    # A draft typed while it waits on subagents: waited out, then compacted.
+    cx('send', cid, 'bgwait 40', *D)
+    until(lambda: 'Waiting for 1 background agent' in shown(), 15)
+    target = me()['terminal']['session_id']
+    tm('send-keys', '-t', target, '-l', 'my compact draft')
+    p = subprocess.Popen([str(CX), 'compact', cid, 'AFTER-DRAFT', *D], env=env, cwd=proj,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(6)
+    check('a draft during the background wait: nothing typed over it', p.poll() is None
+          and 'AFTER-DRAFT' not in shown() and 'my compact draft' in shown(), shown())
+    tm('send-keys', '-t', target, 'C-u')
+    out, err = p.communicate(timeout=120)
+    check('then the compact goes in', p.returncode == 0 and 'Compacted:  AFTER-DRAFT' in shown()
+          and '"state":"background"' in out and 'my compact draft' not in shown().split('Compacted:')[-1],
+          out + err + shown())
+    until(lambda: activity() == 'idle', 60)
+
+    # A compact that did not compact ends at once, said so (exit 1), on both paths: an Esc
+    # while it compacts logs nothing; nothing to compact logs no summary.
+    def ended(name, focus, state, bg):
+        if bg:
+            cx('send', cid, 'bgwait 60', *D)
+            until(lambda: 'Waiting for 1 background agent' in shown(), 15)
+        else:
+            until(lambda: activity() == 'idle', 60)
+        t0 = time.monotonic()
+        r = cx('compact', cid, focus, '--timeout', '60', *D, timeout=120)
+        took = time.monotonic() - t0
+        res = json.loads(r.stdout) if r.stdout.startswith('{') else {}
+        check(f'{name}: ends promptly as {state}', r.returncode == 1 and res.get('state') == state
+              and took < 25, f'{took:.1f}s {r.stdout} {r.stderr}')
+    ended('an interrupted compact while subagents run', 'ESC-1', 'interrupted', True)
+    ended('a compact with nothing to compact while subagents run', 'EMPTY-1', 'failed', True)
+    until(lambda: activity() == 'idle', 70)
+    ended('an interrupted compact of an idle agent', 'ESC-2', 'interrupted', False)
+    ended('a compact of an idle agent with nothing to compact', 'EMPTY-2', 'failed', False)
+
+    # A compact done, then a report's long turn right after it: done at once (with
+    # subagents running), or, on an idle agent, after a short settle (`compacted`), never
+    # waiting out the turn or ending in a timeout.
+    cx('send', cid, 'bgwait 60', *D)
+    until(lambda: 'Waiting for 1 background agent' in shown(), 15)
+    t0 = time.monotonic()
+    r = cx('compact', cid, 'REPORT-1', *D, timeout=120)
+    took = time.monotonic() - t0
+    res = json.loads(r.stdout) if r.stdout.startswith('{') else {}
+    check('a compact with a report turn right after: done at once', r.returncode == 0
+          and res.get('state') == 'background' and took < 12, f'{took:.1f}s {r.stdout} {r.stderr}')
+    until(lambda: activity() == 'idle', 80)
+    t0 = time.monotonic()
+    r = cx('compact', cid, 'REPORT-2', *D, timeout=120)
+    took = time.monotonic() - t0
+    res = json.loads(r.stdout) if r.stdout.startswith('{') else {}
+    check('an idle agent\'s compact with a long turn after: done promptly, not after it', r.returncode == 0
+          and res.get('state') == 'compacted' and took < 12, f'{took:.1f}s {r.stdout} {r.stderr}')
+    cx('wait', cid, '--timeout', '40', *D)
+
+    # A person submits their draft while cx waits for it to clear: their turn runs (its
+    # box showing, as Claude's does), so nothing is typed into it.
+    cx('send', cid, 'bgwait 60', *D)
+    until(lambda: 'Waiting for 1 background agent' in shown(), 15)
+    target = me()['terminal']['session_id']
+    tm('send-keys', '-t', target, '-l', 'run: sleep 10')
+    pipe_all()
+    p = subprocess.Popen([str(CX), 'compact', cid, 'MARK-CB2', *D], env=env, cwd=proj,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(4)
+    tm('send-keys', '-t', target, 'Enter')
+    out, err = p.communicate(timeout=120)
+    check('a draft submitted while the compact waits: refused, nothing typed into its turn',
+          p.returncode != 0 and 'a turn started' in err and nowhere('MARK-CB2'), out + err)
+    until(lambda: activity() == 'idle', 70)
 
 
 def replace_keeps_claude_name():
@@ -695,14 +848,18 @@ def self_clear(cid):
     check('the history keeps what was on screen before the clear',
           'HIST-MARK' in pathlib.Path(res['history']).read_text())
 
-    # 2. Someone writes to it after the request: the clear waits for that turn, then goes
-    # ahead; the new conversation is told to read what came after the handoff.
+    # 2. A person writes to it after the request: the reply may ask them something, so the
+    # clear waits until nobody has written for a while after that turn (2 min; 15 s here),
+    # then goes ahead; the new conversation is told to read what came after the handoff.
     base, read, before = now()
     res, text = run()
     until(lambda: activity() == 'idle', 15)
     tm('send-keys', '-t', target(), '-l', 'wait, also check X')
     tm('send-keys', '-t', target(), 'Enter')
     check('the person\'s prompt is taken', until(lambda: 'GOT: wait, also check X' in log(), 10))
+    time.sleep(10)
+    check('a person wrote: not cleared soon after the reply', clears() == base
+          and record().get('state') == 'waiting' and 'a person wrote' in events(), events())
     carried('a prompt after the request', base, read, res, before, 'GOT: wait, also check X')
 
     # 3. A question open after its turn: it waits; once the person answers, that turn
@@ -827,6 +984,22 @@ def self_clear(cid):
     tm('send-keys', '-t', target(), 'C-u')
     cleared('after a draft in the background wait', base, read, res, before)
 
+    # 12b. A subagent's report starts a turn in the new conversation right after /clear,
+    # before the handoff prompt goes in: that turn is waited out, then the prompt is typed
+    # once (the report is not someone taking over).
+    base, read, before = now()
+    res, text = run('clearreport')
+    cleared('a report turn right after /clear', base, read, res, before)
+    check('the handoff prompt came after the report\'s turn', log().rfind(f'READING {h}')
+          > log().rfind('REPORT-W9-DONE') > log().rfind('REPORT-W9-START') > log().rfind('❯ /clear'),
+          log()[-600:])
+    new_log = home / f".claude/projects/-proj/{json.loads(CHAIN.read_text())[cid][-1]['to']}.jsonl"
+    took = [json.loads(l)['message']['content'] for l in new_log.read_text().splitlines()]
+    took = [c for c in took if isinstance(c, str) and not c.startswith('<command-name>')]
+    check('the new conversation took the report, then the handoff prompt, once',
+          len(took) == 2 and took[0].startswith('<task-notification>W9')
+          and took[1].startswith(f'Read {h}'), json.dumps(took))
+
     # 13. The same row, but a call still waits for its result in its log: the turn is not
     # over, so it never clears (given up at its bound, typing nothing).
     base, read, before = now()
@@ -847,11 +1020,31 @@ def self_clear(cid):
     check('--prompt: /clear once, the prompt once, as given, no handoff prompt',
           clears() == base + 1 and count(goal) == goals + 1 and reads() == read
           and 'GOAL-SET: Continue from the handoff GOAL-MARK' in log(), f'{clears()} {count(goal)} {reads()}')
+    note = h.read_text()
+    check('--prompt: the handoff gained the note on the old transcript, once',
+          note.count('<!-- cx self-clear') == 1 and f'{before}.jsonl' in note and 'tail -c +' in note
+          and note.startswith('# handoff\ncarry on\n'), note)
     chain = json.loads(CHAIN.read_text()).get(cid, [])
     check('--prompt: the chain records it and where the request was',
           chain and chain[-1].get('prompt', '').startswith('/goal') and chain[-1].get('after'), json.dumps(chain[-1:]))
     r = cx('clear', '--self', '--handoff', str(h), '--prompt', 'two\nlines')
     check('--prompt of several lines is refused', r.returncode != 0, r.stderr)
+    cx('wait', cid, '--timeout', '20')
+
+    # 14b. The handoff cannot take the note (it was removed after the request): nothing is
+    # cleared, and the record says why.
+    gone = tmp / 'gone.md'
+    gone.write_text('# handoff\n')
+    base, read, before = now()
+    out.unlink(missing_ok=True)
+    cx('send', cid, f'selfclear {gone}')
+    until(lambda: out.exists() and 'TOOK-MS' in out.read_text(), 30)
+    gone.unlink()
+    check('a handoff that cannot take the note: not cleared, and why', until(
+        lambda: record().get('state') == 'failed', 60) and 'cannot add the note' in (record().get('why') or ''),
+        json.dumps(record()))
+    time.sleep(2)
+    check('and typed nothing', clears() == base and reads() == read, f'{clears()} vs {base}')
     cx('wait', cid, '--timeout', '20')
 
     # 15. `cx clear ID` (the shared safe point): a worker waiting on its subagents is
@@ -1031,6 +1224,8 @@ def remote():
     check('clear over ssh', r.returncode == 0, r.stdout + r.stderr)
     newer = HELPER == str(CX)
     check('confirmed by a new helper, unconfirmed by an old one', res.get('confirmed') is newer, str(res))
+    if newer:
+        compact_on_agents(cid, D)
     r = cx('kill', cid, '--yes', *D)
     gone = cx('wait', cid, '--timeout', '5', *D)
     check('wait on a gone session over ssh exits 3', gone.returncode == 3, gone.stdout + gone.stderr)

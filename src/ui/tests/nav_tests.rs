@@ -4365,3 +4365,207 @@ fn a_stop_from_the_hub_selects_its_neighbour_in_the_hubs_order() {
         }
     }
 }
+
+/// On the hub the selected session is always one its view model lists (what peek
+/// draws), so what peek shows and what `⌫ ⌫` stops are the same session. The view
+/// model lists a device's outside terminals only while its OUTSIDE CX is open; with it
+/// closed, the list (`session_rows`) still holds them, and they sort first here (their
+/// folders before the tiles'). A device's screen and `H` are keys; the hub's peek is
+/// opened through `view_action("peek")` (no key opens it on the hub today); then
+/// `⌫ ⌫`. Each guard is checked on its own: `open_picker` keeping the id or falling
+/// back to the first in the hub's order, `reconcile_session_selection` refusing an
+/// unlisted row (the raw index), and `selected_session` hiding one the index rests on.
+#[test]
+fn the_hub_peeks_and_stops_the_same_listed_session() {
+    let shift_h = KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT);
+    // What peek draws (its id, else the first session, as the peek view does), as a
+    // session id; None when no peek is drawn. Checked listed: the id is in the view.
+    let peeked = |a: &App| -> Option<String> {
+        let vm = viewmodel::ViewModel::from(a);
+        let crate::ui::views::LabView::SessionPeek(id) = &vm.view else {
+            return None;
+        };
+        assert!(
+            vm.state.session(id).is_some(),
+            "peek on {id}, a session the hub's view model does not list"
+        );
+        a.work
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .find(|s| workspaces::runtime_key(s) == *id)
+            .map(|s| s.id.clone())
+    };
+    let stop_id = |op: &Operation| match op {
+        Operation::StopSession { id, .. } | Operation::StopExternal { id, .. } => id.clone(),
+        _ => unreachable!(),
+    };
+    // The newest outside row (OUTSIDE CX lists newest first).
+    const EXT2: &str = "ext-0000000000000002";
+    // (tiles on device 0, on device 1, outside CX open before `H`, the screen `H` is
+    // pressed from, the session selected on the hub). From device 0 with no tiles and
+    // OUTSIDE CX closed nothing is selected there: the hub takes the first in its order.
+    // With no tiles anywhere and OUTSIDE CX closed the hub lists no session: none is
+    // selected, peek does not open, `⌫ ⌫` stops nothing.
+    for (tiles, others, open, from, want) in [
+        (1, 1, false, 1, Some("nav-1-00")),
+        (1, 1, true, 0, Some(EXT2)),
+        (2, 1, false, 1, Some("nav-1-00")),
+        (0, 1, false, 1, Some("nav-1-00")),
+        (0, 1, false, 0, Some("nav-1-00")),
+        (1, 0, false, 1, Some("nav-0-00")),
+        (0, 1, true, 0, Some(EXT2)),
+        (0, 0, false, 1, None),
+        (0, 0, false, 0, None),
+        (0, 0, true, 0, Some(EXT2)),
+    ] {
+        let case = format!("tiles={tiles} others={others} open={open} from={from}");
+        let (mut a, rx) = queued_app();
+        a.motion = motion::Clock::new(true);
+        sessions(&mut a, 0, tiles);
+        sessions(&mut a, 1, others);
+        a.work[0]
+            .sessions
+            .extend([outside_terminal(1), outside_terminal(2)]);
+        for d in 0..2 {
+            a.providers.insert(
+                d,
+                (
+                    vec!["stop-session-v1".into(), "stop-external-v1".into()],
+                    transport::now(),
+                ),
+            );
+        }
+        // From a device's screen; with OUTSIDE CX open, on its first outside row.
+        a.open_device(from);
+        if open {
+            press(&mut a, 'U');
+            assert_eq!(a.outside_open, Some(0), "{case}");
+        }
+        a.key(shift_h);
+        assert!(a.view == View::Network, "{case}");
+        // `hub_lists` is the view model's own list.
+        let vm = viewmodel::ViewModel::from(&a);
+        for (d, s) in a.session_rows() {
+            let key = workspaces::runtime_key(s);
+            let listed = vm.state.sessions.iter().any(|x| x.id == key);
+            assert_eq!(a.hub_lists(d, s), listed, "{case}: {}", s.id);
+        }
+        // The selection followed its id across the view switch, else took the first in
+        // the hub's order (`open_picker`).
+        assert_eq!(
+            a.selected_session().map(|(_, s)| s.id).as_deref(),
+            want,
+            "{case}"
+        );
+        if !open {
+            let hidden = workspaces::runtime_key(&outside_terminal(1));
+            let at = a
+                .session_rows()
+                .iter()
+                .position(|(d, s)| *d == 0 && workspaces::runtime_key(s) == hidden)
+                .expect("the list holds the outside terminal");
+            // The index resting on an unlisted row (a raw write, as a listing makes):
+            // `selected_session` hides it, so peek does not open and `⌫ ⌫` stops nothing.
+            a.selected = at;
+            assert_eq!(a.selected_session().map(|(_, s)| s.id), None, "{case}");
+            let _ = rx.try_iter().count();
+            assert!(a.view_action("peek"), "{case}");
+            assert!(!a.peek, "{case}: peek opened on an unlisted row");
+            bksp(&mut a);
+            bksp(&mut a);
+            assert!(
+                !rx.try_iter().any(|t| matches!(
+                    t.op,
+                    Operation::StopSession { .. } | Operation::StopExternal { .. }
+                )),
+                "{case}: a stop for an unlisted row"
+            );
+            // A reconcile onto it never leaves the index there: none is selected.
+            a.selected = 0;
+            a.reconcile_session_selection(Some((0, hidden)));
+            assert_eq!(a.selected, a.session_rows().len(), "{case}");
+            // Back to what `H` selected.
+            a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            a.key(shift_h);
+        }
+        assert!(a.view_action("peek"), "{case}");
+        let shown = peeked(&a);
+        assert_eq!(
+            shown,
+            a.selected_session().map(|(_, s)| s.id),
+            "{case}: peek draws the selected session"
+        );
+        let _ = rx.try_iter().count();
+        bksp(&mut a);
+        bksp(&mut a);
+        let stop = rx.try_iter().map(|t| t.op).find(|o| {
+            matches!(
+                o,
+                Operation::StopSession { .. } | Operation::StopExternal { .. }
+            )
+        });
+        assert_eq!(
+            stop.as_ref().map(stop_id),
+            shown,
+            "{case}: stop what peek drew"
+        );
+    }
+}
+
+/// On the hub a listing that reorders the rows keeps the selection on its session (by
+/// id, not its place in the list); one that removes it leaves a drawn session or none,
+/// never a hidden outside terminal.
+#[test]
+fn the_hubs_selection_follows_its_session_through_a_listing() {
+    let (mut a, _rx) = queued_app();
+    sessions(&mut a, 0, 2);
+    sessions(&mut a, 1, 1);
+    a.work[0].sessions[0].directory = "/z".into();
+    a.work[1].sessions[0].directory = "/a".into();
+    a.work[0]
+        .sessions
+        .extend([outside_terminal(1), outside_terminal(2)]);
+    a.open_device(0);
+    let tile = workspaces::runtime_key(&a.work[0].sessions[0]);
+    a.reconcile_session_selection(Some((0, tile)));
+    let picked = a.selected_session().map(|(_, s)| s.id);
+    assert_eq!(picked.as_deref(), Some("nav-0-00"));
+    let at = a.selected;
+    a.key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+    let on_hub = a
+        .session_rows()
+        .iter()
+        .position(|(_, s)| s.id == "nav-0-00");
+    assert_ne!(on_hub, Some(at), "(the hub's list puts it elsewhere)");
+    assert_eq!(a.selected_session().map(|(_, s)| s.id), picked);
+    // Reordered: the other tile's folder now sorts after it.
+    let mut listed: Vec<Session> = a.work[0].sessions.clone();
+    listed.reverse();
+    for s in &mut listed {
+        if Some(&s.id) != picked.as_ref() && !s.external {
+            s.directory = "/zz".into();
+        }
+    }
+    a.apply(reply(
+        &a,
+        0,
+        Operation::Sessions,
+        Ok(serde_json::json!(listed)),
+    ));
+    assert_eq!(a.selected_session().map(|(_, s)| s.id), picked);
+    // Removed: none is selected (never a row the hub's view model does not list).
+    let rest: Vec<Session> = listed
+        .into_iter()
+        .filter(|s| Some(&s.id) != picked.as_ref())
+        .collect();
+    a.apply(reply(
+        &a,
+        0,
+        Operation::Sessions,
+        Ok(serde_json::json!(rest)),
+    ));
+    // (The listing's "no longer observed": none selected, the index past the end, never
+    // on a row the list still holds, such as a hidden outside terminal.)
+    assert_eq!(a.selected, a.session_rows().len());
+    assert_eq!(a.selected_session().map(|(_, s)| s.id), None);
+}

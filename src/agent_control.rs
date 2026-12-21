@@ -1386,11 +1386,13 @@ const SPINNER: &[char] = &['·', '✢', '✳', '✶', '✻', '✽', '*'];
 /// How many background subagents Claude waits on with its turn over, only where Claude
 /// draws that state (Claude Code 2.1.353, seen live): the row `✻ Waiting for N background
 /// agent(s) to finish` is the nearest one above its input box's top rule, with only blank
-/// rows and Claude's `◎ /goal active (…)` row between, and the status line under the box
-/// does not say `esc to interrupt` (it does while a turn works). The same words in the
-/// transcript, or with anything else between them and the box, are not that state; nor
-/// is `Waiting for background work to finish` or any other "Waiting for" text (in
-/// Claude's strings, not seen in this state).
+/// rows, rows Claude draws under its spinner (`⎿ Tip: …`, seen live under a working
+/// spinner; a todo list, `⎿  ☐ first` and then rows `☐ …`, `☒ …` or `◼ …`, not seen live
+/// in this state) and its `◎ /goal active (…)` row between, and the status line under the
+/// box does not say `esc to interrupt` (it does while a turn works). The same words in
+/// the transcript, or with anything else between them and the box (list rows with no
+/// `⎿` row over them too), are not that state; nor is `Waiting for background work to
+/// finish` or any other "Waiting for" text (in Claude's strings, not seen in this state).
 fn waits_on_agents(rows: &[String]) -> Option<u32> {
     let (top, _, bottom) = box_frame(rows)?;
     if rows[bottom + 1..]
@@ -1399,17 +1401,28 @@ fn waits_on_agents(rows: &[String]) -> Option<u32> {
     {
         return None;
     }
+    // Upward from the box: blank rows, one goal row, rows under the spinner (`⎿ …`) and
+    // the list rows that follow one (its todo list: `☐`, `☒`, `◼`, held until the `⎿`
+    // row over them shows).
     let mut goal = false;
-    let row = rows[..top]
-        .iter()
-        .rev()
-        .map(|r| r.trim())
-        .filter(|r| !r.is_empty())
-        .find(|r| {
-            let skip = !goal && r.starts_with("◎ /goal active");
-            goal |= skip;
-            !skip
-        })?;
+    let mut list = false;
+    let mut row = None;
+    for r in rows[..top].iter().rev().map(|r| r.trim()) {
+        if r.is_empty() {
+            continue;
+        }
+        if r.starts_with(['☐', '☒', '◼']) {
+            list = true;
+        } else if r.starts_with('⎿') {
+            list = false;
+        } else if !list && !goal && r.starts_with("◎ /goal active") {
+            goal = true;
+        } else {
+            row = (!list).then_some(r);
+            break;
+        }
+    }
+    let row = row?;
     let mut chars = row.chars();
     if !chars.next().is_some_and(|c| SPINNER.contains(&c)) {
         return None;
@@ -1443,14 +1456,63 @@ pub(crate) fn waiting_on_agents(s: &Session, view: Option<&serde_json::Value>) -
 pub(crate) fn between_turns(s: &Session, view: Option<&serde_json::Value>) -> bool {
     s.provider == "claude"
         && s.activity.as_deref() == Some("running")
-        && view.is_some_and(|v| {
-            let rows = plain_rows(v);
-            box_frame(&rows).is_some_and(|(_, _, bottom)| {
-                !rows[bottom + 1..]
-                    .iter()
-                    .any(|r| r.contains("esc to interrupt"))
-            })
-        })
+        && view.is_some_and(|v| box_back(&plain_rows(v)) == Some(true))
+}
+
+/// Claude's input box on screen rows: None when it does not show; Some(true) with no turn
+/// at work (its status line does not say `esc to interrupt`), Some(false) with one.
+fn box_back(rows: &[String]) -> Option<bool> {
+    let (_, _, bottom) = box_frame(rows)?;
+    Some(
+        !rows[bottom + 1..]
+            .iter()
+            .any(|r| r.contains("esc to interrupt")),
+    )
+}
+
+/// Claude's input box during a compact, by its screen (`compact_box`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactBox {
+    /// No box recognised.
+    Hidden,
+    /// A turn at work: `esc to interrupt` under the box, or the compact's spinner row
+    /// (`✻ Compacting conversation…`) over it (Claude Code 2.1.353, seen live; in a pane
+    /// narrowed to 50 or 60 columns it drops `(shift+tab to cycle)` and keeps `esc to
+    /// interrupt`).
+    Working,
+    /// Back, nothing at work.
+    Back,
+    /// Back with `/compact` in it: Claude puts the command back there when Esc
+    /// interrupts the compact (seen live).
+    PutBack,
+}
+
+/// What Claude's screen rows show of its box during a compact.
+fn compact_box(rows: &[String]) -> CompactBox {
+    let Some((top, input, bottom)) = box_frame(rows) else {
+        return CompactBox::Hidden;
+    };
+    let esc = rows[bottom + 1..]
+        .iter()
+        .any(|r| r.contains("esc to interrupt"));
+    // The spinner row, with its tip (wrapped over several rows in a narrow pane) under it.
+    let spinner = rows[..top]
+        .iter()
+        .rev()
+        .map(|r| r.trim())
+        .filter(|r| !r.is_empty())
+        .take(6)
+        .any(|r| r.starts_with(SPINNER) && r.contains("Compacting conversation"));
+    if esc || spinner {
+        CompactBox::Working
+    } else if rows[input][INPUT_ROW.len()..]
+        .trim_start()
+        .starts_with("/compact")
+    {
+        CompactBox::PutBack
+    } else {
+        CompactBox::Back
+    }
 }
 
 /// Whether a log digest shows a turn over: its last entry is something the agent said
@@ -1466,10 +1528,15 @@ pub(crate) fn turn_over(log: &serde_json::Value) -> bool {
 
 /// Whether text cx typed shows in a log digest: Some(true) when a prompt or command
 /// there is it (whitespace aside, by its first 48 characters); Some(false) when it is
-/// not, but something else happened (a prompt, a turn: a person or a report may have
-/// taken over); None when nothing did (commands alone, such as the `/clear` that
-/// started the conversation, are nothing).
-pub(crate) fn typed_in(log: &serde_json::Value, text: &str) -> Option<bool> {
+/// not, but someone else's prompt is (a person's: they took over; another session's
+/// message too when `typed`, cx's text having gone into the box); None otherwise. A
+/// background task's or subagent's report and the turn it starts are not someone taking
+/// over (with subagents running across a clear, one is likely before the prompt goes
+/// in), nor is another session's message when nothing of cx's was typed (a worker's
+/// SendMessage can land in the seconds after a clear): the caller waits that turn out
+/// and types it then. Commands alone, such as the `/clear` that started the
+/// conversation, are nothing.
+pub(crate) fn typed_in(log: &serde_json::Value, text: &str, typed: bool) -> Option<bool> {
     let want: String = squeeze(text).chars().take(48).collect();
     let mut other = false;
     for e in log["entries"].as_array().into_iter().flatten() {
@@ -1478,7 +1545,10 @@ pub(crate) fn typed_in(log: &serde_json::Value, text: &str) -> Option<bool> {
         if matches!(kind, "prompt" | "command") && squeeze(t).contains(&want) {
             return Some(true);
         }
-        other |= kind != "command";
+        let t = t.trim_start();
+        other |= kind == "prompt"
+            && !t.starts_with("<task-notification")
+            && (typed || !t.starts_with("(from "));
     }
     other.then_some(false)
 }
@@ -3194,42 +3264,7 @@ pub fn clear(
         }
         None => None,
     };
-    // Idle by its own report and settled (a moment's wait for a turn just ending), or its
-    // turn over and waiting only on background subagents (seen twice, `AGENTS_HOLD`
-    // apart); then the shared safe point; a person at its keyboard is waited for by
-    // `deliver`.
-    let (s, on_agents) = match on_agents(&d, &s) {
-        true => {
-            std::thread::sleep(AGENTS_HOLD);
-            let s = checked_worker(&d, id)?;
-            let again = on_agents(&d, &s);
-            (s, again)
-        }
-        false => (s, false),
-    };
-    let s = if on_agents {
-        s
-    } else {
-        require_idle(&s, "clearing")?;
-        let s = if settled(&s, 2).is_some() {
-            s
-        } else {
-            match wait_settled(&d, id, 2, Duration::from_secs(3))? {
-                Waited::Done(s, _) | Waited::Timeout(Some(s)) => s,
-                Waited::Gone | Waited::Timeout(None) => bail!("{id} ended"),
-            }
-        };
-        require_idle(&s, "clearing")?;
-        s
-    };
-    let view = preview(&d, &s, false).ok();
-    if let Err(u) = safe_point(Cycle::Clear, &s, view.as_ref(), true) {
-        anyhow::ensure!(
-            u.person(),
-            "{id} is not at a safe point to clear: {}; nothing sent",
-            u.why()
-        );
-    }
+    let (s, on_agents) = cycle_ready(&d, s, "clear")?;
     let input = |text: String| Input {
         text: Some(text),
         keys: Vec::new(),
@@ -3262,15 +3297,86 @@ pub fn clear(
     Ok(())
 }
 
+/// Whether checked session `s` is ready for the agent's context command `what` (`clear`
+/// or `compact`, typed into the same process), the one check both share: idle by its own
+/// report and settled (a moment's wait for a turn just ending), or its turn over and
+/// waiting only on background subagents (seen twice, `AGENTS_HOLD` apart); then the
+/// shared safe point (`safe_point`, `Cycle::Clear`). A person at its keyboard is left to
+/// `deliver`, which waits for them. Returns the session as last read and whether it waits
+/// on subagents (its record then stays busy after the command).
+fn cycle_ready(d: &Device, s: Session, what: &str) -> Result<(Session, bool)> {
+    let id = s.id.clone();
+    let id = id.as_str();
+    let doing = format!("{what}ing");
+    let (s, on_agents) = match on_agents(d, &s) {
+        true => {
+            std::thread::sleep(AGENTS_HOLD);
+            let s = checked_worker(d, id)?;
+            let again = on_agents(d, &s);
+            (s, again)
+        }
+        false => (s, false),
+    };
+    let s = if on_agents {
+        s
+    } else {
+        require_idle(&s, &doing)?;
+        let s = if settled(&s, 2).is_some() {
+            s
+        } else {
+            match wait_settled(d, id, 2, Duration::from_secs(3))? {
+                Waited::Done(s, _) | Waited::Timeout(Some(s)) => s,
+                Waited::Gone | Waited::Timeout(None) => bail!("{id} ended"),
+            }
+        };
+        require_idle(&s, &doing)?;
+        s
+    };
+    let view = preview(d, &s, false).ok();
+    if let Err(u) = safe_point(Cycle::Clear, &s, view.as_ref(), true) {
+        anyhow::ensure!(
+            u.person(),
+            "{id} is not at a safe point to {what}: {}; nothing sent",
+            u.why()
+        );
+    }
+    Ok((s, on_agents))
+}
+
 /// How long a Claude waiting only on background subagents must still show it before
-/// `cx clear` takes its turn as over (assumed: 2 s, two reads of its screen and log).
+/// `cx clear` or `cx compact` takes its turn as over (assumed: 2 s, two reads of its
+/// screen and log).
 const AGENTS_HOLD: Duration = Duration::from_secs(2);
 
 /// Whether checked Claude `s`'s turn is over and it waits only on background subagents:
 /// its screen (`waiting_on_agents`) and its own log (`turn_over`) agree.
 fn on_agents(d: &Device, s: &Session) -> bool {
-    waiting_on_agents(s, preview(d, s, false).ok().as_ref())
-        && session_log(d, s, None, Some(20)).is_ok_and(|log| turn_over(&log))
+    let view = preview(d, s, false).ok();
+    session_log(d, s, None, Some(20)).is_ok_and(|log| agents_only(s, view.as_ref(), &log))
+}
+
+/// Right before the first key of a context command (`deliver_guarded`'s guard, after any
+/// wait for a person): checked session `id` is still ready: idle by its own report (its
+/// subagents may have finished meanwhile), or (`on_agents_before`, as `cycle_ready` found
+/// it) its turn over with only subagents running. A person who submitted their draft meanwhile, or a report that started a
+/// turn, ends it with nothing typed.
+fn still_ready(d: &Device, id: &str, on_agents_before: bool, what: &str) -> Result<()> {
+    let s = find(d, id)?.with_context(|| format!("{id} ended; nothing sent"))?;
+    let ready = s.activity.as_deref() == Some("idle") || (on_agents_before && on_agents(d, &s));
+    anyhow::ensure!(
+        ready,
+        "{id} is {} now: a turn started (a person's prompt or a report) or a question \
+         opened while cx waited to {what} it; nothing sent (retry once it is idle)",
+        s.activity.as_deref().unwrap_or("of unknown activity")
+    );
+    Ok(())
+}
+
+/// The decision `on_agents` makes on what it read: the screen shows Claude's turn over
+/// with background subagents running (`waiting_on_agents`) and its log agrees
+/// (`turn_over`).
+fn agents_only(s: &Session, view: Option<&serde_json::Value>, log: &serde_json::Value) -> bool {
+    waiting_on_agents(s, view) && turn_over(log)
 }
 
 /// The most of a custom prompt typed after a clear (`--prompt`; assumed: 4 KiB, a long
@@ -3309,7 +3415,9 @@ fn clear_in_place(d: &Device, s: &Session, command: &str, on_agents: bool) -> Re
         enter: true,
         force: false,
     };
-    deliver(d, s, &input, false)?;
+    deliver_guarded(d, s, &input, false, &|| {
+        still_ready(d, id, on_agents, "clear")
+    })?;
     if on_agents && before.is_some() {
         let start = Instant::now();
         loop {
@@ -3406,7 +3514,11 @@ pub(crate) fn replace_safe(old: &Session) -> Result<()> {
     })
 }
 
-/// `cx compact ID [FOCUS…]`: the agent's compact, then wait for it to settle.
+/// `cx compact ID [FOCUS…]`: the agent's compact, then wait until it ended. For a Claude
+/// whose log cx reads, its log and screen say whether the compact was done, failed or was
+/// interrupted (`wait_compact`); an idle one then waits to settle, one waiting on
+/// background subagents ends at once (`background`). Otherwise it waits until the agent
+/// settles.
 pub fn compact(
     id: &str,
     focus: Vec<String>,
@@ -3422,7 +3534,7 @@ pub fn compact(
     let command = agent
         .compact
         .with_context(|| format!("cx cannot compact {} sessions", agent.label))?;
-    require_idle(&s, "compacting")?;
+    let (s, on_agents) = cycle_ready(&d, s, "compact")?;
     let focus = focus.join(" ");
     let text = if focus.trim().is_empty() {
         command.to_string()
@@ -3435,22 +3547,270 @@ pub fn compact(
         enter: true,
         force: false,
     };
-    let sent = deliver(&d, &s, &input, dry_run)?;
+    // Claude's log from here on says how the compact ended (its record says busy through
+    // it, and stays busy after while subagents run).
+    let cursor = match s.provider == "claude" && !dry_run {
+        true => session_log(&d, &s, None, Some(1))
+            .ok()
+            .and_then(|v| v["cursor"].as_str().map(str::to_owned)),
+        false => None,
+    };
+    anyhow::ensure!(
+        dry_run || !on_agents || cursor.is_some(),
+        "{id}: its log cannot be read; nothing sent"
+    );
+    let sent = deliver_guarded(&d, &s, &input, dry_run, &|| {
+        still_ready(&d, id, on_agents, "compact")
+    })?;
     if dry_run {
         println!("would send to {}: {}", label(&s), show_bytes(&sent));
         return Ok(());
     }
+    let timeout = Duration::from_secs(timeout);
+    let start = Instant::now();
+    let ended = |state: &str, s: Option<&Session>, why: String, code: i32| -> ! {
+        println!("{}", report(state, s));
+        if !why.is_empty() {
+            eprintln!("cx: {why}");
+        }
+        std::process::exit(code)
+    };
+    if let Some(cursor) = cursor {
+        let s = match wait_compact(&d, id, cursor, timeout)? {
+            CompactEnd::Done(s) => s,
+            CompactEnd::Failed(s) => ended(
+                "failed",
+                Some(&s),
+                format!(
+                    "{id}: Claude took {command} but wrote no summary (for one, too few \
+                     messages to compact); its context is as it was (`cx read {id}`)"
+                ),
+                1,
+            ),
+            CompactEnd::Unlogged(s, put_back) => ended(
+                "interrupted",
+                Some(&s),
+                if put_back {
+                    format!(
+                        "{id}: the compact was interrupted (as by Esc) and its context is as \
+                         it was; Claude put {command} back in its input box, where it blocks \
+                         the next cx send, clear or compact until it is cleared or sent \
+                         (`cx read {id} --screen`)"
+                    )
+                } else {
+                    format!(
+                        "{id}: the compact ended without Claude logging it (interrupted) and \
+                         its context is as it was; if Claude put {command} back in its input \
+                         box, it blocks the next cx send, clear or compact until it is \
+                         cleared or sent (`cx read {id} --screen`)"
+                    )
+                },
+                1,
+            ),
+            CompactEnd::Gone => bail!("{id} ended while compacting"),
+            CompactEnd::Timeout(s, unread) => ended(
+                "timeout",
+                s.as_ref(),
+                match unread {
+                    true => format!(
+                        "{id}: its log could not be read, so how the compact ended is unknown \
+                         (`cx read {id} --screen`)"
+                    ),
+                    false => String::new(),
+                },
+                2,
+            ),
+        };
+        if on_agents {
+            let state = settled(&s, 1)
+                .filter(|st| *st != "quiet")
+                .unwrap_or("background");
+            println!("{}", report(state, Some(&s)));
+            return Ok(());
+        }
+        // Done by its log: an idle agent gets a short settle (its record going idle after
+        // the compact), not a turn that starts after it; one that runs out is still done.
+        let settle = COMPACTED_SETTLE.min(timeout.saturating_sub(start.elapsed()));
+        match wait_settled(&d, id, 3, settle)? {
+            Waited::Done(s, state) => println!("{}", report(state, Some(&s))),
+            Waited::Gone => bail!("{id} ended after compacting"),
+            Waited::Timeout(now) => println!("{}", report("compacted", now.as_ref().or(Some(&s)))),
+        }
+        return Ok(());
+    }
     // It starts work: wait for that, then for the end.
     wait_started(&d, id);
-    match wait_settled(&d, id, 3, Duration::from_secs(timeout))? {
+    match wait_settled(&d, id, 3, timeout.saturating_sub(start.elapsed()))? {
         Waited::Done(s, state) => println!("{}", report(state, Some(&s))),
         Waited::Gone => bail!("{id} ended while compacting"),
-        Waited::Timeout(s) => {
-            println!("{}", report("timeout", s.as_ref()));
-            std::process::exit(2)
-        }
+        Waited::Timeout(s) => ended("timeout", s.as_ref(), String::new(), 2),
     }
     Ok(())
+}
+
+/// How a compact typed into Claude ended (`wait_compact`).
+enum CompactEnd {
+    /// Logged with its summary.
+    Done(Session),
+    /// Logged without a summary (Claude Code 2.1.353, seen live: `Not enough messages to
+    /// compact.` on a conversation with nothing in it).
+    Failed(Session),
+    /// Its work gone from the screen with nothing logged (seen live: Esc during
+    /// `Compacting conversation…` logs nothing and puts `/compact` back in the box);
+    /// whether `/compact` was seen put back.
+    Unlogged(Session, bool),
+    Gone,
+    /// Out of time; whether its log could not be read at the last look.
+    Timeout(Option<Session>, bool),
+}
+
+/// How long an idle agent's compact, done by its log, waits for the agent to report
+/// itself settled before it is reported `compacted` (assumed: 5 s; a turn that starts
+/// right after the compact is not waited out).
+const COMPACTED_SETTLE: Duration = Duration::from_secs(5);
+
+/// How long the box must be back, nothing at work and nothing logged, before a compact
+/// counts as ended unlogged (`compact_seen`): after its work was seen on the screen
+/// (assumed: 3 s, for the log to be written), or when it never was (assumed: 10 s, for
+/// the compact to start).
+const UNLOGGED_AFTER_WORK: Duration = Duration::from_secs(3);
+const UNLOGGED_UNSEEN: Duration = Duration::from_secs(10);
+
+/// What one look at a compact shows (`compact_seen`).
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    Pending,
+    Done,
+    Failed,
+    /// Whether `/compact` was seen put back in the box.
+    Unlogged(bool),
+}
+
+/// The decision `wait_compact` makes on what it saw: `logged`, the compact's outcome in
+/// Claude's log since the caller's cursor (`compact_logged`, kept once seen); `now`, the
+/// box on this look (`compact_box`); `back_for`, how long the box has been back with
+/// nothing at work; `worked`, whether the screen showed the compact (or a turn) at work
+/// since it was typed. A logged compact ends at once, done or failed, whatever the screen
+/// shows (a turn a report starts right after it is not waited out). One with nothing
+/// logged ends only on a positive sign that its work is gone: `/compact` put back in the
+/// box after its work was seen (an Esc), or the box back with nothing at work for
+/// `UNLOGGED_AFTER_WORK` (its work seen) or `UNLOGGED_UNSEEN`.
+fn compact_seen(
+    logged: Option<bool>,
+    now: CompactBox,
+    back_for: Option<Duration>,
+    worked: bool,
+) -> Seen {
+    match logged {
+        Some(true) => return Seen::Done,
+        Some(false) => return Seen::Failed,
+        None => {}
+    }
+    let put_back = now == CompactBox::PutBack;
+    match back_for {
+        _ if put_back && worked => Seen::Unlogged(true),
+        Some(t) if t >= UNLOGGED_AFTER_WORK && worked => Seen::Unlogged(put_back),
+        Some(t) if t >= UNLOGGED_UNSEEN => Seen::Unlogged(put_back),
+        _ => Seen::Pending,
+    }
+}
+
+/// Wait for the compact typed into Claude `id` to end, by its log since `cursor` (taken
+/// before typing) and its screen (`compact_seen`; its own idle report only where no box
+/// shows), not by its busy report: busy all along while subagents run, and not the
+/// evidence of how a compact ended. Once the compact is in the log it is kept, so a
+/// later read that no longer holds it changes nothing.
+fn wait_compact(d: &Device, id: &str, cursor: String, timeout: Duration) -> Result<CompactEnd> {
+    let start = Instant::now();
+    let mut watch = CompactWatch::default();
+    loop {
+        let Some(s) = find(d, id)? else {
+            return Ok(CompactEnd::Gone);
+        };
+        let log = match watch.logged.is_none() {
+            true => session_log(d, &s, Some(cursor.clone()), Some(200)).ok(),
+            false => None,
+        };
+        let shown = preview(d, &s, false)
+            .ok()
+            .map_or(CompactBox::Hidden, |v| compact_box(&plain_rows(&v)));
+        // With no box recognised, Claude's own idle report stands for it being back.
+        let shown = match shown {
+            CompactBox::Hidden if s.activity.as_deref() == Some("idle") => CompactBox::Back,
+            other => other,
+        };
+        match watch.look(log.as_ref(), shown, Instant::now()) {
+            Seen::Done => return Ok(CompactEnd::Done(s)),
+            Seen::Failed => return Ok(CompactEnd::Failed(s)),
+            Seen::Unlogged(put_back) => return Ok(CompactEnd::Unlogged(s, put_back)),
+            Seen::Pending => {}
+        }
+        if start.elapsed() >= timeout {
+            return Ok(CompactEnd::Timeout(Some(s), watch.unread));
+        }
+        std::thread::sleep(poll(d));
+    }
+}
+
+/// What `wait_compact` saw of a compact so far, one look at a time (`look`).
+#[derive(Default)]
+struct CompactWatch {
+    /// Its outcome in the log (`compact_logged`), kept once seen.
+    logged: Option<bool>,
+    /// The screen showed it (or a turn) at work since it was typed.
+    worked: bool,
+    /// Since when the box has been back with nothing at work, counted only on looks whose
+    /// log read showed no compact.
+    back_since: Option<Instant>,
+    /// The log was needed and could not be read at the last look.
+    unread: bool,
+}
+impl CompactWatch {
+    /// One look: the log read since the caller's cursor (None: it could not be read, or
+    /// is not needed any more), the box (`compact_box`), and the time of the look. A look
+    /// whose log could not be read says nothing about an interrupt: it ends the hold
+    /// (`back_since`), so a stalled read never reads as one.
+    fn look(&mut self, log: Option<&serde_json::Value>, shown: CompactBox, now: Instant) -> Seen {
+        if self.logged.is_none() {
+            self.logged = log.and_then(compact_logged);
+        }
+        self.unread = self.logged.is_none() && log.is_none();
+        self.worked |= shown == CompactBox::Working;
+        self.back_since = match shown {
+            _ if self.unread => None,
+            CompactBox::Back | CompactBox::PutBack => self.back_since.or(Some(now)),
+            _ => None,
+        };
+        if self.unread {
+            return Seen::Pending;
+        }
+        let back_for = self.back_since.map(|t| now.saturating_duration_since(t));
+        compact_seen(self.logged, shown, back_for, self.worked)
+    }
+}
+
+/// The start of the summary a compact leaves in Claude's log (a user entry, so a `prompt`
+/// in the digest; Claude Code 2.1.353, seen live).
+const COMPACT_SUMMARY: &str = "This session is being continued from a previous conversation";
+
+/// A compact's outcome in a log digest: None until Claude logs the `/compact` command
+/// (with its focus), which it does only once the compact ended (Claude Code 2.1.353, seen
+/// live: after its boundary and the summary when it compacted; with `Not enough messages
+/// to compact.` and no summary when it did not); then whether its summary came before it.
+fn compact_logged(log: &serde_json::Value) -> Option<bool> {
+    let entries = log["entries"].as_array()?;
+    let at = entries.iter().rposition(|e| {
+        e["kind"] == "command"
+            && e["text"]
+                .as_str()
+                .is_some_and(|t| t == "/compact" || t.starts_with("/compact "))
+    })?;
+    Some(entries[..at].iter().any(|e| {
+        e["kind"] == "prompt"
+            && e["text"]
+                .as_str()
+                .is_some_and(|t| t.trim_start().starts_with(COMPACT_SUMMARY))
+    }))
 }
 
 /// `cx handoff ID [--out PATH]`: ask the agent to write its handoff to PATH, wait for
@@ -4789,6 +5149,26 @@ mod tests {
                 "{row}"
             );
         }
+        // Rows Claude draws under its spinner (a tip, seen live under `✶ Cascading…`),
+        // with the goal row too.
+        let tip = [
+            "✻ Waiting for 1 background agent to finish",
+            "  ⎿  Tip: ctrl+v to paste images from your clipboard",
+            "",
+            "◎ /goal active (3s)",
+        ];
+        assert_eq!(waits_on_agents(&on_agents_with(&tip, foot)), Some(1));
+        // Its todo list under the spinner: the first item on the `⎿` row, the rest after.
+        let todos = [
+            "✻ Waiting for 2 background agents to finish",
+            "  ⎿  ☐ first",
+            "     ☒ second",
+            "     ◼ third",
+            "     ☐ fourth",
+            "",
+            "◎ /goal active (3s)",
+        ];
+        assert_eq!(waits_on_agents(&on_agents_with(&todos, foot)), Some(2));
         for (why, above, footer) in [
             (
                 "a turn at work",
@@ -4840,6 +5220,51 @@ mod tests {
                 foot,
             ),
             ("other waits", vec!["✻ Waiting for your answer"], foot),
+            (
+                "a working spinner with its tip",
+                vec![
+                    "✶ Cascading… (3s · ↓ 12 tokens)",
+                    "  ⎿  Tip: ctrl+v to paste images from your clipboard",
+                ],
+                foot,
+            ),
+            (
+                "list rows with no `⎿` row over them",
+                vec![
+                    "✻ Waiting for 1 background agent to finish",
+                    "☐ first",
+                    "☐ second",
+                ],
+                foot,
+            ),
+            (
+                "list rows over the `⎿` row, not after it",
+                vec![
+                    "✻ Waiting for 1 background agent to finish",
+                    "☐ first",
+                    "  ⎿  Tip: x",
+                ],
+                foot,
+            ),
+            (
+                "a message between the todo list and the spinner row",
+                vec![
+                    "✻ Waiting for 1 background agent to finish",
+                    "● Done.",
+                    "  ⎿  ☐ first",
+                    "     ☐ second",
+                ],
+                foot,
+            ),
+            (
+                "a message between the spinner row and the tip",
+                vec![
+                    "✻ Waiting for 1 background agent to finish",
+                    "● Done.",
+                    "  ⎿  Tip: x",
+                ],
+                foot,
+            ),
             ("in the box", vec![], foot),
         ] {
             assert_eq!(
@@ -4915,6 +5340,243 @@ mod tests {
         assert!(!between_turns(&busy, None));
     }
 
+    /// `cx clear` and `cx compact` take a busy Claude as ready (`cycle_ready`) only with
+    /// its turn over by both its screen and its log (`agents_only`), then the shared safe
+    /// point; and how a compact typed then ended: done, failed (no summary) or interrupted
+    /// (nothing logged), by its log and its box (`compact_logged`, `compact_box`,
+    /// `compact_seen`), never by its record, which stays busy while the subagents run.
+    /// The screens and logs are Claude Code 2.1.353's, seen live.
+    #[test]
+    fn agent_control_a_compact_goes_through_and_settles_while_subagents_run() {
+        let busy = session(Some("running"), Some(0));
+        let view = |rows: &[&str]| {
+            let input = rows.iter().rposition(|r| r.starts_with(INPUT_ROW));
+            serde_json::json!({"lines": rows, "cursor_x": 2, "cursor_y": input.unwrap_or(0),
+                "typed_seconds": null, "typed_unknown": false, "pane_id": "%1"})
+        };
+        let log = |e: serde_json::Value| serde_json::json!({ "entries": e });
+        let over = log(serde_json::json!([
+            {"kind": "tool", "tool": "Agent", "text": "w"},
+            {"kind": "result", "text": "Async agent launched"},
+            {"kind": "said", "text": "STARTED"},
+        ]));
+        // Ready: the spinner row right over the box, the turn over in its log.
+        let on = view(ON_AGENTS);
+        assert!(agents_only(&busy, Some(&on), &over));
+        assert_eq!(safe_point(Cycle::Clear, &busy, Some(&on), true), Ok(()));
+        // Not ready: a call still waits for its result; a turn at work (`esc to
+        // interrupt`, the compact's own spinner too); a message between the spinner row
+        // and the box; another agent; an idle record (the plain idle path's).
+        let pending = log(serde_json::json!([
+            {"kind": "tool", "tool": "Agent", "text": "w", "pending": true},
+            {"kind": "said", "text": "a"},
+        ]));
+        assert!(!agents_only(&busy, Some(&on), &pending));
+        let mut working = ON_AGENTS.to_vec();
+        working[7] =
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 3 agen…";
+        assert!(!agents_only(&busy, Some(&view(&working)), &over));
+        let mut between = ON_AGENTS.to_vec();
+        between[3] = "● Done.";
+        assert!(!agents_only(&busy, Some(&view(&between)), &over));
+        let mut codex = busy.clone();
+        codex.provider = "codex".into();
+        assert!(!agents_only(&codex, Some(&on), &over));
+        assert!(!agents_only(
+            &session(Some("idle"), Some(5)),
+            Some(&on),
+            &over
+        ));
+        assert!(!agents_only(&busy, None, &over));
+        // A draft in the box: ready otherwise, so `deliver` waits for the person (never
+        // types over it).
+        let mut draft = view(ON_AGENTS);
+        draft["lines"][5] = "❯\u{a0}half a thought".into();
+        draft["cursor_x"] = 16.into();
+        assert!(agents_only(&busy, Some(&draft), &over));
+        let refused = safe_point(Cycle::Clear, &busy, Some(&draft), true);
+        assert_eq!(refused, Err(Unsafe::Draft));
+        assert!(refused.unwrap_err().person());
+
+        // How it ended, by its log: Claude logs the command only once the compact is
+        // done, after its boundary and the summary (which reads as a prompt); with no
+        // summary before it, it did not compact (`Not enough messages to compact.`).
+        let done = log(serde_json::json!([
+            {"kind": "prompt", "text": "This session is being continued from a previous conversation that ran out of context."},
+            {"kind": "command", "text": "/compact keep the api"},
+        ]));
+        assert_eq!(compact_logged(&done), Some(true));
+        let failed = log(serde_json::json!([{"kind": "command", "text": "/compact"}]));
+        assert_eq!(compact_logged(&failed), Some(false));
+        // A summary after the command is not that compact's.
+        let late = log(serde_json::json!([
+            {"kind": "command", "text": "/compact"},
+            {"kind": "prompt", "text": "This session is being continued from a previous conversation"},
+        ]));
+        assert_eq!(compact_logged(&late), Some(false));
+        for not in [
+            serde_json::json!([]),
+            serde_json::json!([{"kind": "prompt", "text": "This session is being continued from a previous conversation"}]),
+            serde_json::json!([{"kind": "command", "text": "/clear"}]),
+            serde_json::json!([{"kind": "command", "text": "/compaction"}]),
+            serde_json::json!([{"kind": "prompt", "text": "/compact"}]),
+            serde_json::json!([{"kind": "said", "text": "/compact"}]),
+        ] {
+            assert_eq!(compact_logged(&log(not.clone())), None, "{not}");
+        }
+        // The box, by the screen (Claude Code 2.1.353, seen live): back after the compact
+        // (the spinner row back or not); `/compact` put back in it after an Esc; at work
+        // while it compacts (`esc to interrupt`, or its spinner row even where the status
+        // line lost those words), or while a turn runs; or not shown.
+        let rows = |v: &[&str]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        let after = [
+            "  ⎿  Compacted (ctrl+o to see full summary)",
+            "",
+            "● Task \"Run sleep 300 then reply DONE\" still running in background",
+            "",
+            "──────────────────────────────────────────────── compact-spike ─",
+            "❯\u{a0}",
+            "────────────────────────────────────────────────────────────────",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 3 agents · ↓ to manage",
+            "",
+            "  ● main",
+            "  ◯ general-purpose  Sleeping for 300 seconds           1m 1s · ↓ 30.6k tokens",
+        ];
+        assert_eq!(compact_box(&rows(&after)), CompactBox::Back);
+        assert_eq!(compact_box(&rows(ON_AGENTS)), CompactBox::Back);
+        let mut put_back = after.to_vec();
+        put_back[5] = "❯\u{a0}/compact  <optional custom summarization instructions>";
+        put_back[7] = "  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert_eq!(compact_box(&rows(&put_back)), CompactBox::PutBack);
+        put_back[5] = "❯\u{a0}/compact focus on nothing";
+        assert_eq!(compact_box(&rows(&put_back)), CompactBox::PutBack);
+        let compacting = [
+            "❯ /compact",
+            "",
+            "✽ Compacting conversation… (2s · ↓ 195 tokens)",
+            "  ⎿  Tip: Say \"fan out subagents\" to run work in parallel",
+            "",
+            "──────────────────────────────────────────────── compact-spike ─",
+            "❯\u{a0}",
+            "────────────────────────────────────────────────────────────────",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 3 agen…",
+        ];
+        assert_eq!(compact_box(&rows(&compacting)), CompactBox::Working);
+        // A 50-column pane: the tip wraps over rows of its own under the spinner row; the
+        // status line cut short. Without `esc to interrupt` in it, the spinner row alone
+        // still says at work.
+        let mut narrow = vec![
+            "· Compacting conversation… (0s)",
+            "  ⎿  Tip: Use plan mode to prepare for a complex",
+            "     request before making changes · shift+tab to",
+            "     cycle to plan mode",
+            "",
+            "───────────────────────────────── compact-spike3 ─",
+            "❯\u{a0}",
+            "──────────────────────────────────────────────────",
+            "  ⏵⏵ bypass permissions on · esc to interrupt ·…",
+        ];
+        assert_eq!(compact_box(&rows(&narrow)), CompactBox::Working);
+        narrow[8] = "  ⏵⏵ bypass permissions on · …";
+        assert_eq!(compact_box(&rows(&narrow)), CompactBox::Working);
+        let mut turn = after.to_vec();
+        turn[7] = "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 3 agen…";
+        assert_eq!(compact_box(&rows(&turn)), CompactBox::Working);
+        assert_eq!(compact_box(&rows(&["● GOT: x", ""])), CompactBox::Hidden);
+        // The words in the transcript, or typed into the box by someone, are not it.
+        let mut said = after.to_vec();
+        said[2] = "● Compacting conversation… is what /compact shows";
+        assert_eq!(compact_box(&rows(&said)), CompactBox::Back);
+
+        // When it ended (`compact_seen`): logged, at once, whatever the screen shows (a
+        // report's turn right after it is not waited out); nothing logged, only on a sign
+        // its work is gone: `/compact` put back after its work was seen, or the box back
+        // a while (sooner once its work was seen).
+        use CompactBox::{Back, Hidden, PutBack, Working};
+        let s = |n: u64| Some(Duration::from_secs(n));
+        assert_eq!(compact_seen(Some(true), Working, None, true), Seen::Done);
+        assert_eq!(compact_seen(Some(true), Hidden, None, false), Seen::Done);
+        assert_eq!(compact_seen(Some(false), Working, None, true), Seen::Failed);
+        assert_eq!(
+            compact_seen(None, PutBack, s(0), true),
+            Seen::Unlogged(true)
+        );
+        assert_eq!(compact_seen(None, Back, s(3), true), Seen::Unlogged(false));
+        assert_eq!(
+            compact_seen(None, Back, s(10), false),
+            Seen::Unlogged(false)
+        );
+        for (now, back, worked) in [
+            (Working, None, true), // compacting, however long (a narrow pane too)
+            (Hidden, None, true),
+            (Back, s(2), true),     // back a moment: the log may still come
+            (Back, s(9), false),    // not started yet
+            (PutBack, s(0), false), // `/compact` not yet taken: not an Esc
+        ] {
+            assert_eq!(
+                compact_seen(None, now, back, worked),
+                Seen::Pending,
+                "{now:?} {back:?} {worked}"
+            );
+        }
+
+        // Look by look (`CompactWatch`, the clock given): done as soon as the log has
+        // it, a report's turn at work after it or not, and kept if a later read no longer
+        // holds it; its work seen, then the box back 3 s with nothing logged, or
+        // `/compact` put back: interrupted; never at work and nothing logged: only after
+        // 10 s; a compact at work for minutes with its status line cut short stays
+        // pending.
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_secs(n);
+        let empty = log(serde_json::json!([]));
+        let mut w = CompactWatch::default();
+        assert_eq!(w.look(Some(&empty), Working, at(0)), Seen::Pending);
+        assert_eq!(w.look(Some(&done), Working, at(1)), Seen::Done);
+        let mut w = CompactWatch::default();
+        assert_eq!(w.look(Some(&empty), Working, at(0)), Seen::Pending);
+        assert_eq!(w.look(Some(&empty), Back, at(2)), Seen::Pending);
+        assert_eq!(w.look(Some(&empty), Back, at(4)), Seen::Pending);
+        assert_eq!(w.look(Some(&empty), Back, at(5)), Seen::Unlogged(false));
+        let mut w = CompactWatch::default();
+        assert_eq!(w.look(Some(&empty), Working, at(0)), Seen::Pending);
+        assert_eq!(w.look(Some(&empty), PutBack, at(1)), Seen::Unlogged(true));
+        let mut w = CompactWatch::default();
+        assert_eq!(w.look(Some(&empty), Back, at(0)), Seen::Pending);
+        assert_eq!(w.look(Some(&empty), Hidden, at(5)), Seen::Pending);
+        assert_eq!(w.look(Some(&empty), Back, at(6)), Seen::Pending);
+        assert_eq!(w.look(Some(&empty), Back, at(15)), Seen::Pending);
+        assert_eq!(w.look(Some(&empty), Back, at(16)), Seen::Unlogged(false));
+        let mut w = CompactWatch::default();
+        for n in 0..300 {
+            let shown = compact_box(&rows(&narrow));
+            assert_eq!(w.look(Some(&empty), shown, at(n)), Seen::Pending, "{n}");
+        }
+        assert_eq!(w.look(Some(&done), Back, at(300)), Seen::Done);
+        let mut w = CompactWatch::default();
+        assert_eq!(w.look(Some(&failed), Working, at(0)), Seen::Failed);
+        // A log that cannot be read (a stalled helper) never counts toward an interrupt,
+        // `/compact` put back included; once read, it decides.
+        let mut w = CompactWatch::default();
+        assert_eq!(w.look(Some(&empty), Working, at(0)), Seen::Pending);
+        for n in 1..=20 {
+            assert_eq!(w.look(None, Back, at(n)), Seen::Pending, "{n}");
+        }
+        assert_eq!(w.look(None, PutBack, at(21)), Seen::Pending);
+        assert!(w.unread);
+        assert_eq!(w.look(Some(&done), Back, at(22)), Seen::Done);
+        let mut w = CompactWatch::default();
+        assert_eq!(w.look(Some(&empty), Working, at(0)), Seen::Pending);
+        assert_eq!(w.look(Some(&empty), Back, at(1)), Seen::Pending);
+        assert_eq!(w.look(None, Back, at(3)), Seen::Pending);
+        assert_eq!(
+            w.look(Some(&empty), Back, at(4)),
+            Seen::Pending,
+            "the hold restarts"
+        );
+        assert_eq!(w.look(Some(&empty), Back, at(7)), Seen::Unlogged(false));
+        assert!(!w.unread);
+    }
+
     /// A turn is over when its last entry is said and no call waits for its result.
     #[test]
     fn agent_control_turn_over_needs_the_last_word_and_no_pending_call() {
@@ -4941,18 +5603,20 @@ mod tests {
     fn agent_control_typed_in_finds_a_prompt_or_command() {
         let log = |e: serde_json::Value| serde_json::json!({ "entries": e });
         let goal = "/goal Continue from the handoff at /h.md. Done when x.";
-        assert_eq!(typed_in(&log(serde_json::json!([])), goal), None);
+        assert_eq!(typed_in(&log(serde_json::json!([])), goal, false), None);
         assert_eq!(
             typed_in(
                 &log(serde_json::json!([{"kind": "command", "text": "/clear"}])),
-                goal
+                goal,
+                false
             ),
             None
         );
         assert_eq!(
             typed_in(
                 &log(serde_json::json!([{"kind": "command", "text": goal}])),
-                goal
+                goal,
+                false
             ),
             Some(true)
         );
@@ -4962,17 +5626,44 @@ mod tests {
                 &log(
                     serde_json::json!([{"kind": "prompt", "text": "Read /h.md and continue\nfrom it. The previous conversation's transcript is /p."}])
                 ),
-                read
+                read,
+                false
             ),
             Some(true),
             "however it was wrapped"
         );
-        for other in [
-            serde_json::json!([{"kind": "prompt", "text": "a person's words"}]),
-            serde_json::json!([{"kind": "prompt", "text": "<task-notification>x"}, {"kind": "said", "text": "ok"}]),
+        // A person's prompt: they took over, whether or not cx typed anything.
+        let person = serde_json::json!([{"kind": "command", "text": "/clear"}, {"kind": "prompt", "text": "a person's words"}]);
+        for typed in [false, true] {
+            assert_eq!(typed_in(&log(person.clone()), read, typed), Some(false));
+        }
+        // Another session's message: someone else's turn only once cx's text went in;
+        // with nothing of cx's typed it is waited out like a report.
+        let peer = serde_json::json!([
+            {"kind": "command", "text": "/clear"},
+            {"kind": "prompt", "text": "<task-notification>x"},
+            {"kind": "said", "text": "ok"},
+            {"kind": "prompt", "text": "(from orch) go"},
+            {"kind": "said", "text": "going"},
+        ]);
+        assert_eq!(typed_in(&log(peer.clone()), read, true), Some(false));
+        assert_eq!(typed_in(&log(peer), read, false), None);
+        // A report and its turn before the prompt went in: wait that turn out, type it then.
+        for report in [
             serde_json::json!([{"kind": "said", "text": "ok"}]),
+            serde_json::json!([
+                {"kind": "command", "text": "/clear"},
+                {"kind": "prompt", "text": "<task-notification>W2 done</task-notification>"},
+                {"kind": "tool", "text": "t", "pending": true},
+            ]),
         ] {
-            assert_eq!(typed_in(&log(other.clone()), read), Some(false), "{other}");
+            for typed in [false, true] {
+                assert_eq!(
+                    typed_in(&log(report.clone()), read, typed),
+                    None,
+                    "{report}"
+                );
+            }
         }
     }
 

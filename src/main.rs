@@ -345,9 +345,10 @@ enum Cmd {
     /// else nothing is typed), saves the pane's history first, then has the new
     /// conversation read the handoff. Background tasks and subagents keep running. A
     /// prompt, message or report that comes after the request delays the clear until
-    /// that turn is over; the new conversation is then told to read the old transcript
-    /// from where the request was made. `--prompt TEXT` types TEXT instead of the
-    /// handoff prompt (a `/goal …` line, typed as given). `--self --status` says how it
+    /// that turn is over (a person's, until no person has written for 2 min after the
+    /// reply), and a note added to the handoff file says to read the old transcript from
+    /// there. `--prompt TEXT` types TEXT instead of the handoff prompt (a `/goal …` line,
+    /// typed as given). `--self --status` says how it
     /// went, `--self --cancel` withdraws it (too late once /clear is typed).
     Clear {
         #[arg(required_unless_present = "own")]
@@ -367,7 +368,8 @@ enum Cmd {
         handoff: Option<String>,
         /// Type this after the clear instead of the prompt to read the handoff (one line,
         /// as given: `--prompt "/goal Continue from the handoff at FILE. COND"`). Unless it
-        /// starts with `/`, a self-clear adds where the old transcript is.
+        /// starts with `/`, a self-clear adds where the old transcript is (the handoff
+        /// file gets that note either way).
         #[arg(long, requires = "handoff")]
         prompt: Option<String>,
         /// Clear without a handoff, losing its context.
@@ -384,8 +386,12 @@ enum Cmd {
         id: String,
         token: String,
     },
-    /// Compact an idle agent's conversation (optionally with what to focus on) and wait.
-    /// Yours, or a named worker (-n) any of your terminals started.
+    /// Compact an idle agent's conversation (optionally with what to focus on) and wait
+    /// until it is done. A Claude whose turn is over while background subagents run counts
+    /// as idle; then the wait ends with the compact (`"state":"background"`), not with
+    /// them. A Claude compact that took no effect exits 1 (`failed`: no summary;
+    /// `interrupted`: nothing logged); `compacted`: done, a turn running after it. Yours,
+    /// or a named worker (-n) any of your terminals started.
     Compact {
         id: String,
         focus: Vec<String>,

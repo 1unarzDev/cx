@@ -261,6 +261,10 @@ box() {{ printf '\n\n\n\n\033[4A\033[s\xe2\x9d\xaf\xc2\xa0'; }}
 rec idle; box
 while IFS= read -r line; do
   printf '\033[u\033[J\xe2\x9d\xaf %s\n' "$line"
+  # Claude logs a submitted prompt at once, before any dialog it leads to: that is what
+  # tells `cx resume` it was taken, as the dialog hides the input box (lines here hold no
+  # quote or backslash).
+  printf '{{"type":"user","message":{{"role":"user","content":"%s"}}}}\n' "$line" >> "$LOG"
   case "$line" in
     ask\ *) rec waiting; python3 {tmp}/tui.py "${{line#ask }}" {KEYS} {ANSWERS} "$LOG";;
     *) rec busy; echo "GOT: $line"; sleep 0.3;;
@@ -377,7 +381,12 @@ def run():
         # close it, so one failure is not every later case's too.
         if (session(sid) or {}).get('activity') != 'idle':
             close()
-        cx('resume', sid, f'ask {name}')
+        t0 = time.monotonic()
+        r, out = run_json('resume', sid, f'ask {name}')
+        # Confirmed from the log within seconds; never the full submit wait (60 s), which
+        # over this fixture's 20-odd dialogs ran past the regression runner's 600 s.
+        check(f'ask {name}: sent, confirmed in seconds', r.returncode == 0 and out.get('sent') is True
+              and time.monotonic() - t0 < 15, '%.1f s: %s' % (time.monotonic() - t0, r.stdout + r.stderr))
         if not settled(sid, 'waiting'):
             check(f'ask {name}: its dialog opened', False, str(session(sid)))
 

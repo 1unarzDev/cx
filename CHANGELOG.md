@@ -2,6 +2,17 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.31
+
+Keys answer at once after cx opens, even while the disk is busy, and the busy indicator is easier to see.
+
+### Fixes
+- **cx no longer freezes for seconds after it opens on a busy disk.** Every session listing from a device that keeps pinned sessions rewrote the pins file and waited for the disk to confirm it (fsync) on the thread that reads keys. On an idle disk that takes milliseconds; under heavy disk load it waited 0.4–47 s, and keys did nothing meanwhile. Pins no longer record how long a session has been idle (which changed on every listing), and a listing that changes no pin writes nothing, including on a pins file an older cx wrote.
+- The other disk waits found on that thread under the same load are gone too: the startup sweep of old password-prompt folders in the temp folder (and making cx's own), the sweep of stale restart files, and a 22 s wait behind another thread saving the address book. Reads of cx's state files no longer update the file's access time, which also waited on the disk. In 57 launches, 14 of them at 60–98% IO pressure, every key answered in under 25 ms.
+
+### Changes
+- The busy indicator in the bottom-right corner, and on the reconnect card, is now three braille dots chasing round the cell (`⠇⠋⠙⠸⢰⣠⣄⡆`) instead of a single dot.
+
 ## v0.8.30
 
 `cx compact` works on a busy orchestrator and says how the compact ended.

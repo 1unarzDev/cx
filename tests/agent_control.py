@@ -152,11 +152,12 @@ while IFS= read -r line; do
        ( @CX@ claude --detach --replace --prompt REPLACED-DRAFT > "$HOME/replace.out" 2>&1
          echo "RC $?" >> "$HOME/replace.out" ) &
        sleep 4; printf '\033[2A\r\033[K\xe2\x9d\xaf\xc2\xa0\n\n'; wait;;
-    "selfclear "*) set -- ${line#selfclear }; f=$1; mode=${2:-}; secs=${3:-}
+    "selfclear "*) set -- ${line#selfclear }; f=$1; mode=${2:-}; secs=${3:-}; hold=${4:-}
        t0=${EPOCHREALTIME/./}; tool t1 Bash; pause=; case "$mode" in late|clearreport) pause=4;; esac
        set -- clear --self --handoff "$f"
        [ "$mode" = goal ] && set -- "$@" --prompt "/goal Continue from the handoff GOAL-MARK"
-       CX_TEST_SELF_CLEAR_SECS=$secs CX_TEST_SELF_CLEAR_PAUSE=$pause CX_TEST_SELF_CLEAR_PERSON_SECS=15 \
+       CX_TEST_SELF_CLEAR_SECS=$secs CX_TEST_SELF_CLEAR_DIALOG_SECS=$hold \
+         CX_TEST_SELF_CLEAR_PAUSE=$pause CX_TEST_SELF_CLEAR_PERSON_SECS=15 \
          @CX@ "$@" > "$HOME/selfclear.out" 2>&1
        echo "TOOK-MS $(( (${EPOCHREALTIME/./} - t0) / 1000 ))" >> "$HOME/selfclear.out"
        result t1 "pending"
@@ -763,10 +764,11 @@ def self_clear(cid):
         out.read_text() if out.exists() else 'no output')
     cx('wait', cid, '--timeout', '20')
 
-    def run(mode='', secs=''):
-        """The agent runs `cx clear --self` mid-turn; its printed JSON."""
+    def run(mode='', secs='', hold=''):
+        """The agent runs `cx clear --self` mid-turn; its printed JSON. `secs` bounds the
+        wait for a safe point, `hold` the wait on past it while a dialog is open."""
         out.unlink(missing_ok=True)
-        cx('send', cid, f'selfclear {h} {mode} {secs}'.rstrip())
+        cx('send', cid, f'selfclear {h} {mode} {secs} {hold}'.rstrip())
         until(lambda: out.exists() and 'TOOK-MS' in out.read_text(), 30)
         text = out.read_text() if out.exists() else ''
         res = next((json.loads(l) for l in text.splitlines() if l.startswith('{')), {})
@@ -947,10 +949,23 @@ def self_clear(cid):
     check('the late cancel is recorded, not thrown away', record().get('cancel_asked') is True
           and 'cancel asked' in events(), json.dumps(record()))
 
-    # 7. No safe point within its bound: it gives up having typed nothing.
+    # 7. A question dialog open past its bound: it waits on for the dialog (a subagent's
+    # permission prompt held a session overnight, and a give-up there left it never
+    # cycling, 12-21); answered, it clears.
     base, read, before = now()
-    res, text = run('ask', '8')
-    check('given up after its bound', until(lambda: record().get('state') == 'gave-up', 30)
+    res, text = run('ask', '8', '120')
+    time.sleep(14)
+    check('a dialog open past the bound: still waiting, typing nothing',
+          record().get('state') == 'waiting' and 'waiting on until it is answered' in events()
+          and clears() == base, json.dumps(record()))
+    tm('send-keys', '-t', target(), '-l', 'red')
+    tm('send-keys', '-t', target(), 'Enter')
+    cleared('a dialog answered past the bound', base, read, res, before)
+
+    # 7b. Not answered within the hold either: it gives up having typed nothing.
+    base, read, before = now()
+    res, text = run('ask', '8', '14')
+    check('given up after its bound', until(lambda: record().get('state') == 'gave-up', 40)
           and 'no safe point' in (record().get('why') or ''), json.dumps(record()))
     check('having typed nothing and saved no history', clears() == base and 'ANSWER' not in
           log().split('TURN-OVER')[-1] and not pathlib.Path(res.get('history', '/x')).exists())

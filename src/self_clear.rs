@@ -60,6 +60,10 @@ const SAFE_WAIT: Duration = Duration::from_secs(30 * 60);
 /// a turn a background task started just then may run first and `/clear` waits in the
 /// queue).
 const CLEAR_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long past `SAFE_WAIT` the waiter waits on while a question or permission dialog
+/// holds the session (assumed: 12 h from the request, an overnight prompt; it types
+/// nothing meanwhile, and anything else in the way still ends the wait at `SAFE_WAIT`).
+const DIALOG_HOLD: Duration = Duration::from_secs(12 * 3600);
 /// After the clear, how long the handoff prompt may wait for a person at the keyboard
 /// (assumed: 10 min), before the waiter records that it was not typed.
 const HANDOFF_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -173,6 +177,16 @@ fn person_quiet() -> Duration {
     PERSON_QUIET
 }
 
+fn dialog_hold() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(s) = std::env::var("CX_TEST_SELF_CLEAR_DIALOG_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return Duration::from_secs(s);
+    }
+    DIALOG_HOLD
+}
 fn safe_wait() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(s) = std::env::var("CX_TEST_SELF_CLEAR_SECS")
@@ -1079,13 +1093,40 @@ fn run(p: &Pending) -> End {
             }
         }
     };
+    // Whether the last thing in the way was a question or permission dialog: one a
+    // subagent opened (Claude's "Dangerous rm" check asks even with permissions bypassed)
+    // holds the whole session as `waiting` until someone answers it, which can be hours
+    // overnight. Past the deadline the waiter waits on for that (up to `DIALOG_HOLD` from
+    // the request), since it types nothing until the dialog is gone; a give-up there left
+    // a session that believed its cycle queued and never cycled (12-21).
+    let mut held_by_dialog = false;
+    // When a dialog was last seen past the deadline: once it is answered, the turn it
+    // held gets the waiter's own bound again from then to end and settle.
+    let mut dialog_seen: Option<Instant> = None;
+    let mut told_hold = false;
     // 1. The safe point, then the history, then the clear.
     loop {
-        if Instant::now() >= deadline {
-            return End::GaveUp(format!(
-                "no safe point within {} s (last: {last}); nothing typed",
-                left.as_secs()
-            ));
+        // (At least twice the quiet a person's answer to it is given.)
+        let after_dialog = dialog_seen.is_some_and(|t| t.elapsed() < left.max(person_quiet() * 2));
+        if Instant::now() >= deadline && !(after_dialog && !held_by_dialog) {
+            let held_for = transport::now().saturating_sub(p.since);
+            if held_by_dialog && held_for < dialog_hold().as_secs() {
+                dialog_seen = Some(Instant::now());
+                if !told_hold {
+                    told_hold = true;
+                    note_why(&format!(
+                        "past {} s with a question or dialog open; waiting on until it is \
+                         answered (at most {} min from the request)",
+                        left.as_secs(),
+                        dialog_hold().as_secs() / 60
+                    ));
+                }
+            } else {
+                return End::GaveUp(format!(
+                    "no safe point within {} s (last: {last}); nothing typed",
+                    held_for.max(left.as_secs())
+                ));
+            }
         }
         std::thread::sleep(POLL);
         let (s, log) = match check() {
@@ -1159,7 +1200,9 @@ fn run(p: &Pending) -> End {
             continue;
         }
         let settled = over && log_quiet;
-        if let Err(u) = ac::safe_point(Cycle::Clear, &s, view.as_ref(), settled) {
+        let point = ac::safe_point(Cycle::Clear, &s, view.as_ref(), settled);
+        held_by_dialog = matches!(point, Err(ac::Unsafe::Question));
+        if let Err(u) = point {
             let why = u.why();
             if why != last {
                 note_why(&why);

@@ -2000,7 +2000,10 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
         cache.restore(&mut app);
     }
     let navigation_writer = workspaces::cache_writer();
-    let _ = sweep_stale_restarts(&store::state_dir(), Duration::from_secs(600));
+    // Off the input thread (a folder listing waited seconds under disk load, 12-21);
+    // it removes only handoffs past their 300 s window, so a restore below is safe.
+    let state = store::state_dir();
+    thread::spawn(move || sweep_stale_restarts(&state, Duration::from_secs(600)));
     if let Some(name) = restore {
         if let Err(error) = restore_restart(&mut app, name) {
             app.set_notice(safe_text(&format!(
@@ -2082,12 +2085,18 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
     let mut notice_drawn: Option<Instant> = None;
     // A persistent askpass broker lets `sudo` while moving a terminal prompt
     // for a password without blocking the event loop or the loader animation.
-    let askpass = crate::auth::Broker::start().ok();
-    if let Some(broker) = &askpass {
-        std::env::set_var("CX_ASKPASS_SOCKET", broker.socket());
-        std::env::set_var("CX_ASKPASS_NONCE", broker.nonce());
-    }
+    // It is started off the input thread (making its folder in a busy temp dir waited
+    // seconds under heavy disk load, 12-21) and taken up once it is ready.
+    let mut askpass_start = Some(thread::spawn(crate::auth::Broker::start));
+    let mut askpass: Option<crate::auth::Broker> = None;
     while !app.quit && !stopping.load(std::sync::atomic::Ordering::Relaxed) && !terminal_gone() {
+        if askpass_start.as_ref().is_some_and(|h| h.is_finished()) {
+            askpass = askpass_start.take().and_then(|h| h.join().ok()?.ok());
+            if let Some(broker) = &askpass {
+                std::env::set_var("CX_ASKPASS_SOCKET", broker.socket());
+                std::env::set_var("CX_ASKPASS_NONCE", broker.nonce());
+            }
+        }
         // Service one pending password prompt per iteration, if any.
         if let Some((prompt, pending)) = askpass.as_ref().and_then(|b| b.accept()) {
             let answer =

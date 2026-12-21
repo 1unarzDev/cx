@@ -23,11 +23,21 @@ pub struct SessionPin {
 /// regular file owned by this user with no group/other bits and at most `limit` bytes; anything else is refused.
 pub(crate) fn read_private(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     use std::io::Read;
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    // O_NOATIME: a read that updates the access time waits on the filesystem journal,
+    // which under heavy disk load took seconds on the viewer's input thread (12-21).
+    // Only the file's owner may ask for it (EPERM otherwise, then a plain open, and
+    // `ensure_private` refuses a file that isn't ours anyway).
+    let open = |flags| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | flags)
+            .open(path)
+    };
+    let opened = match open(libc::O_NOATIME) {
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => open(0),
+        other => other,
+    };
+    let file = match opened {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
@@ -252,7 +262,11 @@ pub fn update_addresses(target: &str, f: impl FnOnce(&mut Addresses)) -> Result<
     // One writer at a time across processes, each on the file as it is now.
     let dir = ensure()?;
     let _lock = private_lock(&dir, "addresses.lock", true)?;
-    with_addresses(|book| {
+    // The book to write is taken out of the cache's mutex and written after it is let
+    // go: the write fsyncs, and the viewer's input thread reads addresses through the
+    // same mutex (it waited 22 s behind one under heavy disk load, 12-21). The file
+    // lock above still keeps writers in order.
+    let changed = with_addresses(|book| {
         let before = book.get(target).cloned().unwrap_or_default();
         let mut next = before.clone();
         f(&mut next);
@@ -280,15 +294,19 @@ pub fn update_addresses(target: &str, f: impl FnOnce(&mut Addresses)) -> Result<
             next.alias = None;
         }
         if next == before || (!book.contains_key(target) && book.len() >= 256) {
-            return Ok(());
+            return None;
         }
         if next == Addresses::default() {
             book.remove(target);
         } else {
             book.insert(target.to_owned(), next);
         }
-        write_state(ADDRESS_FILE, &*book, 64 * 1024)
-    })?;
+        Some(book.clone())
+    });
+    let Some(book) = changed else {
+        return Ok(());
+    };
+    write_state(ADDRESS_FILE, &book, 64 * 1024)?;
     // This process's own write is the file now.
     if let Some((_, at, _)) = ADDRESSES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         *at = fs::metadata(dir.join(ADDRESS_FILE))
@@ -330,17 +348,23 @@ pub fn change_session_pins(
 ) -> Result<Vec<SessionPin>> {
     let dir = ensure()?;
     let _lock = private_lock(&dir, "session-pins.lock", false)?.context("pins busy; retry")?;
-    let before = session_pins()?;
+    // A pin keeps who the session is, not how it is doing: what changes from one
+    // listing to the next is not stored, so a listing that changes nothing writes nothing.
+    // The file as read is normalized too, so one an older cx wrote (with idle times)
+    // is not rewritten on every listing either.
+    let normalize = |pins: &mut Vec<SessionPin>| {
+        for pin in pins {
+            pin.session.activity = None;
+            pin.session.agent_tasks.clear();
+            pin.session.idle_seconds = None;
+        }
+    };
+    let mut before = session_pins()?;
+    normalize(&mut before);
     let mut pins = before.clone();
     change(&mut pins)?;
     anyhow::ensure!(pins.len() <= 128, "pin limit reached");
-    // A pin keeps who the session is, not how it is doing: what changes from one
-    // listing to the next is not stored, so a listing that changes nothing writes nothing.
-    for pin in &mut pins {
-        pin.session.activity = None;
-        pin.session.agent_tasks.clear();
-        pin.session.idle_seconds = None;
-    }
+    normalize(&mut pins);
     // The viewer calls this on every listing, on its input thread, and a write fsyncs
     // the file and the folder: under heavy disk load that froze keys for seconds.
     if serde_json::to_vec(&pins)? != serde_json::to_vec(&before)? {
@@ -502,6 +526,17 @@ mod ui_state_tests {
         })
         .unwrap();
         assert_eq!(inode(), written, "nothing changed, nothing written");
+        // A file an older cx wrote, with an idle time, is not rewritten by a listing.
+        let mut old = session_pins().unwrap();
+        old[0].session.idle_seconds = Some(9);
+        write_state_at(&state_dir(), "session-pins.json", &old, 512 * 1024).unwrap();
+        let written = inode();
+        change_session_pins(|p| {
+            p[0].session.idle_seconds = Some(12);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(inode(), written, "an older file is not rewritten either");
         // A real change (a new name) is still written.
         later.name = "renamed".into();
         let pins = change_session_pins(|p| {

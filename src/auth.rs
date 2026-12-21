@@ -283,7 +283,10 @@ pub struct Pending {
 }
 impl Broker {
     pub fn start() -> Result<Broker> {
-        sweep_askpass_dirs(false);
+        // Off the viewer's input thread: the temp dir can hold thousands of entries,
+        // and listing or removing them waited seconds under heavy disk load (12-21).
+        // It only touches dead viewers' folders, never this one.
+        std::thread::spawn(|| sweep_askpass_dirs(false));
         let token = nonce()?;
         let directory = std::env::temp_dir().join(format!(
             "cx-askpass-{}-{}",

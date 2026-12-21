@@ -501,9 +501,12 @@ def local():
     check('its conversation id is seen', until(lambda: native() is not None), str(session(cid)))
     pipe_all()
     # This stand-in takes no bracketed paste: a line break typed into it would be Enter and
-    # submit the first line alone, so a prompt of several lines is not typed at all.
-    refused('a prompt of several lines into a pane that takes no paste',
-            ['send', cid, 'first line\nMARK-ML second line'], 'bracketed paste', 'MARK-ML')
+    # submit the first line alone, so a prompt of several lines is not typed at all. A tmux
+    # before 3.5 cannot tell, and a real Claude always takes one, so there cx pastes.
+    if tm('display-message', '-p', '-t', session(cid)['terminal']['session_id'],
+          '#{bracket_paste_flag}').strip():
+        refused('a prompt of several lines into a pane that takes no paste',
+                ['send', cid, 'first line\nMARK-ML second line'], 'bracketed paste', 'MARK-ML')
 
     # Busy: context changes are refused, from another terminal too (it is named).
     cx('send', cid, 'busy-for-a-moment')

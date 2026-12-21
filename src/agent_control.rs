@@ -874,6 +874,13 @@ pub fn text_bytes(text: &str, bracketed_paste: bool) -> Result<Vec<u8>> {
     })
 }
 
+/// Whether the pane takes a bracketed paste. A tmux before 3.5 (Ubuntu 24.04's) cannot
+/// say; Claude and Codex always ask for one, so theirs do.
+fn takes_paste(provider: &str, view: &serde_json::Value) -> bool {
+    view["bracketed_paste"] == true
+        || (view["bracketed_paste_unknown"] == true && matches!(provider, "claude" | "codex"))
+}
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -968,6 +975,7 @@ fn deliver_guarded(
             );
         }
     }
+    let pastes = takes_paste(&s.provider, &view);
     let mut parts: Vec<Vec<u8>> = Vec::new();
     if let Some(text) = &input.text {
         anyhow::ensure!(
@@ -977,7 +985,7 @@ fn deliver_guarded(
             s.id,
             s.id
         );
-        parts.push(text_bytes(text, view["bracketed_paste"] == true)?);
+        parts.push(text_bytes(text, pastes)?);
     }
     for k in &input.keys {
         parts.push(key_bytes(k)?.to_vec());
@@ -999,10 +1007,7 @@ fn deliver_guarded(
     ) {
         // A prompt over one request goes as one paste, so Claude takes its parts as one
         // (else the first is a `[Pasted text #N]` and the rest typed after it).
-        let bytes = if view["bracketed_paste"] == true
-            && parts[0].len() > CHUNK
-            && !parts[0].starts_with(PASTE.0)
-        {
+        let bytes = if pastes && parts[0].len() > CHUNK && !parts[0].starts_with(PASTE.0) {
             [PASTE.0, &parts[0], PASTE.1].concat()
         } else {
             parts[0].clone()
@@ -5820,6 +5825,15 @@ mod tests {
         assert!(text_bytes("", true).is_err());
         assert!(text_bytes("a\x1b[201~b", true).is_err(), "no paste escape");
         assert!(text_bytes("a\x03", true).is_err());
+        // tmux 3.4 does not say whether the pane takes a paste: the agents that always do.
+        let old = serde_json::json!({"bracketed_paste": false, "bracketed_paste_unknown": true});
+        assert!(takes_paste("claude", &old) && takes_paste("codex", &old));
+        assert!(!takes_paste("shell", &old));
+        let no = serde_json::json!({"bracketed_paste": false, "bracketed_paste_unknown": false});
+        assert!(
+            !takes_paste("claude", &no),
+            "a tmux that says no is believed"
+        );
         assert!(text_bytes("a\u{202e}b", true).is_err());
         assert!(text_bytes(&"x".repeat(TEXT_MAX + 1), true).is_err());
         assert_eq!(text_bytes("tab\there", true).unwrap(), b"tab\there");

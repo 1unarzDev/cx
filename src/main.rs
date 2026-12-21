@@ -46,7 +46,10 @@ use std::{
     process::{Command, Stdio},
 };
 #[derive(Parser)]
-#[command(version, about = "A terminal workspace across your devices")]
+#[command(
+    version,
+    about = "Context, woven across your machines: one terminal workspace for your devices, sessions and agents"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,

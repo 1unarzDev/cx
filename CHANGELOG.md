@@ -2,6 +2,22 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.32
+
+A session asked to cycle itself (`cx clear --self`) still cycles when a permission prompt or question holds it past the wait. This is the first public release since v0.8.8; CHANGELOG.md describes each version in between.
+
+### Features (since v0.8.8)
+- **Agents orchestrating agents.** Start workers with a model and effort (`cx claude --detach -m … -e …`, `-n NAME`), then `cx send`, `cx read` (from the agent's own log), `cx wait` on several or `--all`, `cx kill` by id on any device, `cx move` to another device and `cx sync` folders there. Input never types over a person's draft, and a prompt cx types is submitted or cx says it was not.
+- **Sessions that hand over and cycle themselves.** `cx handoff`, `--replace` and `cx exit` pass a session's place to a fresh one, and everyone watching follows. `cx clear --self` and `cx compact` rotate an orchestrator's context in place at a safe point, even while its subagents run.
+- **Questions answered from elsewhere** (`cx question`, `cx answer`), and `cx resume` for a watchdog to nudge a stalled Claude.
+- **Session history:** `cx history` and a History panel search past conversations, and `--resume-id` reopens the exact one.
+- **The hub:** one card to start work, a folder step wherever a screen has no folder, pins every viewer shares, LINKS that fit small screens and change form smoothly, one quiet palette, and Files' send-to.
+- **Claude logins per hand-off** (`--account`), with no folder-trust question to answer by hand.
+- The bundled `cx-orchestrate` skill teaches an agent all of the above.
+
+### Fixes
+- **`cx clear --self` waits through an open dialog instead of giving up.** A subagent's permission prompt (such as Claude's dangerous-rm check, which asks even with permissions bypassed) or a question keeps the session waiting until a person answers it. The self-clear waiter used to give up at its 30 min bound, typing nothing, and the session never cycled. Past the bound it now waits on while the dialog is open, up to 12 h from the request (assumed), and once the dialog is answered gives the turn its bound again (at least twice the person-quiet time) to end and settle before clearing. Anything else in the way still ends the wait at the bound.
+
 ## v0.8.31
 
 Keys answer at once after cx opens, even while the disk is busy, and the busy indicator is easier to see.

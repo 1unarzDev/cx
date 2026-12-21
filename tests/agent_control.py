@@ -159,10 +159,12 @@ while IFS= read -r line; do
        CX_TEST_SELF_CLEAR_SECS=$secs CX_TEST_SELF_CLEAR_DIALOG_SECS=$hold \
          CX_TEST_SELF_CLEAR_PAUSE=$pause CX_TEST_SELF_CLEAR_PERSON_SECS=15 \
          @CX@ "$@" > "$HOME/selfclear.out" 2>&1
-       echo "TOOK-MS $(( (${EPOCHREALTIME/./} - t0) / 1000 ))" >> "$HOME/selfclear.out"
+       took=$(( (${EPOCHREALTIME/./} - t0) / 1000 ))
        result t1 "pending"
        [ "$mode" = twice ] && @CX@ clear --self --handoff "$f" >> "$HOME/selfclear.out" 2>&1
        [ "$mode" = cancel ] && { @CX@ clear --self --cancel; @CX@ clear --self --status; } >> "$HOME/selfclear.out" 2>&1
+       # Last, so a reader that waits for it also sees the second call's answer.
+       echo "TOOK-MS $took" >> "$HOME/selfclear.out"
        [ "$mode" = resume ] && { newsid; said "resumed another"; }
        sleep 3; echo TURN-OVER
        SC=$HOME/.local/state/cx/self-clear.json

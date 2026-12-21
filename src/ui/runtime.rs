@@ -501,21 +501,21 @@ pub(super) fn reconnect_banner(name: &str, retry_in: Option<Duration>) -> [Strin
     ]
 }
 /// The reconnect card, centred over the session's last screen: a rounded frame, the
-/// banner, and a one-dot orbit beside it (a braille dot circling its cell, a frame per
-/// tick; `|/-\` in ASCII; still when motion is reduced).
+/// banner, and the busy comet beside it (three braille dots circling their cell, a
+/// frame per tick, `motion::comet`; `|/-\` in ASCII; still when motion is reduced).
 pub(super) fn reconnect_card(
     lines: &[String; 2],
     tick: usize,
     ascii: bool,
     still: bool,
 ) -> Vec<String> {
-    const ORBIT: [&str; 8] = ["⠁", "⠈", "⠐", "⠠", "⢀", "⡀", "⠄", "⠂"];
     const ASCII: [&str; 4] = ["|", "/", "-", "\\"];
+    let comet = super::motion::comet(tick).to_string();
     let spin = match (ascii, still) {
         (true, true) => "*",
         (true, false) => ASCII[tick % ASCII.len()],
         (false, true) => "⠶",
-        (false, false) => ORBIT[tick % ORBIT.len()],
+        (false, false) => comet.as_str(),
     };
     let lines = lines
         .clone()

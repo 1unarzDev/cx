@@ -23,6 +23,15 @@ use super::views::{Motion, Ping, PingTone, AMBIENT_TICK};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// The busy glyph (the corner satellite, the reconnect card): three braille dots chase
+/// round one cell, a frame per ambient tick. A lone dot read as too faint (user, 12-21).
+pub(super) fn comet(tick: usize) -> char {
+    // The cell's eight dots clockwise from the top left.
+    const RING: [u32; 8] = [0x01, 0x08, 0x10, 0x20, 0x80, 0x40, 0x04, 0x02];
+    let dot = |back: usize| RING[(tick + 8 - back % 8) % 8];
+    char::from_u32(0x2800 + (dot(0) | dot(1) | dot(2))).unwrap_or('⠶')
+}
+
 /// How long a popup takes to rise into place (its rows unrolling as it comes).
 pub(super) const POP: Duration = Duration::from_millis(180);
 

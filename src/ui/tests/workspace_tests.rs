@@ -20,7 +20,7 @@ fn reconnect_backoff_and_banner() {
     assert_eq!(said(None), "laptop · trying now · esc leaves");
 }
 
-/// The reconnect card: a closed rounded frame, every row as wide, the orbit dot
+/// The reconnect card: a closed rounded frame, every row as wide, the busy comet
 /// moving a step each tick (round its cell in eight), still when motion is reduced,
 /// and plain ASCII where the terminal has no Unicode.
 #[test]
@@ -32,7 +32,7 @@ fn reconnect_card_frames_an_orbiting_dot() {
     assert!(card.iter().all(|l| w(l) == w(&card[0])), "{card:#?}");
     assert!(card[0].starts_with('╭') && card[3].ends_with('╯'));
     assert!(
-        card[1].contains("⠁  connection lost · reconnecting"),
+        card[1].contains("⠇  connection lost · reconnecting"),
         "{card:#?}"
     );
     let dots: std::collections::BTreeSet<String> = (0..8)
@@ -51,6 +51,22 @@ fn reconnect_card_frames_an_orbiting_dot() {
     );
     let plain = runtime::reconnect_card(&lines, 1, true, false);
     assert!(plain.iter().all(|l| l.is_ascii()), "{plain:#?}");
+}
+
+/// The busy comet: three touching dots of one braille cell, its head a step clockwise
+/// each tick and its tail where the head just was (a lone dot read as too faint).
+#[test]
+fn busy_comet_is_three_dots_chasing_round_the_cell() {
+    let bits = |t: usize| motion::comet(t) as u32 - 0x2800;
+    for t in 0..8 {
+        assert_eq!(bits(t).count_ones(), 3, "tick {t}: {}", motion::comet(t));
+        let head_moved = bits(t + 1) & !bits(t);
+        let tail_left = bits(t) & !bits(t + 1);
+        assert_eq!((head_moved.count_ones(), tail_left.count_ones()), (1, 1));
+    }
+    let frames: String = (0..8).map(motion::comet).collect();
+    assert_eq!(frames, "⠇⠋⠙⠸⢰⣠⣄⡆");
+    assert_eq!(motion::comet(8), motion::comet(0));
 }
 
 #[test]

@@ -330,14 +330,22 @@ pub fn change_session_pins(
 ) -> Result<Vec<SessionPin>> {
     let dir = ensure()?;
     let _lock = private_lock(&dir, "session-pins.lock", false)?.context("pins busy; retry")?;
-    let mut pins = session_pins()?;
+    let before = session_pins()?;
+    let mut pins = before.clone();
     change(&mut pins)?;
     anyhow::ensure!(pins.len() <= 128, "pin limit reached");
+    // A pin keeps who the session is, not how it is doing: what changes from one
+    // listing to the next is not stored, so a listing that changes nothing writes nothing.
     for pin in &mut pins {
         pin.session.activity = None;
         pin.session.agent_tasks.clear();
+        pin.session.idle_seconds = None;
     }
-    write_state_at(&dir, "session-pins.json", &pins, 512 * 1024)?;
+    // The viewer calls this on every listing, on its input thread, and a write fsyncs
+    // the file and the folder: under heavy disk load that froze keys for seconds.
+    if serde_json::to_vec(&pins)? != serde_json::to_vec(&before)? {
+        write_state_at(&dir, "session-pins.json", &pins, 512 * 1024)?;
+    }
     Ok(pins)
 }
 
@@ -451,6 +459,60 @@ pub fn resolve_launch_account(
 #[cfg(test)]
 mod ui_state_tests {
     use super::*;
+    /// The viewer folds every listing into the pins on its input thread; a listing
+    /// that changes no pin (only how the session is doing) must not rewrite the file,
+    /// because each write fsyncs and froze keys for seconds under disk load (12-21).
+    #[test]
+    fn a_listing_that_changes_no_pin_writes_nothing() {
+        use std::os::unix::fs::MetadataExt;
+        isolate_test_state();
+        let session: crate::model::Session = serde_json::from_value(serde_json::json!({
+            "id": "cx-a", "name": "a", "directory": "/w", "provider": "claude",
+            "host": "h", "account": "u", "pid": 1, "started": "1", "boot_id": "b",
+            "external": false, "socket": "cx", "idle_seconds": 3,
+            "activity": "busy", "agent_tasks": [{"id": "t", "name": "n", "status": "running"}]
+        }))
+        .unwrap();
+        let pin = SessionPin {
+            device: local_device(),
+            session: session.clone(),
+            pinned_at: 7,
+            shared: true,
+        };
+        let pins = change_session_pins(|p| {
+            p.push(pin.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            pins[0].session.idle_seconds, None,
+            "how it is doing is not kept"
+        );
+        let file = state_dir().join("session-pins.json");
+        let inode = || fs::metadata(&file).unwrap().ino();
+        let written = inode();
+        // The next listing: the same session, idle longer, busy with other tasks.
+        let mut later = session.clone();
+        later.idle_seconds = Some(40);
+        later.activity = Some("idle".into());
+        later.agent_tasks.clear();
+        change_session_pins(|p| {
+            p[0].session = later.clone();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(inode(), written, "nothing changed, nothing written");
+        // A real change (a new name) is still written.
+        later.name = "renamed".into();
+        let pins = change_session_pins(|p| {
+            p[0].session = later.clone();
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(inode(), written);
+        assert_eq!(session_pins().unwrap()[0].session.name, "renamed");
+        assert_eq!(pins.len(), 1);
+    }
     #[test]
     fn ui_state_survives_reopen_and_refuses_links_permissions_and_oversize() {
         use std::os::unix::fs::symlink;

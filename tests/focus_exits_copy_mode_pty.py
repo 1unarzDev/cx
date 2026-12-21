@@ -3,7 +3,7 @@
 live; a read-only watch keeps it. Isolated managed tmux server and state."""
 import fcntl, json, os, pathlib, pty, select, struct, subprocess, sys, tempfile, termios, time
 binary = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else 'target/release/cx').resolve())
-with tempfile.TemporaryDirectory(prefix='cx-copymode-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-copymode-', ignore_cleanup_errors=True) as tmp:
     env = dict(os.environ, XDG_STATE_HOME=tmp, TERM='xterm-256color', LANG='C', LC_ALL='C')
     env.pop('TMUX', None)
     env.pop('TMUX_PANE', None)

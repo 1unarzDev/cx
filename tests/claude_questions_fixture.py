@@ -101,7 +101,7 @@ def main():
             self.end_headers()
             self.wfile.write(response)
 
-    with tempfile.TemporaryDirectory(prefix="cx-claude-questions-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="cx-claude-questions-", ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
         config = root / "config"
         config.mkdir()

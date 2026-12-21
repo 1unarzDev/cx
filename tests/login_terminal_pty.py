@@ -2,7 +2,7 @@
 """Ordinary login terminal exits and restores termios without tmux."""
 import fcntl,json,os,pathlib,pty,select,subprocess,sys,tempfile,termios,time
 binary=str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-login-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-login-', ignore_cleanup_errors=True) as tmp:
     master,slave=pty.openpty();before=termios.tcgetattr(slave)
     def tty():
         os.setsid();fcntl.ioctl(slave,termios.TIOCSCTTY,0)

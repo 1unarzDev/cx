@@ -48,7 +48,7 @@ def runtime(row):
 
 class Fixture:
     def __init__(self, binary, live=False):
-        self.temp = tempfile.TemporaryDirectory(prefix="cx-adv-")
+        self.temp = tempfile.TemporaryDirectory(prefix="cx-adv-", ignore_cleanup_errors=True)
         self.root = Path(self.temp.name)
         self.binary = str(Path(binary).resolve())
         self.live = live

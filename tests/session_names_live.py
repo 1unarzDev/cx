@@ -3,7 +3,7 @@
 import json, os, pathlib, shutil, subprocess, sys, tempfile, time
 binary=str(pathlib.Path(sys.argv[1]).resolve())
 results=[]
-with tempfile.TemporaryDirectory(prefix='cx-native-names-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-native-names-', ignore_cleanup_errors=True) as tmp:
  root=pathlib.Path(tmp);bins=root/'bin';bins.mkdir();codex_home=root/'.codex';codex_home.mkdir()
  uuid='12345678-1234-1234-1234-123456789abc'
  locks=codex_home/'thread-writer-locks';locks.mkdir()

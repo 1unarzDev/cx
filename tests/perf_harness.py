@@ -110,7 +110,7 @@ class Env:
 
     def __init__(self, binary):
         self.binary = binary
-        self.tmp = tempfile.TemporaryDirectory(prefix='cx-perf-')
+        self.tmp = tempfile.TemporaryDirectory(prefix='cx-perf-', ignore_cleanup_errors=True)
         self.root = pathlib.Path(self.tmp.name)
         (self.root / '.local/bin').mkdir(parents=True)
         (self.root / '.local/bin/cx').symlink_to(binary)

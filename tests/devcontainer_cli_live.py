@@ -4,7 +4,7 @@ Requires a pinned Dev Containers CLI on PATH; never modifies global npm packages
 """
 import json,os,pathlib,subprocess,sys,tempfile,time
 binary=str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-cli-workspace-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-cli-workspace-', ignore_cleanup_errors=True) as tmp:
  root=pathlib.Path(tmp);(root/'.local/bin').mkdir(parents=True);(root/'.local/bin/cx').symlink_to(binary)
  work=root/'project';(work/'.devcontainer').mkdir(parents=True)
  name=f'cx-cli-proof-{os.getpid()}'

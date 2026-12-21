@@ -426,7 +426,7 @@ def ready(fleet, text):
 
 def capture_config(binary, cfg, tiers, sizes, out, lab):
     results = []
-    with tempfile.TemporaryDirectory(prefix='cx-hm-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='cx-hm-', ignore_cleanup_errors=True) as tmp:
         fleet = Fleet(binary, cfg, tmp)
         try:
             for tier in tiers:

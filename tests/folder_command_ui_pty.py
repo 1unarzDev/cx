@@ -5,7 +5,7 @@ import pyte
 binary = str(pathlib.Path(sys.argv[1]).resolve())
 results = []
 for shell in sys.argv[2:] or ['/bin/bash']:
-    with tempfile.TemporaryDirectory(prefix='cx-folder-ui-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='cx-folder-ui-', ignore_cleanup_errors=True) as temporary:
         root = pathlib.Path(temporary); folder = root / "current ' folder ☃"; folder.mkdir()
         (folder/'before.txt').write_text('fixture')
         config = root/'config/fish'; config.mkdir(parents=True)

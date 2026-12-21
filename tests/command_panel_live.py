@@ -3,7 +3,7 @@
 import json, os, subprocess, sys, tempfile, time
 
 binary = sys.argv[1]
-with tempfile.TemporaryDirectory(prefix='cx-panel-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-panel-', ignore_cleanup_errors=True) as tmp:
     env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=f'{tmp}/state', TMUX_TMPDIR=tmp, SHELL='/bin/bash')
     for k in ('TMUX', 'TMUX_PANE'):
         env.pop(k, None)

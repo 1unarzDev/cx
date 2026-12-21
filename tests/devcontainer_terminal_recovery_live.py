@@ -10,7 +10,7 @@ import tempfile
 import time
 
 binary = str(Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-terminal-recovery-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-terminal-recovery-', ignore_cleanup_errors=True) as tmp:
     env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp+'/state',
                SHELL='/bin/bash', TERM='xterm-256color')
     env.pop('TMUX', None)

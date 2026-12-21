@@ -26,7 +26,7 @@ CANARY = 'cx-canary-5be1c0de-expose-DO-NOT-LOG'
 CANARY2 = 'cx-canary-77aa0f19-custom-var'
 MARKS = (CANARY.encode(), CANARY2.encode(), CANARY[:14].encode())
 
-tmp = tempfile.TemporaryDirectory(prefix='cx-sx-', dir='/tmp')  # short: sun_path
+tmp = tempfile.TemporaryDirectory(prefix='cx-sx-', dir='/tmp', ignore_cleanup_errors=True)  # short: sun_path
 root = pathlib.Path(tmp.name)
 root.chmod(0o700)
 home = root / 'h'

@@ -116,7 +116,7 @@ def wait_for(predicate, seconds, what):
     raise AssertionError(f'timed out waiting for {what}')
 
 
-tmp = tempfile.TemporaryDirectory(prefix='cx-ar-', dir='/tmp')  # short: sun_path
+tmp = tempfile.TemporaryDirectory(prefix='cx-ar-', dir='/tmp', ignore_cleanup_errors=True)  # short: sun_path
 root = pathlib.Path(tmp.name)
 root.chmod(0o700)
 device = root / 'd'

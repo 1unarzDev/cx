@@ -23,7 +23,7 @@ LAUNCHERS = {
 }
 checks = []
 for case, body in LAUNCHERS.items():
-    with tempfile.TemporaryDirectory(prefix='cx-readiness-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='cx-readiness-', ignore_cleanup_errors=True) as tmp:
         root=pathlib.Path(tmp); state=root/'state/cx';state.mkdir(parents=True)
         launch=root/'bash';launch.write_text('#!/bin/sh\n'+body);launch.chmod(0o700)
         (state/'launcher.json').write_text(json.dumps(str(launch)))

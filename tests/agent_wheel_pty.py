@@ -47,7 +47,7 @@ while True:
     if data == b'M': out('\x1b[?1002h\x1b[?1006h')
 '''
 
-with tempfile.TemporaryDirectory(prefix='cx-agent-wheel-') as temporary:
+with tempfile.TemporaryDirectory(prefix='cx-agent-wheel-', ignore_cleanup_errors=True) as temporary:
     root = pathlib.Path(temporary)
     (root / '.local/bin').mkdir(parents=True)
     (root / '.local/bin/cx').symlink_to(binary)

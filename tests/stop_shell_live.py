@@ -12,7 +12,7 @@ import time
 
 binary = str(Path(sys.argv[1]).resolve())
 checks = []
-with tempfile.TemporaryDirectory(prefix='cx-stop-shell-') as temporary:
+with tempfile.TemporaryDirectory(prefix='cx-stop-shell-', ignore_cleanup_errors=True) as temporary:
     home = Path(temporary)
     root = home / 'state/cx'
     root.mkdir(parents=True, mode=0o700)

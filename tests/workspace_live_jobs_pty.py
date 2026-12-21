@@ -23,7 +23,7 @@ evidence = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else '/tmp/cx-workspace
 evidence.mkdir(parents=True, exist_ok=True)
 results = []
 for rows, cols in [(40, 120)]:
-    with tempfile.TemporaryDirectory(prefix='cx-ui-flows-') as root:
+    with tempfile.TemporaryDirectory(prefix='cx-ui-flows-', ignore_cleanup_errors=True) as root:
         home = pathlib.Path(root)
         (home / 'source.bin').write_bytes(b'synthetic file preview\n')
         (home / 'destination').mkdir()

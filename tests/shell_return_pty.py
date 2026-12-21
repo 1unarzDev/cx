@@ -2,7 +2,7 @@
 """Real disposable managed-shell attach/return; isolated state and tmux server."""
 import fcntl, json, os, pathlib, pty, select, struct, subprocess, tempfile, termios, time
 binary = str(pathlib.Path('target/release/cx').resolve())
-with tempfile.TemporaryDirectory(prefix='cx-shell-return-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-shell-return-', ignore_cleanup_errors=True) as tmp:
     env = dict(os.environ, XDG_STATE_HOME=tmp, TERM=os.environ.get('CX_TEST_TERM', 'xterm-256color'), LANG='C', LC_ALL='C')
     env.pop('TMUX', None)
     env.pop('TMUX_PANE', None)

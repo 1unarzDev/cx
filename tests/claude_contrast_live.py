@@ -15,7 +15,7 @@ import termios
 import time
 
 binary = str(Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-claude-contrast-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-claude-contrast-', ignore_cleanup_errors=True) as tmp:
     root = Path(tmp)
     env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp+'/state',
                SHELL='/bin/bash', TERM='xterm-256color')

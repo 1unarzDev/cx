@@ -2,7 +2,7 @@
 """Owned network-none container; synthetic native agents only, no inference."""
 import fcntl,json,os,pathlib,pty,select,struct,subprocess,sys,tempfile,termios,time
 binary=str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-container-agents-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-container-agents-', ignore_cleanup_errors=True) as tmp:
  root=pathlib.Path(tmp);(root/'.local/bin').mkdir(parents=True);(root/'.local/bin/cx').symlink_to(binary)
  env=dict(os.environ,HOME=tmp,XDG_STATE_HOME=tmp+'/state',SHELL='/bin/bash',TERM='xterm-256color');env.pop('TMUX',None);env.pop('TMUX_PANE',None)
  def docker(*args):return subprocess.check_output(['docker',*args],timeout=60)

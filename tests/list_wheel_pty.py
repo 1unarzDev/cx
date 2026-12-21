@@ -4,7 +4,7 @@ import fcntl,json,os,pathlib,pty,re,select,struct,subprocess,sys,tempfile,termio
 import pyte
 binary=str(pathlib.Path(sys.argv[1]).resolve());checks=[]
 for view in ['Files','Work']:
- with tempfile.TemporaryDirectory(prefix='cx-wheel-') as temporary:
+ with tempfile.TemporaryDirectory(prefix='cx-wheel-', ignore_cleanup_errors=True) as temporary:
   root=pathlib.Path(temporary);source=root/'source';source.mkdir()
   for i in range(12):(source/f'file{i:02}.txt').write_text(f'content {i}')
   state=root/'state/cx';state.mkdir(parents=True)

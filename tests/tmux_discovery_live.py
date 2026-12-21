@@ -2,7 +2,7 @@
 """Discover the same managed/default terminals inside or outside managed tmux."""
 import fcntl, json, os, pathlib, pty, select, struct, subprocess, sys, tempfile, termios, time
 binary = str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-discovery-') as temporary:
+with tempfile.TemporaryDirectory(prefix='cx-discovery-', ignore_cleanup_errors=True) as temporary:
     root = pathlib.Path(temporary)
     env = dict(os.environ, HOME=str(root), XDG_STATE_HOME=str(root/'state'),
                TMUX_TMPDIR=str(root), SHELL='/bin/sh', TERM='xterm-256color')

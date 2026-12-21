@@ -2,7 +2,7 @@
 """Owned tmux fixture: window_activity tracks output, expires, ignores silent input."""
 import json,os,pathlib,shutil,subprocess,sys,tempfile,time
 binary=str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-output-') as t:
+with tempfile.TemporaryDirectory(prefix='cx-output-', ignore_cleanup_errors=True) as t:
  root=pathlib.Path(t);env=dict(os.environ,HOME=t,XDG_STATE_HOME=t+'/state',SHELL='/bin/bash',TERM='xterm-256color')
  env.pop('TMUX',None);env.pop('TMUX_PANE',None)
  socket=t+'/state/cx/managed.sock'

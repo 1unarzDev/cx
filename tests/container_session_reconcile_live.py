@@ -2,7 +2,7 @@
 """Private tmux plus fake Docker: saved container records cannot resurrect stale runtimes."""
 import json,os,pathlib,subprocess,sys,tempfile
 binary=str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-scope-reconcile-') as t:
+with tempfile.TemporaryDirectory(prefix='cx-scope-reconcile-', ignore_cleanup_errors=True) as t:
  root=pathlib.Path(t);fixture=root/'docker.json';calls=root/'docker-calls';id='a'*64;other='b'*64
  docker=root/'docker'
  docker.write_text('#!'+sys.executable+'\n'+'''

@@ -98,7 +98,7 @@ def deleted_exe(pid):
 
 def local():
     import pty_lib
-    tmp = tempfile.TemporaryDirectory(prefix='cx-swap-')
+    tmp = tempfile.TemporaryDirectory(prefix='cx-swap-', ignore_cleanup_errors=True)
     home = pathlib.Path(tmp.name)
     make_home(home)
     env = private_env(home)
@@ -181,7 +181,7 @@ def remote():
     ssh = shutil.which('ssh')
     sshd = shutil.which('sshd') or '/usr/sbin/sshd'
     # Short root: sun_path.
-    tmp = tempfile.TemporaryDirectory(prefix='cx-swr-', dir='/tmp')
+    tmp = tempfile.TemporaryDirectory(prefix='cx-swr-', dir='/tmp', ignore_cleanup_errors=True)
     root = pathlib.Path(tmp.name)
     root.chmod(0o700)
     device = root / 'd'

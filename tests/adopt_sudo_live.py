@@ -124,7 +124,7 @@ checks = []
 # Per-phase milliseconds of each move (the helper prints them with CX_ADOPT_TIMINGS).
 timings = []
 prompts = []
-with tempfile.TemporaryDirectory(prefix='cx-adopt-sudo-') as temporary:
+with tempfile.TemporaryDirectory(prefix='cx-adopt-sudo-', ignore_cleanup_errors=True) as temporary:
     home = Path(temporary)
     os.chmod(home, 0o777)
     bins = home / 'bin'

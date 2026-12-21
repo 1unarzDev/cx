@@ -3,7 +3,7 @@
 import fcntl,json,os,pathlib,pty,select,struct,subprocess,sys,tempfile,termios,time
 import pyte
 binary=str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-session-chooser-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-session-chooser-', ignore_cleanup_errors=True) as tmp:
  root=pathlib.Path(tmp);(root/'.local/bin').mkdir(parents=True);(root/'.local/bin/cx').symlink_to(binary)
  state=root/'state/cx';state.mkdir(parents=True);name='viewer-restart-123-789.json'
  snapshot=dict(schema=1,expires_at=int(time.time())+300,device_ids=['local'],device=1,focus='Devices',view='Work',selected=0,side_selected=0,search='',browser=None,other_browser=None,destination_active=False,conflict=2,launch_provider=None,clipboard=None,submitted={})

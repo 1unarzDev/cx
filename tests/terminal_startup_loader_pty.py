@@ -43,7 +43,7 @@ def stop_owned_tmux(socket, env):
         assert time.monotonic() < deadline, f'Owned fixture tmux processes did not exit: {alive}'
         time.sleep(.02)
 
-with tempfile.TemporaryDirectory(prefix='cx-startup-loader-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-startup-loader-', ignore_cleanup_errors=True) as tmp:
     root = pathlib.Path(tmp)
     state = root/'state/cx'; state.mkdir(parents=True)
     launch = root/'bash'

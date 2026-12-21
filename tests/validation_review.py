@@ -75,7 +75,7 @@ class Terminal:
         return {"exit": self.proc.returncode, "termios_restored": restored}
 
 
-with tempfile.TemporaryDirectory(prefix="cx-independent-review-") as temporary:
+with tempfile.TemporaryDirectory(prefix="cx-independent-review-", ignore_cleanup_errors=True) as temporary:
     root = pathlib.Path(temporary)
     bindir = root / "bin"
     bindir.mkdir()

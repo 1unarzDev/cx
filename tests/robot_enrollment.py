@@ -13,7 +13,7 @@ if os.getuid() == 0:
     raise SystemExit('Run as an ordinary account')
 base = pathlib.Path.home() / '.cache'
 base.mkdir(exist_ok=True)
-with tempfile.TemporaryDirectory(prefix='cx-robot-enroll-', dir=base) as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-robot-enroll-', dir=base, ignore_cleanup_errors=True) as tmp:
     root = pathlib.Path(tmp)
     home = root / 'home'
     home.mkdir(mode=0o700)

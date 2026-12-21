@@ -4,7 +4,7 @@ import base64,fcntl,json,os,pathlib,pty,re,select,struct,subprocess,sys,tempfile
 binary=str(pathlib.Path(sys.argv[1]).resolve())
 checks=[];owned=[]
 def docker(*args,check=True):return subprocess.run(['docker',*args],capture_output=True,text=True,check=check,timeout=60)
-with tempfile.TemporaryDirectory(prefix='cx-containers-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-containers-', ignore_cleanup_errors=True) as tmp:
  root=pathlib.Path(tmp);(root/'.local/bin').mkdir(parents=True);(root/'.local/bin/cx').symlink_to(binary); env=dict(os.environ,HOME=tmp,XDG_STATE_HOME=tmp+'/state',SHELL='/bin/bash',TERM='xterm-256color',COLORTERM='truecolor')
  for key in ['TMUX','TMUX_PANE']:env.pop(key,None)
  def cli(*args):return json.loads(subprocess.check_output([binary,*args],env=env,timeout=100))

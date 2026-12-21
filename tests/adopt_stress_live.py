@@ -124,7 +124,7 @@ def wait_for(predicate, seconds=10, message='condition'):
 
 
 checks = []
-with tempfile.TemporaryDirectory(prefix='cx-adopt-stress-') as temporary:
+with tempfile.TemporaryDirectory(prefix='cx-adopt-stress-', ignore_cleanup_errors=True) as temporary:
     home = Path(temporary)
     bins = home / 'bin'
     bins.mkdir()

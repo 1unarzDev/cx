@@ -51,7 +51,7 @@ def main():
     versions = dict(old=version(OLD), new=version(NEW))
     assert versions['old'] != versions['new'], versions
     # Short root: ssh control sockets must fit sun_path.
-    tmp = tempfile.TemporaryDirectory(prefix='cx-c21-', dir='/tmp')
+    tmp = tempfile.TemporaryDirectory(prefix='cx-c21-', dir='/tmp', ignore_cleanup_errors=True)
     root = pathlib.Path(tmp.name)
     root.chmod(0o700)
     viewer, device = root / 'v', root / 'd'

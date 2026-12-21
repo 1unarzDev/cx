@@ -2,7 +2,7 @@
 """New Codex launches select supported --no-daemon; older CLI fallback stays valid."""
 import json,os,pathlib,subprocess,sys,tempfile,time
 binary=str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-codex-mode-') as t:
+with tempfile.TemporaryDirectory(prefix='cx-codex-mode-', ignore_cleanup_errors=True) as t:
  root=pathlib.Path(t);(root/'bin').mkdir()
  (root/'fixture').mkdir();launcher=root/'fixture/bash'
  launcher.write_text('#!/bin/sh\nexport PATH='+str(root/'bin')+':/usr/bin:/bin\nshift\nexec /bin/bash --noprofile --norc \"$@\"\n');launcher.chmod(0o700)

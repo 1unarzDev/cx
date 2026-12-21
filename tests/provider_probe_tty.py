@@ -55,7 +55,7 @@ def probe(shell, home):
 def main():
     shells = [s for s in ('/bin/bash', '/bin/sh', shutil.which('fish')) if s and os.path.exists(s)]
     found = {}
-    with tempfile.TemporaryDirectory(prefix='cx-probe-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='cx-probe-', ignore_cleanup_errors=True) as tmp:
         home = pathlib.Path(tmp)
         for sub in ('bin', 'state/cx', 'tmux'):
             (home / sub).mkdir(parents=True, mode=0o700)

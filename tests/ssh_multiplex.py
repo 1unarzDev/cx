@@ -33,7 +33,7 @@ def free_port():
 
 
 # Short root so the private socket path fits sun_path.
-with tempfile.TemporaryDirectory(prefix="cx-mx-", dir="/tmp") as temporary:
+with tempfile.TemporaryDirectory(prefix="cx-mx-", dir="/tmp", ignore_cleanup_errors=True) as temporary:
     root = pathlib.Path(temporary)
     root.chmod(0o700)
     home, runtime, tools = root / "home", root / "run", root / "tools"

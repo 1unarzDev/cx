@@ -4,7 +4,7 @@ No provider, transcripts, user config, or inference. Usage: script BINARY.
 """
 import fcntl, json, os, pathlib, pty, select, shlex, struct, subprocess, sys, shutil, tempfile, termios, time
 binary = str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-wheel-') as temporary:
+with tempfile.TemporaryDirectory(prefix='cx-wheel-', ignore_cleanup_errors=True) as temporary:
     root = pathlib.Path(temporary)
     (root/'.local/bin').mkdir(parents=True)
     (root/'.local/bin/cx').symlink_to(binary)

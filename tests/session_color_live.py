@@ -4,7 +4,7 @@ import isolation  # tests/isolate.sh: the viewer never lists a real terminal
 isolation.isolate()
 import fcntl,json,os,pathlib,pty,select,struct,subprocess,sys,tempfile,termios,time
 binary=str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-color-') as t:
+with tempfile.TemporaryDirectory(prefix='cx-color-', ignore_cleanup_errors=True) as t:
  env=dict(os.environ,HOME=t,XDG_STATE_HOME=t+'/state',SHELL='/bin/bash',TERM='xterm-256color',COLORTERM='truecolor')
  env.pop('TMUX',None);env.pop('TMUX_PANE',None)
  socket=t+'/state/cx/managed.sock';client=None

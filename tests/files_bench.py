@@ -161,7 +161,7 @@ class Fixtures:
 
     def __init__(self, sizes):
         base = '/var/tmp' if os.access('/var/tmp', os.W_OK) else None
-        self.tmp = tempfile.TemporaryDirectory(prefix='cx-files-bench-', dir=base)
+        self.tmp = tempfile.TemporaryDirectory(prefix='cx-files-bench-', dir=base, ignore_cleanup_errors=True)
         self.root = pathlib.Path(self.tmp.name)
         self.sizes = sizes
         t0 = time.monotonic()
@@ -293,7 +293,7 @@ class LoopbackSSH:
         self.binary = binary
         self.tag = tag
         self.rtt_ms = rtt_ms
-        self.tmp = tempfile.TemporaryDirectory(prefix='cx-fb-ssh-')
+        self.tmp = tempfile.TemporaryDirectory(prefix='cx-fb-ssh-', ignore_cleanup_errors=True)
         root = self.root = pathlib.Path(self.tmp.name)
         root.chmod(0o700)
         self.account = pwd.getpwuid(os.getuid()).pw_name

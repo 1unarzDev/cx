@@ -2,7 +2,7 @@
 """Real private tmux launches/stops with synthetic agents; no inference or provider config."""
 import json, os, pathlib, subprocess, sys, tempfile, time
 binary = str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-permissions-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-permissions-', ignore_cleanup_errors=True) as tmp:
     root = pathlib.Path(tmp); bins = root/'bin'; bins.mkdir()
     source = root/'agent.c'
     source.write_text(r'''#include <stdio.h>

@@ -154,7 +154,7 @@ def wait_for(predicate, seconds=10, message='condition'):
     raise AssertionError(f'timed out waiting for {message}')
 
 
-with tempfile.TemporaryDirectory(prefix='cx-adopt-') as temporary:
+with tempfile.TemporaryDirectory(prefix='cx-adopt-', ignore_cleanup_errors=True) as temporary:
     home = Path(temporary)
     bins = home / 'bin'
     bins.mkdir()

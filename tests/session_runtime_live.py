@@ -2,7 +2,7 @@
 """Disposable tmux regression: dead cached shells and evidence-based activity."""
 import json, os, pathlib, subprocess, sys, tempfile, time
 binary = str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-runtime-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-runtime-', ignore_cleanup_errors=True) as tmp:
     root = pathlib.Path(tmp)
     env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp+'/state', SHELL='/bin/bash', TERM='xterm-256color')
     env.pop('TMUX', None); env.pop('TMUX_PANE', None)

@@ -18,7 +18,7 @@ binary = str(Path(sys.argv[1]).resolve())
 codex = shutil.which("codex")
 if not codex:
     raise SystemExit("BLOCKED: Codex CLI unavailable")
-with tempfile.TemporaryDirectory(prefix="cx-session-directory-") as temp:
+with tempfile.TemporaryDirectory(prefix="cx-session-directory-", ignore_cleanup_errors=True) as temp:
     root = Path(temp)
     launch = root / "launcher"
     workspace = root / "workspace ' ☃"

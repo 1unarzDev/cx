@@ -6,7 +6,7 @@ if os.getuid() == 0:
     raise SystemExit('Run installer fixtures as an ordinary user (installer refuses root)')
 base = pathlib.Path.home() / '.cache'
 base.mkdir(mode=0o700, exist_ok=True)
-with tempfile.TemporaryDirectory(prefix='cx-install-test-', dir=base) as directory:
+with tempfile.TemporaryDirectory(prefix='cx-install-test-', dir=base, ignore_cleanup_errors=True) as directory:
     root = pathlib.Path(directory); home = root/'home'; bins=home/'.local/bin'; bins.mkdir(parents=True)
     fake=root/'tools';fake.mkdir(); state=home/'.local/state/cx';state.mkdir(parents=True)
     key=root/'private.pem';pub=root/'public.pem'

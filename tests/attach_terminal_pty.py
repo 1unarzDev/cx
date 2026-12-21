@@ -2,7 +2,7 @@
 """Real tmux attachment with a vendor terminal absent from the execution OS."""
 import fcntl,json,os,pathlib,pty,select,subprocess,sys,tempfile,termios,time,struct
 binary=str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='cx-attach-term-') as tmp:
+with tempfile.TemporaryDirectory(prefix='cx-attach-term-', ignore_cleanup_errors=True) as tmp:
  root=pathlib.Path(tmp)
  env=dict(os.environ,HOME=tmp,XDG_STATE_HOME=tmp+'/state',SHELL='/bin/bash',TERM='cx-vendor-terminal-not-installed')
  env.pop('TMUX',None);env.pop('TMUX_PANE',None)

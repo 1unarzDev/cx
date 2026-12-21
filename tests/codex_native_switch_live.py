@@ -49,7 +49,7 @@ def main():
     server = ThreadingHTTPServer(('127.0.0.1', 0), RejectInference)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        with tempfile.TemporaryDirectory(prefix='cx-native-switch-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='cx-native-switch-', ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
             home = root/'home'
             native = home/'.codex'

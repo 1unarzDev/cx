@@ -57,7 +57,7 @@ def free_port():
         return s.getsockname()[1]
 
 
-tmp = tempfile.TemporaryDirectory(prefix='cx-fb-', dir='/tmp')
+tmp = tempfile.TemporaryDirectory(prefix='cx-fb-', dir='/tmp', ignore_cleanup_errors=True)
 root = pathlib.Path(tmp.name)
 root.chmod(0o700)
 device = root / 'd'

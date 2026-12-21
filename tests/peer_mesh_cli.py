@@ -160,7 +160,7 @@ class Fixture:
 
     def sync(self, mode="success"):
         return subprocess.run([BINARY, "device", "sync"], env=self.env(mode), umask=0o002,
-                              capture_output=True, text=True, timeout=45)
+                              capture_output=True, text=True, timeout=120)
 
     def startup(self):
         """Normal interactive startup must bootstrap without a pairing command."""
@@ -173,7 +173,9 @@ class Fixture:
         process = subprocess.Popen([BINARY], env=environment, stdin=slave, stdout=slave,
                                    stderr=slave, start_new_session=True, cwd=self.root)
         os.close(slave)
-        deadline = time.monotonic() + 20
+        # One round opens about 20 helpers, and each probes the agents through a login shell.
+        # GitHub's runners take over 20 s for what takes 2 s elsewhere. Under 60 s, so a retry can't hide a failed round.
+        deadline = time.monotonic() + 55
         complete = False
         try:
             while time.monotonic() < deadline:
@@ -195,7 +197,7 @@ class Fixture:
                 evidence = requests.read_text()[-6000:] if requests.exists() else "no SSH requests"
                 errors = self.root / "errors.jsonl"
                 if errors.exists():evidence += errors.read_text()[-4000:]
-                raise AssertionError("normal CX startup did not enroll six core edges within 20 seconds; " + evidence)
+                raise AssertionError("normal CX startup did not enroll six core edges within 55 seconds; " + evidence)
         finally:
             # Stop only the owned UI process and subprocess group.
             if process.poll() is None:

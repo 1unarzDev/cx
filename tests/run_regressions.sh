@@ -192,8 +192,10 @@ if [ ${#only[@]} -gt 0 ]; then
     selected=("${filtered[@]}")
 fi
 if [ -n "$shard" ]; then
-    [[ "$shard" =~ ^([1-9][0-9]?)/([1-9][0-9]?)$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] ||
-        { echo "--shard takes I/N, such as 1/4" >&2; exit 2; }
+    if ! [[ "$shard" =~ ^([1-9][0-9]?)/([1-9][0-9]?)$ ]] || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+        echo "--shard takes I/N, such as 1/4" >&2
+        exit 2
+    fi
     part=()
     for i in "${!selected[@]}"; do
         [ $((i % BASH_REMATCH[2])) -eq $((BASH_REMATCH[1] - 1)) ] && part+=("${selected[$i]}")

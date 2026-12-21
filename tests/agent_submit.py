@@ -235,13 +235,13 @@ def tm(*args):
 
 
 def session(sid):
-    # Under load `cx sessions --json` now and then prints nothing (exit 0): read it again.
+    # A busy server can fail one listing: read it again. One that succeeds is always JSON.
     for _ in range(3):
-        out = cx('sessions', '--json').stdout
-        if out.strip():
-            break
+        r = cx('sessions', '--json')
+        if r.returncode == 0:
+            return next((s for s in json.loads(r.stdout) if s['id'] == sid), None)
         time.sleep(2)
-    return next((s for s in json.loads(out or '[]') if s['id'] == sid), None)
+    return None
 
 
 def until(cond, seconds=20):
@@ -368,7 +368,8 @@ class person:
             os.execvpe('tmux', ['tmux', '-S', str(SOCKET), 'attach', '-t', tsid],
                        dict(env, TERM='xterm-256color'))
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
-        threading.Thread(target=self.drain, daemon=True).start()
+        self.reader = threading.Thread(target=self.drain, daemon=True)
+        self.reader.start()
         time.sleep(1.5)
 
     def drain(self):
@@ -387,6 +388,10 @@ class person:
         # full pty and never get to a SIGTERM.
         os.kill(self.pid, signal.SIGKILL)
         os.waitpid(self.pid, 0)
+        # The reader ends with the client. Closed under it, the number goes to the next
+        # `cx` call's pipe and the reader eats that output.
+        self.reader.join(10)
+        assert not self.reader.is_alive(), 'the client is gone but its terminal is still open'
         os.close(self.fd)
 
 

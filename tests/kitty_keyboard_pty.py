@@ -129,7 +129,9 @@ def main():
         v.write(N_KEY + N_UP)
         wait(lambda: 'New ·' in text(), 'the New card')
         v.write(SHIFT_DOWN)
-        wait(lambda: 'Resume ·' in text() and 'let go of ⇧' in text(), 'the card in the resume look')
+        # Claude's own card too: its letter does nothing until the device's check for it is back.
+        wait(lambda: 'Resume ·' in text() and 'let go of ⇧' in text() and '↻ Claude' in text(),
+             'the card in the resume look')
         proof.append('held shift flips the card')
         # Shift+c resumes claude: where first (a device's card, 0.8.16), then its mode
         # (never started here: once); Enter's release is no key; the pop comes before

@@ -304,7 +304,14 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
         out["resumed"] = serde_json::json!(id);
     }
     if let Some(r) = &replacing {
-        r.take_over(&d, &session, first.as_deref(), yolo, &mut out);
+        r.take_over(
+            &d,
+            &session,
+            first.as_deref(),
+            a.handoff.is_some(),
+            yolo,
+            &mut out,
+        );
         return Ok(Some(out));
     }
     // An agent answers its startup questions before anything is typed; with no prompt

@@ -468,10 +468,12 @@ fn ancestors() -> Vec<u32> {
     out
 }
 
-/// `cx exit`: end the caller's own cx session, only once it handed off (`--replace`).
+/// `cx exit`: end the caller's own cx session, only once it handed off (`--replace`) and,
+/// unless `force`, only with no background work on its Claude's screen (it would end too).
+/// A Claude's screen that cannot be read, or shows no input box, holds it back too.
 /// The stop runs in a process outside the session's tree (`--now`, started in its own
 /// session once this one has gone), so the hang-up it sends never cuts it short.
-pub fn exit_own(now: bool) -> Result<()> {
+pub fn exit_own(now: bool, force: bool) -> Result<()> {
     let checked = own_session().and_then(|s| {
         anyhow::ensure!(
             s.successor.is_some(),
@@ -490,6 +492,28 @@ pub fn exit_own(now: bool) -> Result<()> {
         Err(e) => return Err(e),
     };
     const FAILED: &str = "exit-failed.json";
+    if !now && !force {
+        let view = preview(&store::local_device(), &s, false).ok();
+        // Unknown is not none: a wrong refusal costs a retry, a wrong exit the work.
+        anyhow::ensure!(
+            s.provider != "claude"
+                || view
+                    .as_ref()
+                    .is_some_and(|v| box_frame(&plain_rows(v)).is_some()),
+            "cannot see whether {} still runs background work, which would end with it: its \
+             screen could not be read, or a dialog or menu hides its input box. Run `cx exit` \
+             again once that is gone; `cx exit --force` ends it anyway",
+            label(&s)
+        );
+        if let Some(what) = running_background(&s, view.as_ref()) {
+            bail!(
+                "{} still runs background work that would end with it: {what}. Wait for it and \
+                 run `cx exit` again, or stop what is not needed (a server, a watcher, a wake timer); `cx exit \
+                 --force` ends it all",
+                label(&s)
+            );
+        }
+    }
     if !now {
         // A stop that failed after an earlier `cx exit` here returned: say why now.
         let last: Option<(String, String)> = store::read_state(FAILED, 16 * 1024).ok().flatten();
@@ -1224,8 +1248,8 @@ fn untyped_after(reply: &serde_json::Value, secs: u64) -> bool {
 
 /// What cycling a session's context does to the process: `Clear` types the agent's clear
 /// into the same process (background tasks and subagents survive it, seen live with
-/// Claude Code 2.1.353), `Replace` moves the viewers to a new session and the old process
-/// exits (its background work ends with it).
+/// Claude Code 2.1.353), `Replace` moves the viewers to a new session while the old process
+/// runs on until its own `cx exit`, which waits for its background work (`exit_own`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cycle {
     Clear,
@@ -1253,8 +1277,6 @@ pub(crate) enum Unsafe {
     ScrollMode,
     /// Its screen could not be read.
     Unread,
-    /// Background tasks or subagents run, which a replaced process takes down with it.
-    Background(String),
 }
 impl Unsafe {
     /// The reason, for a refusal or a waiter's record.
@@ -1271,9 +1293,6 @@ impl Unsafe {
             Unsafe::TypingUnknown => "cannot tell whether someone is typing into it".into(),
             Unsafe::ScrollMode => "someone scrolled back in its pane (copy mode)".into(),
             Unsafe::Unread => "its screen could not be read".into(),
-            Unsafe::Background(what) => {
-                format!("{what} would end with this process")
-            }
         }
     }
     /// A person at the keyboard (typing, a draft, scrolled back): `deliver` waits a
@@ -1303,8 +1322,9 @@ impl Unsafe {
 ///   types anything);
 /// - other agents (their box is unknown to cx): nobody typed within `TYPING` seconds,
 ///   and that is known;
-/// - `Replace`, Claude: no background tasks or subagents in its status line (they end
-///   with the process; a `/clear` keeps them, so `Clear` does not ask).
+///
+/// Background tasks and subagents hold back neither: a `/clear` keeps them, and a replaced
+/// session runs on with them until its own `cx exit`, which refuses while they run.
 ///
 /// `Replace` checks nothing for other agents and shells (a shell's caller typed the
 /// command into it; other agents' screens are unknown).
@@ -1362,11 +1382,6 @@ pub(crate) fn safe_point(
             return Err(Unsafe::Question)
         }
         InputBox::Hidden => return Err(Unsafe::Overlay),
-    }
-    if cycle == Cycle::Replace {
-        if let Some(what) = background(&rows) {
-            return Err(Unsafe::Background(what));
-        }
     }
     Ok(())
 }
@@ -1595,12 +1610,27 @@ fn side_chat(rows: &[String]) -> bool {
     })
 }
 
+/// What Claude's status line counts as work that ends with its process. (Not its cloud
+/// sessions, which run elsewhere.)
+const WORK: &[&str] = &[
+    "shell",
+    "monitor",
+    "background",
+    "local",
+    "agent",
+    "task",
+    "workflow",
+    "teammate",
+];
+
 /// Background work Claude's screen shows, only where Claude draws it (Claude Code
-/// 2.1.353, seen live): its status line, under the input box's bottom rule, counts
-/// `1 shell`, `N shells`, `N background tasks` or agents (`← N agents` is a way to
-/// another view, not work of this session's); and a turn that waits on them has its
-/// spinner row just above the box's top rule: a glyph, then `Waiting for N background…`.
-/// The same words in the transcript are not background work.
+/// 2.1.353 and 2.1.354, seen live): its status line, under the input box's bottom rule,
+/// counts `1 shell, 1 monitor` or `N background tasks`; each running subagent has a `◯`
+/// row under that, which goes when it ends, and during a turn that row is the only sign
+/// of subagents alone; and a turn that waits on them has its spinner row just above the
+/// box's top rule: a glyph, then `Waiting for N background…`. `← N agents` and `/tasks to
+/// see subagents` are ways to another view, shown with nothing running. The same words in
+/// the transcript are not background work.
 fn background(rows: &[String]) -> Option<String> {
     if let Some(n) = waits_on_agents(rows) {
         return Some(format!("waiting for {n} background agent(s)"));
@@ -1626,28 +1656,25 @@ fn background(rows: &[String]) -> Option<String> {
             return Some(rest.to_string());
         }
     }
+    let mut agents = 0;
     for row in &rows[bottom + 1..] {
+        // `1 shell, 1 monitor`: one pill counts several kinds.
         for pill in row.split('\u{b7}').map(str::trim) {
-            let mut words = pill.split_whitespace();
-            let (Some(n), Some(what)) = (words.next(), words.next()) else {
-                continue;
-            };
-            let Ok(n) = n.parse::<u32>() else {
-                continue;
-            };
-            let what = match what {
-                "shell" | "shells" => "background shell",
-                "background" | "local" | "agent" | "agents" | "task" | "tasks" => {
-                    "background task or agent"
-                }
-                _ => continue,
-            };
-            if n > 0 {
-                return Some(format!("{pill} ({what}s)"));
+            let work = pill.split(',').any(|part| {
+                let mut words = part.split_whitespace();
+                let n = words.next().and_then(|n| n.parse::<u32>().ok());
+                n.is_some_and(|n| n > 0)
+                    && words
+                        .next()
+                        .is_some_and(|w| WORK.contains(&w.trim_end_matches('s')))
+            });
+            if work {
+                return Some(pill.to_string());
             }
         }
+        agents += usize::from(row.trim_start().starts_with("\u{25ef} "));
     }
-    None
+    (agents > 0).then(|| format!("{agents} subagent(s)"))
 }
 
 /// Text without whitespace, to find a prompt in Claude's log however it was wrapped.
@@ -3487,11 +3514,12 @@ pub(crate) fn log_digest(
 }
 
 /// `--replace` from the caller's own session `old`: refused (with the reason) unless it
-/// is at a safe point to be replaced, its process about to end (`safe_point`).
+/// is at a safe point to be replaced (`safe_point`). Returns the background work its
+/// Claude's screen shows, which runs on in it: the successor is told, `cx exit` waits.
 /// A person at the keyboard (a draft, scrolled back) is waited for up to `DRAFT_WAIT`,
 /// as `deliver` waits, before the refusal: a successor already started is not given up
 /// over a moment's scroll. Anything else refuses at once.
-pub(crate) fn replace_safe(old: &Session) -> Result<()> {
+pub(crate) fn replace_safe(old: &Session) -> Result<Option<String>> {
     let d = store::local_device();
     let start = Instant::now();
     let checked = loop {
@@ -3501,22 +3529,24 @@ pub(crate) fn replace_safe(old: &Session) -> Result<()> {
             Err(u) if u.person() && start.elapsed() < DRAFT_WAIT => {
                 std::thread::sleep(Duration::from_secs(1))
             }
-            other => break other,
+            other => break other.map(|()| running_background(&s, view.as_ref())),
         }
     };
     checked.map_err(|u| {
         anyhow::anyhow!(
-            "this session is not at a safe point to be replaced: {}; nothing handed off{}",
-            u.why(),
-            match u {
-                Unsafe::Background(_) =>
-                    " (wait for them, or stop them, then retry; to cycle \
-                     your context on this device use `cx clear --self --handoff FILE`, which \
-                     keeps them)",
-                _ => " (retry once it clears)",
-            }
+            "this session is not at a safe point to be replaced: {}; nothing handed off (retry \
+             once it clears)",
+            u.why()
         )
     })
+}
+
+/// The background shells, tasks or subagents a Claude's screen shows (`background`);
+/// none for other agents, whose screens are unknown to cx.
+fn running_background(s: &Session, view: Option<&serde_json::Value>) -> Option<String> {
+    (s.provider == "claude")
+        .then(|| background(&plain_rows(view?)))
+        .flatten()
 }
 
 /// `cx compact ID [FOCUS…]`: the agent's compact, then wait until it ended. For a Claude
@@ -3984,6 +4014,14 @@ pub fn move_session(
     let s = checked(&src, &id)?;
     let agent = agent_of(&s)?;
     require_idle(&s, "moving")?;
+    let view = preview(&src, &s, false).ok();
+    if let Some(what) = running_background(&s, view.as_ref()) {
+        bail!(
+            "{} still runs background work that would end with the move: {what}. Wait for it, \
+             or have it stop what is not needed, then move it",
+            label(&s)
+        );
+    }
     let owned = owned_list()?
         .into_iter()
         .find(|o| o.device == src.id && o.id == id)
@@ -5023,21 +5061,25 @@ mod tests {
                 Err(Unsafe::Overlay)
             );
         }
-        // Background work ends with a replaced process, not with a clear.
+        // Background work holds back neither a clear nor a replace; it is seen, so the
+        // successor is told and `cx exit` waits.
         for footer in [
             "  ⏵⏵ bypass permissions on · 1 shell · ← 3 agents · ↓ to manage",
             "  ⏵⏵ bypass permissions on · 2 background tasks · ← 3 agents · ↓ to manage",
             "  ⏵⏵ accept edits on · 3 shells",
             "  ⏵⏵ accept edits on · 1 local agent",
+            // Mid-turn, as the caller of `cx exit` always is.
+            "  ⏵⏵ bypass permissions on · 4 shells · /tasks to see subagents · esc to interrupt…",
+            "  ⏵⏵ bypass permissions on · 1 shell, 1 monitor · esc to interrupt · ← 3 agents",
+            "  ⏵⏵ bypass permissions on · 1 monitor · esc to interrupt",
         ] {
             let mut empty = with_footer(footer);
             empty[2] = "❯\u{a0}";
             for v in [screen(&with_footer(footer), None), screen(&empty, None)] {
-                assert!(
-                    matches!(
-                        safe_point(Replace, &busy, Some(&v), false),
-                        Err(Unsafe::Background(_))
-                    ),
+                assert!(running_background(&busy, Some(&v)).is_some(), "{footer}");
+                assert_eq!(
+                    safe_point(Replace, &busy, Some(&v), false),
+                    Ok(()),
                     "{footer}"
                 );
                 assert_eq!(safe_point(Clear, &idle, Some(&v), true), Ok(()), "{footer}");
@@ -5045,10 +5087,21 @@ mod tests {
         }
         let mut waits = IDLE.to_vec();
         waits.insert(1, "✻ Waiting for 1 background agent to finish");
-        assert!(matches!(
-            safe_point(Replace, &busy, Some(&screen(&waits, None)), false),
-            Err(Unsafe::Background(_))
-        ));
+        assert!(running_background(&busy, Some(&screen(&waits, None))).is_some());
+        // Subagents alone, mid-turn: only their rows show, and go when they end.
+        let foot =
+            "  ⏵⏵ bypass permissions on · /tasks to see subagents · esc to interrupt · ← 3 agents";
+        let mut rows = with_footer(foot);
+        assert_eq!(running_background(&busy, Some(&screen(&rows, None))), None);
+        rows.extend([
+            "",
+            "  ● main",
+            "  ◯ general-purpose  Reviewing   37s · ↓ 3k tokens",
+        ]);
+        assert_eq!(
+            running_background(&busy, Some(&screen(&rows, None))).as_deref(),
+            Some("1 subagent(s)")
+        );
         // The same words in the transcript (not the spinner row over the box, not the
         // status line under it) are not background work.
         for prose in [
@@ -5287,7 +5340,7 @@ mod tests {
     }
 
     /// A busy Claude counts as idle for a clear only with the caller's log evidence
-    /// (`settled`) and that screen; a replace still refuses it (its subagents would end).
+    /// (`settled`) and that screen; a replace takes it too, and sees its subagents.
     #[test]
     fn agent_control_a_clear_takes_a_turn_waiting_on_subagents_as_over() {
         let busy = session(Some("running"), Some(0));
@@ -5303,10 +5356,8 @@ mod tests {
             safe_point(Cycle::Clear, &busy, Some(&on), false),
             Err(Unsafe::Working(_))
         ));
-        assert!(matches!(
-            safe_point(Cycle::Replace, &busy, Some(&on), false),
-            Err(Unsafe::Background(_))
-        ));
+        assert_eq!(safe_point(Cycle::Replace, &busy, Some(&on), false), Ok(()));
+        assert!(running_background(&busy, Some(&on)).is_some());
         // At work (no spinner row over the box), or a draft in the box: not safe.
         let mut working = ON_AGENTS.to_vec();
         working[2] = "· Manifesting… (5s · ↓ 86 tokens)";

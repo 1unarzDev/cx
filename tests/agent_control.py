@@ -143,10 +143,20 @@ while IFS= read -r line; do
     "Read "*) echo "READING ${line#Read }";;
     # The agent cycles its own context as its last action (`cx clear --self`), then its
     # turn goes on a while; MODE leaves a question dialog or a /btw side chat open after.
-    # A --replace while its status line counts a background shell: refused, nothing starts.
-    "replacebg") printf '────\n\xe2\x9d\xaf\xc2\xa0\n────\n  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage\n'
-       @CX@ claude --detach --replace --prompt REPLACED-BG > "$HOME/replace.out" 2>&1
-       echo "RC $?" >> "$HOME/replace.out";;
+    # A --replace while its status line counts a background shell: it hands off, and its own
+    # `cx exit` waits: refused with the shell on its screen, ending it once that is gone.
+    "replacebg "*) printf '────\n\xe2\x9d\xaf\xc2\xa0\n────\n  ⏵⏵ bypass permissions on · 1 shell, 1 monitor · esc to interrupt\n'
+       @CX@ claude --detach --replace --handoff "${line#replacebg }" > "$HOME/replace.out" 2>&1
+       echo "RC $?" >> "$HOME/replace.out"
+       if [ -e "$HOME/bg-force" ]; then @CX@ exit --force > "$HOME/exit-bg.out" 2>&1; sleep 30; fi
+       @CX@ exit > "$HOME/exit-bg.out" 2>&1; echo "RC $?" >> "$HOME/exit-bg.out"
+       printf '\033[2J\033[H────\n\xe2\x9d\xaf\xc2\xa0\n────\n  ⏵⏵ bypass permissions on · esc to interrupt · ← 3 agents\n\n  ● main\n  ◯ general-purpose  Reviewing   37s\n'
+       @CX@ exit > "$HOME/exit-agent.out" 2>&1; echo "RC $?" >> "$HOME/exit-agent.out"
+       printf '\033[2J\033[H  Select model\n  1. Default\n'
+       @CX@ exit > "$HOME/exit-hidden.out" 2>&1; echo "RC $?" >> "$HOME/exit-hidden.out"
+       until [ -e "$HOME/bg-done" ]; do sleep 0.2; done
+       printf '\033[2J\033[H────\n\xe2\x9d\xaf\xc2\xa0\n────\n  ⏵⏵ bypass permissions on\n'
+       @CX@ exit > "$HOME/exit-done.out" 2>&1; echo "RC $?" >> "$HOME/exit-done.out"; sleep 30;;
     # MODE cancel withdraws it in the same turn; resume moves the pane to another
     # conversation (as /resume does) while it waits.
     "replacedraft") printf '────\n\xe2\x9d\xaf\xc2\xa0half a thought\n────\n'
@@ -569,6 +579,7 @@ def local_cycles():
     compact_on_agents(cid)
     self_clear(cid)
     replace_after_draft(cid)
+    replace_with_background()
 
     # Stop: kill forgets it; afterwards writes say it ended / is not owned.
     r = cx('kill', cid, '--yes')
@@ -1091,18 +1102,47 @@ def self_clear(cid):
           f'{clears()} {reads()}')
     until(lambda: activity() == 'idle', 40)
 
-    # --replace while its status line counts a background shell: refused before anything
-    # starts.
-    rep = home / 'replace.out'
-    ids = {x['id'] for x in json.loads(cx('sessions').stdout)}
-    cx('send', cid, 'replacebg')
-    check('--replace with a background shell is refused', until(
-        lambda: rep.exists() and 'RC ' in rep.read_text(), 30) and 'background shell' in rep.read_text()
-        and 'nothing handed off' in rep.read_text() and 'RC 1' in rep.read_text(),
-        rep.read_text() if rep.exists() else 'no output')
-    check('and nothing started', {x['id'] for x in json.loads(cx('sessions').stdout)} == ids
-          and not (session(cid) or {}).get('successor') and nowhere('REPLACED-BG'))
-    cx('wait', cid, '--timeout', '20')
+
+def replace_with_background():
+    """--replace with a background shell running hands off at once and says so to both
+    sides; the old session's `cx exit` is refused until the shell is gone."""
+    out = {n: home / f'{n}.out' for n in ('replace', 'exit-bg', 'exit-agent', 'exit-hidden', 'exit-done')}
+    for f in out.values():
+        f.unlink(missing_ok=True)
+    text = lambda n: out[n].read_text() if out[n].exists() else 'no output'
+    done = lambda n, t: until(lambda: 'RC ' in text(n), t)
+    h = tmp / 'bg-handoff.md'
+    h.write_text('# handoff\nthe render lands in out/\n')
+    old = detach('claude', '--detach', '-n', 'bgseat')['id']
+    cx('send', old, f'replacebg {h}')
+    check('--replace with a background shell hands off', done('replace', 90)
+          and '"moved":true' in text('replace') and 'RC 0' in text('replace'), text('replace'))
+    res = next((json.loads(l) for l in text('replace').splitlines() if l.startswith('{')), {})
+    check('and its JSON names the shell', '1 shell, 1 monitor' in (res.get('background') or ''), str(res))
+    new = res.get('id') or ''
+    check('and the successor is told', new and until(
+        lambda: 'stillrunsbackgroundwork' in ''.join(cx('read', new).stdout.split()), 20),  # wrapped mid-word
+        cx('read', new).stdout if new else '')
+    check('cx exit is refused while it runs', done('exit-bg', 30) and 'RC 1' in text('exit-bg')
+          and 'background work that would end with it' in text('exit-bg') and session(old), text('exit-bg'))
+    check('and while only a subagent runs, mid-turn', done('exit-agent', 30)
+          and '1 subagent' in text('exit-agent') and 'RC 1' in text('exit-agent'), text('exit-agent'))
+    check('and while a menu hides the screen', done('exit-hidden', 30)
+          and 'cannot see whether' in text('exit-hidden') and session(old), text('exit-hidden'))
+    (home / 'bg-done').touch()
+    check('cx exit ends it once the shell is gone', until(lambda: not session(old), 30), text('exit-done'))
+    check('and the successor runs on', bool(session(new)))
+    if new:
+        cx('kill', new, '--yes')
+    out['replace'].unlink()
+    (home / 'bg-force').touch()
+    old = detach('claude', '--detach', '-n', 'bgforce')['id']
+    cx('send', old, f'replacebg {h}')
+    check('cx exit --force ends it with the shell on its screen', done('replace', 90)
+          and until(lambda: not session(old), 30), text('replace') + text('exit-bg'))
+    res = next((json.loads(l) for l in text('replace').splitlines() if l.startswith('{')), {})
+    if res.get('id'):
+        cx('kill', res['id'], '--yes')
 
 
 def replace_after_draft(cid):

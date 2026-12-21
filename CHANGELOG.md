@@ -2,6 +2,17 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.33
+
+A session with background work running can hand over at once, and stays until that work is done.
+
+### Fixes
+- **`--replace` no longer waits for background work.** It used to refuse while the old session's Claude showed background shells, tasks or subagents, because they end with its process; with a long render running, a session could not hand over at all. It now hands over at once: the viewers and the work move to the successor, and the old session runs on with what it started. The JSON line names that work (`"background"`), and with `--handoff` the successor's first prompt says not to redo it. A draft, a question, a `/btw` side chat or an overlay still holds it back.
+
+### Changes
+- **`cx exit` refuses while its Claude's background work runs** (shells, monitors, tasks, subagents), and names it. It also refuses when it cannot tell, because the screen cannot be read or a dialog covers it. `cx exit --force` ends the session anyway. Codex sessions and shells are not checked.
+- `cx move` refuses a Claude worker whose screen shows background work when the move starts.
+
 ## v0.8.32
 
 A session asked to cycle itself (`cx clear --self`) still cycles when a permission prompt or question holds it past the wait. This is the first public release since v0.8.8; CHANGELOG.md describes each version in between.

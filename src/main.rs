@@ -460,8 +460,12 @@ enum Cmd {
         command: SkillCmd,
     },
     /// End the cx session this terminal runs in, once it handed off with --replace:
-    /// how an agent ends itself after watching its successor (cx never ends it).
+    /// how an agent ends itself after watching its successor (cx never ends it). Refused
+    /// while its Claude shows background shells, tasks or subagents, which would end too.
     Exit {
+        /// End it even so, with its background work.
+        #[arg(long)]
+        force: bool,
         /// (The stop itself, from outside the session's process tree.)
         #[arg(long, hide = true)]
         now: bool,
@@ -2293,7 +2297,7 @@ fn run() -> Result<()> {
             print!("{}", agent_control::SKILL);
             Ok(())
         }
-        Some(Cmd::Exit { now }) => agent_control::exit_own(now),
+        Some(Cmd::Exit { now, force }) => agent_control::exit_own(now, force),
         Some(Cmd::Kill {
             session,
             device,

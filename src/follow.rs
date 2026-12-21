@@ -236,12 +236,15 @@ impl Replacing {
     /// session is marked and its viewers move, and only then is `first` typed into it.
     /// A successor that could not be marked is stopped (by the id just created), so
     /// nothing runs on beside this session; one that is not ready is left unprompted.
+    /// Background work of this session's runs on in it: the outcome names it, and so does
+    /// `first` when it is cx's own handoff prompt (`handoff`), never a caller's text.
     /// The outcome goes into the launch's JSON `out`.
     pub fn take_over(
         &self,
         d: &Device,
         s: &Session,
         first: Option<&str>,
+        handoff: bool,
         yolo: bool,
         out: &mut serde_json::Value,
     ) {
@@ -260,13 +263,23 @@ impl Replacing {
                 return;
             }
         }
-        let ready = crate::agent_control::replace_safe(&self.old);
-        if let Err(e) = ready
-            .and_then(|()| self.mark(d, s))
-            .and_then(|()| self.hand_off(d, &s.id))
-        {
-            not_handed_off(out, &format!("{e:#}"), &s.id, stop(d, &s.id));
-            return;
+        let moved = crate::agent_control::replace_safe(&self.old).and_then(|running| {
+            self.mark(d, s)?;
+            self.hand_off(d, &s.id)?;
+            Ok(running)
+        });
+        let running = match moved {
+            Ok(running) => running,
+            Err(e) => {
+                not_handed_off(out, &format!("{e:#}"), &s.id, stop(d, &s.id));
+                return;
+            }
+        };
+        if let Some(what) = &running {
+            out["background"] = serde_json::json!(what);
+            eprintln!(
+                "this session still runs {what}: start nothing new, wait for it, then `cx exit`"
+            );
         }
         out["moved"] = serde_json::json!(true);
         eprintln!(
@@ -281,7 +294,17 @@ impl Replacing {
             }
         }
         if let Some(text) = first {
-            match crate::agent_control::first_prompt(d, s, Some(text), yolo) {
+            let text = match &running {
+                Some(what) if handoff => format!(
+                    "{text} The session you replaced ({} on {}) still runs background work ({what}) \
+                     and exits once it is done: do not redo it or edit its files meanwhile. It \
+                     sends you each result, or where it is.",
+                    self.old.id,
+                    store::local_device().name
+                ),
+                _ => text.to_owned(),
+            };
+            match crate::agent_control::first_prompt(d, s, Some(&text), yolo) {
                 Ok(_) => out["prompted"] = serde_json::json!(true),
                 // Handed off already (`moved`): the viewers are on it; only the prompt is due.
                 Err(e) => {

@@ -5741,6 +5741,14 @@ pub fn capture_pane(id: &str, cols: u16, rows: u16) -> Result<serde_json::Value>
                 status = Some(code);
                 break;
             }
+            if attempt == 4 {
+                // Still unknown: tmux missed the SIGCHLD (see REAP_NUDGES in `create`);
+                // a job's exit reaps the command.
+                if let Ok(mut nudge) = tmux(true) {
+                    nudge.args(["run-shell", "true"]);
+                    let _ = output(nudge);
+                }
+            }
             if attempt < 14 {
                 thread::sleep(Duration::from_millis(20));
             }

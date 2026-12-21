@@ -17,6 +17,7 @@ A session asked to cycle itself (`cx clear --self`) still cycles when a permissi
 
 ### Fixes
 - **`cx clear --self` waits through an open dialog instead of giving up.** A subagent's permission prompt (such as Claude's dangerous-rm check, which asks even with permissions bypassed) or a question keeps the session waiting until a person answers it. The self-clear waiter used to give up at its 30 min bound, typing nothing, and the session never cycled. Past the bound it now waits on while the dialog is open, up to 12 h from the request (assumed), and once the dialog is answered gives the turn its bound again (at least twice the person-quiet time) to end and settle before clearing. Anything else in the way still ends the wait at the bound.
+- **A command panel shows the exit code on tmux 3.4 too.** That tmux can miss that a command ended, and the panel then said only `done`.
 
 ## v0.8.31
 

@@ -73,6 +73,11 @@ def main():
         check('an unknown one is not waited for either, nor pushed to', frame < 1000 and PUSH not in raw, frame)
         _, frame, raw, _, _ = opened('xterm-256color', [(b'\x1b[?u', b'\x1b[?0u\x1b[?62c')])
         check('one that answers is asked once', raw.count(b'\x1b[?u') == 1 and raw.count(PUSH) == 1, raw[:200])
+        # CX_THEME set: the startup query, and the keyboard question in it, does not run.
+        env.env['CX_THEME'] = 'dark'
+        _, _, raw, _, _ = opened('foot', [])
+        check("cx's name stays up while the keyboard question waits by itself",
+              -1 < raw.find(b'\x1b[?u') < raw.find(b'\x1b[1;1H\x1b[2K'), raw[:200])
         print(said)
     finally:
         env.cleanup()

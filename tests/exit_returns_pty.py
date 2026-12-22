@@ -10,7 +10,8 @@ quits on `q`, viewers on 120x36 PTYs.
   2. `cx shell`, then `exit`: cx opens on the device's screen saying it ended (it used to
      drop back to the shell); Ctrl+C then leaves with status 0.
   3. `cx claude`, then `q` (the agent quits with status 0): the same.
-  4. `cx shell`, then Ctrl+\\: cx opens with that session's tile selected, the session runs.
+  4. `cx shell`, then Ctrl+\\: cx opens with that session's tile selected (Enter attaches
+     to it again, with two sessions listed), the session runs.
   5. `cx shell --no-ui`, then `exit`: back to the shell (status 0), no cx screen.
 """
 import json, pathlib, subprocess, sys, time
@@ -116,7 +117,7 @@ def main():
         assert leave(p) == 0
         checks.append('cx claude then quitting the agent opens cx on the device screen')
 
-        # 4. `cx shell`, then Ctrl+\.
+        # 4. `cx shell`, then Ctrl+\\.
         before = {s['id'] for s in sessions()}
         p = run([binary, 'shell'])
         settle(p, lambda: clients() == 1 and prompt(p), 'cx shell did not attach (detach case)', 15)
@@ -124,11 +125,36 @@ def main():
         settle(p, lambda: device_screen(p) and clients() == 0, 'Ctrl+\\ did not open cx', 15)
         new = [s for s in sessions() if s['id'] not in before]
         assert len(new) == 1, new
-        # (The crumb names the selected session: its tile is selected, as after a detach.)
-        settle(p, lambda: new[0]['id'] in p.screen.display[0], 'the detached session is not selected')
-        assert 'ended' not in text(p), text(p)
+        assert ' ended' not in text(p), text(p)
         assert leave(p) == 0
         checks.append('cx shell then Ctrl+\\ opens cx with the session listed, still running')
+
+        #    Its tile is selected: Enter there attaches to it again, whichever of two it was
+        #    (with one session, or only the first of two, any default would pass).
+        made = env.cx('new', '--directory', str(env.root), '--name', 'ret-two', '--key', 'ret-two')
+        assert made.returncode == 0, made.stderr[-400:]
+        both = [s['id'] for s in sessions() if s['id'] not in before]
+        assert len(both) == 2, both
+
+        def attached():
+            out = subprocess.run(['tmux', '-S', sock, 'list-clients', '-F',
+                                  '#{client_control_mode} #{session_name}'],
+                                 env=env.env, capture_output=True, text=True).stdout
+            return [line[2:] for line in out.splitlines() if line.startswith('0 ')]
+
+        for sid in both:
+            p = run([binary, 'attach', sid])
+            settle(p, lambda: attached() == [sid], 'cx attach did not attach', 15)
+            settle(p, lambda: prompt(p), 'no shell prompt after cx attach')
+            p.write(b'\x1c')
+            settle(p, lambda: device_screen(p) and not attached(), 'Ctrl+\\ did not open cx', 15)
+            p.write(b'\r')
+            settle(p, attached, 'Enter on the returned-to device screen did not attach')
+            assert attached() == [sid], f'the detached session was not selected: {attached()} not {sid}'
+            p.write(b'\x1c')
+            settle(p, lambda: device_screen(p) and not attached(), 'the second Ctrl+\\ did not return')
+            assert leave(p) == 0
+        checks.append('after a detach the session left is selected, first of two or last')
 
         # 5. `--no-ui`: back to the shell, as before.
         p = run([binary, 'shell', '--no-ui'])

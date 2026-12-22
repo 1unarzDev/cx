@@ -1058,26 +1058,16 @@ pub(super) struct Screen {
 impl Screen {
     /// `opening` has the terminal in raw mode on the alternate screen already.
     fn new(opening: Option<super::opening::Opening>) -> Result<Self> {
-        if let Some(opening) = opening {
-            opening.hand_over();
-        } else {
+        if opening.is_none() {
             terminal::enable_raw_mode()?;
             if let Err(e) = execute!(io::stdout(), EnterAlternateScreen) {
                 let _ = terminal::disable_raw_mode();
                 return Err(e.into());
             }
         }
-        let (writer, frames) = frame_writer();
-        let terminal = match Terminal::new(FrameBackend(CrosstermBackend::new(writer))) {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = terminal::disable_raw_mode();
-                let _ = execute!(io::stdout(), LeaveAlternateScreen);
-                return Err(e.into());
-            }
-        };
         // The startup query asked. Only where it didn't run, or on a slow link it gave up
-        // on, crossterm asks (up to 2 s), before the input thread starts reading.
+        // on, crossterm asks (up to 2 s), before the input thread starts reading
+        // and while cx's name still shows.
         let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
         let keyboard = super::keyboard::Enhancement {
             supported: tty
@@ -1087,6 +1077,18 @@ impl Screen {
                 })
                 .unwrap_or_else(|| terminal::supports_keyboard_enhancement().unwrap_or(false)),
             pushed: false,
+        };
+        if let Some(opening) = opening {
+            opening.hand_over();
+        }
+        let (writer, frames) = frame_writer();
+        let terminal = match Terminal::new(FrameBackend(CrosstermBackend::new(writer))) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = terminal::disable_raw_mode();
+                let _ = execute!(io::stdout(), LeaveAlternateScreen);
+                return Err(e.into());
+            }
         };
         let mut screen = Self {
             terminal,

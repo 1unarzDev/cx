@@ -1443,16 +1443,27 @@ fn plain_rows(view: &serde_json::Value) -> Vec<String> {
 /// never a spinner row).
 const SPINNER: &[char] = &['·', '✢', '✳', '✶', '✻', '✽', '*'];
 
+/// Whether a screen row is the notice of Claude Code's updater, which it draws at the
+/// right of the row over its input box: `✔ Update installed · Restart to update` (2.1.355,
+/// seen live), or `Auto-update failed · …` (in its strings, not seen live).
+fn update_notice(row: &str) -> bool {
+    row.trim()
+        .strip_prefix(['✔', '✓', '✘', '✗'])
+        .map(str::trim_start)
+        .is_some_and(|r| r.starts_with("Update installed") || r.starts_with("Auto-update failed"))
+}
+
 /// How many background subagents Claude waits on with its turn over, only where Claude
 /// draws that state (Claude Code 2.1.353, seen live): the row `✻ Waiting for N background
 /// agent(s) to finish` is the nearest one above its input box's top rule, with only blank
 /// rows, rows Claude draws under its spinner (`⎿ Tip: …`, seen live under a working
 /// spinner; a todo list, `⎿  ☐ first` and then rows `☐ …`, `☒ …` or `◼ …`, not seen live
-/// in this state) and its `◎ /goal active (…)` row between, and the status line under the
-/// box does not say `esc to interrupt` (it does while a turn works). The same words in
-/// the transcript, or with anything else between them and the box (list rows with no
-/// `⎿` row over them too), are not that state; nor is `Waiting for background work to
-/// finish` or any other "Waiting for" text (in Claude's strings, not seen in this state).
+/// in this state), its `◎ /goal active (…)` row and its updater's notice (`update_notice`)
+/// between, and the status line under the box does not say `esc to interrupt` (it does
+/// while a turn works). The same words in the transcript, or with anything else between
+/// them and the box (list rows with no `⎿` row over them too), are not that state; nor is
+/// `Waiting for background work to finish` or any other "Waiting for" text (in Claude's
+/// strings, not seen in this state).
 fn waits_on_agents(rows: &[String]) -> Option<u32> {
     let (top, _, bottom) = box_frame(rows)?;
     if rows[bottom + 1..]
@@ -1468,7 +1479,7 @@ fn waits_on_agents(rows: &[String]) -> Option<u32> {
     let mut list = false;
     let mut row = None;
     for r in rows[..top].iter().rev().map(|r| r.trim()) {
-        if r.is_empty() {
+        if r.is_empty() || update_notice(r) {
             continue;
         }
         if r.starts_with(['☐', '☒', '◼']) {
@@ -1679,6 +1690,7 @@ fn background(rows: &[String]) -> Option<String> {
     let spinner = rows[..top]
         .iter()
         .rev()
+        .filter(|r| !update_notice(r))
         .take(3)
         .find(|r| !r.trim().is_empty())
         .map(|r| r.trim());
@@ -5312,7 +5324,33 @@ mod tests {
             "◎ /goal active (3s)",
         ];
         assert_eq!(waits_on_agents(&on_agents_with(&todos, foot)), Some(2));
+        // Its updater's notice, right-aligned on the row over the box (2.1.355, seen live;
+        // it held back every `cx clear --self` with subagents running).
+        for notice in [
+            "                                    ✔ Update installed · Restart to update",
+            "                                    ✘ Auto-update failed · Run claude doctor",
+        ] {
+            let row = "✻ Waiting for 3 background agents to finish";
+            let shown = on_agents_with(&[row, notice], foot);
+            assert_eq!(waits_on_agents(&shown), Some(3), "{notice}");
+            let shown = on_agents_with(&["✻ Waiting for 2 background shells", notice], foot);
+            assert_eq!(
+                background(&shown).as_deref(),
+                Some("Waiting for 2 background shells"),
+                "{notice}"
+            );
+            let shown = on_agents_with(&[row, "● Done.", notice], foot);
+            assert_eq!(waits_on_agents(&shown), None, "a message over {notice}");
+        }
         for (why, above, footer) in [
+            (
+                "a message that says what the updater's notice does",
+                vec![
+                    "✻ Waiting for 1 background agent to finish",
+                    "● Update installed · Restart to update",
+                ],
+                foot,
+            ),
             (
                 "a turn at work",
                 vec!["✻ Waiting for 1 background agent to finish", ""],

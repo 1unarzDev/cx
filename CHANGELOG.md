@@ -2,6 +2,11 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.37
+
+### Fixes
+- **`cx clear` works again while Claude Code has an update waiting.** Its notice, `✔ Update installed · Restart to update`, sits over the input box, and cx took a session waiting only on its subagents for one at work: `cx clear --self` gave up after 30 minutes and `cx clear` refused.
+
 ## v0.8.36
 
 Restart a device and get its sessions back: all of them, some, or none. This public release also includes v0.8.35.

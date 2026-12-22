@@ -102,6 +102,8 @@ bgstart() { printf '%s' "$1" > "$BG"; local gen=$RANDOM; printf '%s' $gen > "$BG
   ( sleep "$2"; [ "$(cat "$BG.gen")" = $gen ] || exit 0; rm -f "$BG"
     [ -e "$HOME/in-turn-$$" ] || { SID=$(cat "$HOME/fake-sid-$$"); rec idle; } ) & }
 bgbox() { [ "$1" = spin ] && printf '\n\xe2\x9c\xbb Waiting for %s to finish\n' "$(cat "$BG" 2>/dev/null)"
+  # An update waiting: Claude Code 2.1.355's notice, right-aligned over the box.
+  [ -e "$HOME/update-notice" ] && printf '%36s\xe2\x9c\x94 Update installed \xc2\xb7 Restart to update' ''
   printf '\n────\n\n\n\n\n\n\n\033[6A\033[s\xe2\x9d\xaf\xc2\xa0\n────\n  ⏵⏵ bypass permissions on · ← 3 agents · ↓ to manage\n\n  ◯ general-purpose  sleeper  5s\n\033[u\033[2C'; }
 rec idle; box
 while IFS= read -r line; do
@@ -198,7 +200,7 @@ while IFS= read -r line; do
          # Its turn over with subagents running (2 of them for bgdraft); bgpending: a call
          # still waits for its result, so the turn is not over.
          bg) tool t2 Agent; result t2 "Async agent launched"; said "LAUNCHED"
-             bgstart "1 background agent" 30;;
+             bgstart "1 background agent" 45;;
          bgdraft) tool t2 Agent; result t2 "Async agent launched"; said "LAUNCHED"
                   bgstart "2 background agents" 40;;
          # The same, and a subagent's report lands in the new conversation right after
@@ -1052,15 +1054,25 @@ def self_clear(cid):
 
     # 11. Its turn over while a background subagent runs: Claude's record still says busy
     # (and cx still reports it running), the spinner row is over its box; it clears, and
-    # the subagent's work goes on.
+    # the subagent's work goes on. Claude's update notice shows between that row and the box.
     base, read, before = now()
+    (home / 'update-notice').touch()
     res, text = run('bg')
+    check('the update notice shows over the box', until(
+        lambda: 'Restart to update' in shown().split('Waiting for 1 background agent')[-1], 15), shown())
     check('waiting on a subagent: shown running', until(
         lambda: activity() == 'running' and 'Waiting for 1 background agent' in shown(), 15),
         shown())
     w = cx('wait', cid, '--timeout', '2')
     check('cx wait still says it is not done', w.returncode == 2, w.stdout + w.stderr)
+    # Cleared while the subagent runs, not once it ended and the session went idle.
+    at_work = lambda: any(p.suffix != '.gen' for p in home.glob('bg-on-*'))
+    check('a turn waiting on a subagent: cleared before the subagent ended', until(
+        lambda: record().get('state') == 'cleared', 60) and at_work(), json.dumps(record()))
     cleared('a turn waiting on a subagent', base, read, res, before)
+    (home / 'update-notice').unlink()
+    until(lambda: not at_work(), 60)
+    cx('wait', cid, '--timeout', '20')
 
     # 12. A draft typed while it waits on subagents: waited out, never typed over.
     base, read, before = now()

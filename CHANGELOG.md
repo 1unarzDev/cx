@@ -4,7 +4,7 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 ## v0.8.36
 
-Restart a device and get its sessions back: all of them, some, or none.
+Restart a device and get its sessions back: all of them, some, or none. This public release also includes v0.8.35.
 
 ### Features
 - **Sessions a restart ended can be restored.** Open cx after the restart and a list shows what was running on each device: Enter restores one, `a` all, `x` dismisses one, `X` all, `u` undoes a dismissal, Esc leaves them for later (`Z` brings the list back). Nothing starts by itself. A Claude or Codex session resumes its exact conversation and waits for you: cx types nothing into it, and the list says which ones were working. A shell opens in its folder under its old scrollback, and names the command it was running without running it again. Sessions keep their ids, names and pins, so `cx send` and answers from outside still reach them.

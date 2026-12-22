@@ -55,10 +55,11 @@ fn restore_ops(rx: &mpsc::Receiver<Task>) -> Vec<(usize, String)> {
     rx.try_iter()
         .filter_map(|t| match t.op {
             Operation::RestoreSession { id } => Some((t.device, format!("+{}", short(&id)))),
-            Operation::RestoreDismiss { ids } => Some((
+            Operation::RestoreDismiss { ids, undo } => Some((
                 t.device,
                 format!(
-                    "-{}",
+                    "{}{}",
+                    if undo { '~' } else { '-' },
                     ids.iter().map(|i| short(i)).collect::<Vec<_>>().join("")
                 ),
             )),
@@ -95,11 +96,13 @@ fn it_shows_what_waits_and_esc_leaves_it_for_later() {
     assert!(!a.poll_restores(), "not again for the same sessions");
     press(&mut a, 'Z');
     assert!(a.restores.open, "Z brings it back");
-    // Another restart while cx is open: it opens for the new one.
+    // Another restart while cx is open: a notice, never a popup over what you do.
     esc(&mut a);
     let there = vec![lost(4, "Boat", "claude", false, None)];
     answer(&mut a, 1, Operation::RestoreList, Ok(Value::Array(there)));
     assert!(a.poll_restores());
+    assert!(!a.restores.open);
+    assert!(a.notice.contains("3 sessions to restore"), "{}", a.notice);
     assert!(restore_ops(&rx).is_empty(), "nothing started by itself");
 }
 
@@ -139,6 +142,47 @@ fn one_or_all_are_restored_or_dismissed_by_a_key() {
     press(&mut a, 'X');
     assert_eq!(restore_ops(&rx), vec![(1, "-3".to_string())]);
     assert!(!a.restores.open, "nothing left to choose");
+    // The last dismissal can be taken back, from the closed popup too.
+    press(&mut a, 'Z');
+    assert!(a.restores.open);
+    assert!(draw(&a, 120, 40).contains("u brings back 1 session"));
+    press(&mut a, 'u');
+    assert_eq!(restore_ops(&rx), vec![(1, "~3".to_string())]);
+    let op = Operation::RestoreDismiss {
+        ids: vec![format!("cx-{:064x}", 3)],
+        undo: true,
+    };
+    answer(&mut a, 1, op, Ok(serde_json::json!({"back": 1})));
+    assert!(rx
+        .try_iter()
+        .any(|t| t.device == 1 && matches!(t.op, Operation::RestoreList)));
+    let there = vec![lost(3, "Paper", "claude", false, None)];
+    answer(&mut a, 1, Operation::RestoreList, Ok(Value::Array(there)));
+    assert!(a.restores.open && draw(&a, 120, 40).contains("Paper"));
+}
+
+#[test]
+fn a_key_acts_on_the_highlighted_session_when_rows_above_it_go() {
+    let (mut a, rx) = waiting();
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(restore_ops(&rx), vec![(0, "+1".to_string())]);
+    restored(&mut a, 0, 1, Ok(serde_json::json!({"session": null})));
+    press(&mut a, 'x');
+    assert_eq!(restore_ops(&rx), vec![(0, "-2".to_string())]);
+}
+
+#[test]
+fn over_files_it_says_so_and_takes_no_key() {
+    let (mut a, _rx) = queued_app();
+    a.view = View::Files;
+    a.browser = Some(Browser::new(0, "/files".into()));
+    assert!(a.yazi_active(), "Files is open");
+    let l = vec![lost(1, "Orca", "claude", false, None)];
+    answer(&mut a, 0, Operation::RestoreList, Ok(Value::Array(l)));
+    assert!(a.poll_restores());
+    assert!(!a.restores.open);
+    assert!(a.notice.contains("1 session to restore"), "{}", a.notice);
 }
 
 #[test]

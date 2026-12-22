@@ -74,20 +74,23 @@ enum Cmd {
         /// Drop them from the list instead.
         #[arg(long)]
         dismiss: bool,
+        /// Put dismissed ones back on the list: these, or the last dismissed (30 days).
+        #[arg(long, conflicts_with_all = ["all", "dismiss"])]
+        undo: bool,
         #[arg(short, long)]
         device: Option<String>,
         /// Save this device's sessions now, as before a restart (else every 30 s).
-        #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "device"])]
+        #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "undo", "device"])]
         save: bool,
         /// Before a restart: ask every agent at work here to stop at a checkpoint, wait
         /// until they have, and save. Restored, they are told to continue.
-        #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "device", "save"])]
+        #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "undo", "device", "save"])]
         prepare: bool,
         /// How long `--prepare` waits, in seconds.
         #[arg(long, default_value_t = 900, requires = "prepare")]
         timeout: u64,
         /// No restart after all: the agents `--prepare` stopped go on.
-        #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "device", "save", "prepare"])]
+        #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "undo", "device", "save", "prepare"])]
         cancel: bool,
         #[arg(long)]
         json: bool,
@@ -1018,7 +1021,11 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
         ),
         Operation::RestoreList => Ok(serde_json::to_value(restore::list()?)?),
         Operation::RestoreSession { ref id } => restore::restore(id),
-        Operation::RestoreDismiss { ref ids } => {
+        Operation::RestoreDismiss {
+            ref ids,
+            undo: true,
+        } => Ok(serde_json::json!({"back": restore::undo(ids)?})),
+        Operation::RestoreDismiss { ref ids, .. } => {
             Ok(serde_json::json!({"dismissed": restore::dismiss(ids)?}))
         }
         Operation::ExternalSessions => Ok(serde_json::to_value(sessions::external_list()?)?),
@@ -2089,6 +2096,7 @@ fn run() -> Result<()> {
             ids,
             all,
             dismiss,
+            undo,
             device: d,
             save,
             prepare,
@@ -2098,7 +2106,7 @@ fn run() -> Result<()> {
         }) => match (prepare, cancel) {
             (true, _) => restore::prepare(timeout),
             (_, true) => restore::cancel(),
-            _ => restore::cli(ids, all, dismiss, d, save, json),
+            _ => restore::cli(ids, all, dismiss, d, save, undo, json),
         },
         Some(Cmd::NativeWheel {
             pane,

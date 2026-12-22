@@ -1,12 +1,14 @@
 //! The Restore popup (`Z`): sessions a restart ended, on every device whose cx has
-//! `restore-v1`. It opens by itself the first time a listing brings some; Enter restores
-//! one, `a` all, `x` drops one, `X` all, Esc leaves them for later. Restores go out one
-//! per device at a time and carry on with the popup closed.
+//! `restore-v1`. It opens by itself the first time a listing brings some (over Files, and
+//! for later ones, a notice says so instead); Enter restores one, `a` all, `x` drops one,
+//! `X` all, `u` brings the last dropped back, Esc leaves them for later. Restores go out
+//! one per device at a time and carry on with the popup closed.
 use super::theme::{accent, muted, overlay_block, tok, Tok};
 use super::*;
 use crate::restore::{Lost, CAPABILITY};
 
-/// Keys typed as the popup opens by itself were meant for the screen under it.
+/// Keys typed as the popup opens by itself were meant for the screen under it: until this
+/// long without one.
 const SETTLE: Duration = Duration::from_millis(700);
 
 /// Device id and session id: devices move, a listing's order changes.
@@ -14,7 +16,8 @@ type Key = (String, String);
 #[derive(Default)]
 pub(super) struct Restores {
     pub(super) open: bool,
-    selected: usize,
+    /// By key, not row: rows go as restores finish and listings arrive.
+    selected: Option<Key>,
     /// When it opened by itself.
     opened: Option<Instant>,
     /// Each device's latest listing, by device id.
@@ -25,6 +28,10 @@ pub(super) struct Restores {
     failed: BTreeMap<Key, String>,
     /// Sessions the popup already opened for.
     seen: BTreeSet<Key>,
+    /// The popup opened by itself already.
+    greeted: bool,
+    /// The last sessions dismissed together.
+    dropped: Vec<Key>,
 }
 impl Restores {
     fn count(&self) -> usize {
@@ -46,6 +53,16 @@ impl App {
     fn restore_key_of(&self, d: usize, id: &str) -> Key {
         (self.devices[d].id.clone(), id.to_owned())
     }
+    fn restore_keys(&self) -> Vec<Key> {
+        self.restore_rows()
+            .into_iter()
+            .map(|(d, l)| self.restore_key_of(d, &l.id))
+            .collect()
+    }
+    fn restore_at(&self, rows: &[Key]) -> usize {
+        let selected = self.restores.selected.as_ref();
+        rows.iter().position(|k| Some(k) == selected).unwrap_or(0)
+    }
     /// Device `d` said what it can do: ask what its restart ended (each time, so one
     /// that restarts while cx is open is noticed).
     pub(super) fn restore_info(&mut self, d: usize) {
@@ -61,21 +78,17 @@ impl App {
         for d in 0..self.devices.len() {
             self.restore_info(d);
         }
-        if self.restores.count() == 0 {
+        if self.restores.count() == 0 && self.restores.dropped.is_empty() {
             self.set_notice("No sessions to restore".into());
             return;
         }
         self.restores.open = true;
         self.restores.opened = None;
-        self.restores.selected = 0;
+        self.restores.selected = None;
         self.see_restores();
     }
     fn see_restores(&mut self) {
-        let keys: Vec<Key> = self
-            .restore_rows()
-            .into_iter()
-            .map(|(d, l)| self.restore_key_of(d, &l.id))
-            .collect();
+        let keys = self.restore_keys();
         self.restores.seen.extend(keys);
     }
     /// Open for sessions not shown yet, unless something else has the keys.
@@ -98,48 +111,59 @@ impl App {
                 .any(|l| !self.restores.seen.contains(&(d.clone(), l.id.clone())))
         });
         if new {
-            self.restores.open = true;
-            self.restores.opened = Some(Instant::now());
-            self.restores.selected = 0;
             self.see_restores();
+            let n = sessions_said(self.restores.count());
+            if self.yazi_active() {
+                self.set_notice(format!("{n} to restore · Z on the hub shows them"));
+            } else if self.restores.greeted {
+                self.set_notice(format!("{n} to restore · Z shows them"));
+            } else {
+                self.restores.greeted = true;
+                self.restores.open = true;
+                self.restores.opened = Some(Instant::now());
+                self.restores.selected = None;
+            }
         }
         new
     }
     pub(super) fn restores_key(&mut self, key: KeyEvent) {
-        if self.restores.opened.is_some_and(|at| at.elapsed() < SETTLE) {
+        if key.code != KeyCode::Esc && self.restores.opened.is_some_and(|at| at.elapsed() < SETTLE)
+        {
+            self.restores.opened = Some(Instant::now());
             return;
         }
-        let rows: Vec<Key> = self
-            .restore_rows()
-            .into_iter()
-            .map(|(d, l)| self.restore_key_of(d, &l.id))
-            .collect();
+        self.restores.opened = None;
+        let rows = self.restore_keys();
         let last = rows.len().saturating_sub(1);
-        let at = self.restores.selected.min(last);
+        let at = self.restore_at(&rows);
         let one = rows.get(at).cloned().into_iter().collect::<Vec<_>>();
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Esc => self.close_restores(),
-            KeyCode::Up => self.restores.selected = at.saturating_sub(1),
-            KeyCode::Down => self.restores.selected = (at + 1).min(last),
-            KeyCode::PageUp => self.restores.selected = at.saturating_sub(8),
-            KeyCode::PageDown => self.restores.selected = (at + 8).min(last),
-            KeyCode::Home => self.restores.selected = 0,
-            KeyCode::End => self.restores.selected = last,
-            KeyCode::Enter => self.restore_these(one),
-            KeyCode::Char(c) if plain => match c {
-                'k' => self.restores.selected = at.saturating_sub(1),
-                'j' => self.restores.selected = (at + 1).min(last),
-                'a' => self.restore_these(rows),
-                'x' => self.dismiss_these(one),
-                'X' => self.dismiss_these(rows),
-                'Z' => self.close_restores(),
-                _ => {}
-            },
-            _ => {}
-        }
+        let to = match key.code {
+            KeyCode::Up => at.saturating_sub(1),
+            KeyCode::Down => at + 1,
+            KeyCode::PageUp => at.saturating_sub(8),
+            KeyCode::PageDown => at + 8,
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            KeyCode::Char('k') if plain => at.saturating_sub(1),
+            KeyCode::Char('j') if plain => at + 1,
+            KeyCode::Esc => return self.close_restores(),
+            KeyCode::Enter => return self.restore_these(one),
+            KeyCode::Char(c) if plain => {
+                return match c {
+                    'a' => self.restore_these(rows),
+                    'x' => self.dismiss_these(one),
+                    'X' => self.dismiss_these(rows),
+                    'u' => self.undismiss(),
+                    'Z' => self.close_restores(),
+                    _ => {}
+                }
+            }
+            _ => return,
+        };
+        self.restores.selected = rows.get(to.min(last)).cloned();
     }
     pub(super) fn close_restores(&mut self) {
         self.restores.open = false;
@@ -179,39 +203,68 @@ impl App {
         }
     }
     /// Drop these from the list, except those already being restored.
-    fn dismiss_these(&mut self, keys: Vec<Key>) {
+    fn dismiss_these(&mut self, mut keys: Vec<Key>) {
+        keys.retain(|k| !self.restores.queue.contains(k));
+        let sent = self.send_dismiss(keys, false);
+        if sent.is_empty() {
+            return;
+        }
+        for (device, id) in &sent {
+            self.drop_waiting(device, |l| l.id == *id);
+        }
+        let how = if self.restores.open { "u" } else { "Z then u" };
+        self.set_notice(format!(
+            "Dismissed {} · {how} brings back",
+            sessions_said(sent.len())
+        ));
+        self.restores.dropped = sent;
+    }
+    /// Bring the last dismissed back.
+    fn undismiss(&mut self) {
+        let keys = std::mem::take(&mut self.restores.dropped);
+        let sent = self.send_dismiss(keys.clone(), true);
+        self.restores.dropped = keys.into_iter().filter(|k| !sent.contains(k)).collect();
+    }
+    /// Which of `keys` went out.
+    fn send_dismiss(&mut self, keys: Vec<Key>, undo: bool) -> Vec<Key> {
         let mut by_device: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for k in keys {
-            if !self.restores.queue.contains(&k) {
-                by_device.entry(k.0).or_default().push(k.1);
-            }
+            by_device.entry(k.0).or_default().push(k.1);
         }
-        let mut dropped = 0;
+        let mut sent = Vec::new();
         for (device, ids) in by_device {
             let Some(d) = self.devices.iter().position(|x| x.id == device) else {
                 continue;
             };
-            if !self.send(d, Operation::RestoreDismiss { ids: ids.clone() }) {
+            let op = Operation::RestoreDismiss {
+                ids: ids.clone(),
+                undo,
+            };
+            if self.send(d, op) {
+                sent.extend(ids.into_iter().map(|id| (device.clone(), id)));
+            } else {
                 self.set_notice_as(
                     NoticeKind::Warning,
                     "Request queue busy · retry shortly".into(),
                 );
-                continue;
             }
-            dropped += ids.len();
-            self.drop_waiting(&device, |l| ids.contains(&l.id));
         }
-        if dropped > 0 {
-            self.set_notice(format!("Dismissed {}", sessions_said(dropped)));
-        }
+        sent
     }
     fn drop_waiting(&mut self, device: &str, gone: impl Fn(&Lost) -> bool) {
-        if let Some(l) = self.restores.waiting.get_mut(device) {
-            l.retain(|l| !gone(l));
-        }
-        let n = self.restores.count();
-        self.restores.selected = self.restores.selected.min(n.saturating_sub(1));
-        if n == 0 {
+        self.change_waiting(device, |l| l.retain(|l| !gone(l)));
+    }
+    /// Change a device's list. The selection stays on its session; when that one goes, it
+    /// moves to the row that takes its place. The popup closes with its last row.
+    fn change_waiting(&mut self, device: &str, change: impl FnOnce(&mut Vec<Lost>)) {
+        let before = self.restore_keys();
+        let at = self.restore_at(&before);
+        change(self.restores.waiting.entry(device.to_owned()).or_default());
+        let after = self.restore_keys();
+        let kept = before.get(at).filter(|k| after.contains(k)).cloned();
+        self.restores.selected =
+            kept.or_else(|| after.get(at.min(after.len().saturating_sub(1))).cloned());
+        if after.is_empty() && !before.is_empty() {
             self.restores.open = false;
         }
     }
@@ -228,8 +281,7 @@ impl App {
                     return;
                 };
                 list.truncate(256);
-                self.restores.waiting.insert(device.clone(), list);
-                self.drop_waiting(&device, |_| false);
+                self.change_waiting(&device, |l| *l = list);
             }
             Operation::RestoreSession { id } => {
                 let key = (device.clone(), id.clone());
@@ -268,13 +320,18 @@ impl App {
                 }
                 self.restore_next(&device);
             }
-            // Dismissed: already off the list. Not dismissed: list them again.
+            // Dismissed: already off the list. Brought back, or it failed: list them again.
             _ => {
+                let undo = matches!(op, Operation::RestoreDismiss { undo: true, .. });
+                let failed = result.is_err();
                 if let Err(e) = result {
+                    let what = if undo { "brought back" } else { "dismissed" };
                     self.set_notice_as(
                         NoticeKind::Error,
-                        safe_label(&format!("Not dismissed: {e:#}")),
+                        safe_label(&format!("Not {what}: {e:#}")),
                     );
+                }
+                if undo || failed {
                     self.send(d, Operation::RestoreList);
                 }
             }
@@ -312,14 +369,18 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
     let width = inner.width as usize;
     let line = |y: u16| Rect::new(inner.x, inner.y + y, inner.width, 1);
-    let said = format!("{} ended by a restart", sessions_said(rows.len()));
+    let dropped = state.dropped.len();
+    let said = match rows.len() {
+        0 => format!("Nothing left · u brings back {}", sessions_said(dropped)),
+        n => format!("{} ended by a restart", sessions_said(n)),
+    };
     frame.render_widget(
         Paragraph::new(Span::styled(history_view::fit(&said, width), muted())),
         line(0),
     );
     let list = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 2);
     let fits = (list.height as usize / 2).max(1);
-    let selected = state.selected.min(rows.len().saturating_sub(1));
+    let selected = app.restore_at(&app.restore_keys());
     let first = (selected + 1).saturating_sub(fits);
     let now = transport::now() as i64;
     let mut lines: Vec<Line> = Vec::new();
@@ -379,10 +440,17 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ]));
     }
     frame.render_widget(Paragraph::new(lines), list);
-    let keys = [
-        "Enter restore · a all · x dismiss · X dismiss all · Esc later",
-        "⏎ restore · a all · x drop · X all · Esc",
-    ];
+    let keys = match (rows.is_empty(), dropped > 0) {
+        (true, _) => ["u bring back · Esc close", "u bring back · Esc"],
+        (_, true) => [
+            "Enter restore · a all · x dismiss · X dismiss all · u undo · Esc later",
+            "⏎ restore · a all · x drop · X all · u · Esc",
+        ],
+        _ => [
+            "Enter restore · a all · x dismiss · X dismiss all · Esc later",
+            "⏎ restore · a all · x drop · X all · Esc",
+        ],
+    };
     let keys = keys
         .iter()
         .find(|k| history_view::cols(k) <= width)

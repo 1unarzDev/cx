@@ -285,10 +285,13 @@ pub enum Operation {
     RestoreSession {
         id: String,
     },
-    /// Drop these from the list; every one when `ids` is empty.
+    /// Drop these from the list; every one when `ids` is empty. `undo`: put them back;
+    /// when `ids` is empty, the last ones dismissed together.
     RestoreDismiss {
         #[serde(default)]
         ids: Vec<String>,
+        #[serde(default)]
+        undo: bool,
     },
     /// The device's most used folders by its zoxide database (frecency order), as
     /// absolute paths: the launch folder list's candidates. Helper capability

@@ -1928,10 +1928,8 @@ pub fn list() -> Result<Vec<Session>> {
             .filter(|_| managed)
             .map(|o| o.server_pid)
         {
-            CALMED.call_once(|| {
-                calm_oom(server);
-                crate::restore::ensure_saver();
-            });
+            CALMED.call_once(|| calm_oom(server));
+            crate::restore::ensure_saver();
         }
         for observed in observed_all {
             let runtime = (
@@ -2313,17 +2311,34 @@ fn owned_record_by(
     }
     Ok((lock, root, record))
 }
-/// How managed session `id` was launched, by its records: bypassing approvals, its
-/// folder, and whether cx started it inside its container.
-pub(crate) fn launched_as(id: &str) -> (bool, Option<String>, bool) {
+/// How managed session `id` was launched, by its records.
+#[derive(Default)]
+pub(crate) struct Launched {
+    /// Bypassing approvals.
+    pub yolo: bool,
+    pub directory: Option<String>,
+    /// cx started it inside its container.
+    pub in_container: bool,
+    /// The exact conversation it was started to resume.
+    pub resume_id: Option<String>,
+}
+pub(crate) fn launched_as(id: &str) -> Launched {
     let Ok(root) = state() else {
-        return (false, None, false);
+        return Launched::default();
     };
     let yolo =
         fs::read_to_string(root.join(format!("{id}.permissions"))).is_ok_and(|p| p == "yolo");
     match read_launch_record::<LaunchIntent>(&root.join(format!("{id}.launch"))) {
-        Ok(l) => (yolo, Some(l.directory), l.container.is_some()),
-        Err(_) => (yolo, None, false),
+        Ok(l) => Launched {
+            yolo,
+            directory: Some(l.directory),
+            in_container: l.container.is_some(),
+            resume_id: l.resume_id,
+        },
+        Err(_) => Launched {
+            yolo,
+            ..Default::default()
+        },
     }
 }
 /// One managed session's shown pane, as the restart saver reads it.
@@ -2394,11 +2409,13 @@ pub(crate) fn server_alive(boot: &str, terminal: &TerminalIdentity) -> bool {
         && process_start_ticks(terminal.server_pid).as_deref() == Some(&terminal.server_start)
 }
 /// Run cx's restart saver under the managed server, in its cgroup, so it goes with it.
+/// (tmux shows a job that failed or was killed over a session, which then takes its keys:
+/// the shell around it always ends well.)
 pub(crate) fn spawn_in_server(arguments: &str) -> Result<()> {
     let exe = crate::self_exe()?;
     let mut c = tmux(true)?;
     c.args(["run-shell", "-b"]).arg(format!(
-        "exec {} {arguments} >/dev/null 2>&1",
+        "{} {arguments} >/dev/null 2>&1 || :",
         quote(exe.to_str().context("cx path")?)
     ));
     output(c).map(|_| ())
@@ -2637,11 +2654,23 @@ fn stop_managed(
     if foreign_session_name(id) {
         return stop_foreign(id, pid, started, boot_id, provider, all_panes);
     }
-    if started.ends_with(":unknown") {
-        return stop_ended(id, pid, started, boot_id, provider, all_panes);
-    }
+    let stopped = if started.ends_with(":unknown") {
+        stop_ended(id, pid, started, boot_id, provider, all_panes)
+    } else {
+        stop_owned(id, pid, started, boot_id, provider, all_panes)
+    }?;
     // Stopped on purpose: not offered again after a restart.
     crate::restore::forget(id);
+    Ok(stopped)
+}
+fn stop_owned(
+    id: &str,
+    pid: u32,
+    started: &str,
+    boot_id: &str,
+    provider: &str,
+    all_panes: bool,
+) -> Result<serde_json::Value> {
     let (_lock, _root, record) = owned_record(id, pid, started, boot_id)?;
     if (record.provider != "shell" && crate::model::agent(&record.provider).is_none())
         || (provider == "shell" && record.provider != "shell")
@@ -3825,7 +3854,7 @@ pub fn agent_history(
     }
     Ok(out)
 }
-fn claude_project_name(path: &std::path::Path) -> Option<String> {
+pub(crate) fn claude_project_name(path: &std::path::Path) -> Option<String> {
     let name: String = path
         .to_str()?
         .chars()
@@ -4183,7 +4212,7 @@ pub(crate) fn resume_id_transcript(
     bail!("no Codex conversation {id} on this device")
 }
 /// A rollout's recorded folder (its first line, `session_meta`).
-fn codex_rollout_cwd(p: &std::path::Path) -> Option<String> {
+pub(crate) fn codex_rollout_cwd(p: &std::path::Path) -> Option<String> {
     use std::io::{BufRead, Read};
     let f = fs::File::open(p).ok()?;
     let mut line = Vec::new();

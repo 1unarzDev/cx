@@ -30,7 +30,7 @@ One namespace per device screen, by priority: its action keys (`c x a o n` start
 | Esc | Back one level: another device's screen goes to this device's; this device's screen is the top |
 | `+N outside cx` chip (device screen) | Terminals running outside cx on that device (agents and shells alike), folded into one chip at the end of the `start` row. Select it (Down from the tiles, or Left/Right past the last tile) and press Enter to show them as tiles, then Enter on one adopts it; Enter on the row again, or leaving the device, folds them |
 | `-` | Re-attach the last detached session |
-| `Z` | Sessions a restart ended, on every device (the list also opens by itself when there are some): Enter restores one, `a` all, `x` dismisses one, `X` all, Esc later. In Files `Z` stays yazi's zoxide jump |
+| `Z` | Sessions a restart ended, on every device (the list opens by itself when cx starts and there are some; in Files, and later on, a notice says so): Enter restores one, `a` all, `x` dismisses one, `X` all, `u` undoes that, Esc later. In Files `Z` stays yazi's zoxide jump |
 | `/`, Ctrl+P | Find anything: sessions, devices, actions, folders, LAN neighbours; `run:` runs a command |
 | `:` | Run a command in the current folder |
 | `K`, `+`, `?` | Keys and secrets, invite, help |

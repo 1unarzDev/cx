@@ -2541,7 +2541,7 @@ desc = "Choose an application"
             ("K", "preview seek up (with J); secrets are on the hub"),
             (
                 "Z",
-                "zoxide's jump; the restore list opens by itself and from the hub",
+                "zoxide's jump; a notice names the restore list, on the hub",
             ),
             (
                 "H",

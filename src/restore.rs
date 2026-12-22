@@ -68,6 +68,12 @@ struct Saved {
     /// Its conversation's transcript was seen on disk (one never written to has none).
     #[serde(default)]
     logged: bool,
+    /// Its conversation could not be read at the last look: it is the last one known.
+    #[serde(default)]
+    unread: bool,
+    /// Its last restore, when the session ended right after it.
+    #[serde(default)]
+    failed_at: Option<u64>,
     /// Restored a moment ago: what is here is still from before the restart until the
     /// session has shown that it came back.
     #[serde(default)]
@@ -112,8 +118,13 @@ pub struct Lost {
     /// The program a shell ran, by name.
     #[serde(default)]
     pub command: Option<String>,
+    /// It was restored then, and ended right after.
+    #[serde(default)]
+    pub failed_at: Option<u64>,
     pub saved_at: u64,
 }
+/// How `failed_at` is said.
+pub const FAILED: &str = "ended right after it was restored";
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -181,9 +192,13 @@ fn read_or_shelve(root: &Path, id: &str, dir: &Path) -> Option<Saved> {
         }
     }
 }
-/// Move a saved session to `dismissed`, from where `undo` brings it back.
-fn shelve(root: &Path, id: &str, dir: &Path, at: u64) -> Result<()> {
+/// Move a saved session to `dismissed`, from where `undo` brings it back; by its id only
+/// when `aside`: cx put it out of the way, no user dismissed it.
+fn shelve(root: &Path, id: &str, dir: &Path, at: u64, aside: bool) -> Result<()> {
     put(dir, "dismissed", at.to_string().as_bytes())?;
+    if aside {
+        put(dir, "aside", b"")?;
+    }
     replace_dir(dir, &root.join("dismissed").join(id))
 }
 fn replace_dir(from: &Path, to: &Path) -> Result<()> {
@@ -233,23 +248,40 @@ fn roll(root: &Path) -> Result<()> {
             continue;
         }
         if went_down(saved.ended, beat) {
-            lose(root, &id, &dir, saved)?;
+            lose(root, &id, &dir, saved, false)?;
         } else {
             let _ = fs::remove_dir_all(&dir);
         }
     }
     Ok(())
 }
-/// Offer the session saved in `dir` (under `live`) to be restored.
-fn lose(root: &Path, id: &str, dir: &Path, mut saved: Saved) -> Result<()> {
-    if saved.back.take().is_some() || saved.ended.take().is_some() {
+/// Offer the session saved in `dir` (under `live`) to be restored. `alone`: it ended while
+/// its server ran on.
+fn lose(root: &Path, id: &str, dir: &Path, mut saved: Saved, alone: bool) -> Result<()> {
+    let back = saved.back.take();
+    if back.is_some() || saved.ended.take().is_some() {
+        // Told to continue a moment ago: it still has to be.
+        saved.paused |= back.as_ref().is_some_and(|b| b.working);
+        saved.failed_at = back.filter(|_| alone).map(|b| b.at);
         put(dir, "session.json", &serde_json::to_vec(&saved)?)?;
     }
     let to = root.join("lost").join(id);
     if to.exists() {
-        shelve(root, id, &to, now())?;
+        shelve(root, id, &to, now(), true)?;
     }
     replace_dir(dir, &to)
+}
+/// Whether the tmux server `s` was listed under still runs.
+fn served(s: &Session) -> bool {
+    s.terminal
+        .as_ref()
+        .is_none_or(|t| crate::sessions::server_alive(&s.boot_id, t))
+}
+/// Restored, and gone from `listed`, a listing begun at `before`: one restored since then
+/// may only be missing from it.
+fn gone_again(saved: &Saved, listed: &[Session], before: u64) -> bool {
+    saved.back.as_ref().is_some_and(|b| b.at < before)
+        && !listed.iter().any(|s| s.id == saved.session.id)
 }
 /// A session stopped on purpose: nothing to restore.
 pub fn forget(id: &str) {
@@ -258,6 +290,11 @@ pub fn forget(id: &str) {
             // A save that listed it before the stop must not bring it back.
             let _ = put(&root.join("stopped"), id, b"");
             let _ = fs::remove_dir_all(root.join("live").join(id));
+            // (A restore that was cut off leaves its record there.)
+            let waiting = root.join("lost").join(id);
+            if waiting.exists() && claim(&waiting).is_some() {
+                let _ = shelve(&root, id, &waiting, now(), true);
+            }
         }
     }
 }
@@ -328,10 +365,13 @@ pub fn save_now() -> Result<usize> {
     Ok(n)
 }
 fn save(root: &Path, captured: &mut BTreeMap<String, u64>) -> Result<usize> {
-    let listed = crate::sessions::list()?;
+    let before = now();
+    let mut listed = crate::sessions::list()?;
     let panes = crate::sessions::shown_panes().unwrap_or_default();
     let _lock = lock(root)?;
     roll(root)?;
+    // Those of a server that ended since are what `roll` just moved.
+    listed.retain(served);
     let at = now();
     let paused = marks_now(root, &listed, at)?;
     for (id, mark) in entries(&root.join("stopped")) {
@@ -358,7 +398,7 @@ fn save(root: &Path, captured: &mut BTreeMap<String, u64>) -> Result<usize> {
             if claim(&waiting).is_none() {
                 continue;
             }
-            shelve(root, &s.id, &waiting, at)?;
+            shelve(root, &s.id, &waiting, at, true)?;
         }
         kept.insert(s.id.clone());
         let old = read(&dir);
@@ -389,14 +429,18 @@ fn save(root: &Path, captured: &mut BTreeMap<String, u64>) -> Result<usize> {
         if let (true, None, None, Some(p)) = (shell, &session.container, &s.origin, pane) {
             session.directory = p.cwd.clone();
         }
-        if session.provider == "claude" && session.conversation.is_none() {
-            session.conversation = known_conversation(old.as_ref(), s, launched.resume_id);
+        let unread = session.conversation.is_none();
+        if unread {
+            session.conversation = known_conversation(old.as_ref(), &session, launched.resume_id);
         }
+        let unread = unread && session.conversation.is_some();
         let logged = session.conversation.as_ref().is_some_and(|c| {
             old.as_ref()
                 .is_some_and(|o| o.logged && o.session.conversation.as_ref() == Some(c))
-                || conversation_folder(&session.provider, c).is_some()
+                || logged(&session.provider, c)
         });
+        let background = in_background(s);
+        let begun = background || s.activity.as_deref() == Some("running");
         // An age changes on every look; the rest is written when it changes.
         let last_output = at.saturating_sub(s.idle_seconds.unwrap_or(0));
         session.idle_seconds = None;
@@ -418,10 +462,18 @@ fn save(root: &Path, captured: &mut BTreeMap<String, u64>) -> Result<usize> {
             yolo,
             launched_in: launched.directory,
             in_container: launched.in_container,
-            background: in_background(s),
+            background,
             paused: paused.contains_key(&s.id),
             logged,
-            back: back.filter(|b| !shell && at < b.at + SETTLED),
+            unread,
+            failed_at: None,
+            back: back
+                .filter(|b| !shell && at < b.at + SETTLED)
+                .map(|b| Back {
+                    // Its turn began: from here on, what it does is the truth.
+                    working: b.working && !begun,
+                    ..b
+                }),
             saved_at: 0,
             ended: None,
         };
@@ -450,12 +502,18 @@ fn save(root: &Path, captured: &mut BTreeMap<String, u64>) -> Result<usize> {
         if kept.contains(&id) {
             continue;
         }
+        let saved = read(&dir);
+        let gone = saved
+            .as_ref()
+            .is_some_and(|s| gone_again(s, &listed, before));
         let listed = listed.iter().any(|s| s.id == id);
-        match read(&dir) {
-            // Just restored, and gone already.
-            Some(mut saved) if !listed && saved.back.is_some() => {
-                saved.paused |= saved.back.as_ref().is_some_and(|b| b.working);
-                lose(root, &id, &dir, saved)?
+        match saved {
+            // Its server ended just now: for the next `roll`.
+            Some(saved) if !saved.up() => {}
+            Some(saved) if !listed && saved.back.is_some() => {
+                if gone {
+                    lose(root, &id, &dir, saved, true)?
+                }
             }
             Some(mut saved) if !listed && saved.ended.is_none() => {
                 saved.ended = Some(at);
@@ -476,13 +534,19 @@ fn save(root: &Path, captured: &mut BTreeMap<String, u64>) -> Result<usize> {
 fn came_back(old: &Saved, back: &Back, s: &Session, at: u64) -> bool {
     old.session.provider == "shell" || s.conversation.is_some() || at >= back.at + 60
 }
-/// The conversation of a Claude whose record can't be read just now: its last known one
-/// while it is the same process, else the one it was started to resume.
+/// The conversation of an agent whose own can't be read just now: its last known one
+/// while it is the same process, else the one it was started to resume. None for a Codex
+/// seen on other threads.
 fn known_conversation(old: Option<&Saved>, s: &Session, resumed: Option<String>) -> Option<String> {
     let process = |s: &Session| s.process.as_ref().map(|p| (p.pid, p.start_ticks.clone()));
     old.filter(|o| process(&o.session).is_some() && process(&o.session) == process(s))
         .and_then(|o| o.session.conversation.clone())
         .or(resumed)
+        .filter(|id| match (s.provider.as_str(), &s.process) {
+            ("claude", _) => true,
+            ("codex", Some(p)) => !crate::session_titles::codex_left(p.pid, id),
+            _ => false,
+        })
 }
 /// An idle Claude with background commands running.
 fn in_background(s: &Session) -> bool {
@@ -619,13 +683,35 @@ fn tail(text: &str, max: usize) -> &str {
 /// runs again already.
 pub fn list() -> Result<Vec<Lost>> {
     let root = root()?;
+    let restored = |root: &Path| -> Vec<(String, PathBuf, Saved)> {
+        entries(&root.join("live"))
+            .into_iter()
+            .filter_map(|(id, dir)| Some((id, read(&dir).filter(|s| s.back.is_some())?, dir)))
+            .map(|(id, saved, dir)| (id, dir, saved))
+            .collect()
+    };
+    {
+        let _lock = lock(&root)?;
+        roll(&root)?;
+        if entries(&root.join("lost")).is_empty() && restored(&root).is_empty() {
+            return Ok(vec![]);
+        }
+    }
+    // Without the lock, which a stop waits for: containers may take long to answer.
+    let before = now();
+    let running = crate::sessions::list();
     let _lock = lock(&root)?;
     roll(&root)?;
-    let lost = entries(&root.join("lost"));
-    if lost.is_empty() {
-        return Ok(vec![]);
+    if let Ok(running) = &running {
+        for (id, dir, saved) in restored(&root) {
+            if saved.up() && gone_again(&saved, running, before) {
+                lose(&root, &id, &dir, saved, true)?;
+            }
+        }
     }
-    let running = crate::sessions::list().unwrap_or_default();
+    let mut running = running.unwrap_or_default();
+    running.retain(served);
+    let lost = entries(&root.join("lost"));
     let mut out: Vec<Lost> = Vec::new();
     for (id, dir) in lost {
         let Some(l) = read_or_shelve(&root, &id, &dir) else {
@@ -637,9 +723,13 @@ pub fn list() -> Result<Vec<Lost>> {
             && running.iter().any(|s| {
                 s.provider == l.session.provider && s.conversation == l.session.conversation
             });
-        if !claimed && (elsewhere || running.iter().any(|s| s.id == id)) {
-            // Not lost: only out of the way (`--undo`).
-            shelve(&root, &id, &dir, now())?;
+        if !claimed && elsewhere {
+            // Not lost: only out of the way (`--undo ID`).
+            shelve(&root, &id, &dir, now(), true)?;
+            continue;
+        }
+        if !claimed && running.iter().any(|s| s.id == id) {
+            // It runs: the next save puts this record aside.
             continue;
         }
         out.push(describe(&l));
@@ -659,6 +749,7 @@ fn describe(l: &Saved) -> Lost {
             let name = Path::new(c.first()?).file_name()?.to_string_lossy();
             Some(name.trim_start_matches('-').to_string())
         }),
+        failed_at: l.failed_at,
         saved_at: l.saved_at,
     }
 }
@@ -691,7 +782,7 @@ pub fn dismiss(ids: &[String]) -> Result<usize> {
     let mut n = 0;
     for (id, dir) in entries(&root.join("lost")) {
         if (ids.is_empty() || ids.contains(&id)) && claim(&dir).is_some() {
-            shelve(&root, &id, &dir, at)?;
+            shelve(&root, &id, &dir, at, false)?;
             n += 1;
         }
     }
@@ -703,17 +794,24 @@ pub fn undo(ids: &[String]) -> Result<usize> {
     let root = root()?;
     let _lock = lock(&root)?;
     let dismissed = entries(&root.join("dismissed"));
-    let last = dismissed.iter().map(|(_, d)| dismissed_at(d)).max();
+    let by_user = |d: &Path| !d.join("aside").exists();
+    let last = dismissed
+        .iter()
+        .filter(|(_, d)| by_user(d))
+        .map(|(_, d)| dismissed_at(d))
+        .max();
     let mut n = 0;
     for (id, dir) in &dismissed {
         let wanted = if ids.is_empty() {
-            Some(dismissed_at(dir)) == last
+            by_user(dir) && Some(dismissed_at(dir)) == last
         } else {
             ids.contains(id)
         };
         let to = root.join("lost").join(id);
         if wanted && !to.exists() {
-            let _ = fs::remove_file(dir.join("dismissed"));
+            for mark in ["dismissed", "aside"] {
+                let _ = fs::remove_file(dir.join(mark));
+            }
             replace_dir(dir, &to)?;
             n += 1;
         }
@@ -768,6 +866,12 @@ pub fn restore(id: &str) -> Result<serde_json::Value> {
                 request.resume_id = Some(id);
                 request.claude_account = account;
                 prompt = told(&saved);
+                if saved.unread {
+                    note = Some(
+                        "cx could not read its conversation at the end: this is the last it saw"
+                            .into(),
+                    );
+                }
             }
             (Some(c), None) if saved.logged => bail!(
                 "conversation {c} was not found on this device, or its folder is gone; it \
@@ -897,19 +1001,31 @@ fn conversation_folder(provider: &str, id: &str) -> Option<String> {
         let path = crate::session_log::locate(provider, id).ok()?;
         return crate::sessions::codex_rollout_cwd(&path);
     }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    claude_logs(id)
+        .iter()
+        .find_map(|log| project_folder(log, log.parent()?.file_name()?.to_str()?))
+}
+/// Whether anything was ever said in conversation `id`, wherever its transcript is.
+fn logged(provider: &str, id: &str) -> bool {
+    if provider == "claude" {
+        !claude_logs(id).is_empty()
+    } else {
+        crate::session_log::locate(provider, id).is_ok()
+    }
+}
+/// The transcripts of Claude conversation `id`, under any project.
+fn claude_logs(id: &str) -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return vec![];
+    };
     let name = format!("{id}.jsonl");
     crate::session_titles::claude_session_dirs(&home)
         .iter()
         .filter_map(|sessions| fs::read_dir(sessions.parent()?.join("projects")).ok())
         .flat_map(|projects| projects.flatten())
-        .find_map(|project| {
-            let log = project.path().join(&name);
-            if !fs::metadata(&log).is_ok_and(|m| m.is_file() && m.len() > 0) {
-                return None;
-            }
-            project_folder(&log, project.file_name().to_str()?)
-        })
+        .map(|project| project.path().join(&name))
+        .filter(|log| fs::metadata(log).is_ok_and(|m| m.is_file() && m.len() > 0))
+        .collect()
 }
 /// The folder Claude's project `name` stands for: the one in its log `log` that is
 /// spelled so (an agent that moved on logs its later folders too).
@@ -1168,6 +1284,9 @@ pub fn cli(
             }
             if let Some(c) = &l.command {
                 said.push_str(&format!("  (was running {c})"));
+            }
+            if l.failed_at.is_some() {
+                said.push_str(&format!("  ({FAILED})"));
             }
             println!(
                 "{}  {}  {}  {}{said}",

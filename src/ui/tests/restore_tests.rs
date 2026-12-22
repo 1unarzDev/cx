@@ -162,6 +162,53 @@ fn one_or_all_are_restored_or_dismissed_by_a_key() {
 }
 
 #[test]
+fn one_that_ends_right_after_its_restore_is_said_and_shown() {
+    let (mut a, rx) = waiting();
+    press(&mut a, 'a');
+    restored(&mut a, 0, 1, Ok(serde_json::json!({"session": null})));
+    restored(&mut a, 0, 2, Ok(serde_json::json!({"session": null})));
+    restored(&mut a, 1, 3, Ok(serde_json::json!({"session": null})));
+    assert!(!a.restores.open);
+    // A listing from before the restore says nothing new.
+    let old = lost(1, "Orca lights", "claude", true, None);
+    answer(
+        &mut a,
+        0,
+        Operation::RestoreList,
+        Ok(Value::Array(vec![old.clone()])),
+    );
+    assert!(!a.poll_restores());
+    let mut failed = old;
+    failed["failed_at"] = transport::now().into();
+    answer(
+        &mut a,
+        0,
+        Operation::RestoreList,
+        Ok(Value::Array(vec![failed])),
+    );
+    assert!(a.poll_restores());
+    assert!(!a.restores.open);
+    let said = "Orca lights ended right after it was restored";
+    assert!(a.notice.contains(said), "{}", a.notice);
+    assert!(!a.poll_restores(), "said once");
+    press(&mut a, 'Z');
+    assert!(draw(&a, 120, 40).contains("ended right after it was restored"));
+    drop(rx);
+}
+
+#[test]
+fn undo_goes_back_through_each_dismissal() {
+    let (mut a, rx) = waiting();
+    press(&mut a, 'x');
+    press(&mut a, 'x');
+    press(&mut a, 'u');
+    press(&mut a, 'u');
+    press(&mut a, 'u');
+    let went: Vec<String> = restore_ops(&rx).into_iter().map(|(_, o)| o).collect();
+    assert_eq!(went, ["-1", "-2", "~2", "~1"]);
+}
+
+#[test]
 fn a_key_acts_on_the_highlighted_session_when_rows_above_it_go() {
     let (mut a, rx) = waiting();
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));

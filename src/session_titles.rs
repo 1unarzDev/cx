@@ -428,8 +428,9 @@ fn codex_identity(paths: impl IntoIterator<Item = PathBuf>) -> Option<(PathBuf, 
     }
 }
 
+/// The files process `pid` holds open for writing.
 #[cfg(target_os = "linux")]
-fn codex_metadata(pid: u32, selected_title: Option<&str>) -> Option<NativeMetadata> {
+fn written_files(pid: u32) -> Option<Vec<PathBuf>> {
     let deadline = Instant::now() + Duration::from_millis(100);
     let mut paths = Vec::new();
     for (count, entry) in fs::read_dir(format!("/proc/{pid}/fd")).ok()?.enumerate() {
@@ -461,7 +462,27 @@ fn codex_metadata(pid: u32, selected_title: Option<&str>) -> Option<NativeMetada
             paths.push(path);
         }
     }
-    let (home, ids) = codex_identities(paths)?;
+    Some(paths)
+}
+/// Whether Codex process `pid` is seen on other threads, and not on `id`. (Not when its
+/// files can't be read just now, or name no thread.)
+pub(crate) fn codex_left(pid: u32, id: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        written_files(pid)
+            .and_then(codex_identities)
+            .is_some_and(|(_, ids)| !ids.contains(&id.to_ascii_lowercase()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, id);
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn codex_metadata(pid: u32, selected_title: Option<&str>) -> Option<NativeMetadata> {
+    let (home, ids) = codex_identities(written_files(pid)?)?;
     let id = if ids.len() == 1 && selected_title.is_none() {
         ids.iter().next()?.clone()
     } else {

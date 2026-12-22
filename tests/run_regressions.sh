@@ -80,6 +80,7 @@ CORE=(
     "agent_resume||BIN"
     "restore||BIN"
     "restore_loss||BIN"
+    "restore_back||BIN"
     "agent_question||BIN"
     "resume_id||BIN"
     "agent_submit||BIN"

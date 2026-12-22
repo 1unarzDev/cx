@@ -5,7 +5,7 @@
 //! one per device at a time and carry on with the popup closed.
 use super::theme::{accent, muted, overlay_block, tok, Tok};
 use super::*;
-use crate::restore::{Lost, CAPABILITY};
+use crate::restore::{Lost, CAPABILITY, FAILED};
 
 /// Keys typed as the popup opens by itself were meant for the screen under it: until this
 /// long without one.
@@ -13,6 +13,8 @@ const SETTLE: Duration = Duration::from_millis(700);
 
 /// Device id and session id: devices move, a listing's order changes.
 type Key = (String, String);
+/// A session on the list, and the restore it failed: that is news again.
+type Seen = (Key, Option<u64>);
 #[derive(Default)]
 pub(super) struct Restores {
     pub(super) open: bool,
@@ -27,11 +29,11 @@ pub(super) struct Restores {
     /// Why a restore failed; it stays on the list.
     failed: BTreeMap<Key, String>,
     /// Sessions the popup already opened for.
-    seen: BTreeSet<Key>,
+    seen: BTreeSet<Seen>,
     /// The popup opened by itself already.
     greeted: bool,
-    /// The last sessions dismissed together.
-    dropped: Vec<Key>,
+    /// Sessions dismissed together, the last ones last: `u` goes back through them.
+    dropped: Vec<Vec<Key>>,
 }
 impl Restores {
     fn count(&self) -> usize {
@@ -87,9 +89,20 @@ impl App {
         self.restores.selected = None;
         self.see_restores();
     }
+    /// Those on the list that nothing was said about yet, with their names.
+    fn unseen_restores(&self) -> Vec<(Seen, String)> {
+        self.restore_rows()
+            .into_iter()
+            .map(|(d, l)| {
+                let key = self.restore_key_of(d, &l.id);
+                ((key, l.failed_at), safe_label(&l.name))
+            })
+            .filter(|(s, _)| !self.restores.seen.contains(s))
+            .collect()
+    }
     fn see_restores(&mut self) {
-        let keys = self.restore_keys();
-        self.restores.seen.extend(keys);
+        let seen = self.unseen_restores();
+        self.restores.seen.extend(seen.into_iter().map(|(s, _)| s));
     }
     /// Open for sessions not shown yet, unless something else has the keys.
     pub(super) fn poll_restores(&mut self) -> bool {
@@ -106,14 +119,31 @@ impl App {
         {
             return false;
         }
-        let new = self.restores.waiting.iter().any(|(d, l)| {
-            l.iter()
-                .any(|l| !self.restores.seen.contains(&(d.clone(), l.id.clone())))
-        });
+        let unseen = self.unseen_restores();
+        let new = !unseen.is_empty();
+        let failed: Vec<&String> = unseen
+            .iter()
+            .filter(|((_, failed), _)| failed.is_some())
+            .map(|(_, name)| name)
+            .collect();
         if new {
             self.see_restores();
             let n = sessions_said(self.restores.count());
-            if self.yazi_active() {
+            if let Some(name) = failed.first() {
+                let more = match failed.len() {
+                    1 => String::new(),
+                    n => format!(" and {} more", n - 1),
+                };
+                let z = if self.yazi_active() {
+                    "Z on the hub"
+                } else {
+                    "Z"
+                };
+                self.set_notice_as(
+                    NoticeKind::Error,
+                    format!("{name}{more} {FAILED} · {z} shows it"),
+                );
+            } else if self.yazi_active() {
                 self.set_notice(format!("{n} to restore · Z on the hub shows them"));
             } else if self.restores.greeted {
                 self.set_notice(format!("{n} to restore · Z shows them"));
@@ -217,13 +247,16 @@ impl App {
             "Dismissed {} · {how} brings back",
             sessions_said(sent.len())
         ));
-        self.restores.dropped = sent;
+        self.restores.dropped.push(sent);
     }
     /// Bring the last dismissed back.
     fn undismiss(&mut self) {
-        let keys = std::mem::take(&mut self.restores.dropped);
+        let mut keys = self.restores.dropped.pop().unwrap_or_default();
         let sent = self.send_dismiss(keys.clone(), true);
-        self.restores.dropped = keys.into_iter().filter(|k| !sent.contains(k)).collect();
+        keys.retain(|k| !sent.contains(k));
+        if !keys.is_empty() {
+            self.restores.dropped.push(keys);
+        }
     }
     /// Which of `keys` went out.
     fn send_dismiss(&mut self, keys: Vec<Key>, undo: bool) -> Vec<Key> {
@@ -369,7 +402,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
     let width = inner.width as usize;
     let line = |y: u16| Rect::new(inner.x, inner.y + y, inner.width, 1);
-    let dropped = state.dropped.len();
+    let dropped = state.dropped.last().map_or(0, Vec::len);
     let said = match rows.len() {
         0 => format!("Nothing left · u brings back {}", sessions_said(dropped)),
         n => format!("{} ended by a restart", sessions_said(n)),
@@ -419,6 +452,8 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
             (format!("not restored: {why}"), tok(Tok::Warn))
         } else if state.queue.contains(&key) {
             ("restoring…".to_owned(), accent())
+        } else if l.failed_at.is_some() {
+            (format!("{FAILED} · {place}"), tok(Tok::Warn))
         } else {
             let mut said = place;
             if let Some(c) = &l.container {

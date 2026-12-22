@@ -20,6 +20,7 @@ mod peer_ssh;
 mod peers;
 mod pins;
 mod questions;
+mod restore;
 mod secrets;
 mod self_clear;
 mod session_log;
@@ -56,6 +57,31 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(hide = true)]
+    /// Keeps what a restart needs of each session; cx starts it under its tmux server.
+    SessionSaver,
+    /// Sessions a restart of the device ended: list them, start them again, or drop them.
+    ///
+    /// Without ids or `--all` it lists them. A restored session keeps its cx id: Claude and
+    /// Codex resume their conversation (one that was mid-turn is told of the restart and to
+    /// continue), a shell opens in its folder under what it showed. Nothing starts by itself.
+    Restore {
+        /// Exact session ids, from the list.
+        ids: Vec<String>,
+        /// Every one of them.
+        #[arg(long, conflicts_with = "ids")]
+        all: bool,
+        /// Drop them from the list instead.
+        #[arg(long)]
+        dismiss: bool,
+        #[arg(short, long)]
+        device: Option<String>,
+        /// Save this device's sessions now, as before a restart (else every 30 s).
+        #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "device"])]
+        save: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(hide = true)]
     NativeWheel {
         pane: String,
@@ -834,6 +860,7 @@ fn info() -> Result<serde_json::Value> {
     caps.push("pins-v1");
     caps.push(history::CAPABILITY);
     caps.push("resume-id-v1");
+    caps.push(restore::CAPABILITY);
     if trust_answer::enabled() {
         caps.push(trust_answer::CAPABILITY);
     }
@@ -979,6 +1006,11 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
                 true
             }),
         ),
+        Operation::RestoreList => Ok(serde_json::to_value(restore::list()?)?),
+        Operation::RestoreSession { ref id } => restore::restore(id),
+        Operation::RestoreDismiss { ref ids } => {
+            Ok(serde_json::json!({"dismissed": restore::dismiss(ids)?}))
+        }
         Operation::ExternalSessions => Ok(serde_json::to_value(sessions::external_list()?)?),
         Operation::RecentFolders => Ok(serde_json::to_value(files::recent_folders())?),
         Operation::History { query, limit, all } => history::handle(&query, limit, all),
@@ -2042,6 +2074,15 @@ fn run() -> Result<()> {
             let s: TransferSpec = serde_json::from_reader(f.take(1024 * 1024))?;
             transfers::worker(&s)
         }
+        Some(Cmd::SessionSaver) => restore::saver(),
+        Some(Cmd::Restore {
+            ids,
+            all,
+            dismiss,
+            device: d,
+            save,
+            json,
+        }) => restore::cli(ids, all, dismiss, d, save, json),
         Some(Cmd::NativeWheel {
             pane,
             direction,

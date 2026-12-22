@@ -788,6 +788,7 @@ fn reconnectable_observation(op: &Operation) -> bool {
             | Operation::SessionObserve { .. }
             | Operation::SessionLog { .. }
             | Operation::ExternalSessions
+            | Operation::RestoreList
             | Operation::RecentFolders
             | Operation::History { .. }
     )
@@ -1524,6 +1525,9 @@ fn request_attempt(d: &Device, op: Operation, hover: bool) -> Result<serde_json:
             | Operation::Containers
             | Operation::Sessions
             | Operation::ExternalSessions
+            | Operation::RestoreList
+            | Operation::RestoreSession { .. }
+            | Operation::RestoreDismiss { .. }
             | Operation::AdoptSession { .. }
             | Operation::ContainerFileAction { .. }
     ) {

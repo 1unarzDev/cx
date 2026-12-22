@@ -302,6 +302,46 @@ fn change_owned<T>(f: impl FnOnce(&mut Vec<Owned>) -> Result<T>) -> Result<T> {
     store::write_state(OWNED, &list, OWNED_LIMIT)?;
     Ok(out)
 }
+/// This device's `--detach` record of session `id`, for its restart (`restore`).
+pub(crate) fn owned_here(id: &str) -> Option<Owned> {
+    let device = store::local_device().id;
+    owned_list()
+        .ok()?
+        .into_iter()
+        .find(|o| o.device == device && o.id == id)
+}
+/// Session `s`, started again after a restart, keeps its `--detach` record; `owner` is
+/// the pane that may write to it now.
+pub(crate) fn own_again(old: &Owned, s: &Session, owner: Option<String>) -> Result<()> {
+    let terminal = s.terminal.clone().context("no terminal identity")?;
+    let record = Owned {
+        pid: s.pid,
+        started: s.started.clone(),
+        boot_id: s.boot_id.clone(),
+        terminal,
+        process: s.process.as_ref().map(|p| (p.pid, p.start_ticks.clone())),
+        owner,
+        ..old.clone()
+    };
+    change_owned(|l| {
+        l.retain(|o| !(o.device == record.device && o.id == record.id));
+        anyhow::ensure!(
+            l.len() < OWNED_MAX,
+            "too many sessions started with --detach"
+        );
+        l.push(record);
+        Ok(())
+    })
+}
+/// The workers written down as `from`'s are `to`'s (a pane that came back after a restart).
+pub(crate) fn owner_moved(from: &str, to: &str) -> Result<()> {
+    change_owned(|l| {
+        for o in l.iter_mut().filter(|o| o.owner.as_deref() == Some(from)) {
+            o.owner = Some(to.into());
+        }
+        Ok(())
+    })
+}
 /// Forget a session (it ended or was stopped). Not owned: nothing to do.
 pub fn forget(device: &str, id: &str) {
     let _ = change_owned(|l| {

@@ -1928,7 +1928,10 @@ pub fn list() -> Result<Vec<Session>> {
             .filter(|_| managed)
             .map(|o| o.server_pid)
         {
-            CALMED.call_once(|| calm_oom(server));
+            CALMED.call_once(|| {
+                calm_oom(server);
+                crate::restore::ensure_saver();
+            });
         }
         for observed in observed_all {
             let runtime = (
@@ -2310,6 +2313,105 @@ fn owned_record_by(
     }
     Ok((lock, root, record))
 }
+/// How managed session `id` was launched, by its records: bypassing approvals, its
+/// folder, and whether cx started it inside its container.
+pub(crate) fn launched_as(id: &str) -> (bool, Option<String>, bool) {
+    let Ok(root) = state() else {
+        return (false, None, false);
+    };
+    let yolo =
+        fs::read_to_string(root.join(format!("{id}.permissions"))).is_ok_and(|p| p == "yolo");
+    match read_launch_record::<LaunchIntent>(&root.join(format!("{id}.launch"))) {
+        Ok(l) => (yolo, Some(l.directory), l.container.is_some()),
+        Err(_) => (yolo, None, false),
+    }
+}
+/// One managed session's shown pane, as the restart saver reads it.
+pub(crate) struct ShownPane {
+    pub session: String,
+    pub pane: String,
+    pub pid: u32,
+    /// A full-screen program has the alternate screen.
+    pub alternate: bool,
+    pub cwd: String,
+}
+pub(crate) fn shown_panes() -> Result<Vec<ShownPane>> {
+    let mut c = tmux(true)?;
+    // The path last: it may hold tabs (one with a newline loses only its own row).
+    c.args([
+        "list-sessions",
+        "-F",
+        "#{session_name}\t#{pane_id}\t#{pane_pid}\t#{alternate_on}\t#{pane_current_path}",
+    ]);
+    Ok(output(c)?
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(5, '\t');
+            Some(ShownPane {
+                session: f.next()?.into(),
+                pane: f.next()?.into(),
+                pid: f.next()?.parse().ok()?,
+                alternate: f.next()? == "1",
+                cwd: f.next()?.into(),
+            })
+        })
+        .collect())
+}
+/// The pane's history and screen with its colours (`capture-pane -e -J`); the history
+/// alone while a full-screen program covers the screen.
+pub(crate) fn styled_history(p: &ShownPane) -> Result<String> {
+    let mut c = tmux(true)?;
+    c.args(["capture-pane", "-e", "-p", "-J", "-S", "-", "-E"])
+        .arg(if p.alternate { "-1" } else { "-" })
+        .args(["-t", &p.pane]);
+    output(c)
+}
+/// The arguments of what runs in the foreground of shell `pane`: None at its prompt.
+pub(crate) fn foreground_arguments(pane: u32) -> Option<Vec<String>> {
+    let (group, _, foreground) = terminal_group(pane)?;
+    (foreground > 0 && foreground != group)
+        .then(|| process_arguments(foreground as u32))
+        .flatten()
+}
+pub(crate) fn process_arguments(pid: u32) -> Option<Vec<String>> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    fs::File::open(format!("/proc/{pid}/cmdline"))
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut raw)
+        .ok()?;
+    let args: Vec<String> = raw
+        .split(|b| *b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let end = args.iter().rposition(|a| !a.is_empty())?;
+    Some(args[..=end].to_vec())
+}
+/// Whether the tmux server that ran `terminal` on boot `boot` still runs.
+pub(crate) fn server_alive(boot: &str, terminal: &TerminalIdentity) -> bool {
+    boot == boot_id()
+        && process_start_ticks(terminal.server_pid).as_deref() == Some(&terminal.server_start)
+}
+/// Run cx's restart saver under the managed server, in its cgroup, so it goes with it.
+pub(crate) fn spawn_in_server(arguments: &str) -> Result<()> {
+    let exe = crate::self_exe()?;
+    let mut c = tmux(true)?;
+    c.args(["run-shell", "-b"]).arg(format!(
+        "exec {} {arguments} >/dev/null 2>&1",
+        quote(exe.to_str().context("cx path")?)
+    ));
+    output(c).map(|_| ())
+}
+/// Keep a restored session's name as the user's own when it was.
+pub(crate) fn record_name(id: &str, name: &str, named: bool) -> Result<()> {
+    let root = state()?;
+    let _lock = session_lock(&root, true)?;
+    let mut record: Session = serde_json::from_slice(&fs::read(root.join(format!("{id}.json")))?)?;
+    record.name = name.into();
+    record.named = named;
+    write_record(&root, id, &record)
+}
 /// Rename managed session `id` (`Some`: the user's own name, which wins over the
 /// agent's title) or give it back to its agent (`None`), after the same runtime check
 /// a stop makes; its status line (`@cx_title`) follows at once. Returns the session's
@@ -2538,6 +2640,8 @@ fn stop_managed(
     if started.ends_with(":unknown") {
         return stop_ended(id, pid, started, boot_id, provider, all_panes);
     }
+    // Stopped on purpose: not offered again after a restart.
+    crate::restore::forget(id);
     let (_lock, _root, record) = owned_record(id, pid, started, boot_id)?;
     if (record.provider != "shell" && crate::model::agent(&record.provider).is_none())
         || (provider == "shell" && record.provider != "shell")
@@ -3613,10 +3717,10 @@ fn ensure_server() -> Result<()> {
     Ok(())
 }
 pub fn create(request: &CreateSession) -> Result<Session> {
-    create_with_permissions(request, false, None)
+    create_with_permissions(request, false, None, None)
 }
 pub fn create_yolo(request: &CreateSession) -> Result<Session> {
-    create_with_permissions(request, true, None)
+    create_with_permissions(request, true, None, None)
 }
 /// A design-account name as `cdesign` accepts it (`[a-z0-9][a-z0-9_-]*`, at most 32).
 pub fn valid_account_name(name: &str) -> bool {
@@ -4121,7 +4225,7 @@ pub fn create_container(
     // Validate unsupported shell permissions/history before any container work.
     provider_command(&request.provider, yolo, request.resume, request.resume)?;
     crate::containers::prepare(scope, &request.provider)?;
-    create_with_permissions(request, yolo, Some(scope))
+    create_with_permissions(request, yolo, Some(scope), None)
 }
 fn container_run_payload(
     scope: &crate::model::ContainerScope,
@@ -4212,10 +4316,32 @@ fn validate_launch_intent(
     );
     Ok(())
 }
+/// Starting a session again that its device's restart ended (`restore`): under the id it
+/// had, so what names it (pins, `cx send`, the review board) still finds it.
+pub(crate) struct Relaunch<'a> {
+    pub id: &'a str,
+    /// What its terminal showed, printed before the shell starts; removed once shown.
+    pub screen: Option<&'a std::path::Path>,
+    /// The agent's first prompt.
+    pub prompt: Option<&'a str>,
+}
+pub(crate) fn relaunch(
+    request: &CreateSession,
+    yolo: bool,
+    container: Option<&crate::model::ContainerScope>,
+    again: &Relaunch,
+) -> Result<Session> {
+    anyhow::ensure!(managed_session_name(again.id), "invalid session id");
+    if let Some(scope) = container {
+        crate::containers::prepare(scope, &request.provider)?;
+    }
+    create_with_permissions(request, yolo, container, Some(again))
+}
 fn create_with_permissions(
     request: &CreateSession,
     yolo: bool,
     container: Option<&crate::model::ContainerScope>,
+    again: Option<&Relaunch>,
 ) -> Result<Session> {
     // CX_CREATE_TIMINGS=1: each phase's milliseconds on stderr (fixtures and diagnosis).
     let timed = std::env::var_os("CX_CREATE_TIMINGS").is_some();
@@ -4255,6 +4381,9 @@ fn create_with_permissions(
         request.model.as_deref(),
         request.effort.as_deref(),
     )?);
+    if let Some(prompt) = again.and_then(|a| a.prompt) {
+        agent_command.push_str(&format!(" {}", quote(prompt)));
+    }
     if request.key.is_empty() || request.key.len() > 1024 {
         bail!("creation key must be 1–1024 bytes");
     }
@@ -4313,7 +4442,10 @@ fn create_with_permissions(
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         bail!("session lock unavailable");
     }
-    let name = format!("cx-{:x}", Sha256::digest(request.key.as_bytes()));
+    let name = match again {
+        Some(a) => a.id.to_string(),
+        None => format!("cx-{:x}", Sha256::digest(request.key.as_bytes())),
+    };
     phase("lock");
     let launch = LaunchIntent {
         provider: request.provider.clone(),
@@ -4335,6 +4467,7 @@ fn create_with_permissions(
     exists.args(["has-session", "-t", &format!("={name}")]);
     let permissions_file = root.join(format!("{name}.permissions"));
     if exists.output()?.status.success() {
+        anyhow::ensure!(again.is_none(), "{name} is already running");
         let previous = match fs::read_to_string(&permissions_file) {
             Ok(value) => value,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => "default".into(),
@@ -4351,7 +4484,7 @@ fn create_with_permissions(
         );
         return Ok(current);
     }
-    if root.join(format!("{name}.json")).exists() {
+    if again.is_none() && root.join(format!("{name}.json")).exists() {
         bail!("original session has ended; use a new creation key to start replacement work");
     }
     phase("existing-check");
@@ -4430,6 +4563,16 @@ fn create_with_permissions(
         generation: None,
         switched: false,
     };
+    if again.is_some() {
+        // The records of its terminal before the restart, which is gone (no such tmux
+        // session, checked under this lock).
+        for ext in ["json", "launch", "permissions", "adopt"] {
+            match fs::remove_file(root.join(format!("{name}.{ext}"))) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+    }
     // Persist intent before starting: an interrupted helper response must never lose the launcher identity.
     // No fsync for these records: they describe a running terminal only, and no terminal outlives
     // a power loss; a crashed or killed process loses nothing it wrote.
@@ -4511,8 +4654,15 @@ fn create_with_permissions(
     } else {
         String::new()
     };
+    let shown = match again.and_then(|a| a.screen) {
+        Some(p) => {
+            let p = quote(p.to_str().context("state path is not UTF-8")?);
+            format!("cat {p} 2>/dev/null; rm -f {p}; ")
+        }
+        None => String::new(),
+    };
     let command = format!(
-        "{}exec env {}{agent_env}{marker}CX_VIEWER_THEME=1 CX_TMUX_BIN={} CX_MANAGED_SOCKET={} CX_MANAGED_SESSION={} {}",
+        "{shown}{}exec env {}{agent_env}{marker}CX_VIEWER_THEME=1 CX_TMUX_BIN={} CX_MANAGED_SOCKET={} CX_MANAGED_SESSION={} {}",
         if title_tracking { "printf '\\033]0;CX awaiting native title\\007'; " } else { "" },
         if title_tracking { "CX_CODEX_TITLE=thread-name-v1 " } else { "" },
         quote(
@@ -5017,6 +5167,15 @@ pub fn valid_session_name(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| c.is_control() || c == '\'' || c == '"' || c == '`')
+}
+/// `quote`, leaving a plain word as it is (to show, not to run).
+pub(crate) fn quote_plain(s: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-+/=:,@%".contains(&b);
+    if !s.is_empty() && s.bytes().all(plain) {
+        s.into()
+    } else {
+        quote(s)
+    }
 }
 pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))

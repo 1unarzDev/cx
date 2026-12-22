@@ -278,6 +278,18 @@ pub enum Operation {
     },
     /// Terminals started outside CX, shown for adoption in the UI only.
     ExternalSessions,
+    /// Sessions a restart of this device ended, waiting to be restored or dismissed
+    /// (`Vec<restore::Lost>`). This and the two below: helper capability `restore-v1`.
+    RestoreList,
+    /// Start one of them again, under its own id: `{"session", "note"}`.
+    RestoreSession {
+        id: String,
+    },
+    /// Drop these from the list; every one when `ids` is empty.
+    RestoreDismiss {
+        #[serde(default)]
+        ids: Vec<String>,
+    },
     /// The device's most used folders by its zoxide database (frecency order), as
     /// absolute paths: the launch folder list's candidates. Helper capability
     /// `recent-folders-v1`; empty when zoxide is missing. Older helpers reject it.

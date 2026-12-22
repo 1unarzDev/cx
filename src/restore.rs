@@ -35,12 +35,8 @@ const SCREEN_MAX: usize = 1024 * 1024;
 const SETTLED: u64 = 120;
 /// How long dismissed sessions can be brought back, in seconds (assumed: 30 days).
 const DISMISSED_FOR: u64 = 30 * 24 * 3600;
-/// Told to an agent that was at work when the device went down, or stopped for it.
-const CONTINUE: &str = "This device restarted, so whatever you had running (background commands, subagents, servers) has stopped. Check the state of your work first, then continue where you stopped. If you were waiting for an answer from me, ask again.";
-/// Told to an idle agent whose background commands went down with it.
-const LOST_BACKGROUND: &str = "This device restarted, so the background commands you had running have stopped. If your work was waiting on one of them, check what it got done and continue; otherwise there is nothing to do.";
 /// `cx restore --prepare`: told to each agent at work.
-const PAUSE: &str = "This device is about to restart. Bring your work to a safe checkpoint within the next few minutes: save what matters to files, let what is nearly done finish and stop the other background commands and subagents, say in a line where you stopped and what comes next, then end your turn. After the restart this conversation is resumed and you are told to continue.";
+const PAUSE: &str = "This device is about to restart. Bring your work to a safe checkpoint within the next few minutes: save what matters to files, let what is nearly done finish and stop the other background commands and subagents, say in a line where you stopped and what comes next, then end your turn. This conversation can be opened again after the restart.";
 /// `cx restore --cancel`: told to each agent `--prepare` stopped.
 const UNPAUSE: &str = "The restart is not happening now. Continue where you stopped.";
 
@@ -59,9 +55,6 @@ struct Saved {
     /// `SOCKET:%N`, as `--detach` records name their owner.
     pane: Option<String>,
     owned: Option<crate::agent_control::Owned>,
-    /// An idle Claude with background commands running.
-    #[serde(default)]
-    background: bool,
     /// `cx restore --prepare` asked it to stop for the restart.
     #[serde(default)]
     paused: bool,
@@ -88,7 +81,7 @@ struct Back {
     at: u64,
     boot_id: String,
     terminal: Option<TerminalIdentity>,
-    /// It was told to continue: if it ends at once, it still has to be.
+    /// It was at work before the restart: if it ends at once, the list still says so.
     working: bool,
 }
 impl Saved {
@@ -112,7 +105,7 @@ pub struct Lost {
     pub directory: String,
     #[serde(default)]
     pub container: Option<String>,
-    /// It was at work (an agent mid-turn): restored, it is told to continue.
+    /// It was at work (an agent mid-turn) and stops where it was: the list says so.
     #[serde(default)]
     pub working: bool,
     /// The program a shell ran, by name.
@@ -260,7 +253,7 @@ fn roll(root: &Path) -> Result<()> {
 fn lose(root: &Path, id: &str, dir: &Path, mut saved: Saved, alone: bool) -> Result<()> {
     let back = saved.back.take();
     if back.is_some() || saved.ended.take().is_some() {
-        // Told to continue a moment ago: it still has to be.
+        // Restored a moment ago, and not at work since: it still stands where it was.
         saved.paused |= back.as_ref().is_some_and(|b| b.working);
         saved.failed_at = back.filter(|_| alone).map(|b| b.at);
         put(dir, "session.json", &serde_json::to_vec(&saved)?)?;
@@ -439,8 +432,7 @@ fn save(root: &Path, captured: &mut BTreeMap<String, u64>) -> Result<usize> {
                 .is_some_and(|o| o.logged && o.session.conversation.as_ref() == Some(c))
                 || logged(&session.provider, c)
         });
-        let background = in_background(s);
-        let begun = background || s.activity.as_deref() == Some("running");
+        let begun = in_background(s) || s.activity.as_deref() == Some("running");
         // An age changes on every look; the rest is written when it changes.
         let last_output = at.saturating_sub(s.idle_seconds.unwrap_or(0));
         session.idle_seconds = None;
@@ -462,7 +454,6 @@ fn save(root: &Path, captured: &mut BTreeMap<String, u64>) -> Result<usize> {
             yolo,
             launched_in: launched.directory,
             in_container: launched.in_container,
-            background,
             paused: paused.contains_key(&s.id),
             logged,
             unread,
@@ -759,14 +750,6 @@ fn at_work(l: &Saved) -> bool {
     l.session.provider != "shell"
         && (l.paused || matches!(l.session.activity.as_deref(), Some("running" | "waiting")))
 }
-/// What a restored agent is told, if anything.
-fn told(l: &Saved) -> Option<&'static str> {
-    if at_work(l) {
-        Some(CONTINUE)
-    } else {
-        l.background.then_some(LOST_BACKGROUND)
-    }
-}
 /// Drop these sessions from the list (every one when `ids` is empty), for `undo` to bring
 /// back within [`DISMISSED_FOR`]. How many.
 pub fn dismiss(ids: &[String]) -> Result<usize> {
@@ -853,7 +836,6 @@ pub fn restore(id: &str) -> Result<serde_json::Value> {
         _ => None,
     };
     let agent = crate::model::agent(&old.provider);
-    let mut prompt = None;
     if let (Some(c), Some(a)) = (&scope, agent) {
         request.directory = c.folder.clone();
         request.resume = a.resume_pick.is_some();
@@ -865,7 +847,6 @@ pub fn restore(id: &str) -> Result<serde_json::Value> {
                 request.resume = true;
                 request.resume_id = Some(id);
                 request.claude_account = account;
-                prompt = told(&saved);
                 if saved.unread {
                     note = Some(
                         "cx could not read its conversation at the end: this is the last it saw"
@@ -929,7 +910,6 @@ pub fn restore(id: &str) -> Result<serde_json::Value> {
         &crate::sessions::Relaunch {
             id,
             screen: screen.then_some(shown.as_path()),
-            prompt,
         },
     )
     .inspect_err(|_| {
@@ -963,7 +943,7 @@ pub fn restore(id: &str) -> Result<serde_json::Value> {
             working: at_work(&saved),
         });
         put(&live, "session.json", &serde_json::to_vec(&again)?)?;
-        // Told already: the mark of `--prepare` is spent.
+        // Restored: the mark of `--prepare` is spent.
         let mut paused = paused_list(&root);
         if paused.remove(id).is_some() {
             put(&root, "paused", &serde_json::to_vec(&paused)?)?;
@@ -1180,7 +1160,7 @@ pub fn prepare(timeout: u64) -> Result<()> {
             "idle, but its background commands end with the restart"
         } else {
             match s.activity.as_deref() {
-                Some("waiting") => "waits for your answer; restored, it asks again",
+                Some("waiting") => "waits for your answer; the restart drops its question",
                 Some("idle") => continue,
                 _ => "cx can't tell whether it is at work; look at it first",
             }
@@ -1190,8 +1170,7 @@ pub fn prepare(timeout: u64) -> Result<()> {
     }
     anyhow::ensure!(
         working.is_empty(),
-        "still at work: {}. Restarting now cuts them off mid-turn; restored, they are told to \
-         check their work and continue. `cx restore --cancel` lets the others go on",
+        "still at work: {}. Restarting now cuts them off mid-turn. `cx restore --cancel` lets the others go on",
         working.join(", ")
     );
     println!(

@@ -1056,11 +1056,16 @@ pub(super) struct Screen {
     keyboard: super::keyboard::Enhancement,
 }
 impl Screen {
-    fn new() -> Result<Self> {
-        terminal::enable_raw_mode()?;
-        if let Err(e) = execute!(io::stdout(), EnterAlternateScreen) {
-            let _ = terminal::disable_raw_mode();
-            return Err(e.into());
+    /// `opening` has the terminal in raw mode on the alternate screen already.
+    fn new(opening: Option<super::opening::Opening>) -> Result<Self> {
+        if let Some(opening) = opening {
+            opening.hand_over();
+        } else {
+            terminal::enable_raw_mode()?;
+            if let Err(e) = execute!(io::stdout(), EnterAlternateScreen) {
+                let _ = terminal::disable_raw_mode();
+                return Err(e.into());
+            }
         }
         let (writer, frames) = frame_writer();
         let terminal = match Terminal::new(FrameBackend(CrosstermBackend::new(writer))) {
@@ -1071,13 +1076,16 @@ impl Screen {
                 return Err(e.into());
             }
         };
-        // (Asked before the input thread starts reading: crossterm reads the answer. A
-        // terminal without the protocol answers its DA1 only, at once.)
+        // The startup query asked. Only where it didn't run, or on a slow link it gave up
+        // on, crossterm asks (up to 2 s), before the input thread starts reading.
         let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
         let keyboard = super::keyboard::Enhancement {
             supported: tty
                 && super::keyboard::wanted(&|k| std::env::var(k).ok())
-                && terminal::supports_keyboard_enhancement().unwrap_or(false),
+                && super::keyboard::known(super::caps::keyboard_reply(), &|k| {
+                    std::env::var(k).ok()
+                })
+                .unwrap_or_else(|| terminal::supports_keyboard_enhancement().unwrap_or(false)),
             pushed: false,
         };
         let mut screen = Self {
@@ -1942,8 +1950,11 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
     ] {
         signal_hook::flag::register(sig, stopping.clone())?;
     }
+    // First, before any question to the terminal or read from disk.
+    let opening = super::opening::Opening::show();
+    store::warm();
     // Detect terminal capabilities (incl. the bounded OSC 11 background query)
-    // before any thread or raw mode touches the terminal.
+    // before any thread reads the terminal.
     let _ = super::caps::caps();
     let devices = store::devices()?;
     anyhow::ensure!(!devices.is_empty(), "No local device available");
@@ -2059,7 +2070,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
         app.check_providers(d);
         app.send(d, Operation::TransferJobs);
     }
-    let mut screen = Screen::new().context("open terminal workspace")?;
+    let mut screen = Screen::new(opening).context("open terminal workspace")?;
     start_input(wake_tx)?;
     let mut prewarmed: Option<usize> = None;
     spawn_exit_watchdog(stopping.clone());

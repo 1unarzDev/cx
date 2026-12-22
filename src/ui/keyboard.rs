@@ -27,6 +27,33 @@ pub(super) fn wanted(env: &dyn Fn(&str) -> Option<String>) -> bool {
     !env("TERM").is_some_and(|t| t == "dumb" || t == "linux")
 }
 
+/// What the startup query found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reply {
+    /// It did not run (`CX_THEME` set, say).
+    Unasked,
+    /// The terminal did not answer in time.
+    Late,
+    Has(bool),
+}
+/// Whether the terminal has the protocol; None: worth a wait to ask it again. One that
+/// answers late here is busy, not without it, so it goes by name: waiting for it kept
+/// the screen blank for up to 2 s (12-21).
+pub(super) fn known(reply: Reply, env: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
+    match reply {
+        Reply::Has(has) => Some(has),
+        Reply::Unasked => None,
+        Reply::Late => {
+            let term = env("TERM").unwrap_or_default();
+            let named = ["foot", "xterm-kitty", "xterm-ghostty"]
+                .iter()
+                .any(|t| term.starts_with(t));
+            let remote = env("SSH_CONNECTION").is_some() || env("SSH_TTY").is_some();
+            (named || !remote).then_some(named)
+        }
+    }
+}
+
 /// The terminal's keyboard state as cx set it: whether it has the protocol, and whether
 /// cx's flags are on its stack now.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -55,17 +82,51 @@ impl Enhancement {
     }
 }
 
+/// How long [`settle`] waits for a terminal that answers late.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Just after the pop, with cx's input thread parked: the keys the terminal encoded
 /// before it took the pop (a release a moment after Enter, say) are read and dropped
 /// here, so none reaches the attach that reads the terminal next as an escape code it
-/// would print. One round trip: a query the terminal answers after the pop (crossterm
-/// keeps the events read meanwhile, which are then drained).
+/// would print. One round trip: a query the terminal answers after the pop. Read here,
+/// not by crossterm, whose fixed 2 s held up every attach and exit on a busy terminal.
 pub(super) fn settle() {
-    let _ = crossterm::terminal::supports_keyboard_enhancement();
-    while crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false) {
-        if crossterm::event::read().is_err() {
+    use std::io::Write;
+    let drain = || {
+        while crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false) {
+            if crossterm::event::read().is_err() {
+                break;
+            }
+        }
+    };
+    drain();
+    let mut out = std::io::stdout();
+    if out
+        .write_all(b"\x1b[?u\x1b[c")
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        return;
+    }
+    let deadline = std::time::Instant::now() + SETTLE;
+    let mut reply = Vec::new();
+    while crate::terminal_preview::da1_replies(&reply).is_empty() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut pfd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if left.is_zero() || unsafe { libc::poll(&mut pfd, 1, left.as_millis().max(1) as i32) } <= 0
+        {
             break;
         }
+        let mut chunk = [0u8; 256];
+        let n = unsafe { libc::read(0, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n <= 0 {
+            break;
+        }
+        reply.extend_from_slice(&chunk[..n as usize]);
     }
 }
 
@@ -122,6 +183,24 @@ mod tests {
             kind,
             state: KeyEventState::NONE,
         }
+    }
+
+    #[test]
+    fn a_late_terminal_goes_by_name_and_only_a_remote_one_is_asked_again() {
+        let ask = |reply, vars: &[(&str, &str)]| {
+            known(reply, &|k| {
+                vars.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        let ssh = ("SSH_CONNECTION", "a");
+        assert_eq!(ask(Reply::Has(false), &[("TERM", "foot")]), Some(false));
+        assert_eq!(ask(Reply::Has(true), &[]), Some(true));
+        assert_eq!(ask(Reply::Unasked, &[("TERM", "foot")]), None);
+        assert_eq!(ask(Reply::Late, &[("TERM", "foot"), ssh]), Some(true));
+        assert_eq!(ask(Reply::Late, &[("TERM", "xterm-256color")]), Some(false));
+        assert_eq!(ask(Reply::Late, &[("TERM", "xterm-256color"), ssh]), None);
     }
 
     #[test]

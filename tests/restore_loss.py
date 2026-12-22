@@ -75,12 +75,12 @@ try:
     check('and it failed', until(lambda: claude not in sessions(), 12), sessions())
     cx('restore', '--save')
     l = lost()
-    check('an agent that failed to start is offered again, still to continue',
+    check('an agent that failed to start is offered again, still as at work',
           l.get(claude, {}).get('working') is True, (code, out, l))
     (home / 'broken').unlink()
     code, out = restore(claude)
     check('and then resumes its conversation', code == 0 and f'--resume\n{CONV}\n' in argv()
-          and 'continue where you stopped' in argv(), (out, argv()))
+          and 'restarted' not in argv(), (out, argv()))
     # Down again before anything was saved.
     tm('kill-server')
     until(lambda: not tm('list-sessions'), 5)
@@ -124,7 +124,7 @@ try:
     until(lambda: sessions()[claude]['activity'] == 'idle')
     restart()
     l = lost()
-    check('woken after it stopped, it is still told to continue', l[claude]['working'] is True, l)
+    check('woken after it stopped, it is still shown as at work', l[claude]['working'] is True, l)
     restore(sh)
     check('a conversation under another folder is found', f'--resume\n{LOST}\n' in argv()
           and f'in {proj}\n' in argv(), argv())

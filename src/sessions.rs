@@ -4351,8 +4351,6 @@ pub(crate) struct Relaunch<'a> {
     pub id: &'a str,
     /// What its terminal showed, printed before the shell starts; removed once shown.
     pub screen: Option<&'a std::path::Path>,
-    /// The agent's first prompt.
-    pub prompt: Option<&'a str>,
 }
 pub(crate) fn relaunch(
     request: &CreateSession,
@@ -4410,9 +4408,6 @@ fn create_with_permissions(
         request.model.as_deref(),
         request.effort.as_deref(),
     )?);
-    if let Some(prompt) = again.and_then(|a| a.prompt) {
-        agent_command.push_str(&format!(" {}", quote(prompt)));
-    }
     if request.key.is_empty() || request.key.len() > 1024 {
         bail!("creation key must be 1–1024 bytes");
     }

@@ -36,14 +36,14 @@ try:
     check('in its folder', now[sh]['directory'] == str(work / 'deep'), now[sh]['directory'])
     argv = (home / 'argv').read_text().split('--\n')[-2]
     check('the agent resumes its exact conversation', f'--resume\n{CONV}\n' in argv, argv)
-    check('and is told to continue', 'continue where you stopped' in argv, argv)
+    check('and is told nothing', 'restarted' not in argv, argv)
     check('with its name', now[claude]['name'] == 'worker-a', now[claude])
     r = cx('send', 'worker-a', 'AFTER')
     check('its starter still drives it by name', r.returncode == 0 and until(lambda: 'GOT AFTER' in screen(claude)),
           r.stdout + r.stderr + screen(claude))
     # Stopped on purpose: not offered.
     cx('kill', sh, '-y')
-    # Brought to a checkpoint first: idle by then, and still told to continue.
+    # Brought to a checkpoint first: idle by then, and still shown as at work.
     tm('send-keys', '-t', f'={claude}:', 'busy again', 'Enter')
     until(lambda: sessions()[claude]['activity'] == 'running')
     r = cx('restore', '--prepare', '--timeout', '30')
@@ -61,7 +61,7 @@ try:
     check('and still offered as at work', lost()[claude]['working'] is True, lost())
     cx('restore', '--all')
     argv = (home / 'argv').read_text().split('--\n')[-2]
-    check('and told to continue', 'continue where you stopped' in argv, argv)
+    check('and told nothing', CONV in argv and 'restarted' not in argv, argv)
     # Idle, its background command running.
     until(lambda: (sessions().get(claude) or {}).get('conversation') == CONV)
     tm('send-keys', '-t', f'={claude}:', 'serve', 'Enter')
@@ -70,7 +70,7 @@ try:
     restart()
     cx('restore', '--all')
     argv = (home / 'argv').read_text().split('--\n')[-2]
-    check('an idle one is told its background commands stopped', 'background commands you had running' in argv, argv)
+    check('nor is an idle one', CONV in argv and 'restarted' not in argv, argv)
     until(lambda: (sessions().get(claude) or {}).get('conversation') == CONV)
     restart()
     check('a stopped session is not offered', set(lost()) == {claude}, lost())

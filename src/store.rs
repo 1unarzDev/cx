@@ -164,6 +164,24 @@ fn private_state_name(name: &str) -> Result<()> {
     );
     Ok(())
 }
+/// Read what a viewer reads before its first frame, all at once and off its thread: one
+/// after another, each waits its turn on a busy disk (about 25 reads, 12-21).
+pub fn warm() {
+    for name in [
+        "devices.json",
+        "device-policies.json",
+        "ui-sessions.json",
+        "ui-navigation.json",
+        "session-pins.json",
+        "edges.json",
+        "routes.json",
+        "addresses.json",
+    ] {
+        std::thread::spawn(move || {
+            let _ = read_private(&state_dir().join(name), 16 * 1024 * 1024);
+        });
+    }
+}
 pub fn read_state<T: serde::de::DeserializeOwned>(name: &str, limit: u64) -> Result<Option<T>> {
     read_state_at(&state_dir(), name, limit)
 }

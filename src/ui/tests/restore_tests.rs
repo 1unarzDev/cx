@@ -83,7 +83,7 @@ fn it_shows_what_waits_and_esc_leaves_it_for_later() {
         "Restore sessions",
         "3 sessions ended by a restart",
         "Orca lights",
-        "was working, will continue",
+        "was working",
         "was running journalctl",
         "Paper",
         "laptop",

@@ -108,7 +108,7 @@ cx keeps what each managed session needs to come back (every 30 s, in `restore/`
 | `cx restore --cancel` | No restart after all: the agents `--prepare` stopped are told to go on |
 | `cx restore --save` | Saves now |
 
-- **Claude and Codex** resume their exact conversation, in the permission mode they had. One that was mid-turn, on a question, or stopped by `--prepare` is told that the device restarted, to check its work, and to continue; an idle one with background commands running is told that they stopped; any other just opens.
+- **Claude and Codex** resume their exact conversation, in the permission mode they had. cx types nothing into it: one that was mid-turn stands where it stopped until you write to it (the list says `was working`).
 - **Shells** open in the folder they were in, under up to 1 MiB of their old scrollback with its colours. The command that was running is named there and not run again; your shell's own history has it.
 - **Containers:** the same container (by its full id) is started again. An agent that cx started inside it opens its own list of past conversations, because cx cannot tell which one it ran.
 - Antigravity and opencode open their own list of conversations, or a new one with a note. Split panes come back as one.

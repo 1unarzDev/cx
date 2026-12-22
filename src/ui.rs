@@ -50,6 +50,7 @@ mod keys;
 #[cfg(test)]
 mod lab;
 mod launch;
+mod opening;
 mod restore_view;
 use launch::PendingLaunch;
 mod motion;

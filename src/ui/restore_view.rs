@@ -460,7 +460,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 said.push_str(&format!(" · in {c}"));
             }
             if l.working {
-                said.push_str(" · was working, will continue");
+                said.push_str(" · was working");
             } else if let Some(c) = &l.command {
                 said.push_str(&format!(" · was running {c}"));
             }

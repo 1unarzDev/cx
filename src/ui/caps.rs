@@ -317,6 +317,11 @@ fn query_osc11(limit: Duration) -> Option<Background> {
     // through passthrough to the terminal outside it): see `terminal_preview::probe_query`.
     let (graphics, da1_wanted, tmux) = crate::terminal_preview::probe_query();
     let mut query = b"\x1b]11;?\x07".to_vec();
+    // The keyboard protocol in the same round trip: a second question was a second wait.
+    let keyboard = super::keyboard::wanted(&|k| std::env::var(k).ok());
+    if keyboard {
+        query.extend_from_slice(b"\x1b[?u");
+    }
     query.extend_from_slice(&graphics);
     if std::io::Write::write_all(&mut tty, &query).is_ok() {
         let mut chunk = [0u8; 256];
@@ -356,6 +361,9 @@ fn query_osc11(limit: Duration) -> Option<Background> {
         libc::tcsetattr(fd, libc::TCSANOW, &saved);
     }
     crate::terminal_preview::note_probe(&reply, tmux);
+    if keyboard {
+        let _ = KEYBOARD.set(keyboard_answer(&reply, answered));
+    }
     if !answered {
         // (No reply within the limit: at least that slow.)
         let ms = limit.as_millis().min(u128::from(u32::MAX - 2)) as u32 + 1;
@@ -365,6 +373,31 @@ fn query_osc11(limit: Duration) -> Option<Background> {
         }
     }
     osc11_reply_background(&reply)
+}
+
+static KEYBOARD: OnceLock<super::keyboard::Reply> = OnceLock::new();
+/// What the startup query heard about the kitty keyboard protocol.
+pub(super) fn keyboard_reply() -> super::keyboard::Reply {
+    KEYBOARD
+        .get()
+        .copied()
+        .unwrap_or(super::keyboard::Reply::Unasked)
+}
+/// `ESC [ ? flags u`: the terminal has the protocol. Answered without it: it does not.
+fn keyboard_answer(reply: &[u8], answered: bool) -> super::keyboard::Reply {
+    use super::keyboard::Reply;
+    let has = reply
+        .split(|&b| b == 0x1b)
+        .filter_map(|r| r.strip_prefix(b"[?"))
+        .any(|r| {
+            let digits = r.iter().take_while(|b| b.is_ascii_digit()).count();
+            digits > 0 && r.get(digits) == Some(&b'u')
+        });
+    match (has, answered) {
+        (true, _) => Reply::Has(true),
+        (false, true) => Reply::Has(false),
+        (false, false) => Reply::Late,
+    }
 }
 
 /// The terminal's round trip as the startup query measured it (u32::MAX: unknown).
@@ -395,7 +428,7 @@ enum Fit {
 }
 
 /// Whether `b` is (the start of) one of the replies the startup probe asks for:
-/// OSC 11, kitty graphics, XTVERSION, `CSI 16 t` and DA1 (the last two only reach
+/// OSC 11, kitty graphics, XTVERSION, `CSI 16 t`, `CSI ? u` and DA1 (the last three only reach
 /// the event loop as keys when the terminal's write was split after its ESC).
 fn reply_fit(b: &[u8]) -> Fit {
     const ST: u8 = b'\\';
@@ -412,7 +445,7 @@ fn reply_fit(b: &[u8]) -> Fit {
         (b"\x1b_G", text, b"\x1b"),
         (b"\x1bP>|", text, b"\x1b"),
         (b"\x1b[6;", num, b"t"),
-        (b"\x1b[?", num, b"c"),
+        (b"\x1b[?", num, b"cu"),
     ];
     let mut best = Fit::No;
     for (intro, body, ends) in forms {
@@ -739,6 +772,16 @@ mod tests {
         detect_with(pairs, &NoProbe)
     }
     const UTF8: (&str, &str) = ("LANG", "en_US.UTF-8");
+
+    #[test]
+    fn the_keyboard_answer_is_read_from_the_one_startup_reply() {
+        use super::super::keyboard::Reply;
+        let foot = b"\x1b]11;rgb:1111/1111/1111\x07\x1b[?0u\x1b[6;20;10t\x1b[?62;4;22c";
+        assert_eq!(keyboard_answer(foot, true), Reply::Has(true));
+        assert_eq!(keyboard_answer(b"\x1b[?62;c", true), Reply::Has(false));
+        assert_eq!(keyboard_answer(b"", false), Reply::Late);
+        assert_eq!(keyboard_answer(b"\x1b[?0u", false), Reply::Has(true));
+    }
 
     #[test]
     fn color_depth_matrix() {

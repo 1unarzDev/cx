@@ -83,7 +83,7 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "undo", "device"])]
         save: bool,
         /// Before a restart: ask every agent at work here to stop at a checkpoint, wait
-        /// until they have, and save. Restored, they are told to continue.
+        /// until they have, and save.
         #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "undo", "device", "save"])]
         prepare: bool,
         /// How long `--prepare` waits, in seconds.

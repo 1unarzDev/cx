@@ -7,9 +7,12 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 Restart a device and get its sessions back: all of them, some, or none.
 
 ### Features
-- **Sessions a restart ended can be restored.** Open cx after the restart and a list shows what was running on each device: Enter restores one, `a` all, `x` dismisses one, `X` all, `u` undoes a dismissal, Esc leaves them for later (`Z` brings the list back). Nothing starts by itself. A Claude or Codex session resumes its exact conversation; one that was mid-turn is told of the restart, to check its work, and to continue. A shell opens in its folder under its old scrollback, and names the command it was running without running it again. Sessions keep their ids, names and pins, so `cx send` and answers from outside still reach them.
+- **Sessions a restart ended can be restored.** Open cx after the restart and a list shows what was running on each device: Enter restores one, `a` all, `x` dismisses one, `X` all, `u` undoes a dismissal, Esc leaves them for later (`Z` brings the list back). Nothing starts by itself. A Claude or Codex session resumes its exact conversation and waits for you: cx types nothing into it, and the list says which ones were working. A shell opens in its folder under its old scrollback, and names the command it was running without running it again. Sessions keep their ids, names and pins, so `cx send` and answers from outside still reach them.
 - **`cx restore`** does the same from a terminal (`--all`, `--dismiss`, `--undo`, `-d DEVICE`). Dismissed sessions can be brought back for 30 days.
 - **`cx restore --prepare`** before a restart asks every agent at work to reach a checkpoint and stop, waits, saves, and says when the device is ready to restart, naming what else the restart ends (background commands, what shells run). `--cancel` lets them go on if you change your mind.
+
+### Fixes
+- **`cx` shows itself as soon as you press Enter.** It used to ask the terminal two questions and read its files with the shell's screen still up: a terminal that answered late held it for up to 2 s, a busy disk for longer. Now its name is there first, both questions go in one round trip of at most 100 ms, and the files are read together. Entering a session and quitting no longer wait 2 s on such a terminal either.
 
 ### Changes
 - cx saves what a restore needs every 30 s, in a small process under its tmux server. A power cut loses at most that much of a shell's scrollback.

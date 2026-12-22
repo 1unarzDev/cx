@@ -163,7 +163,7 @@ def twice():
     tm('kill-server')
     until(lambda: not tm('list-sessions'), 5)
     l = lost().get(c, {})
-    check('down again before its turn began: still told to continue', l.get('working') is True, l)
+    check('down again before its turn began: still shown as at work', l.get('working') is True, l)
     check('a restart is not a failed restore', not l.get('failed_at'), l)
     # Its turn began, and ended: nothing is left to continue.
     cx('restore', '--all')
@@ -174,7 +174,7 @@ def twice():
     say(c, 'about to restart')
     until(lambda: sessions()[c]['activity'] == 'idle')
     restart()
-    check('one that had its turn is not told again', lost()[c]['working'] is False, lost())
+    check('one that had its turn is not shown as at work', lost()[c]['working'] is False, lost())
 
 
 def undo():

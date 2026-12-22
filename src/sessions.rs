@@ -6486,8 +6486,10 @@ for arg do
     last=$arg
 done
 printf '%s\n' "$op" >> "$HOME/tmux-ops"
-server=42
-[ "$CX_INVENTORY_CASE" = distinct ] && [ "$managed" = 0 ] && server=43
+# Past the kernel's largest pid (4194304): a real process with this pid that ended while
+# the list was read would make cx drop the row, as it should for a server that changed.
+server=99999942
+[ "$CX_INVENTORY_CASE" = distinct ] && [ "$managed" = 0 ] && server=99999943
 [ "$CX_INVENTORY_CASE" = identity ] && server=$CX_INVENTORY_PID
 [ "$CX_INVENTORY_CASE" = checked ] && server=$CX_INVENTORY_PID
 pane=${CX_INVENTORY_PANE:-$CX_INVENTORY_PID}

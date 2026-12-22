@@ -143,6 +143,7 @@ CORE=(
     "capture_matrix|pyte pillow|--self-test"
     "files_bench|pyte|--self-test"
     "agent_control@cycle||BIN --cycle"
+    "agent_control@compact||BIN --compact"
 )
 SSH=(
     "jump_routes_cli|sshd hostids|BIN"

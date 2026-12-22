@@ -519,7 +519,9 @@ def run():
         clear_box(a)
     # A 2000-char line goes in one request, not as a paste, yet Claude collapses it (one big
     # read): a lone `[Pasted text #N]` is cx's then too (R1).
-    collapsed = lambda: until(lambda: '[Pasted text' in tm('capture-pane', '-p', '-t', ts), 15) and time.sleep(0.3)
+    # In the box: an earlier prompt's may still show above it, and a wheel sent on that one
+    # came before cx's text on a slow machine.
+    collapsed = lambda: until(lambda: input_row(a, ts).startswith('[Pasted text'), 15) and time.sleep(0.3)
     for name, keys in (('W4: a wheel after a collapsed 2000-char line', WHEEL),
                        ('W5: focus-in after a collapsed 2000-char line', '\x1b[I')):
         text = single(2000, name[:2])

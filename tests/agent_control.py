@@ -24,6 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 ARGS = [a for a in sys.argv[1:]]
 SSH = '--ssh' in ARGS
 CYCLE = '--cycle' in ARGS  # only the context cycles and hand-overs (local_cycles)
+COMPACT = '--compact' in ARGS  # only compact and resume while subagents run (local_compact)
 HELPER = ARGS[ARGS.index('--helper') + 1] if '--helper' in ARGS else None
 POS = [a for i, a in enumerate(ARGS) if not a.startswith('--') and (i == 0 or ARGS[i - 1] != '--helper')]
 CX = pathlib.Path(POS[0] if POS else ROOT / 'target/debug/cx').resolve()
@@ -571,7 +572,8 @@ def local():
         check(f'{marker} never typed anywhere', nowhere(marker))
 
 
-def local_cycles():
+def ready_to_cycle():
+    """An idle Claude with a conversation, its pane logged."""
     handoff = tmp / 'handoff.md'
     handoff.write_text('# task\ndo the thing\n')
     cid = detach('claude', '--detach', '-n', 'cw', '--handoff', str(handoff))['id']
@@ -579,7 +581,17 @@ def local_cycles():
           and until(lambda: (session(cid) or {}).get('activity') == 'idle'
                     and (session(cid) or {}).get('conversation')), str(session(cid)))
     pipe_all()
+    return cid
+
+
+def local_compact():
+    cid = ready_to_cycle()
     compact_on_agents(cid)
+    cx('kill', cid, '--yes')
+
+
+def local_cycles():
+    cid = ready_to_cycle()
     self_clear(cid)
     replace_after_draft(cid)
     replace_with_background()
@@ -1426,6 +1438,8 @@ try:
             remote()
     elif CYCLE:
         local_cycles()
+    elif COMPACT:
+        local_compact()
     else:
         local()
 finally:

@@ -2540,6 +2540,10 @@ desc = "Choose an application"
             ("/", "find; the palette stays Ctrl+P"),
             ("K", "preview seek up (with J); secrets are on the hub"),
             (
+                "Z",
+                "zoxide's jump; the restore list opens by itself and from the hub",
+            ),
+            (
                 "H",
                 "the hub, the same verb (yazi's history back is Alt+Left)",
             ),

@@ -1475,11 +1475,18 @@ fn local_shell_with_resume(
             .context("container process identity unavailable")?,
         native_id: None,
     };
+    // A session restored after a restart runs under the id it had: the record left is of
+    // its terminal before, which is gone (the host starts one per id, under a lock).
+    let record = process_record(id)?;
+    match fs::remove_file(&record) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(process_record(id)?)?;
+        .open(&record)?;
     file.write_all(&serde_json::to_vec(&identity)?)?;
     file.sync_all()?;
     let folder = crate::files::decode_path(folder)?;

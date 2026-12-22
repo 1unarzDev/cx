@@ -13,6 +13,8 @@ Restart a device and get its sessions back: all of them, some, or none. This pub
 
 ### Fixes
 - **`cx` shows itself as soon as you press Enter.** It used to ask the terminal two questions and read its files with the shell's screen still up: a terminal that answered late held it for up to 2 s, a busy disk for longer. Now its name is there first, both questions go in one round trip of at most 100 ms, and the files are read together. Entering a session and quitting no longer wait 2 s on such a terminal either.
+- On tmux 3.4 (Ubuntu 24.04), an agent stopped soon after it started could leave `no such window` over the next session you attached to.
+- An agent that ended but that tmux had not collected yet no longer counts as running, which refused to resume or restore its conversation.
 
 ### Changes
 - cx saves what a restore needs every 30 s, in a small process under its tmux server. A power cut loses at most that much of a shell's scrollback.

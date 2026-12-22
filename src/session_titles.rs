@@ -122,6 +122,11 @@ fn process_start(pid: u32) -> Option<u64> {
         return None;
     }
     let raw = fs::read_to_string(path.join("stat")).ok()?;
+    // Ended, but its parent has not collected it yet (tmux 3.4 can miss that): not live.
+    let state = raw.get(raw.rfind(')')? + 2..)?.chars().next()?;
+    if matches!(state, 'Z' | 'X' | 'x') {
+        return None;
+    }
     start_ticks(&raw)
 }
 
@@ -1043,6 +1048,24 @@ mod tests {
         );
         assert!(title("\x1b]52;c;secret\x07").is_none());
         assert_eq!(title(&"界".repeat(150)).unwrap().chars().count(), 97);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ended_process_nobody_collected_is_not_live() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        assert!(process_start(child.id()).is_some());
+        child.kill().unwrap();
+        let stat = format!("/proc/{}/stat", child.id());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !fs::read_to_string(&stat).unwrap().contains(") Z") {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(process_start(child.id()), None);
+        child.wait().unwrap();
     }
     #[cfg(target_os = "linux")]
     #[test]

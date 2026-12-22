@@ -4490,7 +4490,18 @@ fn create_with_permissions(
     let mut exists = tmux(true)?;
     exists.args(["has-session", "-t", &format!("={name}")]);
     let permissions_file = root.join(format!("{name}.permissions"));
-    if exists.output()?.status.success() {
+    let mut running = exists.output()?.status.success();
+    if running && again.is_some() {
+        // Only its dead pane is left (a failed launch held for its message, or an exit
+        // tmux 3.4 has not collected yet, see REAP_NUDGES): it makes way.
+        let id = field(true, &name, "#{session_id}")?;
+        if snapshot(true)?.iter().any(|s| s.id == id && s.ended()) {
+            let mut kill = tmux(true)?;
+            kill.args(["kill-session", "-t", &id]);
+            running = !kill.output()?.status.success();
+        }
+    }
+    if running {
         anyhow::ensure!(again.is_none(), "{name} is already running");
         let previous = match fs::read_to_string(&permissions_file) {
             Ok(value) => value,
@@ -4711,9 +4722,10 @@ fn create_with_permissions(
         // provider gone since Info's probe, a broken shell setup) keeps its pane, saying so with
         // its status (tmux may drop a dying pane's last output), for STARTUP_GRACE; then
         // tmux removes it. A program still running by then ends as usual. (`##` defers
-        // the format to the timer.) Only a launch failure is held (126: not executable,
-        // 127: not found): an agent quit early with another status ends its pane at
-        // once, so the viewer returns to cx.
+        // the format to the timer; `-q`: a session stopped before it is no error, which
+        // tmux 3.4 showed over the next session attached.) Only a launch failure is held
+        // (126: not executable, 127: not found): an agent quit early with another status
+        // ends its pane at once, so the viewer returns to cx.
         let window = format!("={name}:work");
         c.args([";", "set-option", "-w", "-t", &window, "remain-on-exit", "failed"])
             .args([";", "set-option", "-w", "-t", &window, "remain-on-exit-format"])
@@ -4722,7 +4734,7 @@ fn create_with_permissions(
             .arg(LAUNCH_FAILURE_ONLY)
             .args([";", "run-shell", "-b", "-d", STARTUP_GRACE, "-C"])
             .arg(format!(
-                "if-shell -F -t {window} '##{{pane_dead}}' 'kill-session -t ={name}' 'set-option -w -t {window} remain-on-exit off'"
+                "if-shell -F -t {window} '##{{pane_dead}}' 'kill-session -t ={name}' 'set-option -q -w -t {window} remain-on-exit off'"
             ));
         // While held, tmux waits for the pane's exit status before deciding, and tmux 3.4
         // can miss that SIGCHLD: the quit agent stays a zombie and the viewer sits on a

@@ -87,6 +87,8 @@ base64="0.22"
     (harness/'src/main.rs').write_text(modules + r'''
 // store's folder names go through files; this probe never decodes one.
 mod files{pub fn decode_path(p:&str)->anyhow::Result<std::path::PathBuf>{Ok(p.into())}}
+// store's pins name a session by its runtime; this probe pins nothing.
+mod succession{pub fn runtime_key(s:&crate::model::Session)->String{s.id.clone()}}
 use anyhow::{bail,Result};
 use std::{process::{Command,Stdio},os::unix::process::CommandExt,fs};
 fn self_exe()->Result<std::path::PathBuf>{Ok(std::env::current_exe()?)}
@@ -143,7 +145,8 @@ fn main()->Result<()> {
             except OSError: time.sleep(.02)
         # The harness builds into the source tree's target/ (never a target dir in the /tmp tmpfs).
         build = source/'target/enrollment-fixture'
-        subprocess.run([cargo,'build','--quiet','--offline','--manifest-path',str(harness/'Cargo.toml'),'--target-dir',str(build)],check=True,timeout=300,stderr=subprocess.PIPE)
+        built = subprocess.run([cargo,'build','--quiet','--offline','--manifest-path',str(harness/'Cargo.toml'),'--target-dir',str(build)],timeout=300,stderr=subprocess.PIPE,text=True)
+        assert built.returncode == 0, built.stderr[-4000:]
         probe = subprocess.Popen([str(build/'debug/cx-enrollment-fixture')],env=environment,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
         try:
             output, errors = probe.communicate(timeout=25)

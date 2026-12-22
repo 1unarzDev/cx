@@ -103,7 +103,8 @@ cx keeps what each managed session needs to come back (every 30 s, in `restore/`
 | `cx restore` (`-d DEVICE`, `--json`) | Lists them, with their ids |
 | `cx restore ID…`, `cx restore --all` | Starts them again under the same ids, names and pins |
 | `cx restore --dismiss ID…`, `cx restore --dismiss --all` | Drops them from the list; a Claude or Codex conversation itself is kept by its agent (`cx history`) |
-| `cx restore --prepare` (`--timeout S`, 900 by default) | Before a restart, on that device: asks each agent at work to reach a checkpoint and stop, waits, saves, and says when it is ready. Fails, naming them, when some are still at work |
+| `cx restore --undo`, `cx restore --undo ID…` | Puts the last dismissed (or these) back on the list; dismissed sessions are kept for 30 days |
+| `cx restore --prepare` (`--timeout S`, 900 by default) | Before a restart, on that device: asks each agent at work to reach a checkpoint and stop, waits, saves, and says when it is ready, naming what else the restart ends (background commands, what shells run). Fails, naming them, when some are still at work |
 | `cx restore --cancel` | No restart after all: the agents `--prepare` stopped are told to go on |
 | `cx restore --save` | Saves now |
 

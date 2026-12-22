@@ -78,6 +78,7 @@ CORE=(
     "cli_launch_pty|pyte|BIN"
     "agent_control||BIN"
     "agent_resume||BIN"
+    "restore||BIN"
     "agent_question||BIN"
     "resume_id||BIN"
     "agent_submit||BIN"

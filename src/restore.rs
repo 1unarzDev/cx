@@ -29,8 +29,14 @@ const EVERY: Duration = Duration::from_secs(30);
 const TOGETHER: u64 = 5;
 /// Bytes kept of a shell's history: its newest.
 const SCREEN_MAX: usize = 1024 * 1024;
-/// Told to an agent that was at work when the device went down.
-const CONTINUE: &str = "This device restarted while you were working, so whatever you had running (background commands, subagents, servers) has stopped. Check the state of your work first, then continue where you stopped.";
+/// Told to an agent that was at work when the device went down, or stopped for it.
+const CONTINUE: &str = "This device restarted, so whatever you had running (background commands, subagents, servers) has stopped. Check the state of your work first, then continue where you stopped. If you were waiting for an answer from me, ask again.";
+/// Told to an idle agent whose background commands went down with it.
+const LOST_BACKGROUND: &str = "This device restarted, so the background commands you had running have stopped. If your work was waiting on one of them, check what it got done and continue; otherwise there is nothing to do.";
+/// `cx restore --prepare`: told to each agent at work.
+const PAUSE: &str = "This device is about to restart. Bring your work to a safe checkpoint within the next few minutes: save what matters to files, let what is nearly done finish and stop the other background commands and subagents, say in a line where you stopped and what comes next, then end your turn. After the restart this conversation is resumed and you are told to continue.";
+/// `cx restore --cancel`: told to each agent `--prepare` stopped.
+const UNPAUSE: &str = "The restart is not happening now. Continue where you stopped.";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Saved {
@@ -47,6 +53,12 @@ struct Saved {
     /// `SOCKET:%N`, as `--detach` records name their owner.
     pane: Option<String>,
     owned: Option<crate::agent_control::Owned>,
+    /// An idle Claude with background commands running.
+    #[serde(default)]
+    background: bool,
+    /// `cx restore --prepare` asked it to stop for the restart.
+    #[serde(default)]
+    paused: bool,
     saved_at: u64,
     /// When the saver saw it gone while the server ran on.
     #[serde(default)]
@@ -219,6 +231,21 @@ fn save(root: &Path, captured: &mut BTreeMap<String, u64>) -> Result<usize> {
     let _lock = lock(root)?;
     roll(root)?;
     let at = now();
+    let mut paused = paused_list(root);
+    let before = paused.clone();
+    paused.retain(|id, stopped| {
+        let Some(s) = listed.iter().find(|s| s.id == *id) else {
+            return false;
+        };
+        // At work again after it stopped: someone took it on, the restart did not come.
+        let running = s.activity.as_deref() == Some("running");
+        let resumed = *stopped && running;
+        *stopped |= !running;
+        !resumed
+    });
+    if paused != before {
+        put(root, "paused", &serde_json::to_vec(&paused)?)?;
+    }
     let mut kept = std::collections::BTreeSet::new();
     for s in listed
         .iter()
@@ -258,6 +285,11 @@ fn save(root: &Path, captured: &mut BTreeMap<String, u64>) -> Result<usize> {
             yolo,
             launched_in,
             in_container,
+            background: s.provider == "claude"
+                && s.process
+                    .as_ref()
+                    .is_some_and(|p| crate::session_titles::claude_in_background(p.pid)),
+            paused: paused.contains_key(&s.id),
             saved_at: 0,
             ended: None,
         };
@@ -301,6 +333,13 @@ fn save(root: &Path, captured: &mut BTreeMap<String, u64>) -> Result<usize> {
     captured.retain(|id, _| kept.contains(id));
     put(root, "beat", at.to_string().as_bytes())?;
     Ok(kept.len())
+}
+/// The sessions `--prepare` asked to stop, and whether each was seen stopped since.
+fn paused_list(root: &Path) -> BTreeMap<String, bool> {
+    fs::read(root.join("paused"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 /// Terminal text with its colours (SGR) and no other control: printing it back can do
 /// nothing but draw.
@@ -408,8 +447,19 @@ fn describe(l: &Saved) -> Lost {
         saved_at: l.saved_at,
     }
 }
+/// An agent mid-turn (at work, or on a question its restart withdrew), or stopped by
+/// `--prepare`.
 fn at_work(l: &Saved) -> bool {
-    l.session.provider != "shell" && l.session.activity.as_deref() == Some("running")
+    l.session.provider != "shell"
+        && (l.paused || matches!(l.session.activity.as_deref(), Some("running" | "waiting")))
+}
+/// What a restored agent is told, if anything.
+fn told(l: &Saved) -> Option<&'static str> {
+    if at_work(l) {
+        Some(CONTINUE)
+    } else {
+        l.background.then_some(LOST_BACKGROUND)
+    }
 }
 /// Drop these sessions from the list (every one when `ids` is empty). How many.
 pub fn dismiss(ids: &[String]) -> Result<usize> {
@@ -466,7 +516,7 @@ pub fn restore(id: &str) -> Result<serde_json::Value> {
                 request.resume = true;
                 request.resume_id = Some(id);
                 request.claude_account = account;
-                prompt = at_work(&saved).then_some(CONTINUE);
+                prompt = told(&saved);
             }
             // cx can't name its conversation: the agent's own list, never a guess.
             None if a.resume_pick.is_some() && old.conversation.is_none() && a.id != "claude" => {
@@ -489,7 +539,7 @@ pub fn restore(id: &str) -> Result<serde_json::Value> {
         }
     }
     let shown = root.join("shown").join(id);
-    let screen = agent.is_none() && scope.is_none();
+    let screen = agent.is_none();
     if screen {
         let text = fs::read_to_string(dir.join("screen")).unwrap_or_default();
         put(&root.join("shown"), id, banner(&text, &saved).as_bytes())?;
@@ -520,6 +570,11 @@ pub fn restore(id: &str) -> Result<serde_json::Value> {
     let _ = crate::pins::move_pin(&key(old), &key(&session));
     if let Err(e) = hand_back(&root, &saved, &session) {
         note.get_or_insert(format!("its --detach record was not restored: {e:#}"));
+    }
+    // Told already: the mark of `--prepare` is spent.
+    let mut paused = paused_list(&root);
+    if paused.remove(id).is_some() {
+        let _ = put(&root, "paused", &serde_json::to_vec(&paused)?);
     }
     let _ = fs::remove_dir_all(&dir);
     Ok(serde_json::json!({"session": session, "note": note}))
@@ -595,6 +650,104 @@ fn hand_back(root: &Path, l: &Saved, s: &Session) -> Result<()> {
         });
         crate::agent_control::own_again(o, s, owner)?;
     }
+    Ok(())
+}
+
+/// `cx restore --prepare`: every agent at work here is asked to stop at a checkpoint;
+/// once they have (or `timeout` ran out), the sessions are saved. Says who still works.
+pub fn prepare(timeout: u64) -> Result<()> {
+    let root = root()?;
+    let own = std::env::var("CX_MANAGED_SESSION").ok();
+    let mut asked: BTreeMap<String, String> = BTreeMap::new();
+    let mut left: Vec<String> = Vec::new();
+    for s in crate::sessions::list()?
+        .iter()
+        .filter(|s| !s.external && s.successor.is_none())
+    {
+        let name = format!("{} ({})", s.name, s.provider);
+        let state = s.activity.as_deref();
+        if s.provider == "shell" {
+            if state == Some("running") {
+                println!("{name}: what it runs ends with the restart");
+            }
+        } else if own.as_deref() == Some(&s.id) {
+            println!("{name}: this session; not asked");
+        } else if state == Some("waiting") {
+            println!("{name}: waits for your answer; restored, it asks again");
+        } else if state == Some("running") {
+            set_paused(&root, &s.id, true)?;
+            match crate::agent_control::tell(s, PAUSE) {
+                Ok(()) => {
+                    println!("{name}: asked to stop at a checkpoint");
+                    asked.insert(s.id.clone(), name);
+                }
+                Err(e) => {
+                    set_paused(&root, &s.id, false)?;
+                    println!("{name}: not asked: {e:#}");
+                    left.push(name);
+                }
+            }
+        }
+    }
+    let start = std::time::Instant::now();
+    // Twice in a row: a turn's end and the next queued one look idle in between.
+    let mut stopped: BTreeMap<String, u32> = BTreeMap::new();
+    while !asked.is_empty() && start.elapsed() < Duration::from_secs(timeout) {
+        std::thread::sleep(Duration::from_secs(3));
+        let listed = crate::sessions::list()?;
+        asked.retain(|id, name| {
+            let running = listed
+                .iter()
+                .any(|s| s.id == *id && s.activity.as_deref() == Some("running"));
+            let seen = stopped.entry(id.clone()).or_default();
+            *seen = if running { 0 } else { *seen + 1 };
+            if *seen == 2 {
+                println!("{name}: stopped");
+            }
+            *seen < 2
+        });
+    }
+    left.extend(asked.into_values());
+    let n = save_now()?;
+    println!("saved {n} session{}", if n == 1 { "" } else { "s" });
+    anyhow::ensure!(
+        left.is_empty(),
+        "still at work: {}. Restarting now cuts them off mid-turn; restored, they are told to \
+         check their work and continue. `cx restore --cancel` lets the others go on",
+        left.join(", ")
+    );
+    println!(
+        "ready to restart: open cx afterwards to restore them (`cx restore --cancel` if you don't)"
+    );
+    Ok(())
+}
+fn set_paused(root: &Path, id: &str, on: bool) -> Result<()> {
+    let _lock = lock(root)?;
+    let mut paused = paused_list(root);
+    if on {
+        paused.insert(id.into(), false);
+    } else {
+        paused.remove(id);
+    }
+    put(root, "paused", &serde_json::to_vec(&paused)?)
+}
+/// `cx restore --cancel`: the agents `--prepare` stopped go on.
+pub fn cancel() -> Result<()> {
+    let root = root()?;
+    let listed = crate::sessions::list()?;
+    let mut failed = 0;
+    for id in paused_list(&root).into_keys() {
+        if let Some(s) = listed.iter().find(|s| s.id == id) {
+            if let Err(e) = crate::agent_control::tell(s, UNPAUSE) {
+                failed += 1;
+                eprintln!("{}: not told: {e:#}", s.name);
+                continue;
+            }
+            println!("{}: told to continue", s.name);
+        }
+        set_paused(&root, &id, false)?;
+    }
+    anyhow::ensure!(failed == 0, "{failed} not told; run it again");
     Ok(())
 }
 

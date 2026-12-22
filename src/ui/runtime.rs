@@ -1494,6 +1494,8 @@ pub(super) fn queue_position(
                 | Operation::StopAgentSession { .. }
                 | Operation::StopExternal { .. }
                 | Operation::AdoptSession { .. }
+                | Operation::RestoreSession { .. }
+                | Operation::RestoreDismiss { .. }
         )
     };
     if !urgent(task) {
@@ -1868,6 +1870,9 @@ fn apply_reply(app: &mut App, reply: Reply) -> (bool, bool) {
     app.apply(reply);
     // A device's capabilities (or that it can't be reached): the History panel may ask it now.
     if let Some((device, error)) = info {
+        if error.is_none() {
+            app.restore_info(device);
+        }
         app.history_info(device, error);
     }
     (
@@ -2632,6 +2637,7 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
         dirty |= app.poll_invite();
         dirty |= app.poll_secret_job();
         dirty |= app.poll_history();
+        dirty |= app.poll_restores();
         let was_encoding = native_preview.pending();
         let size = screen.terminal.size()?;
         prepare_native_preview(

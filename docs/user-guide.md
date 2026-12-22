@@ -30,6 +30,7 @@ One namespace per device screen, by priority: its action keys (`c x a o n` start
 | Esc | Back one level: another device's screen goes to this device's; this device's screen is the top |
 | `+N outside cx` chip (device screen) | Terminals running outside cx on that device (agents and shells alike), folded into one chip at the end of the `start` row. Select it (Down from the tiles, or Left/Right past the last tile) and press Enter to show them as tiles, then Enter on one adopts it; Enter on the row again, or leaving the device, folds them |
 | `-` | Re-attach the last detached session |
+| `Z` | Sessions a restart ended, on every device (the list also opens by itself when there are some): Enter restores one, `a` all, `x` dismisses one, `X` all, Esc later. In Files `Z` stays yazi's zoxide jump |
 | `/`, Ctrl+P | Find anything: sessions, devices, actions, folders, LAN neighbours; `run:` runs a command |
 | `:` | Run a command in the current folder |
 | `K`, `+`, `?` | Keys and secrets, invite, help |
@@ -92,6 +93,24 @@ Moving a terminal into CX (Enter on an `outside cx` tile) opens the moved sessio
 `cx claude`, `cx codex`, `cx agy` (also `cx antigravity`), `cx opencode` and `cx shell` start a CX-managed session and attach to it, without the UI: in this folder by default, or in `[DIR]` (relative to this folder, `~/…` allowed). `-d DEVICE` starts on an enrolled device instead (its home by default; give `~/…` or an absolute folder). An agent starts in the mode last used for it on that device (the same memory the hub's `c` and `x` use); `--yolo` or `--normal` choose and remember it. `-r` resumes the latest conversation in that folder, `-p` opens the agent's own picker (agy and opencode refuse `-p` and say where their picker is: `/resume`, `/sessions`). `cx claude --account NAME` starts with a design account ([Claude accounts](#claude-accounts)). Ctrl+\ detaches as in the UI; a dropped connection to a remote device reattaches by itself (Ctrl+C gives up). `cx claude lend|revoke|list` remain the [gateway lending](claude.md) commands, so a folder with one of those names is written `./list`.
 
 `cx kill ID|NAME [-d DEVICE] [-y]` stops a session after asking (the question names its id and device). A session this terminal started with `--detach` is found on its own device without `-d`; an id or name that names more than one session, on that device or (without `-d`) on this one, is refused with each listed. A `cx-…` or `ext-…` argument is an id only, never a name. If the device can list terminals outside CX but the listing fails (or, on this device, a kill by name finds its scan cut short), nothing is stopped. Stopping: a CX-managed or moved session ends with everything it started, and an agent terminal outside tmux (its id from the hub, or `cx adopt`'s list) is hung up after its identity is re-checked. `cx adopt [PID|TTY] [-d DEVICE]` moves an agent terminal started outside CX into CX (by its shell's pid or its `/dev/pts/N`; without one it lists them to choose) and attaches; a sudo password, when the move needs one, is asked with echo off. `cx new` and `cx sessions` stay as scripting commands that print JSON.
+
+### Restarting a device
+
+cx keeps what each managed session needs to come back (every 30 s, in `restore/` of its state directory, by a small process under its tmux server). After the device restarts, or its cx tmux server ends any other way, the sessions it had wait in a list until you restore or dismiss them: nothing starts by itself, and nothing expires. A session you stopped yourself is not offered.
+
+| Command | What it does |
+| --- | --- |
+| `cx restore` (`-d DEVICE`, `--json`) | Lists them, with their ids |
+| `cx restore ID…`, `cx restore --all` | Starts them again under the same ids, names and pins |
+| `cx restore --dismiss ID…`, `cx restore --dismiss --all` | Drops them from the list; a Claude or Codex conversation itself is kept by its agent (`cx history`) |
+| `cx restore --prepare` (`--timeout S`, 900 by default) | Before a restart, on that device: asks each agent at work to reach a checkpoint and stop, waits, saves, and says when it is ready. Fails, naming them, when some are still at work |
+| `cx restore --cancel` | No restart after all: the agents `--prepare` stopped are told to go on |
+| `cx restore --save` | Saves now |
+
+- **Claude and Codex** resume their exact conversation, in the permission mode they had. One that was mid-turn, on a question, or stopped by `--prepare` is told that the device restarted, to check its work, and to continue; an idle one with background commands running is told that they stopped; any other just opens.
+- **Shells** open in the folder they were in, under up to 1 MiB of their old scrollback with its colours. The command that was running is named there and not run again; your shell's own history has it.
+- **Containers:** the same container (by its full id) is started again. An agent that cx started inside it opens its own list of past conversations, because cx cannot tell which one it ran.
+- Antigravity and opencode open their own list of conversations, or a new one with a note. Split panes come back as one.
 
 ### Driving sessions from scripts and agents
 

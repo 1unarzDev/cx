@@ -568,11 +568,11 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
 }
 /// Display columns (a CJK character or an emoji takes two).
-fn cols(s: &str) -> usize {
+pub(super) fn cols(s: &str) -> usize {
     Span::raw(s).width()
 }
 /// At most `w` columns, a cut marked with `…`.
-fn fit(s: &str, w: usize) -> String {
+pub(super) fn fit(s: &str, w: usize) -> String {
     if cols(s) <= w {
         return s.to_owned();
     }

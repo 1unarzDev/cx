@@ -74,6 +74,7 @@ fn render_hand_off(frame: &mut Frame<'_>, since: Instant, text: &str, now: Insta
 pub(super) fn overlay_owns_input(app: &App) -> bool {
     app.help
         || app.history.is_some()
+        || app.restores.open
         || app.dialog.is_some()
         || app.command_panel.is_some()
         || app.creating
@@ -859,6 +860,7 @@ fn render_frame(
             );
         }
     }
+    restore_view::render(frame, app, area);
     history_view::render(frame, app, area);
     hitmap::render_context_menu(frame, app, area);
 }

@@ -6,6 +6,7 @@ mod history_tests;
 mod nav_tests;
 mod palette_capture;
 mod places_tests;
+mod restore_tests;
 mod workspace_tests;
 fn app() -> App {
     crate::store::isolate_test_state();

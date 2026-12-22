@@ -34,6 +34,11 @@ mod edges {
         crate::store::ssh(d.target.as_deref().unwrap_or_default(), true)
     }
 }
+/// These sessions are stopped by the test, never offered after a restart.
+mod restore {
+    pub fn ensure_saver() {}
+    pub fn forget(_id: &str) {}
+}
 use model::CreateSession;
 /// (main.rs's `self_exe`: this fixture binary is never replaced while it runs.)
 fn self_exe() -> anyhow::Result<std::path::PathBuf> {

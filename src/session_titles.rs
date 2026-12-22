@@ -222,6 +222,21 @@ pub(crate) fn claude_chosen_name(_pid: u32) -> Option<String> {
     None
 }
 
+/// Whether a live Claude sits at its prompt with only background shell tasks running
+/// (its record's status "shell", which `activity` shows as idle).
+#[allow(dead_code)] // test crates include this module without `restore`
+pub(crate) fn claude_in_background(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let (Some(home), Some(start)) = (std::env::var_os("HOME"), process_start(pid)) {
+        return claude_session_dirs(Path::new(&home))
+            .iter()
+            .find_map(|sessions| claude_live_record(sessions, pid, start))
+            .is_some_and(|(_, m)| m.activity.as_deref() == Some("shell"));
+    }
+    let _ = pid;
+    false
+}
+
 /// A record's name when its `nameSource` says a person chose it ("user"), not Claude.
 fn record_chosen_name(record: &Value) -> Option<String> {
     (record.get("nameSource")?.as_str()? == "user")

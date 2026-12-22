@@ -2254,6 +2254,19 @@ pub fn send(
     Ok(())
 }
 
+/// Type a message into agent `s` of this device, at work or not, as `cx send` does (after
+/// a person's typing or draft, or not at all): for `cx restore --prepare`, which the
+/// device's user runs over every session.
+pub(crate) fn tell(s: &Session, text: &str) -> Result<()> {
+    let input = Input {
+        text: Some(text.into()),
+        keys: Vec::new(),
+        enter: true,
+        force: false,
+    };
+    deliver(&store::local_device(), s, &input, false).map(|_| ())
+}
+
 /// What `cx resume` types when given no text.
 pub const RESUME_TEXT: &str = "continue where you stopped";
 

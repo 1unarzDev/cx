@@ -2,6 +2,22 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.36
+
+Restart a device and get its sessions back: all of them, some, or none.
+
+### Features
+- **Sessions a restart ended can be restored.** Open cx after the restart and a list shows what was running on each device: Enter restores one, `a` all, `x` dismisses one, `X` all, Esc leaves them for later (`Z` brings the list back). Nothing starts by itself. A Claude or Codex session resumes its exact conversation; one that was mid-turn is told of the restart, to check its work, and to continue. A shell opens in its folder under its old scrollback, and names the command it was running without running it again. Sessions keep their ids, names and pins, so `cx send` and answers from outside still reach them.
+- **`cx restore`** does the same from a terminal (`--all`, `--dismiss`, `-d DEVICE`).
+- **`cx restore --prepare`** before a restart asks every agent at work to reach a checkpoint and stop, waits, saves, and says when the device is ready to restart. `--cancel` lets them go on if you change your mind.
+
+### Changes
+- cx saves what a restore needs every 30 s, in a small process under its tmux server. A power cut loses at most that much of a shell's scrollback.
+
+### Known
+- An agent cx started inside a container comes back on its own list of past conversations: cx can't tell which one it ran.
+- Split panes come back as one.
+
 ## v0.8.35
 
 An answer sent to an idle Claude session goes in while you watch, and while its subagents run.

@@ -50,6 +50,7 @@ mod keys;
 #[cfg(test)]
 mod lab;
 mod launch;
+mod restore_view;
 use launch::PendingLaunch;
 mod motion;
 mod screens;
@@ -614,6 +615,8 @@ struct Stopping {
 struct App {
     /// The History panel (Ctrl+R), while open.
     history: Option<history_view::HistoryPanel>,
+    /// The Restore popup (Z) and what each device's restart ended.
+    restores: restore_view::Restores,
     session_preview: session_preview::Snapshot,
     session_list: activity::State,
     devices: Vec<Device>,
@@ -924,6 +927,7 @@ impl App {
             .collect();
         let mut app = Self {
             history: None,
+            restores: Default::default(),
             session_preview: session_preview::Snapshot::default(),
             session_list: activity::State::default(),
             devices,

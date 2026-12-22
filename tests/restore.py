@@ -22,14 +22,14 @@ rec() { printf '{"pid":%s,"sessionId":"%s","cwd":"%s","startedAt":1,"procStart":
   $$ $SID "$PWD" "$T" "$1" > "$HOME/.claude/sessions/$$.json"; }
 printf '{"type":"user","message":{"role":"user","content":"hi"},"sessionId":"%s","cwd":"%s"}\n' $SID "$PWD" >> "$P/$SID.jsonl"
 rec idle; printf '\xe2\x9d\xaf\xc2\xa0'
-while IFS= read -r l; do case "$l" in *busy*) rec busy;; esac; echo "GOT $l"; printf '\xe2\x9d\xaf\xc2\xa0'; done
+while IFS= read -r l; do case "$l" in *restart*soon*|*'about to restart'*) rec idle;; *busy*) rec busy;; *serve*) rec shell;; esac; echo "GOT $l"; printf '\xe2\x9d\xaf\xc2\xa0'; done
 '''.replace('@CONV@', CONV))
 (fake / 'claude').chmod(0o755)
 env = {k: v for k, v in os.environ.items() if k not in ('TMUX', 'TMUX_PANE', 'CX_MANAGED_SESSION')}
 env.update(HOME=str(home), XDG_STATE_HOME=str(home / '.local/state'), XDG_CONFIG_HOME=str(home / '.config'),
            TMUX_TMPDIR=str(tmp / 'tmux'), SHELL='/bin/bash', TERM='xterm-256color',
            PATH=f"{fake}:{os.environ['PATH']}")
-(home / '.bash_profile').write_text(f'PATH={fake}:$PATH\nPS1="$ "\n')
+(home / '.bash_profile').write_text(f'PATH={fake}:$PATH\nPS1="$ "\nHISTFILE=$HOME/hist\n')
 SOCKET = home / '.local/state/cx/managed.sock'
 STORE = home / '.local/state/cx/restore'
 failures = []
@@ -98,6 +98,8 @@ try:
     restart()
     l = lost()
     check('all three are offered', set(l) == {sh, other, claude}, l)
+    check("the shell's command history was kept",
+          'echo MARK' in ((home / 'hist').read_text() if (home / 'hist').exists() else ''))
     check('the agent was at work, the shell ran sleep',
           l.get(claude, {}).get('working') is True and l.get(sh, {}).get('command') == 'sleep', l)
     check('nothing started by itself', sessions() == {}, sessions())
@@ -121,6 +123,35 @@ try:
           r.stdout + r.stderr + screen(claude))
     # Stopped on purpose: not offered.
     cx('kill', sh, '-y')
+    # Brought to a checkpoint first: idle by then, and still told to continue.
+    tm('send-keys', '-t', f'={claude}:', 'busy again', 'Enter')
+    until(lambda: sessions()[claude]['activity'] == 'running')
+    r = cx('restore', '--prepare', '--timeout', '30')
+    check('prepare stops the working agent and says ready', r.returncode == 0 and 'ready to restart' in r.stdout
+          and 'worker-a (claude): stopped' in r.stdout, r.stdout + r.stderr)
+    check('it was told of the restart', 'GOT This device is about to restart' in screen(claude), screen(claude))
+    r = cx('restore', '--cancel')
+    check('cancelled, it is told to go on', r.returncode == 0
+          and until(lambda: 'GOT The restart is not happening' in screen(claude)), r.stdout + r.stderr)
+    tm('send-keys', '-t', f'={claude}:', 'busy again', 'Enter')
+    until(lambda: sessions()[claude]['activity'] == 'running')
+    cx('restore', '--prepare', '--timeout', '30')
+    check('idle before the restart', sessions()[claude]['activity'] == 'idle', sessions()[claude])
+    restart()
+    check('and still offered as at work', lost()[claude]['working'] is True, lost())
+    cx('restore', '--all')
+    argv = (home / 'argv').read_text().split('--\n')[-2]
+    check('and told to continue', 'continue where you stopped' in argv, argv)
+    # Idle, its background command running.
+    until(lambda: (sessions().get(claude) or {}).get('conversation') == CONV)
+    tm('send-keys', '-t', f'={claude}:', 'serve', 'Enter')
+    until(lambda: 'GOT serve' in screen(claude))
+    time.sleep(.3)
+    restart()
+    cx('restore', '--all')
+    argv = (home / 'argv').read_text().split('--\n')[-2]
+    check('an idle one is told its background commands stopped', 'background commands you had running' in argv, argv)
+    until(lambda: (sessions().get(claude) or {}).get('conversation') == CONV)
     restart()
     check('a stopped session is not offered', set(lost()) == {claude}, lost())
     r = cx('restore', '--all', '--dismiss')

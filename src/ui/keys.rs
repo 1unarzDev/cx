@@ -86,6 +86,10 @@ impl App {
                 self.history = None;
                 return;
             }
+            if self.restores.open {
+                self.close_restores();
+                return;
+            }
             // In Files, yazi's Ctrl+C closes the tab (and Files on the last one).
             if self.yazi_active() && self.context_menu.is_none() && !self.help {
                 self.yazi_key(key);
@@ -116,6 +120,10 @@ impl App {
         // The History panel owns every key while open (Esc and Ctrl+R leave).
         if self.history.is_some() {
             self.history_key(key);
+            return;
+        }
+        if self.restores.open {
+            self.restores_key(key);
             return;
         }
         if let Some(dialog) = self.dialog.clone().filter(|_| self.input.is_none()) {
@@ -181,6 +189,7 @@ impl App {
             Cmd::PrevPanel => self.cycle_focus(true),
             Cmd::Palette => self.open_palette(""),
             Cmd::History => self.open_history(),
+            Cmd::Restore => self.open_restores(),
             Cmd::RunCommand => self.execute(Action::Command),
             Cmd::Help => {
                 self.help = true;

@@ -18,6 +18,8 @@ pub(super) enum Cmd {
     Palette,
     /// The History panel: past sessions on every device.
     History,
+    /// The Restore popup: sessions a restart ended.
+    Restore,
     RunCommand,
     Help,
     Quit,
@@ -655,6 +657,13 @@ pub(super) const BINDINGS: &[Binding] = &[
         Cmd::History,
         "History: past agent sessions on every device, type to search, Enter resumes one",
         hint("History")
+    ),
+    bind!(
+        Global,
+        [ch('Z')],
+        "Z",
+        Cmd::Restore,
+        "Restore the sessions a restart ended, one or all, or dismiss them"
     ),
     bind!(
         Global,

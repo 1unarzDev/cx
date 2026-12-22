@@ -129,6 +129,15 @@ impl App {
             self.history_replied(reply.device, &query, reply.result);
             return;
         }
+        if matches!(
+            reply.op,
+            Operation::RestoreList
+                | Operation::RestoreSession { .. }
+                | Operation::RestoreDismiss { .. }
+        ) {
+            self.restore_replied(reply.device, &reply.op, reply.result);
+            return;
+        }
         if reply.generation < self.device_generation_floor {
             return;
         }

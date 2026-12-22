@@ -6,7 +6,7 @@ use crate::ui::keymap::Cmd;
 use crate::ui::screens::Panel;
 use ratatui::buffer::Buffer;
 
-fn draw(a: &App, width: u16, height: u16) -> String {
+pub(super) fn draw(a: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|f| render(f, a)).unwrap();
     terminal

@@ -79,6 +79,16 @@ enum Cmd {
         /// Save this device's sessions now, as before a restart (else every 30 s).
         #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "device"])]
         save: bool,
+        /// Before a restart: ask every agent at work here to stop at a checkpoint, wait
+        /// until they have, and save. Restored, they are told to continue.
+        #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "device", "save"])]
+        prepare: bool,
+        /// How long `--prepare` waits, in seconds.
+        #[arg(long, default_value_t = 900, requires = "prepare")]
+        timeout: u64,
+        /// No restart after all: the agents `--prepare` stopped go on.
+        #[arg(long, conflicts_with_all = ["ids", "all", "dismiss", "device", "save", "prepare"])]
+        cancel: bool,
         #[arg(long)]
         json: bool,
     },
@@ -2081,8 +2091,15 @@ fn run() -> Result<()> {
             dismiss,
             device: d,
             save,
+            prepare,
+            timeout,
+            cancel,
             json,
-        }) => restore::cli(ids, all, dismiss, d, save, json),
+        }) => match (prepare, cancel) {
+            (true, _) => restore::prepare(timeout),
+            (_, true) => restore::cancel(),
+            _ => restore::cli(ids, all, dismiss, d, save, json),
+        },
         Some(Cmd::NativeWheel {
             pane,
             direction,

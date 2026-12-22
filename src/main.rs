@@ -243,9 +243,10 @@ enum Cmd {
     /// Type TEXT, then Enter, into an idle Claude session of this device (exact id), whoever started it.
     ///
     /// Refused, with nothing typed, unless it is a Claude session of this device's cx run
-    /// by this user, idle (not running, not on a question), nobody typed into it in the
-    /// last few seconds, no draft in its input box, and not this terminal itself. Prints
-    /// one JSON line, `{"sent": true|false, "why": null|"reason"}`; exit 0 when sent, 1
+    /// by this user, idle (not on a question; not running, unless its turn is over and only
+    /// its background subagents run), nobody is typing into it, no draft is in its input
+    /// box, and it is not this terminal itself. Someone only looking at it (focus, a click,
+    /// the mouse) is waited for, up to 30 s. Prints one JSON line, `{"sent": true|false, "why": null|"reason"}`; exit 0 when sent, 1
     /// when refused.
     Resume {
         /// The exact session id (`cx sessions`); names never select.
@@ -253,6 +254,9 @@ enum Cmd {
         /// What to type.
         #[arg(default_value = agent_control::RESUME_TEXT)]
         text: String,
+        /// Type nothing: say whether it would be typed now (`{"ready", "why"}`; exit 1 when not).
+        #[arg(long)]
+        check: bool,
     },
     /// The question a waiting agent session asks (Claude's AskUserQuestion dialog), by exact id on this device.
     ///
@@ -2200,7 +2204,7 @@ fn run() -> Result<()> {
             force,
             device,
         }) => agent_control::send(&id, text, file, keys, no_enter, device, dry_run, force),
-        Some(Cmd::Resume { id, text }) => agent_control::resume(&id, Some(text)),
+        Some(Cmd::Resume { id, text, check }) => agent_control::resume(&id, Some(text), check),
         Some(Cmd::Question { id }) => questions::question(&id),
         Some(Cmd::Answer {
             id,

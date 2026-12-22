@@ -2,6 +2,18 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.35
+
+An answer sent to an idle Claude session goes in while you watch, and while its subagents run.
+
+### Fixes
+- **`cx resume` no longer takes looking for typing.** Switching to the session's terminal, clicking or moving the mouse there read as "someone typed", and the text was refused, so answers sent from outside (such as the review board's) sat undelivered exactly when you went to look. With an empty input box cx now waits until you are still for 5 s, then types. Text in the box still holds it back.
+- **`cx resume` reaches a Claude that only waits on background subagents.** Its turn is over but it reports itself busy, so it was refused until every subagent ended. cx now checks the session's screen and log, as `cx clear` does.
+- `cx resume` checks the session again right before it types, in case someone started a turn while it waited.
+
+### Features
+- `cx resume ID --check` types nothing and says whether the text would go in now.
+
 ## v0.8.34
 
 Pinning a session or changing how agents start no longer holds up typing while the disk is busy. This public release also includes v0.8.33.

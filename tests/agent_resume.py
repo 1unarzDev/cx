@@ -267,6 +267,31 @@ def run():
         # refusal is for the typing, not "only just went idle".
         time.sleep(1.5)
         refused('someone typed in the last seconds', user, 'someone typed', 'RESUME-TYPED')
+        # Someone looking, not typing: switching to the terminal (focus) and moving the
+        # mouse are client input to tmux too. With the box empty it is typed into once
+        # they are quiet, never refused (the review board's answers sat held on this).
+        # Claude redraws on focus, so its output is new as well.
+        tty = tm('display-message', '-p', '-t', pane, '#{pane_tty}').strip()
+
+        def look(what):
+            os.write(fd, what)
+            time.sleep(.2)
+            with open(tty, 'w') as screen_out:
+                screen_out.write('\x1b7\x1b8')
+        tm('send-keys', '-t', pane, 'BSpace')
+        tm('send-keys', '-t', pane, 'reset', 'Enter')
+        idle(user)
+        for name, what in (('focus', b'\x1b[I'), ('the mouse', b'\x1b[<35;10;10M')):
+            look(what)
+            r = cx('resume', user, '--check')
+            check(f'{name} just now: --check says ready', r.returncode == 0
+                  and json.loads(r.stdout) == {'ready': True, 'why': None}, r.stdout + r.stderr)
+            look(what)
+            word = 'LOOKED-' + name.split()[-1].upper()
+            r, out = resume(user, word)
+            check(f'{name} just now: sent', out.get('sent') is True
+                  and until(lambda: f'GOT: {word}' in screen(user)), r.stdout + r.stderr)
+            idle(user)
     finally:
         os.kill(pid, signal.SIGTERM)
         os.waitpid(pid, 0)

@@ -92,7 +92,7 @@ cx resume cx-… "the pool is back; continue where you stopped"
 ```
 
 - Output is one JSON line, `{"sent": true, "why": null}` (exit 0) or `{"sent": false, "why": "…", "draft_left": false}` (exit 1). A refusal types nothing. `"sent": true` means Claude took the prompt. If cx typed it but Claude never submitted it, cx clears its own text and says so; `"draft_left": true` means its text may still be in the box (cx could not clear it, or could not see the box), so check `cx read cx-… --screen` and tell the user.
-- Only a Claude session on this device's cx, run by this user, idle, with nobody typing in it and no draft in its input box, and never your own terminal. There is no `--force`: a refusal means wait and retry, or leave it.
+- Only a Claude session on this device's cx, run by this user, idle (or its turn over with only background subagents running), with nobody typing in it and no draft in its input box, and never your own terminal. Someone only looking at it (focus, the mouse) is waited for, up to 30 s. `--check` types nothing and says whether it is ready (`{"ready", "why"}`). There is no `--force`: a refusal means wait and retry, or leave it.
 - Take the id from `cx sessions --json` only as the user asked (a stalled session you were told to watch), never by position. Each session's `launched_by` there says who started it with `--detach` (`{"pane", "session"}`), or is `null`.
 
 ## Relay a question to the user (`cx question`, `cx answer`)

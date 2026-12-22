@@ -113,6 +113,9 @@ while IFS= read -r line; do
     # Its turn ends with a background subagent running (`cx clear ID` meets it so).
     "bgwait "*) tool t9 Agent; result t9 "Async agent launched"; said "LAUNCHED"
        bgstart "1 background agent" "${line#bgwait }";;
+    # The same once it answered a background command's report: no spinner row (seen live).
+    "bgnote "*) tool t9 Agent; result t9 "Async agent launched"; said "NOTED"; echo NOTED
+       bgstart "1 background agent" "${line#bgnote }";;
     "/rename "*) NAME=${line#/rename }; echo "renamed";;
     # Claude's box shows while it works, so --replace's safe point sees it.
     "run: "*) printf '────\n\xe2\x9d\xaf\xc2\xa0\n────\n'; eval "${line#run: }"; echo "RAN-$?";;
@@ -225,7 +228,7 @@ while IFS= read -r line; do
     *) echo "GOT: $line";;
   esac
   [ -n "$nosaid" ] || said "done"
-  if [ -e "$BG" ]; then case "$line" in /clear|/compact*) bgbox;; *) bgbox spin;; esac; rec busy
+  if [ -e "$BG" ]; then case "$line" in /clear|/compact*|bgnote*) bgbox;; *) bgbox spin;; esac; rec busy
   else box; sleep $t; rec idle; fi
   rm -f "$HOME/in-turn-$$"
 done
@@ -649,6 +652,40 @@ def compact_cases(cid, D):
     w = cx('wait', cid, '--timeout', '2', *D)
     check('cx wait still says it is at work', w.returncode == 2, w.stdout + w.stderr)
     until(lambda: activity() == 'idle', 60)
+
+    # `cx resume` (the review board's bridge): busy only with a subagent, its turn over, it
+    # takes a prompt; a turn at work does not.
+    cx('send', cid, 'bgwait 60', *D)
+    check('resume: waiting on a subagent', until(
+        lambda: activity() == 'running' and 'Waiting for 1 background agent' in shown(), 15), shown())
+    r = cx('resume', cid, '--check')
+    check('resume --check: ready while only a subagent runs', r.returncode == 0
+          and '"ready":true' in r.stdout, r.stdout + r.stderr)
+    r = cx('resume', cid, 'MARK-RESUME-BG', timeout=120)
+    check('resume goes in while only a subagent runs', r.returncode == 0
+          and 'MARK-RESUME-BG' in shown(), r.stdout + r.stderr + shown())
+    until(lambda: activity() == 'idle', 90)
+    # Its turn over, a subagent running, and no `Waiting for ...` row to say so.
+    cx('send', cid, 'bgnote 40', *D)
+    check('resume: a subagent runs, no spinner row', until(
+        lambda: activity() == 'running' and 'NOTED' in shown() and '3 agents' in shown(), 15)
+        and 'Waiting for' not in shown()[shown().rindex('NOTED'):], shown())
+    r = cx('resume', cid, '--check')
+    check('resume --check: ready without the spinner row', r.returncode == 0
+          and '"ready":true' in r.stdout, r.stdout + r.stderr)
+    r = cx('resume', cid, 'MARK-RESUME-NOROW', timeout=120)
+    check('resume goes in without the spinner row', r.returncode == 0
+          and 'MARK-RESUME-NOROW' in shown(), r.stdout + r.stderr + shown())
+    until(lambda: activity() == 'idle', 90)
+    cx('send', cid, 'run: sleep 15', *D)
+    until(lambda: activity() == 'running', 10)
+    pipe_all()
+    r = cx('resume', cid, '--check')
+    check('resume --check: a turn at work is not ready', r.returncode == 1
+          and '"ready":false' in r.stdout and 'busy' in r.stdout, r.stdout + r.stderr)
+    r = cx('resume', cid, 'MARK-RESUME-WORK')
+    check('nor typed into', r.returncode == 1 and nowhere('MARK-RESUME-WORK'), r.stdout + r.stderr)
+    cx('wait', cid, '--timeout', '30', *D)
 
     # A draft typed while it waits on subagents: waited out, then compacted.
     cx('send', cid, 'bgwait 40', *D)

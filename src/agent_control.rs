@@ -2231,6 +2231,7 @@ fn resume_refusal(
     managed: bool,
     same_user: bool,
     waiting: bool,
+    on_agents: bool,
 ) -> Option<String> {
     let id = &s.id;
     if !managed {
@@ -2247,8 +2248,12 @@ fn resume_refusal(
         return Some(format!("{id} is this terminal itself"));
     }
     // Before the activity: a person's key echoes, which makes the pane's output new, so
-    // an idle Claude someone just typed into reads as "only just went idle".
-    if let Some(age) = view["typed_seconds"].as_u64().filter(|a| *a < TYPING) {
+    // an idle Claude someone just typed into reads as "only just went idle". With the
+    // input box empty it was a click, a wheel, the mouse or focus (`safe_point`'s rule):
+    // someone looking at the session, which `deliver` waits out rather than refuse.
+    let recent = view["typed_seconds"].as_u64().filter(|a| *a < TYPING);
+    let looking = recent.is_some() && !waiting && input_box(Some(view)) == InputBox::Empty;
+    if let Some(age) = recent.filter(|_| !looking) {
         return Some(format!("someone typed into {id} {age} s ago"));
     }
     match (s.activity.as_deref(), settled(s, 1)) {
@@ -2262,12 +2267,16 @@ fn resume_refusal(
             return Some(format!("{id} reports no activity; unknown is not waiting"))
         }
         (Some("idle"), Some("idle")) => {}
+        // Claude redraws when its terminal gets the focus: new output, but no new turn.
+        (Some("idle"), _) if looking => {}
         (Some("idle"), _) => return Some(format!("{id} only just went idle; retry")),
         (Some("waiting"), _) => {
             return Some(format!(
                 "{id} is waiting on a question (`cx read {id} --screen`); text would answer it"
             ))
         }
+        // Its turn is over: a prompt starts the next one, and the subagents run on.
+        (Some("running"), _) if on_agents => {}
         (Some(other), _) => return Some(format!("{id} is busy ({other})")),
         (None, _) => return Some(format!("{id} reports no activity; unknown is not idle")),
     }
@@ -2292,7 +2301,20 @@ fn run_by_this_user(s: &Session) -> bool {
 /// `cx resume ID [TEXT]`: type TEXT (then Enter) into an idle Claude session of this
 /// device's cx, by exact id, whoever started it. Prints `{"sent", "why"}`, with `draft_left`
 /// when not sent; exits 1 when refused. Delivery is `cx send`'s.
-pub fn resume(id: &str, text: Option<String>) -> Result<()> {
+///
+/// `check`: only say whether it would be typed now (`{"ready", "why"}`, exit 1 when not).
+pub fn resume(id: &str, text: Option<String>, check: bool) -> Result<()> {
+    if check {
+        let why = drivable(id, false).err().map(|e| format!("{e:#}"));
+        println!(
+            "{}",
+            serde_json::json!({"ready": why.is_none(), "why": why})
+        );
+        if why.is_some() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let text = text.unwrap_or_else(|| RESUME_TEXT.to_string());
     match resume_into(id, &text) {
         Ok(()) => println!("{}", serde_json::json!({"sent": true, "why": null})),
@@ -2313,7 +2335,9 @@ pub fn resume(id: &str, text: Option<String>) -> Result<()> {
 fn resume_into(id: &str, text: &str) -> Result<()> {
     text_bytes(text, false)?;
     let (d, s, _) = drivable(id, false)?;
-    deliver(
+    // Checked again right before the keys: `deliver` may have waited for a person, who can
+    // have started a turn meanwhile.
+    deliver_guarded(
         &d,
         &s,
         &Input {
@@ -2323,6 +2347,7 @@ fn resume_into(id: &str, text: &str) -> Result<()> {
             force: false,
         },
         false,
+        &|| drivable(id, false).map(|_| ()),
     )?;
     Ok(())
 }
@@ -2345,6 +2370,12 @@ pub(crate) fn drivable(id: &str, waiting: bool) -> Result<(Device, Session, serd
         && s.socket
             .as_deref()
             .is_some_and(|p| same_path(p, &managed_socket.to_string_lossy()));
+    // Claude's record says busy while its subagents run, its turn over or not: its screen
+    // and its own log say which. Not by the `Waiting for N background agents` row: it is
+    // gone once Claude answered a background command's report (seen live, 2.1.354).
+    let on_agents = !waiting
+        && between_turns(&s, Some(&view))
+        && log_of(&d, &s, None, Some(20)).is_ok_and(|log| turn_over(&log));
     if let Some(why) = resume_refusal(
         &s,
         &view,
@@ -2352,6 +2383,7 @@ pub(crate) fn drivable(id: &str, waiting: bool) -> Result<(Device, Session, serd
         managed,
         run_by_this_user(&s),
         waiting,
+        on_agents,
     ) {
         bail!("{why}; nothing sent");
     }
@@ -6191,11 +6223,11 @@ mod tests {
         let idle = session(Some("idle"), Some(5));
         // Not owned by this caller (there is no owned record at all): allowed.
         assert_eq!(
-            resume_refusal(&idle, &quiet, false, true, true, false),
+            resume_refusal(&idle, &quiet, false, true, true, false, false),
             None
         );
         let why = |s: &Session, view: &serde_json::Value, own: bool, managed: bool, user: bool| {
-            resume_refusal(s, view, own, managed, user, false).unwrap_or_default()
+            resume_refusal(s, view, own, managed, user, false, false).unwrap_or_default()
         };
         let mut shell = idle.clone();
         shell.provider = "shell".into();
@@ -6214,18 +6246,35 @@ mod tests {
         assert!(why(&session(None, Some(60)), &quiet, false, true, true).contains("unknown"));
         // Idle by its report, but output this second: the turn may be starting.
         assert!(why(&session(Some("idle"), Some(0)), &quiet, false, true, true).contains("just"));
-        let mut typed = quiet.clone();
+        // Client input with the box empty is a click or focus: not refused (deliver waits
+        // it out). With text in the box, or no box to see, it is someone typing.
+        let mut looked = quiet.clone();
+        looked["typed_seconds"] = 0.into();
+        assert_eq!(why(&idle, &looked, false, true, true), "");
+        // Claude redraws as it gets the focus.
+        let redrawn = session(Some("idle"), Some(0));
+        assert_eq!(why(&redrawn, &looked, false, true, true), "");
+        assert!(why(
+            &idle,
+            &serde_json::json!({"lines": [""], "typed_seconds": 0}),
+            false,
+            true,
+            true
+        )
+        .contains("someone typed"));
+        // Busy only with subagents, its turn over: typed into; never over a draft.
+        let on_agents = |view: &serde_json::Value| {
+            resume_refusal(&running, view, false, true, true, false, true)
+        };
+        assert_eq!(on_agents(&quiet), None);
+        let mut typed = serde_json::json!({"lines": ["❯\u{a0}half"], "cursor_x": 6, "cursor_y": 0});
+        assert!(on_agents(&typed).unwrap_or_default().contains("draft"));
         typed["typed_seconds"] = 2.into();
         assert!(why(&idle, &typed, false, true, true).contains("someone typed"));
         // Their key's echo is output this second: still said to be someone typing.
         assert!(
             why(&session(Some("idle"), Some(0)), &typed, false, true, true)
                 .contains("someone typed")
-        );
-        typed["typed_seconds"] = (TYPING + 1).into();
-        assert_eq!(
-            resume_refusal(&idle, &typed, false, true, true, false),
-            None
         );
         let draft =
             serde_json::json!({"lines": ["❯\u{a0}half a thought"], "cursor_x": 16, "cursor_y": 0});
@@ -6239,10 +6288,10 @@ mod tests {
         let quiet = serde_json::json!({"lines": ["❯\u{a0}", ""], "cursor_x": 2, "cursor_y": 0});
         let waiting = session(Some("waiting"), Some(5));
         let why = |s: &Session, view: &serde_json::Value, own: bool, managed: bool, user: bool| {
-            resume_refusal(s, view, own, managed, user, true).unwrap_or_default()
+            resume_refusal(s, view, own, managed, user, true, false).unwrap_or_default()
         };
         assert_eq!(
-            resume_refusal(&waiting, &quiet, false, true, true, true),
+            resume_refusal(&waiting, &quiet, false, true, true, true, false),
             None
         );
         assert!(
@@ -6265,7 +6314,8 @@ mod tests {
                 false,
                 true,
                 true,
-                true
+                true,
+                false,
             ),
             None
         );
@@ -6273,7 +6323,7 @@ mod tests {
         let mut codex = waiting.clone();
         codex.provider = "codex".into();
         assert_eq!(
-            resume_refusal(&codex, &quiet, false, true, true, true),
+            resume_refusal(&codex, &quiet, false, true, true, true, false),
             None
         );
         assert!(why(&waiting, &quiet, true, true, true).contains("this terminal itself"));
@@ -6284,7 +6334,7 @@ mod tests {
         assert!(why(&waiting, &typed, false, true, true).contains("someone typed"));
         let row = serde_json::json!({"lines": ["❯\u{a0}1. Red"], "cursor_x": 9, "cursor_y": 0});
         assert_eq!(
-            resume_refusal(&waiting, &row, false, true, true, true),
+            resume_refusal(&waiting, &row, false, true, true, true, false),
             None
         );
     }

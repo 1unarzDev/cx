@@ -86,6 +86,10 @@ const NOTE_END: &str = "<!-- /cx self-clear -->";
 /// ended without a last word.
 const TURN_GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_secs(1);
+/// How long a request keeps trying to read its session's log: on a loaded machine one
+/// read can fail and the next succeed (seen live 12-23, load 150: refused, then taken
+/// 18 s later). Short enough for the agent's own command to wait for.
+const LOG_WAIT: Duration = Duration::from_secs(20);
 /// Log entries read after the request; more than this is not read through, so it counts
 /// as something said.
 const LOG_ENTRIES: usize = 200;
@@ -307,6 +311,21 @@ fn process_of(s: &Session) -> Option<(u32, String)> {
     s.process.as_ref().map(|p| (p.pid, p.start_ticks.clone()))
 }
 
+/// `read` until it succeeds, `pause` apart, for at most about `wait`; else its last error.
+fn read_again<T>(
+    wait: Duration,
+    pause: Duration,
+    mut read: impl FnMut() -> std::result::Result<T, String>,
+) -> std::result::Result<T, String> {
+    let start = Instant::now();
+    loop {
+        match read() {
+            Err(_) if start.elapsed() + pause < wait => std::thread::sleep(pause),
+            done => return done,
+        }
+    }
+}
+
 /// `cx clear --self --handoff FILE [--prompt TEXT]`: check, record, start the waiter,
 /// print one line.
 pub fn start(handoff: &str, prompt: Option<&str>) -> Result<()> {
@@ -341,13 +360,19 @@ pub fn start(handoff: &str, prompt: Option<&str>) -> Result<()> {
     // Where its log ends now: whatever a person (or a peer) says after this, the waiter
     // sees, and then clears nothing.
     let d = store::local_device();
-    let cursor = ac::log_digest(&d, &s, None, Some(1))
-        .ok()
-        .and_then(|v| v["cursor"].as_str().map(str::to_owned))
-        .context(
-            "cannot read this session's own log (cx needs it to see whether someone speaks \
-             after this request); nothing started",
-        )?;
+    let cursor = read_again(LOG_WAIT, POLL, || {
+        ac::log_digest(&d, &s, None, Some(1))?["cursor"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "it gave no position".to_owned())
+    })
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "cannot read this session's own log: {e} (cx needs it to see whether someone \
+             speaks after this request; tried for {} s); nothing started",
+            LOG_WAIT.as_secs()
+        )
+    })?;
     let now = transport::now();
     let token = format!(
         "{:x}{:x}",
@@ -1702,6 +1727,28 @@ pub fn chain_of(id: &str) -> Vec<Cycled> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_clear_a_log_read_that_failed_is_tried_again_and_its_reason_kept() {
+        let ms = Duration::from_millis;
+        let mut n = 0;
+        let got = read_again(Duration::from_secs(20), ms(1), || {
+            n += 1;
+            if n < 3 {
+                Err(format!("busy {n}"))
+            } else {
+                Ok(n)
+            }
+        });
+        assert_eq!(got, Ok(3));
+        let mut n = 0;
+        let got: std::result::Result<(), _> = read_again(ms(30), ms(5), || {
+            n += 1;
+            Err(format!("no log {n}"))
+        });
+        assert!(n > 1);
+        assert_eq!(got, Err(format!("no log {n}")));
+    }
 
     #[test]
     fn self_clear_a_turn_is_over_only_after_settling_and_the_log_or_grace() {

@@ -2,6 +2,11 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.38
+
+### Fixes
+- **`cx clear --self` no longer refuses over one failed read of the session's log.** On a loaded machine it said `cannot read this session's own log` and started nothing, though the next try worked. cx now keeps trying for 20 seconds, and if it still can't, it says why.
+
 ## v0.8.37
 
 ### Fixes

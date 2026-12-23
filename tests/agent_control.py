@@ -14,7 +14,7 @@ output is logged with pipe-pane; a refused marker must appear in none of them).
 must be refused before anything starts; an older one with them must drive the same,
 its clears reported unconfirmed (no conversation ids).
 """
-import contextlib, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, time
+import contextlib, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, threading, time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import isolation  # noqa: E402
@@ -872,6 +872,26 @@ def self_clear(cid, lost_only=False):
         # It returned while the turn was running, well before anything was typed.
         res['returned_mid_turn'] = took < 5000
         return res, text
+
+    # Its log cannot be read when it asks (here two logs name its conversation; on a loaded
+    # machine a read just fails now and then, seen live 12-23): read again for a while, and
+    # when it stays so, refused with the reason.
+    twin = home / f".claude/projects/-twin/{session(cid)['conversation']}.jsonl"
+    twin.parent.mkdir(parents=True, exist_ok=True)
+    twin.write_text('{}\n')
+    res, text = run()
+    check('a log it cannot read: refused with the reason, nothing waits',
+          'more than one log names this conversation' in text and 'nothing started' in text
+          and not res.get('pending') and not record(), text)
+    cx('wait', cid, '--timeout', '20')
+    gone = threading.Timer(4, twin.unlink)
+    gone.start()
+    res, text = run('cancel')
+    gone.join()
+    check('a log it can read a moment later: taken', res.get('pending') is True, text)
+    check('and withdrawn again', until(lambda: record().get('state') not in (None, 'waiting'), 10),
+          json.dumps(record()))
+    cx('wait', cid, '--timeout', '20')
 
     def cleared(name, base, read, res, before):
         check(f'{name}: cleared once it was safe', until(lambda: record().get('state') == 'cleared', 60),

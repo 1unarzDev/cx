@@ -7,6 +7,9 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 ### Fixes
 - **`cx clear` works again on a Claude whose subagents are still running.** Newer Claude Code versions often don't draw `Waiting for N background agents`, or draw `✔ Update installed · Restart to update` under it, and cx took such a session for one at work: `cx clear --self` gave up after 30 minutes and `cx clear` refused. cx now goes by the input box, the status line and the session's own log. `cx compact` too.
 
+### Changes
+- The cx-orchestrate skill says how to run one command on another device without leaving an idle shell there.
+
 ## v0.8.36
 
 Restart a device and get its sessions back: all of them, some, or none. This public release also includes v0.8.35.

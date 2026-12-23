@@ -46,6 +46,7 @@ cx wait W1 W2 --for "W-DONE"       # until that text is on a screen
 - States are `idle`, `waiting` (on a question or permission: `cx read --screen` it and decide), `quiet`, `matched`, `gone` and `timeout`.
 - A settled worker's JSON has `last`: the last thing it said, in full. That is usually its answer, with no read needed.
 - Exit codes are 0 for settled or matched, 2 for a timeout (`--timeout S`, default 600) and 3 for gone.
+- For one command on another device, start the shell with `--prompt "exec bash FILE"` (or end the line with `; exit`), so it closes when the command ends; if the start itself failed, `cx kill NAME`. A script that only kills its shell as its last step leaves one behind each time it is stopped early: on 2026-12-23, 22 idle `call-…` shells filled the user's device view.
 - Use one `cx wait` across all workers instead of a polling loop or watcher script. Ask workers to print a done token, such as `W2-DONE`, and wait `--for` it.
 
 ## Read what it is doing

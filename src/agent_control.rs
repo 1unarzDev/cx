@@ -1137,6 +1137,8 @@ const LOG_LAG: Duration = Duration::from_secs(3);
 /// A box read empty for this long after an Enter took the prompt (not a redraw caught
 /// midway).
 const EMPTY_HOLD: Duration = Duration::from_secs(1);
+/// A look at the keyboard older than this is taken again before the first key.
+const GUARD_QUICK: Duration = Duration::from_millis(200);
 /// All of `submit`'s typing and waiting; clearing cx's own text after it is bounded apart.
 const SUBMIT_DEADLINE: Duration = Duration::from_secs(60);
 /// After this long, `submit` says on stderr that it is still at it.
@@ -1882,6 +1884,21 @@ fn submit(
             // The caller's guard last, right before the keys (its error: nothing typed).
             (InputBox::Empty, Some(false)) => {
                 guard()?;
+                // A slow guard (a loaded machine) leaves time to start typing: look again.
+                if at.elapsed() < GUARD_QUICK {
+                    break at;
+                }
+                let at = Instant::now();
+                let (b, v) = read();
+                let typed = v
+                    .as_ref()
+                    .and_then(|v| typed_within(v, if force { 0 } else { TYPING - 1 }));
+                if b == InputBox::Text || typed == Some(true) {
+                    return not(
+                        format!("{id}: someone began typing there just now; nothing typed"),
+                        false,
+                    );
+                }
                 break at;
             }
             _ => {}
@@ -1945,10 +1962,15 @@ fn submit(
                     .collect()
             })
             .unwrap_or_default();
+        // (A command inside someone's words did not run: `… well/clear`, seen live.)
         let ours = new.iter().any(|e| {
-            e["text"]
-                .as_str()
-                .is_some_and(|t| squeeze(t).contains(&want))
+            e["text"].as_str().map(squeeze).is_some_and(|t| {
+                if want.starts_with('/') {
+                    t.starts_with(&want)
+                } else {
+                    t.contains(&want)
+                }
+            })
         });
         (!new.is_empty(), ours)
     };
@@ -3635,6 +3657,32 @@ pub(crate) fn type_prompt(
         force: false,
     };
     deliver_guarded(d, s, &input, false, guard).map(|_| ())
+}
+
+/// Take cx's own `text` back out of Claude's input box (Ctrl+U, which never interrupts a
+/// turn), when the box (`view`) holds it, or its beginning, alone and nobody is typing.
+pub(crate) fn take_out(d: &Device, s: &Session, view: &serde_json::Value, text: &str) {
+    let seen = box_text(view);
+    let Some(pane) = view["pane_id"].as_str() else {
+        return;
+    };
+    if s.provider != "claude"
+        || seen.is_empty()
+        || !squeeze(text).starts_with(&seen)
+        || in_mode(view)
+        || typed_within(view, TYPING) != Some(false)
+    {
+        return;
+    }
+    let _ = transport::request(
+        d,
+        Operation::SessionPaneInput {
+            session: s.clone(),
+            pane_id: pane.to_string(),
+            hex: hex(b"\x15"),
+            typing: false,
+        },
+    );
 }
 
 /// A digest of the agent's own log after `since` (a cursor from an earlier digest), for

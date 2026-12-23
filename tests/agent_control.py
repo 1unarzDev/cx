@@ -24,6 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 ARGS = [a for a in sys.argv[1:]]
 SSH = '--ssh' in ARGS
 CYCLE = '--cycle' in ARGS  # only the context cycles and hand-overs (local_cycles)
+LOST = '--lost' in ARGS  # only a self-clear whose /clear was lost (local_lost)
 COMPACT = '--compact' in ARGS  # only compact and resume while subagents run (local_compact)
 HELPER = ARGS[ARGS.index('--helper') + 1] if '--helper' in ARGS else None
 POS = [a for i, a in enumerate(ARGS) if not a.startswith('--') and (i == 0 or ARGS[i - 1] != '--helper')]
@@ -109,6 +110,10 @@ rec idle; box
 while IFS= read -r line; do
   printf '\033[u\033[J\xe2\x9d\xaf %s\n' "$line"
   touch "$HOME/in-turn-$$"; rec busy; t=0.5; nosaid=
+  # A person's words met cx's /clear in the box (seen live 12-23): it went in as part of
+  # their message; `drop-clear`: it was lost with nothing logged.
+  [ "$line" = /clear ] && [ -e "$HOME/swallow-clear" ] && { mv "$HOME/swallow-clear" "$HOME/swallowed"; line="light well/clear"; }
+  [ "$line" = /clear ] && [ -e "$HOME/drop-clear" ] && { mv "$HOME/drop-clear" "$HOME/dropped"; echo DROPPED; box; rec idle; continue; }
   case "$line" in /clear|/compact*) ;; /*) cmd "$line";; *) prompt "$line";; esac
   case "$line" in
     /clear) newsid; cmd /clear; echo "(no content)";;
@@ -235,7 +240,12 @@ while IFS= read -r line; do
   esac
   [ -n "$nosaid" ] || said "done"
   if [ -e "$BG" ]; then case "$line" in /clear|/compact*|bgnote*) bgbox;; *) bgbox spin;; esac; rec busy
-  else box; sleep $t; rec idle; fi
+  else
+    # The person goes on typing as soon as the box is back.
+    [ -e "$HOME/draft-after" ] && [ -e "$HOME/swallowed" ] && { mv "$HOME/draft-after" "$HOME/draft-typed"
+      ( sleep 0.2; tmux send-keys -t "$TMUX_PANE" -l 'and one more' ) & }
+    box; sleep $t; rec idle
+  fi
   rm -f "$HOME/in-turn-$$"
 done
 exit
@@ -595,6 +605,12 @@ def local_compact():
     cx('kill', cid, '--yes')
 
 
+def local_lost():
+    cid = ready_to_cycle()
+    self_clear(cid, lost_only=True)
+    cx('kill', cid, '--yes')
+
+
 def local_cycles():
     cid = ready_to_cycle()
     self_clear(cid)
@@ -809,7 +825,7 @@ def replace_keeps_claude_name():
             cx('kill', sid, '--yes')
 
 
-def self_clear(cid):
+def self_clear(cid, lost_only=False):
     """`cx clear --self`: the agent asks as its last action; a detached waiter clears it
     only at the safe point (turn over, its log quiet, no draft, no question, no /btw); what
     is said after the request delays it until that turn is over and is carried over (the
@@ -903,8 +919,49 @@ def self_clear(cid):
     def now():
         return clears(), reads(), session(cid)['conversation']
 
+    def clear_lost():
+        """`/clear` lost: taken into a person's message (seen live 12-23, the request then
+        failed ten minutes later), or dropped with nothing logged. The waiter waits again
+        and clears."""
+        typed = lambda: events().count('typing /clear')
+        base, read, before = now()
+        (home / 'swallow-clear').touch()
+        res, text = run()
+        check('a swallowed /clear: it went into their message', until(
+            lambda: 'GOT: light well/clear' in log(), 60), log()[-300:])
+        # Its echo, `/clear` alone, is in the log for each try.
+        carried('a swallowed /clear', base + 1, read, res, before, 'GOT: light well/clear')
+        check('a swallowed /clear: said so, typed twice', 'took /clear with it' in events()
+              and typed() == 2, events())
+        (home / 'swallowed').unlink()
+
+        # The same with their next words already in the box: a draft, waited out.
+        base, read, before = now()
+        met = count('GOT: light well/clear')
+        (home / 'swallow-clear').touch()
+        (home / 'draft-after').touch()
+        res, text = run()
+        check('typing met /clear: their next words are in the box', until(
+            lambda: count('GOT: light well/clear') == met + 1 and 'and one more' in shown(), 60), shown())
+        until(lambda: 'draft' in events(), 60)
+        time.sleep(3)
+        check('typing met /clear: waiting, their draft untouched', record().get('state') == 'waiting'
+              and 'draft' in events() and 'and one more' in shown() and clears() == base + 1,
+              json.dumps(record()))
+        tm('send-keys', '-t', target(), 'C-u')
+        carried('typing met /clear', base + 1, read, res, before, 'GOT: light well/clear')
+
+        base, read, before = now()
+        (home / 'drop-clear').touch()
+        res, text = run()
+        check('a dropped /clear: waits again', until(lambda: '/clear did nothing' in events(), 90), events())
+        cleared('a dropped /clear', base + 1, read, res, before)
+
     cx('send', cid, 'before HIST-MARK')
     cx('wait', cid, '--timeout', '20')
+
+    if lost_only:
+        return clear_lost()
 
     # 1. The turn goes on after the call; a draft left after it is waited out, never typed
     # over; once the person deletes it, the clear goes ahead.
@@ -1469,6 +1526,8 @@ try:
             remote()
     elif CYCLE:
         local_cycles()
+    elif LOST:
+        local_lost()
     elif COMPACT:
         local_compact()
     else:

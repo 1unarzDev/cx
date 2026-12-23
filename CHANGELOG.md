@@ -6,8 +6,8 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 ### Fixes
 - **`cx clear` works again on a Claude whose subagents are still running.** Newer Claude Code versions often don't draw `Waiting for N background agents`, or draw `✔ Update installed · Restart to update` under it, and cx took such a session for one at work: `cx clear --self` gave up after 30 minutes and `cx clear` refused. cx now goes by the input box, the status line and the session's own log. `cx compact` too. A report that starts no turn (`Agent … is working again`) no longer holds it back either.
-
 - **`cx clear --self` no longer stalls on a busy disk.** It waited for the disk between its last look at the keyboard and typing `/clear`, long enough to run into what you were typing.
+- **`cx clear --self` tries again when your typing met its `/clear`.** The command went into your message, and the request then failed. cx now sees that it was lost, waits until you are done, and types it again.
 
 ### Changes
 - `cx clear --self` waits 30 seconds, not 2 minutes, after your last message was answered. Typing and drafts are still waited for.

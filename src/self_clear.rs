@@ -654,12 +654,6 @@ fn retry(e: &anyhow::Error) -> bool {
     }
 }
 
-/// Whether `/clear` may have gone in after a try that failed with `e`: its guard passed
-/// (cx typed it, or began to) and the failure does not show it was not taken (`retry`).
-fn clear_may_be_in(passed: bool, e: &anyhow::Error) -> bool {
-    passed && !retry(e)
-}
-
 /// The prompt typed after the clear: the caller's own (`--prompt`) or the one to read the
 /// handoff, then (unless it starts with `/`: a slash command stays one of its own) where
 /// the old conversation's transcript is when it is known, and, when something was carried
@@ -954,7 +948,7 @@ impl Drop for NoteBack<'_> {
 }
 
 /// Back to waiting after cx's own `/clear` did not go in after all (it was never
-/// submitted and is not in the box); false, and the record cancelled, if a cancel came
+/// submitted, or a person's typing met it); false, and the record cancelled, if a cancel came
 /// meanwhile (or the record is gone).
 fn reopen(id: &str, token: &str) -> bool {
     change(|all| {
@@ -1055,6 +1049,8 @@ fn run(p: &Pending) -> End {
     // `/clear` went in). Its error types nothing; how the waiter ends then is left in
     // `stop` (none: wait on).
     let stop: RefCell<Option<End>> = RefCell::new(None);
+    // Where its log was right before `/clear`'s first key.
+    let typed_at: RefCell<Option<String>> = RefCell::new(None);
     let passed = Cell::new(false);
     let back = NoteBack {
         handoff: &p.handoff,
@@ -1077,6 +1073,7 @@ fn run(p: &Pending) -> End {
             "more was logged in {id} just now; nothing sent"
         );
         anyhow::ensure!(ready(&s, &log), "{id} is working again; nothing sent");
+        *typed_at.borrow_mut() = log["cursor"].as_str().map(str::to_owned);
         // What came after the handoff was written goes into it, whatever prompt follows.
         let note = handoff_note(p, transcript.as_deref(), &carried.borrow());
         match back.begin(id, &p.token, &note) {
@@ -1099,231 +1096,302 @@ fn run(p: &Pending) -> End {
     let mut held_by_dialog = false;
     // When a dialog was last seen past the deadline: once it is answered, the turn it
     // held gets the waiter's own bound again from then to end and settle.
-    let mut dialog_seen: Option<Instant> = None;
+    // A `/clear` lost to a person's typing gets it again too.
+    let mut bound_again: Option<Instant> = None;
     let mut told_hold = false;
-    // 1. The safe point, then the history, then the clear.
-    loop {
-        // (At least twice the quiet a person's answer to it is given.)
-        let after_dialog = dialog_seen.is_some_and(|t| t.elapsed() < left.max(person_quiet() * 2));
-        if Instant::now() >= deadline && !(after_dialog && !held_by_dialog) {
-            let held_for = transport::now().saturating_sub(p.since);
-            if held_by_dialog && held_for < dialog_hold().as_secs() {
-                dialog_seen = Some(Instant::now());
-                if !told_hold {
-                    told_hold = true;
-                    note_why(&format!(
-                        "past {} s with a question or dialog open; waiting on until it is \
-                         answered (at most {} min from the request)",
-                        left.as_secs(),
-                        dialog_hold().as_secs() / 60
-                    ));
-                }
-            } else {
-                return End::GaveUp(format!(
-                    "no safe point within {} s (last: {last}); nothing typed",
-                    held_for.max(left.as_secs())
-                ));
-            }
-        }
-        std::thread::sleep(POLL);
-        let (s, log) = match check() {
-            Ok(x) => x,
-            // A listing or a log read that failed once: read again (bounded).
-            Err(End::GaveUp(why)) if why.starts_with("cannot ") => {
-                last = why;
-                continue;
-            }
-            Err(end) => return end,
-        };
-        // Something logged after the request that the handoff does not hold: carried
-        // over (the new conversation is told where it is), and the log must be quiet
-        // again before the clear.
-        let now_mark = log_mark(&log);
-        if mark.borrow().0 != now_mark {
-            *mark.borrow_mut() = (now_mark, Instant::now());
-        }
-        for (key, what, by_person) in carried_events(&log) {
-            if seen.borrow_mut().insert(key) {
-                carried.borrow_mut().push(what.clone());
-                let hold = if by_person {
-                    person = Some(None);
-                    format!(
-                        "; clearing once no person has written for {} s after the reply",
-                        person_quiet().as_secs()
-                    )
-                } else {
-                    String::new()
-                };
-                note(id, &p.token, |p| {
-                    event(p, &format!("carried over: {what}{hold}"))
-                });
-            }
-        }
-        let view = ac::preview(&d, &s, false).ok();
-        if let Some(pane) = view.as_ref().and_then(|v| v["pane_id"].as_str()) {
-            if pane != p.pane {
-                return End::Failed("its pane changed; nothing typed".into());
-            }
-        }
-        let on_agents = ac::turn_over(&log) && ac::waiting_on_agents(&s, view.as_ref());
-        if s.activity.as_deref() != Some("idle") && !on_agents {
-            idle_since = None;
-        } else if idle_since.is_none() {
-            idle_since = Some(Instant::now());
-        }
-        let idle_for = idle_since.map_or(Duration::ZERO, |t| t.elapsed());
-        let said_last = ac::turn_ended(&log) == Some(true);
-        // Waiting on subagents, Claude's screen keeps changing (its spinner, their rows).
-        let quiet = on_agents || ac::settled(&s, 2).is_some();
-        let log_quiet = mark.borrow().1.elapsed() >= QUIET;
-        let over = turn_settled(idle_for, quiet, said_last);
-        if over && person == Some(None) {
-            person = Some(Some(Instant::now()));
-        }
-        // A person wrote after the request: they may still be reading the reply.
-        let person_done = match person {
-            None => true,
-            Some(None) => false,
-            Some(Some(t)) => t.elapsed() >= person_quiet(),
-        };
-        if over && log_quiet && !person_done {
-            let why = "a person wrote after the request; waiting until no person has written for \
-                       a while after the reply"
-                .to_string();
-            if why != last {
-                note_why(&why);
-                last = why;
-            }
-            continue;
-        }
-        let settled = over && log_quiet;
-        let point = ac::safe_point(Cycle::Clear, &s, view.as_ref(), settled);
-        held_by_dialog = matches!(point, Err(ac::Unsafe::Question));
-        if let Err(u) = point {
-            let why = u.why();
-            if why != last {
-                note_why(&why);
-                last = why;
-            }
-            continue;
-        }
-        let tmp = std::path::PathBuf::from(format!("{}.part", p.history));
-        let text = private_dir(tmp.parent().unwrap_or(std::path::Path::new("/")))
-            .and_then(|()| crate::sessions::pane_history(&p.pane, HISTORY_MAX, &tmp, HISTORY_TIME));
-        let _ = std::fs::remove_file(&tmp);
-        let text = match text {
-            Ok(t) => t,
-            Err(e) => {
-                last = format!("its history could not be read: {e:#}");
-                note_why(&last);
-                continue;
-            }
-        };
-        if let Err(e) = save_history(&p.history, &text) {
-            return End::Failed(format!(
-                "its history could not be saved: {e:#}; nothing typed"
-            ));
-        }
-        // Still its turn over, the same agent and conversation, nothing new logged (a
-        // background task's report can start a turn on its own at any moment); the guard
-        // checks it all again right before the first key.
-        let s = match check() {
-            Ok((s, log)) if log_mark(&log) == mark.borrow().0 && ready(&s, &log) => s,
-            Ok(_) => {
-                idle_since = None;
-                continue;
-            }
-            Err(End::GaveUp(why)) if why.starts_with("cannot ") => continue,
-            Err(end) => return end,
-        };
-        note(id, &p.token, |p| event(p, "history saved"));
-        test_pause();
-        passed.set(false);
-        let e = match ac::type_prompt(&d, &s, "/clear", &guard) {
-            Ok(()) => break,
-            Err(e) => e,
-        };
-        if let Some(end) = stop.take() {
-            match end {
-                End::GaveUp(why) if why.starts_with("cannot ") => {
-                    last = why;
-                    continue;
-                }
-                end => return end,
-            }
-        }
-        // `/clear` may have gone in though it was not confirmed (a slow machine): a new
-        // conversation in the same agent process is its own, so it is not typed again.
-        if passed.get() && renewed_within(&d, p, RENEW_LOOK) {
-            break;
-        }
-        let why = format!("{e:#}");
-        let may_be_in = clear_may_be_in(passed.get(), &e);
-        if may_be_in {
-            // Unsure whether `/clear` went in (a slow machine): its note stays.
-            back.keep();
-        }
-        if !retry(&e) {
-            return End::Failed(if may_be_in {
-                format!("/clear may have gone in but was not confirmed (the handoff's note is kept): {why}")
-            } else if passed.get() {
-                format!("/clear was not submitted: {why}")
-            } else {
-                format!("the clear failed: {why}")
-            });
-        }
-        if passed.get() {
-            // cx's own /clear is not in the box and was not taken: wait on, a few times.
-            if !reopen(id, &p.token) {
-                return End::Withdrawn;
-            }
-            tries += 1;
-            if tries >= 3 {
-                return End::Failed(format!("/clear was not submitted {tries} times: {why}"));
-            }
-        }
-        idle_since = None;
-        last = why;
-        note_why(&last);
-    }
-    // `/clear` went in: the note stays for the new conversation.
-    back.keep();
-    // 2. The new conversation: the same agent process, another conversation id. A turn
-    // that started just before may run first, with `/clear` queued behind it. While
-    // subagents run, Claude's record stays busy after the clear: then its screen (no turn
-    // at work) and the new log (nothing but commands, or a turn over) say it is ready.
-    let carried = carried.into_inner();
-    let prompt = prompt_for(p, transcript.as_deref(), &carried);
+    // An earlier `/clear` that cx took for lost went in after all: a new conversation with
+    // nothing said in it yet.
+    let went_in_late = |tries: u32| {
+        tries > 0
+            && renewed_within(&d, p, Duration::ZERO)
+            && matches!(ac::find(&d, id), Ok(Some(s))
+                if ac::log_digest(&d, &s, None, Some(LOG_ENTRIES)).is_ok_and(|l| only_commands(&l)))
+    };
+    // The new conversation ready for the prompt (2).
     let fresh = |s: &Session| {
         s.activity.as_deref() == Some("idle")
             || (ac::between_turns(s, ac::preview(&d, s, false).ok().as_ref())
                 && ac::log_digest(&d, s, None, Some(LOG_ENTRIES)).is_ok_and(|l| new_quiet(&l)))
     };
-    let until = Instant::now() + CLEAR_WAIT;
-    let s = loop {
-        std::thread::sleep(POLL);
-        let s = match ac::find(&d, id) {
-            Ok(Some(s)) => s,
-            Ok(None) => return End::Failed("the session ended after /clear was typed".into()),
-            Err(_) if Instant::now() < until => continue,
-            Err(e) => return End::Failed(format!("typed /clear, then cannot list it: {e:#}")),
-        };
-        let renewed = s.conversation.is_some() && s.conversation != p.conversation;
-        if renewed && fresh(&s) {
-            break s;
+    // 1 and 2 again when a person's typing took `/clear` with it (a few times).
+    let s = 'clear: loop {
+        // 1. The safe point, then the history, then the clear.
+        loop {
+            // (At least twice the quiet a person's answer to it is given.)
+            let after_dialog =
+                bound_again.is_some_and(|t| t.elapsed() < left.max(person_quiet() * 2));
+            if Instant::now() >= deadline && !(after_dialog && !held_by_dialog) {
+                let held_for = transport::now().saturating_sub(p.since);
+                if held_by_dialog && held_for < dialog_hold().as_secs() {
+                    bound_again = Some(Instant::now());
+                    if !told_hold {
+                        told_hold = true;
+                        note_why(&format!(
+                            "past {} s with a question or dialog open; waiting on until it is \
+                         answered (at most {} min from the request)",
+                            left.as_secs(),
+                            dialog_hold().as_secs() / 60
+                        ));
+                    }
+                } else {
+                    return End::GaveUp(format!(
+                        "no safe point within {} s (last: {last}); nothing typed",
+                        held_for.max(left.as_secs())
+                    ));
+                }
+            }
+            std::thread::sleep(POLL);
+            let (s, log) = match check() {
+                Ok(x) => x,
+                // A listing or a log read that failed once: read again (bounded).
+                Err(End::GaveUp(why)) if why.starts_with("cannot ") => {
+                    last = why;
+                    continue;
+                }
+                Err(_) if went_in_late(tries) => {
+                    let note = handoff_note(p, transcript.as_deref(), &carried.borrow());
+                    match back.begin(id, &p.token, &note) {
+                        Ok(()) => break,
+                        Err(end) => return end,
+                    }
+                }
+                Err(end) => return end,
+            };
+            // Something logged after the request that the handoff does not hold: carried
+            // over (the new conversation is told where it is), and the log must be quiet
+            // again before the clear.
+            let now_mark = log_mark(&log);
+            if mark.borrow().0 != now_mark {
+                *mark.borrow_mut() = (now_mark, Instant::now());
+            }
+            for (key, what, by_person) in carried_events(&log) {
+                if seen.borrow_mut().insert(key) {
+                    carried.borrow_mut().push(what.clone());
+                    let hold = if by_person {
+                        person = Some(None);
+                        format!(
+                            "; clearing once no person has written for {} s after the reply",
+                            person_quiet().as_secs()
+                        )
+                    } else {
+                        String::new()
+                    };
+                    note(id, &p.token, |p| {
+                        event(p, &format!("carried over: {what}{hold}"))
+                    });
+                }
+            }
+            let view = ac::preview(&d, &s, false).ok();
+            if let Some(pane) = view.as_ref().and_then(|v| v["pane_id"].as_str()) {
+                if pane != p.pane {
+                    return End::Failed("its pane changed; nothing typed".into());
+                }
+            }
+            let on_agents = ac::turn_over(&log) && ac::waiting_on_agents(&s, view.as_ref());
+            if s.activity.as_deref() != Some("idle") && !on_agents {
+                idle_since = None;
+            } else if idle_since.is_none() {
+                idle_since = Some(Instant::now());
+            }
+            let idle_for = idle_since.map_or(Duration::ZERO, |t| t.elapsed());
+            let said_last = ac::turn_ended(&log) == Some(true);
+            // Waiting on subagents, Claude's screen keeps changing (its spinner, their rows).
+            let quiet = on_agents || ac::settled(&s, 2).is_some();
+            let log_quiet = mark.borrow().1.elapsed() >= QUIET;
+            let over = turn_settled(idle_for, quiet, said_last);
+            if over && person == Some(None) {
+                person = Some(Some(Instant::now()));
+            }
+            // A person wrote after the request: they may still be reading the reply.
+            let person_done = match person {
+                None => true,
+                Some(None) => false,
+                Some(Some(t)) => t.elapsed() >= person_quiet(),
+            };
+            if over && log_quiet && !person_done {
+                let why =
+                    "a person wrote after the request; waiting until no person has written for \
+                       a while after the reply"
+                        .to_string();
+                if why != last {
+                    note_why(&why);
+                    last = why;
+                }
+                continue;
+            }
+            let settled = over && log_quiet;
+            let point = ac::safe_point(Cycle::Clear, &s, view.as_ref(), settled);
+            held_by_dialog = matches!(point, Err(ac::Unsafe::Question));
+            // cx's own `/clear`, left alone in the box by an earlier try: taken out.
+            if tries > 0 && matches!(point, Err(ac::Unsafe::Draft)) {
+                if let Some(v) = view.as_ref() {
+                    ac::take_out(&d, &s, v, "/clear");
+                }
+            }
+            if let Err(u) = point {
+                let why = u.why();
+                if why != last {
+                    note_why(&why);
+                    last = why;
+                }
+                continue;
+            }
+            let tmp = std::path::PathBuf::from(format!("{}.part", p.history));
+            let text =
+                private_dir(tmp.parent().unwrap_or(std::path::Path::new("/"))).and_then(|()| {
+                    crate::sessions::pane_history(&p.pane, HISTORY_MAX, &tmp, HISTORY_TIME)
+                });
+            let _ = std::fs::remove_file(&tmp);
+            let text = match text {
+                Ok(t) => t,
+                Err(e) => {
+                    last = format!("its history could not be read: {e:#}");
+                    note_why(&last);
+                    continue;
+                }
+            };
+            if let Err(e) = save_history(&p.history, &text) {
+                return End::Failed(format!(
+                    "its history could not be saved: {e:#}; nothing typed"
+                ));
+            }
+            // Still its turn over, the same agent and conversation, nothing new logged (a
+            // background task's report can start a turn on its own at any moment); the guard
+            // checks it all again right before the first key.
+            let s = match check() {
+                Ok((s, log)) if log_mark(&log) == mark.borrow().0 && ready(&s, &log) => s,
+                Ok(_) => {
+                    idle_since = None;
+                    continue;
+                }
+                Err(End::GaveUp(why)) if why.starts_with("cannot ") => continue,
+                Err(_) if went_in_late(tries) => continue,
+                Err(end) => return end,
+            };
+            note(id, &p.token, |p| event(p, "history saved"));
+            test_pause();
+            passed.set(false);
+            let e = match ac::type_prompt(&d, &s, "/clear", &guard) {
+                Ok(()) => break,
+                Err(e) => e,
+            };
+            if let Some(end) = stop.take() {
+                match end {
+                    End::GaveUp(why) if why.starts_with("cannot ") => {
+                        last = why;
+                        continue;
+                    }
+                    _ if went_in_late(tries) => continue,
+                    end => return end,
+                }
+            }
+            // `/clear` may have gone in though it was not confirmed (a slow machine): a new
+            // conversation in the same agent process is its own, so it is not typed again.
+            if passed.get() && renewed_within(&d, p, RENEW_LOOK) {
+                break;
+            }
+            let why = format!("{e:#}");
+            if !passed.get() && !retry(&e) {
+                return End::Failed(format!("the clear failed: {why}"));
+            }
+            if passed.get() {
+                // Not taken: cx's text is not in the box, or a person's typing met it there.
+                // Wait on, a few times; a draft left in the box is waited out like any other.
+                if !reopen(id, &p.token) {
+                    return End::Withdrawn;
+                }
+                tries += 1;
+                if tries >= CLEAR_TRIES {
+                    return End::Failed(format!("/clear was not submitted {tries} times: {why}"));
+                }
+                bound_again = Some(Instant::now());
+            }
+            idle_since = None;
+            last = why;
+            note_why(&last);
         }
-        if let Some(why) = changed(p, &s, &s.conversation.clone()) {
-            return End::Failed(format!("typed /clear, then {why}; no handoff prompt typed"));
-        }
-        if Instant::now() >= until {
-            return End::Failed(format!(
-                "typed /clear, but no new conversation showed within {} s; no handoff prompt \
+        // 2. The new conversation: the same agent process, another conversation id. A turn
+        // that started just before may run first, with `/clear` queued behind it. While
+        // subagents run, Claude's record stays busy after the clear: then its screen (no turn
+        // at work) and the new log (nothing but commands, or a turn over) say it is ready.
+        // Still in the old conversation, its turn over: `/clear` was lost, taken into a
+        // person's message or dropped (seen live 12-23), and the waiter goes back to waiting.
+        let until = Instant::now() + CLEAR_WAIT;
+        let mut old_since: Option<Instant> = None;
+        loop {
+            std::thread::sleep(POLL);
+            let s = match ac::find(&d, id) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    back.keep();
+                    return End::Failed("the session ended after /clear was typed".into());
+                }
+                Err(_) if Instant::now() < until => continue,
+                Err(e) => {
+                    back.keep();
+                    return End::Failed(format!("typed /clear, then cannot list it: {e:#}"));
+                }
+            };
+            let renewed = s.conversation.is_some() && s.conversation != p.conversation;
+            if renewed && fresh(&s) {
+                break 'clear s;
+            }
+            if let Some(why) = changed(p, &s, &s.conversation.clone()) {
+                back.keep();
+                return End::Failed(format!("typed /clear, then {why}; no handoff prompt typed"));
+            }
+            let lost = if renewed {
+                None
+            } else {
+                let log = ac::log_digest(&d, &s, typed_at.borrow().clone(), Some(LOG_ENTRIES)).ok();
+                // (Its turn since: one that ran on after `/clear` was typed, or none at all.)
+                let whole = ac::log_digest(&d, &s, Some(p.cursor.clone()), Some(LOG_ENTRIES)).ok();
+                if !whole.as_ref().is_some_and(|l| ready(&s, l)) {
+                    old_since = None;
+                } else if old_since.is_none() {
+                    old_since = Some(Instant::now());
+                }
+                if log.as_ref().is_some_and(swallowed) {
+                    Some("a person's message took /clear with it")
+                } else if old_since.is_some_and(|t| t.elapsed() >= LOST_HOLD) {
+                    Some("/clear did nothing")
+                } else if Instant::now() >= until {
+                    // (Turn after turn there, so no rest to see it by.)
+                    Some("no new conversation showed")
+                } else {
+                    None
+                }
+            };
+            let Some(why) = lost else {
+                if Instant::now() < until {
+                    continue;
+                }
+                back.keep();
+                return End::Failed(format!(
+                    "typed /clear, but no new conversation showed within {} s; no handoff prompt \
                  typed (look at the session; send it with `cx resume {id} {}`)",
-                CLEAR_WAIT.as_secs(),
-                sh_quote(&prompt)
-            ));
+                    CLEAR_WAIT.as_secs(),
+                    sh_quote(&prompt_for(p, transcript.as_deref(), &carried.borrow()))
+                ));
+            };
+            if !reopen(id, &p.token) {
+                return End::Withdrawn;
+            }
+            tries += 1;
+            if tries >= CLEAR_TRIES {
+                return End::Failed(format!("/clear was lost {tries} times: {why}"));
+            }
+            bound_again = Some(Instant::now());
+            idle_since = None;
+            last = why.into();
+            note_why(why);
+            continue 'clear;
         }
     };
+    // `/clear` went in: the note stays for the new conversation.
+    back.keep();
+    let carried = carried.into_inner();
+    let prompt = prompt_for(p, transcript.as_deref(), &carried);
     let new = s.conversation.clone();
     record_chain(
         id,
@@ -1490,6 +1558,11 @@ fn after_failed_try(
 
 /// How long the waiter looks for a new conversation after a `/clear` it typed was not
 /// confirmed, before it takes it as not gone in (assumed: 5 s).
+/// Idle this long in the old conversation after `/clear` was submitted: it was lost
+/// (assumed: 30 s; a clear took 24 s on a machine at load 100).
+const LOST_HOLD: Duration = Duration::from_secs(30);
+/// How often `/clear` is typed before the waiter ends as failed.
+const CLEAR_TRIES: u32 = 5;
 const RENEW_LOOK: Duration = Duration::from_secs(5);
 
 /// Whether session `p` shows a new conversation in the same agent process within `look`.
@@ -1512,10 +1585,23 @@ fn renewed_within(d: &crate::model::Device, p: &Pending, look: Duration) -> bool
 /// A new conversation's log with no turn at work: nothing but commands (its `/clear`),
 /// or a turn over.
 fn new_quiet(log: &serde_json::Value) -> bool {
+    only_commands(log) || ac::turn_over(log)
+}
+fn only_commands(log: &serde_json::Value) -> bool {
     log["entries"]
         .as_array()
         .is_none_or(|e| e.iter().all(|e| e["kind"] == "command"))
-        || ac::turn_over(log)
+}
+
+/// Whether the old conversation, by its log since `/clear` was typed, took it as part of
+/// a prompt: a person's keys were in the box with it.
+fn swallowed(log: &serde_json::Value) -> bool {
+    log["entries"].as_array().is_some_and(|e| {
+        e.iter().any(|e| {
+            let text = e["text"].as_str().unwrap_or("").trim();
+            e["kind"] == "prompt" && !text.starts_with('<') && text.contains("/clear")
+        })
+    })
 }
 
 /// What a log digest holds, to tell whether anything was logged since an earlier one:
@@ -1994,24 +2080,27 @@ mod tests {
         assert!(read().contains("\nmine\n"));
     }
 
-    /// `/clear` may have gone in, so its note stays, when its guard passed and the
-    /// failure does not show it was not taken; not when cx's text was cleared unsubmitted
-    /// or nothing was typed.
+    /// `/clear` inside a prompt logged after it was typed was lost to it; the command
+    /// itself, a report's words or a person's own talk without it are not that.
     #[test]
-    fn self_clear_keeps_the_note_when_clear_may_have_gone_in() {
-        let not = |draft_left| {
-            anyhow::Error::from(NotSubmitted {
-                why: "x".into(),
-                draft_left,
-            })
-        };
-        assert!(clear_may_be_in(true, &not(true)));
-        assert!(clear_may_be_in(
-            true,
-            &anyhow::anyhow!("cannot reach the pane")
-        ));
-        assert!(!clear_may_be_in(true, &not(false)));
-        assert!(!clear_may_be_in(false, &not(true)));
+    fn self_clear_swallowed_by_a_message() {
+        let log =
+            |kind: &str, text: &str| serde_json::json!({"entries": [{"kind": kind, "text": text}]});
+        assert!(swallowed(&log(
+            "prompt",
+            "interact with the light well/clear"
+        )));
+        assert!(swallowed(&log("prompt", "/clearwhy does it wait")));
+        assert!(!swallowed(&log("command", "/clear")));
+        assert!(!swallowed(&log(
+            "prompt",
+            "<task-notification>/clear</task-notification>"
+        )));
+        assert!(!swallowed(&log("said", "typed /clear")));
+        assert!(!swallowed(&log("prompt", "go on")));
+        assert!(!swallowed(&serde_json::json!({})));
+        assert!(only_commands(&log("command", "/clear")));
+        assert!(!only_commands(&log("prompt", "go on")));
     }
 
     /// After a failed try at the handoff prompt: a person's draft refused before any key

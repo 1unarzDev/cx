@@ -1614,13 +1614,24 @@ fn compact_box(rows: &[String]) -> CompactBox {
 }
 
 /// Whether a log digest shows a turn over: its last entry is something the agent said
-/// and no tool call in it waits for its result.
+/// and no tool call in it waits for its result. Background reports logged after that
+/// (`<task-notification>`) do not count: some start no turn (Claude Code 2.1.355, seen
+/// live: `Agent "…" is working again: another agent sent it a message`), and one that
+/// does shows on the screen, which callers check too.
 pub(crate) fn turn_over(log: &serde_json::Value) -> bool {
-    let entries = log["entries"].as_array();
-    turn_ended(log) == Some(true)
+    let entries = log["entries"].as_array().map_or(&[][..], Vec::as_slice);
+    let report = |e: &serde_json::Value| {
+        e["kind"] == "prompt"
+            && e["text"]
+                .as_str()
+                .is_some_and(|t| t.trim_start().starts_with("<task-notification"))
+    };
+    entries
+        .iter()
+        .rfind(|e| !report(e))
+        .is_some_and(|e| e["kind"] == "said")
         && !entries
-            .into_iter()
-            .flatten()
+            .iter()
             .any(|e| e["kind"] == "tool" && e["pending"] == true)
 }
 
@@ -5839,9 +5850,23 @@ mod tests {
             serde_json::json!([{"kind": "tool", "text": "t", "pending": true}, {"kind": "said", "text": "a"}]),
             serde_json::json!([{"kind": "said", "text": "a"}, {"kind": "result", "text": "r"}]),
             serde_json::json!([{"kind": "said", "text": "a"}, {"kind": "command", "text": "/model"}]),
+            serde_json::json!([{"kind": "said", "text": "a"}, {"kind": "prompt", "text": "a person's words"}]),
+            serde_json::json!([{"kind": "tool", "text": "t"}, {"kind": "prompt", "text": "<task-notification> W1"}]),
+            serde_json::json!([{"kind": "prompt", "text": "<task-notification> W1"}]),
         ] {
             assert!(!turn_over(&log(not.clone())), "{not}");
         }
+    }
+
+    /// A report logged after the turn that starts no turn of its own (seen live 12-23: it
+    /// held a finished session's clear back until the waiter gave up) leaves it over.
+    #[test]
+    fn agent_control_a_report_nobody_answers_leaves_the_turn_over() {
+        let log = serde_json::json!({ "entries": [
+            {"kind": "said", "text": "All nine suites pass."},
+            {"kind": "prompt", "text": "<task-notification> <task-id>af64</task-id> <summary>Agent \"CALIB\" is working again: another agent sent it a message after it had stopped</summary>"},
+        ]});
+        assert!(turn_over(&log));
     }
 
     /// Text cx typed is found as a prompt or a command; anything else that happened says

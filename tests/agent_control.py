@@ -199,6 +199,9 @@ while IFS= read -r line; do
                      said "W$i noted"; rec idle; done ) &;;
          # Its turn over with subagents running (2 of them for bgdraft); bgpending: a call
          # still waits for its result, so the turn is not over.
+         bgagain) tool t2 Agent; result t2 "Async agent launched"; said "LAUNCHED"
+             bgstart "1 background agent" 45
+             ( sleep 3; prompt "<task-notification><summary>Agent W is working again</summary></task-notification>" ) &;;
          bg) tool t2 Agent; result t2 "Async agent launched"; said "LAUNCHED"
              bgstart "1 background agent" 45;;
          bgdraft) tool t2 Agent; result t2 "Async agent launched"; said "LAUNCHED"
@@ -1077,8 +1080,9 @@ def self_clear(cid):
     # 11b. The same with no `Waiting for ...` row at all (Claude Code 2.1.355, seen live
     # 12-23: every self-clear there gave up after 30 minutes): cleared all the same.
     base, read, before = now()
+    # A report that starts no turn is the last thing in its log (seen live 12-23 too).
     (home / 'no-wait-row').touch()
-    res, text = run('bg')
+    res, text = run('bgagain')
     check('no waiting row: shown running', until(
         lambda: activity() == 'running' and '3 agents' in shown().split('TURN-OVER')[-1], 15)
         and 'Waiting for' not in shown().split('TURN-OVER')[-1], shown())

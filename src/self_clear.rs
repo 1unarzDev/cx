@@ -1044,7 +1044,7 @@ fn run(p: &Pending) -> End {
         }
         Ok((s, log))
     };
-    // Its turn over: idle by its own report, or busy only waiting on background subagents
+    // Its turn over: idle by its own report, or busy only with background work
     // with its log agreeing (`turn_over`).
     let ready = |s: &Session, log: &serde_json::Value| {
         s.activity.as_deref() == Some("idle")

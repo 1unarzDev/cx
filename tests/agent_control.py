@@ -101,7 +101,7 @@ BG=$HOME/bg-on-$$
 bgstart() { printf '%s' "$1" > "$BG"; local gen=$RANDOM; printf '%s' $gen > "$BG.gen"
   ( sleep "$2"; [ "$(cat "$BG.gen")" = $gen ] || exit 0; rm -f "$BG"
     [ -e "$HOME/in-turn-$$" ] || { SID=$(cat "$HOME/fake-sid-$$"); rec idle; } ) & }
-bgbox() { [ "$1" = spin ] && printf '\n\xe2\x9c\xbb Waiting for %s to finish\n' "$(cat "$BG" 2>/dev/null)"
+bgbox() { [ "$1" = spin ] && [ ! -e "$HOME/no-wait-row" ] && printf '\n\xe2\x9c\xbb Waiting for %s to finish\n' "$(cat "$BG" 2>/dev/null)"
   # An update waiting: Claude Code 2.1.355's notice, right-aligned over the box.
   [ -e "$HOME/update-notice" ] && printf '%36s\xe2\x9c\x94 Update installed \xc2\xb7 Restart to update' ''
   printf '\n────\n\n\n\n\n\n\n\033[6A\033[s\xe2\x9d\xaf\xc2\xa0\n────\n  ⏵⏵ bypass permissions on · ← 3 agents · ↓ to manage\n\n  ◯ general-purpose  sleeper  5s\n\033[u\033[2C'; }
@@ -1071,6 +1071,21 @@ def self_clear(cid):
         lambda: record().get('state') == 'cleared', 60) and at_work(), json.dumps(record()))
     cleared('a turn waiting on a subagent', base, read, res, before)
     (home / 'update-notice').unlink()
+    until(lambda: not at_work(), 60)
+    cx('wait', cid, '--timeout', '20')
+
+    # 11b. The same with no `Waiting for ...` row at all (Claude Code 2.1.355, seen live
+    # 12-23: every self-clear there gave up after 30 minutes): cleared all the same.
+    base, read, before = now()
+    (home / 'no-wait-row').touch()
+    res, text = run('bg')
+    check('no waiting row: shown running', until(
+        lambda: activity() == 'running' and '3 agents' in shown().split('TURN-OVER')[-1], 15)
+        and 'Waiting for' not in shown().split('TURN-OVER')[-1], shown())
+    check('no waiting row: cleared before the subagent ended', until(
+        lambda: record().get('state') == 'cleared', 60) and at_work(), json.dumps(record()))
+    cleared('no waiting row', base, read, res, before)
+    (home / 'no-wait-row').unlink()
     until(lambda: not at_work(), 60)
     cx('wait', cid, '--timeout', '20')
 

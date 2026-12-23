@@ -1352,7 +1352,7 @@ impl Unsafe {
 /// - `Clear`: idle (its own report) and settled; never waiting on a question. A Claude
 ///   whose own record says busy counts as idle when its turn is over and it waits only
 ///   on background subagents: `settled` (the caller's evidence from its log: the turn
-///   ended, `turn_over`) and that state's spinner row over its box (`waits_on_agents`);
+///   ended, `turn_over`) and its screen agreeing (`only_background`);
 ///   a `/clear` keeps the subagents, and the new conversation gets their reports;
 /// - the pane is not scrolled back (tmux's copy mode);
 /// - Claude: its input box shows and is empty, no question dialog and no `/btw` side
@@ -1408,7 +1408,7 @@ pub(crate) fn safe_point(
         return Err(Unsafe::Question);
     }
     let rows = plain_rows(view);
-    if on_agents && waits_on_agents(&rows).is_none() {
+    if on_agents && !only_background(&rows) {
         return Err(Unsafe::Working("running".into()));
     }
     if side_chat(&rows) {
@@ -1509,14 +1509,41 @@ fn waits_on_agents(rows: &[String]) -> Option<u32> {
     (rest.is_empty() || rest.starts_with(" (") || rest.starts_with(" ·")).then_some(n)
 }
 
+/// Whether Claude's screen shows its turn over with only background work left: the
+/// spinner row that says so (`waits_on_agents`), or, since Claude does not always draw
+/// that row (2.1.355, seen live: a turn over with 9 background tasks and nothing over the
+/// box, for as long as it lasted), its input box with no turn at work under it
+/// (`box_back`) or over it (`spinner_at_work`) and background work counted there
+/// (`background`). Only a screen's half of the evidence: callers ask its log too
+/// (`turn_over`).
+fn only_background(rows: &[String]) -> bool {
+    waits_on_agents(rows).is_some()
+        || (box_back(rows) == Some(true) && !spinner_at_work(rows) && background(rows).is_some())
+}
+
+/// Whether the nearest row over Claude's input box (past blank rows, rows under a
+/// spinner and its updater's notice) is the spinner of a turn at work: a glyph, then a
+/// word ending in `…` (`✽ Garnishing… (3m 56s · ↓ 4.5k tokens)`, seen live).
+fn spinner_at_work(rows: &[String]) -> bool {
+    let Some((top, _, _)) = box_frame(rows) else {
+        return false;
+    };
+    rows[..top]
+        .iter()
+        .rev()
+        .map(|r| r.trim())
+        .find(|r| !r.is_empty() && !update_notice(r) && !r.starts_with(['⎿', '☐', '☒', '◼', '◎']))
+        .is_some_and(|r| r.starts_with(SPINNER) && r.contains('…'))
+}
+
 /// Whether Claude `s` (its record says busy) shows its turn over and waits only on
-/// background subagents (`waits_on_agents`). Whether its log agrees is the caller's
+/// background work (`only_background`). Whether its log agrees is the caller's
 /// (`turn_over`). Its activity is not changed: `cx sessions` and `cx wait` still show it
 /// at work, so an orchestrator waiting on it does not take it for done.
 pub(crate) fn waiting_on_agents(s: &Session, view: Option<&serde_json::Value>) -> bool {
     s.provider == "claude"
         && s.activity.as_deref() == Some("running")
-        && view.is_some_and(|v| waits_on_agents(&plain_rows(v)).is_some())
+        && view.is_some_and(|v| only_background(&plain_rows(v)))
 }
 
 /// Whether busy Claude `s` shows no turn at work: its input box shows and its status
@@ -5502,6 +5529,45 @@ mod tests {
             &session(Some("idle"), Some(5)),
             Some(&on)
         ));
+        // Claude Code 2.1.355, seen live (12-23): the turn over, 9 background tasks, and no
+        // `Waiting for …` row; every `cx clear --self` there gave up after 30 minutes.
+        let quiet = [
+            "  odometry fixes as their owners finish them.",
+            "",
+            "─────",
+            "❯\u{a0}",
+            "─────",
+            "  ⏵⏵ bypass permissions on · 9 background tasks · ← 3 agents · ↓ to manage",
+            "",
+            "  ● main",
+            "  ◯ implementer  Running round.sh and tests_nav         6h 9m 19s · ↓ 199.7k tokens",
+        ];
+        assert!(waiting_on_agents(&busy, Some(&view(&quiet))));
+        assert_eq!(
+            safe_point(Cycle::Clear, &busy, Some(&view(&quiet)), true),
+            Ok(())
+        );
+        // Without its log agreeing, or with any sign of a turn at work, it is not ready.
+        assert!(safe_point(Cycle::Clear, &busy, Some(&view(&quiet)), false).is_err());
+        let changed = |row: usize, text: &'static str| {
+            let mut rows = quiet;
+            rows[row] = text;
+            waiting_on_agents(&busy, Some(&view(&rows)))
+        };
+        assert!(!changed(
+            5,
+            "  ⏵⏵ bypass permissions on · 9 background tasks · esc to interrupt · ↓ to manage"
+        ));
+        assert!(!changed(1, "✽ Garnishing… (3m 56s · ↓ 4.5k tokens)"));
+        assert!(changed(
+            1,
+            "                 ✔ Update installed · Restart to update"
+        ));
+        // Busy with no background work to explain it: not known, so not ready.
+        let mut bare = quiet;
+        bare[5] = "  ⏵⏵ bypass permissions on · ← 3 agents · ↓ to manage";
+        bare[8] = "";
+        assert!(!waiting_on_agents(&busy, Some(&view(&bare))));
         // After its own /clear: busy, no spinner row, no turn at work.
         let cleared = [
             " ▝▝   ▝▝   /p",
@@ -5544,8 +5610,8 @@ mod tests {
         assert!(agents_only(&busy, Some(&on), &over));
         assert_eq!(safe_point(Cycle::Clear, &busy, Some(&on), true), Ok(()));
         // Not ready: a call still waits for its result; a turn at work (`esc to
-        // interrupt`, the compact's own spinner too); a message between the spinner row
-        // and the box; another agent; an idle record (the plain idle path's).
+        // interrupt`, the compact's own spinner too); another agent; an idle record (the
+        // plain idle path's).
         let pending = log(serde_json::json!([
             {"kind": "tool", "tool": "Agent", "text": "w", "pending": true},
             {"kind": "said", "text": "a"},
@@ -5556,8 +5622,10 @@ mod tests {
             "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 3 agen…";
         assert!(!agents_only(&busy, Some(&view(&working)), &over));
         let mut between = ON_AGENTS.to_vec();
+        // Its last words over the box instead of that row, a subagent running (`◯`): over.
         between[3] = "● Done.";
-        assert!(!agents_only(&busy, Some(&view(&between)), &over));
+        assert!(agents_only(&busy, Some(&view(&between)), &over));
+        assert!(!agents_only(&busy, Some(&view(&between)), &pending));
         let mut codex = busy.clone();
         codex.provider = "codex".into();
         assert!(!agents_only(&codex, Some(&on), &over));

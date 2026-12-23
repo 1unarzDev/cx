@@ -5,7 +5,7 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 ## v0.8.37
 
 ### Fixes
-- **`cx clear` works again while Claude Code has an update waiting.** Its notice, `✔ Update installed · Restart to update`, sits over the input box, and cx took a session waiting only on its subagents for one at work: `cx clear --self` gave up after 30 minutes and `cx clear` refused.
+- **`cx clear` works again on a Claude whose subagents are still running.** Newer Claude Code versions often don't draw `Waiting for N background agents`, or draw `✔ Update installed · Restart to update` under it, and cx took such a session for one at work: `cx clear --self` gave up after 30 minutes and `cx clear` refused. cx now goes by the input box, the status line and the session's own log. `cx compact` too.
 
 ## v0.8.36
 

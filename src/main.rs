@@ -391,7 +391,7 @@ enum Cmd {
     /// else nothing is typed), saves the pane's history first, then has the new
     /// conversation read the handoff. Background tasks and subagents keep running. A
     /// prompt, message or report that comes after the request delays the clear until
-    /// that turn is over (a person's, until no person has written for 2 min after the
+    /// that turn is over (a person's, until no person has written for 30 s after the
     /// reply), and a note added to the handoff file says to read the old transcript from
     /// there. `--prompt TEXT` types TEXT instead of the handoff prompt (a `/goal …` line,
     /// typed as given). `--self --status` says how it

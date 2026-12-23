@@ -931,7 +931,7 @@ def self_clear(cid):
           'HIST-MARK' in pathlib.Path(res['history']).read_text())
 
     # 2. A person writes to it after the request: the reply may ask them something, so the
-    # clear waits until nobody has written for a while after that turn (2 min; 15 s here),
+    # clear waits until nobody has written for a while after that turn (30 s; 15 s here),
     # then goes ahead; the new conversation is told to read what came after the handoff.
     base, read, before = now()
     res, text = run()

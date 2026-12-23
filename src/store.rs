@@ -79,6 +79,15 @@ fn ensure_private(file: &fs::File, path: &Path) -> Result<()> {
 
 /// Write `name` in `dir`: a 0600 create_new temporary, fsync, rename over the old file, then fsync the directory.
 pub(crate) fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    atomic_write_with(dir, name, bytes, true)
+}
+/// `atomic_write` that does not wait for the disk: a reader still sees the old file or
+/// the new one, never part of one, but a power cut may lose the last write. For records
+/// written while something waits on them (a busy disk held one for 100 s, seen live).
+pub(crate) fn atomic_write_quick(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    atomic_write_with(dir, name, bytes, false)
+}
+fn atomic_write_with(dir: &Path, name: &str, bytes: &[u8], durable: bool) -> Result<()> {
     use std::io::Write;
     let temporary = dir.join(format!(
         ".{name}.{}.{}.tmp",
@@ -96,9 +105,11 @@ pub(crate) fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&temporary)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         fs::rename(&temporary, dir.join(name))?;
-        if let Ok(d) = fs::File::open(dir) {
+        if let (true, Ok(d)) = (durable, fs::File::open(dir)) {
             let _ = d.sync_all();
         }
         Ok(())
@@ -197,6 +208,13 @@ fn read_state_at<T: serde::de::DeserializeOwned>(
 }
 pub fn write_state<T: Serialize>(name: &str, value: &T, limit: usize) -> Result<()> {
     write_state_at(&ensure()?, name, value, limit)
+}
+/// `write_state` without waiting for the disk (`atomic_write_quick`).
+pub fn write_state_quick<T: Serialize>(name: &str, value: &T, limit: usize) -> Result<()> {
+    private_state_name(name)?;
+    let bytes = serde_json::to_vec(value)?;
+    anyhow::ensure!(bytes.len() <= limit, "private state exceeds limit");
+    atomic_write_quick(&ensure()?, name, &bytes)
 }
 fn write_state_at<T: Serialize>(dir: &Path, name: &str, value: &T, limit: usize) -> Result<()> {
     private_state_name(name)?;

@@ -75,8 +75,9 @@ const SETTLE: Duration = Duration::from_secs(3);
 const QUIET: Duration = Duration::from_secs(5);
 /// After a person's prompt or answer logged after the request, nobody's input for this
 /// long after the turn it started before the clear: the reply may ask them something, and
-/// they are reading it (assumed: 2 min, the coordinator's default for the user).
-const PERSON_QUIET: Duration = Duration::from_secs(120);
+/// they are reading it (assumed: 30 s; it was 2 min, which the user found slow; typing
+/// and drafts are waited for on their own).
+const PERSON_QUIET: Duration = Duration::from_secs(30);
 /// The section the waiter adds to the handoff file right before `/clear`, between these
 /// lines (replaced, never added twice; text outside them is the agent's and kept).
 const NOTE_START: &str = "<!-- cx self-clear: added after this handoff was written -->";
@@ -218,14 +219,16 @@ fn read_waiters() -> Result<Waiters> {
         .context("self-clear.json is unreadable")?
         .unwrap_or_default())
 }
-/// Change the records under their lock.
+/// Change the records under their lock. Nothing the waiter writes waits for the disk: its
+/// writes stand between the last look at the keyboard and `/clear`'s first key, and a slow
+/// one there let a person start typing into it (seen live, 12-23).
 fn change<T>(f: impl FnOnce(&mut Waiters) -> Result<T>) -> Result<T> {
     let dir = store::ensure()?;
     let _lock = store::private_lock(&dir, LOCK, true)?;
     let mut all = read_waiters()?;
     let out = f(&mut all)?;
     prune(&mut all, KEEP);
-    store::write_state(STATE, &all, STATE_LIMIT)?;
+    store::write_state_quick(STATE, &all, STATE_LIMIT)?;
     Ok(out)
 }
 /// At most `keep` records: the oldest finished ones go first, waiting ones never.
@@ -825,7 +828,6 @@ fn edit_handoff_with(
                 .open(&tmp)?;
             f.write_all(new.as_bytes())?;
             f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-            f.sync_all()?;
             before_rename(&tmp);
             if std::fs::read(&target)? != text.as_bytes() {
                 return Ok(false);
@@ -834,12 +836,7 @@ fn edit_handoff_with(
             Ok(true)
         })();
         match placed {
-            Ok(true) => {
-                if let Ok(d) = std::fs::File::open(dir) {
-                    let _ = d.sync_all();
-                }
-                return Ok(true);
-            }
+            Ok(true) => return Ok(true),
             Ok(false) => {
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -1548,7 +1545,7 @@ fn save_history(path: &str, text: &str) -> Result<()> {
         .and_then(|n| n.to_str())
         .context("no history file name")?;
     private_dir(dir)?;
-    store::atomic_write(dir, name, text.as_bytes())
+    store::atomic_write_quick(dir, name, text.as_bytes())
 }
 
 fn record_chain(id: &str, c: Cycled) {
@@ -1559,7 +1556,7 @@ fn record_chain(id: &str, c: Cycled) {
             .context("clear-chain.json is unreadable")?
             .unwrap_or_default();
         let dropped = add_cycle(&mut chain, id, c);
-        store::write_state(CHAIN, &chain, CHAIN_LIMIT)?;
+        store::write_state_quick(CHAIN, &chain, CHAIN_LIMIT)?;
         Ok(dropped)
     })();
     match saved {

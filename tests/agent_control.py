@@ -229,7 +229,8 @@ while IFS= read -r line; do
          ask) printf '────\n  Ask · Color\n  Pick a color\n  ❯ 1. Red\n    2. Blue\n'
               printf '  ↑/↓ to navigate · enter to select · esc to cancel\n'
               rec waiting; IFS= read -r ans; echo "ANSWER: $ans"
-              tool q1 AskUserQuestion; result q1 "$ans";;
+              tool q1 AskUserQuestion
+              logj "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"q1\",\"content\":\"$ans\"}]},\"toolUseResult\":{\"questions\":[{\"question\":\"Pick a color\"}],\"answers\":{\"Pick a color\":\"$ans\"}}}";;
          btw) rec idle; printf '\n▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n  /btw a side question\n\n    an answer\n\n'
               printf '  c to copy · f to fork · esc to close\n'
               IFS= read -rsn1 k; printf '\033[7A\r\033[J' # closed: gone from the screen
@@ -850,8 +851,7 @@ def self_clear(cid, lost_only=False):
     h.write_text('# handoff\ncarry on\n')
     clears = lambda: count('❯ /clear')
     reads = lambda: count(f'READING {h} and continue')
-    # The handoff prompt's sentence about what came after the request, and the section.
-    carries = lambda: count('Its last section is what came in after it was written')
+    # What stands in the handoff's section on what came after the request.
     section = lambda: (h.read_text().split('\n## After this handoff was written\n') + [''])[1]
     typed = lambda: log().split('❯ /clear')[-1]
 
@@ -926,11 +926,10 @@ def self_clear(cid, lost_only=False):
     def carried(name, base, read, res, before, after=None, holds=()):
         """Cleared after what came, which is named in the record and written (`holds`) into
         the handoff's last section, which the prompt points to."""
-        cr = carries()
         cleared(name, base, read, res, before)
         check(f'{name}: carried over in the record', 'carried over' in events(), events())
-        check(f'{name}: the prompt points to the section on what came', carries() == cr + 1,
-              typed()[-900:])
+        check(f'{name}: the prompt points to the section on what came',
+              'Its last section is what came in after it was written' in typed(), typed()[-900:])
         check(f'{name}: the section holds it, once in the handoff',
               all(w in section() for w in holds or ('\n### ',))
               and h.read_text().count('<!-- cx self-clear') == 1
@@ -1017,7 +1016,7 @@ def self_clear(cid, lost_only=False):
     cleared('after a deleted draft', base, read, res, before)
     check('the clear came after the turn', log().rfind('❯ /clear') > log().rfind('TURN-OVER'))
     check('nothing came: the handoff is as the agent left it, and the prompt says no more',
-          h.read_text() == '# handoff\ncarry on\n' and carries() == 0
+          h.read_text() == '# handoff\ncarry on\n' and 'last section' not in typed()
           and 'running at the clear' not in typed(), h.read_text() + typed()[-900:])
     check('the history keeps what was on screen before the clear',
           'HIST-MARK' in pathlib.Path(res['history']).read_text())
@@ -1056,7 +1055,8 @@ def self_clear(cid, lost_only=False):
     tm('send-keys', '-t', target(), '-l', 'blue')
     tm('send-keys', '-t', target(), 'Enter')
     check('the person answers it', until(lambda: 'ANSWER: blue' in log(), 10), log()[-300:])
-    carried('an answer after the request', base, read, res, before, 'ANSWER: blue')
+    carried('an answer after the request', base, read, res, before, 'ANSWER: blue',
+            ['The user answered\n\nAsked: Pick a color\n\n> blue\n'])
     check('what came before an earlier clear stays in the handoff, above the section',
           h.read_text().count('\n## Came in before an earlier clear') == 1
           and '> wait, also check X' in h.read_text().split('\n## After this')[0], h.read_text())

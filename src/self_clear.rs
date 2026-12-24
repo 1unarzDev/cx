@@ -766,18 +766,21 @@ fn handoff_note(
         Some(t) => crate::session_log::later(std::path::Path::new(t), from),
         None => Err(anyhow::anyhow!("its log was not found")),
     };
-    let body = match (read, transcript) {
-        (Ok((later, cut_off)), Some(t)) => {
-            after::section(&later, t, after::offset_at(p.since), edited, cut_off)
-        }
-        // What the waiter saw come in is said, when its text cannot be had.
-        (Err(e), _) if !carried.is_empty() => Some(format!(
+    let zone = after::offset_at(p.since);
+    let read = read.and_then(|(later, cut_off)| {
+        let section = after::section(&later, transcript.unwrap_or(""), zone, edited, cut_off);
+        section.context("nothing in the log reads as that")
+    });
+    let body = match read {
+        Ok(section) => Some(section),
+        // What the waiter saw come in is said, also when its text cannot be had.
+        Err(e) if !carried.is_empty() => Some(format!(
             "Something came in after this handoff was written ({}), but cx could not read it \
              ({e:#}). It is in the log of conversation {conversation}{}, from byte {from} on.\n",
             kinds(carried),
             transcript.map(|t| format!(" ({t})")).unwrap_or_default(),
         )),
-        _ => None,
+        Err(_) => None,
     };
     let slash = p.prompt.as_deref().is_some_and(|t| t.starts_with('/'));
     match (body, transcript) {
@@ -1987,6 +1990,13 @@ mod tests {
             "{lost}"
         );
         assert_eq!(handoff_note(&pending("waiting", 1), None, &[], None), None);
+        // The same when the log holds it in a form cx does not know.
+        let (_dir, log, p) = old_log(&[r#"{"type":"new-kind","text":"x"}"#]);
+        let odd = handoff_note(&p, Some(&log), &seen, None).unwrap();
+        assert!(
+            odd.contains(SECTION) && odd.contains(&format!("({log})")),
+            "{odd}"
+        );
     }
 
     /// Written again, the note replaces itself; the agent's own text around it is kept, and

@@ -68,7 +68,8 @@ TORN = conf.get('torn_ms', 0) / 1000
 LOG_LAG = conf.get('log_lag_secs', 0)
 STALE = conf.get('stale_enter', False)
 STALL = conf.get('stall_secs', 0)  # once, right after drawing typed text: reads nothing
-TICK = conf.get('tick', False)  # its footer counts, as Claude's agent rows do
+TICK = conf.get('tick', False)  # with text in the box its footer counts, as Claude's agent
+# rows do (`cx resume` types into no session whose screen never rests)
 ticks = 0
 hide_until = None
 def rec(status):
@@ -140,7 +141,7 @@ while True:
     if not r:
         if hide_until and time.monotonic() >= hide_until:
             hide_until = 0; draw()
-        if TICK:
+        if TICK and buf:
             ticks += 1; draw()
         continue
     data = os.read(fd, 65536)

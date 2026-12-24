@@ -392,6 +392,10 @@ pub fn digest_lines(provider: &str, bytes: &[u8], limit: usize) -> Digest {
 pub fn clean(s: &str, lines: bool) -> String {
     clean_to(s, lines, TEXT_MAX)
 }
+/// `clean` on several lines, whole.
+pub fn printable(s: &str) -> String {
+    clean_to(s, true, usize::MAX)
+}
 fn clean_to(s: &str, lines: bool, max: usize) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -620,6 +624,9 @@ pub enum Said {
     },
     /// The agent's own words.
     Agent(String),
+    /// Something else than those that cx cannot make out: from a sender it does not know,
+    /// of a content it cannot read, or a broken line.
+    Unread,
 }
 
 /// Claude's own commands: typed to work the program, nothing said to the agent.
@@ -661,17 +668,24 @@ const OWN_COMMANDS: &[&str] = &[
     "copy",
     "export",
 ];
+/// Whether `text` is one of those.
+pub fn own_command(text: &str) -> bool {
+    let name = text.split_whitespace().next().unwrap_or("");
+    name.strip_prefix('/')
+        .is_some_and(|n| OWN_COMMANDS.contains(&n))
+}
 /// At most this much of a log is read by `later` (its newest part).
 const LATER: u64 = 32 * 1024 * 1024;
 
-/// What came into Claude's log at `path` from byte `from` on, oldest first, and whether
-/// the first of it was left out (the read bound).
-pub fn later(path: &Path, from: u64) -> Result<(Vec<Later>, bool)> {
+/// What came into Claude's log at `path` from byte `from` on, oldest first; whether the
+/// first of it was left out (the read bound); and the byte after the last line read.
+pub fn later(path: &Path, from: u64) -> Result<(Vec<Later>, bool, u64)> {
     let mut file = private_file(path)?;
     let len = file.metadata()?.len();
     anyhow::ensure!(from <= len, "the log is shorter than it was");
     let (bytes, end, truncated) = whole_lines(&mut file, len, from, LATER)?;
-    Ok((claude_later(&bytes, end - bytes.len() as u64), truncated))
+    let what = claude_later(&bytes, end - bytes.len() as u64);
+    Ok((what, truncated, end))
 }
 
 /// The text blocks of a message's content, and whether it holds an image.
@@ -700,6 +714,14 @@ fn claude_later(bytes: &[u8], base: u64) -> Vec<Later> {
         let here = byte;
         byte += line.len() as u64 + 1;
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            // (NUL bytes alone, as a power cut leaves them, held nothing that can be read.)
+            if line.iter().any(|b| *b != 0 && !b.is_ascii_whitespace()) {
+                out.push(Later {
+                    at: None,
+                    byte: here,
+                    what: Said::Unread,
+                });
+            }
             continue;
         };
         let is = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
@@ -720,7 +742,7 @@ fn claude_later(bytes: &[u8], base: u64) -> Vec<Later> {
             }
             Some("assistant") => {
                 let (text, _) = text_of(v.get("message").and_then(|m| m.get("content")));
-                let text = clean_to(&text, true, usize::MAX);
+                let text = printable(&text);
                 if !text.is_empty() {
                     said.push(Said::Agent(text));
                 }
@@ -741,6 +763,17 @@ fn claude_later(bytes: &[u8], base: u64) -> Vec<Later> {
 fn user_later(v: &Value, meta: bool, out: &mut Vec<Said>) {
     let content = v.get("message").and_then(|m| m.get("content"));
     let (text, image) = text_of(content);
+    let known = |b: &Value| {
+        let kind = b.get("type").and_then(Value::as_str);
+        matches!(kind, Some("text" | "image" | "tool_result"))
+    };
+    if !meta
+        && content
+            .and_then(Value::as_array)
+            .is_some_and(|c| !c.iter().all(known))
+    {
+        out.push(Said::Unread);
+    }
     out.extend(incoming(&text, image, v.get("origin"), meta));
     let answers = v.get("toolUseResult").and_then(|r| r.get("answers"));
     if let Some(answers) = answers.and_then(Value::as_object) {
@@ -752,7 +785,7 @@ fn user_later(v: &Value, meta: bool, out: &mut Vec<Said>) {
             .filter_map(|q| q["question"].as_str())
             .chain(answers.keys().map(String::as_str))
         {
-            let text = |s: &str| clean_to(s, true, usize::MAX);
+            let text = printable;
             let Some(a) = answers
                 .get(q)
                 .filter(|_| !said.iter().any(|s| s.0 == text(q)))
@@ -779,16 +812,17 @@ fn user_later(v: &Value, meta: bool, out: &mut Vec<Said>) {
                 .then(|| text.split_once("the user said:"))
                 .flatten();
             if let Some((_, said)) = theirs {
-                let text = clean_to(said, true, usize::MAX);
+                let text = printable(said);
                 out.push(Said::Person { text, image });
             }
         }
     }
 }
 
-/// One incoming text: whose it is and what it says; None for Claude's own bookkeeping.
+/// One incoming text: whose it is and what it says; None for Claude's own bookkeeping
+/// (hooks, reminders, the commands that work it).
 fn incoming(text: &str, image: bool, origin: Option<&Value>, meta: bool) -> Option<Said> {
-    let whole = |s: &str| clean_to(s, true, usize::MAX);
+    let whole = |s: &str| printable(s);
     let t = text.trim_start();
     let tag = |name: &str| -> Option<&str> {
         let start = t.find(&format!("<{name}>"))? + name.len() + 2;
@@ -841,13 +875,14 @@ fn incoming(text: &str, image: bool, origin: Option<&Value>, meta: bool) -> Opti
         });
     }
     let kind = origin.and_then(|o| o.get("kind")).and_then(Value::as_str);
-    if meta || kind.is_some_and(|k| k != "human") {
+    if kind.is_some_and(|k| k != "human") {
+        return Some(Said::Unread);
+    }
+    if meta {
         return None;
     }
     if let Some(c) = claude_command_to(t, usize::MAX) {
-        let name = c.split_whitespace().next().unwrap_or("");
-        return (!OWN_COMMANDS.contains(&name.trim_start_matches('/')))
-            .then_some(Said::Person { text: c, image });
+        return (!own_command(&c)).then_some(Said::Person { text: c, image });
     }
     if t.starts_with("[Request interrupted") {
         return Some(Said::Interrupted);
@@ -925,7 +960,7 @@ fn bookkeeping(t: &str) -> bool {
         || t.starts_with("<command-")
         || t.starts_with("<local-command")
         || t.starts_with("<system-reminder>")
-        || t.starts_with("Caveat:")
+        || t.starts_with("Caveat: The messages below were generated by the user while running")
 }
 
 /// A user message that is a person's (or orchestrator's) prompt, not Claude's own
@@ -1383,10 +1418,17 @@ mod tests {
             (user(r#""message":{"content":"<local-command-stdout>x</local-command-stdout>"}"#), None),
             (user(r#""isSidechain":true,"message":{"content":"a helper's own"}"#), None),
             (user(r#""isCompactSummary":true,"message":{"content":"This session is being continued"}"#), None),
-            (queued(r#""kind":"cron""#, r#""tick""#), None),
+            // From a sender it does not know, or a content it cannot read: said so.
+            (queued(r#""kind":"cron""#, r#""tick""#), Some(Said::Unread)),
+            (user(r#""isMeta":true,"origin":{"kind":"new"},"message":{"content":"x"}"#), Some(Said::Unread)),
+            (user(r#""message":{"content":[{"type":"document","source":{}}]}"#), Some(Said::Unread)),
+            // Their own words, though they begin like Claude's own caveat.
+            (user(r#""message":{"content":"Caveat: only on the lab box"}"#), Some(person("Caveat: only on the lab box"))),
+            (user(r#""message":{"content":"Caveat: The messages below were generated by the user while running local commands. DO NOT respond"}"#), None),
             (r#"{"type":"attachment","attachment":{"type":"hook_success","content":"x"}}"#.into(), None),
             (r#"{"type":"file-history-snapshot"}"#.into(), None),
-            ("{not json".into(), None),
+            ("{not json".into(), Some(Said::Unread)),
+            ("\0\0\0".into(), None),
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log.jsonl");
@@ -1398,7 +1440,7 @@ mod tests {
         )
         .unwrap();
         let from = cases[0].0.len() as u64 + 1;
-        let (got, cut_off) = later(&path, from).unwrap();
+        let (got, cut_off, end) = later(&path, from).unwrap();
         assert!(!cut_off);
         let mut byte = 0;
         let want: Vec<Later> = cases
@@ -1407,12 +1449,14 @@ mod tests {
                 let here = byte;
                 byte += line.len() as u64 + 1;
                 Some(Later {
-                    at: Some("T".into()),
+                    at: line.starts_with(r#"{"type"#).then(|| "T".into()),
                     byte: here,
                     what: what?,
                 })
             })
             .collect();
+        // As far as it was read: from there on, only what is new.
+        assert_eq!(end, byte);
         for (g, w) in got.iter().zip(&want) {
             assert_eq!(g, w);
         }

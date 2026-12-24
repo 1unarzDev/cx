@@ -1082,10 +1082,20 @@ fn deliver_guarded(
     guard()?;
     let last = parts.len() - 1;
     for (i, part) in parts.iter().enumerate() {
-        if i > 0 && input.enter && i == last {
+        let enter = input.enter && i == last;
+        if i > 0 && enter {
             std::thread::sleep(ENTER_DELAY);
         }
-        for chunk in part.chunks(CHUNK) {
+        // What is cx's own typing, for whoever reads Claude's log (`typed`).
+        let sent = match &input.text {
+            _ if s.provider != crate::model::CLAUDE.id || (enter && i > 0) => None,
+            Some(text) if i == 0 => {
+                (!crate::session_log::own_command(text)).then(|| crate::typed::fingerprint(text))
+            }
+            _ => Some(String::new()),
+        };
+        let chunks = part.chunks(CHUNK).count();
+        for (n, chunk) in part.chunks(CHUNK).enumerate() {
             transport::request(
                 d,
                 Operation::SessionPaneInput {
@@ -1093,6 +1103,7 @@ fn deliver_guarded(
                     pane_id: pane.clone(),
                     hex: hex(chunk),
                     typing: false,
+                    sent: sent.clone().filter(|_| n + 1 == chunks),
                 },
             )?;
         }
@@ -1882,7 +1893,9 @@ fn submit(
     let started = Instant::now();
     let deadline = started + SUBMIT_DEADLINE;
     let id = &s.id;
-    // Keys into the pane; `typing`: the reply also says who typed up to right after them.
+    let print = (!crate::session_log::own_command(text)).then(|| crate::typed::fingerprint(text));
+    // Keys into the pane; `typing` (the text's last): the reply also says who typed up to
+    // right after them, and its device notes that cx typed it.
     let input = |b: &[u8], typing: bool| {
         transport::request(
             d,
@@ -1891,6 +1904,7 @@ fn submit(
                 pane_id: pane.to_string(),
                 hex: hex(b),
                 typing,
+                sent: print.clone().filter(|_| typing),
             },
         )
     };
@@ -3431,6 +3445,33 @@ pub fn device_file(d: &Device, path: &str) -> Result<(String, u64)> {
     };
     Ok((info["path"].as_str().unwrap_or(&path).to_string(), size))
 }
+/// Whether `text` holds anything to read: not only white space, nor the NUL bytes a power
+/// cut can leave of a file.
+pub(crate) fn readable(text: &str) -> bool {
+    text.chars()
+        .any(|c| !c.is_whitespace() && !c.is_control() && c != '\u{fffd}')
+}
+/// Whether the local file `path` does (its first 64 KiB, or as far as it goes).
+pub(crate) fn has_text(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        && std::fs::File::open(path)
+            .and_then(|f| f.take(64 * 1024).read_to_end(&mut head))
+            .is_ok()
+        && readable(&String::from_utf8_lossy(&head))
+}
+/// A handoff file on `d`, by its path there: it must exist and hold something (on this
+/// device, something readable).
+pub fn handoff_file(d: &Device, file: &str) -> Result<String> {
+    let (path, size) = device_file(d, file)?;
+    let path = crate::files::decode_path(&path)?;
+    anyhow::ensure!(
+        size > 0 && (d.target.is_some() || has_text(&path)),
+        "{file} is missing or empty"
+    );
+    Ok(path.display().to_string())
+}
 /// Copy a small local file (a handoff, notes) to a remote device's `/tmp`, private to its
 /// user, and return the path there. Sent in chunks over the helper and checked by SHA-256
 /// on arrival; the same content always lands at the same name.
@@ -3592,11 +3633,7 @@ pub fn clear(
         .clear
         .with_context(|| format!("cx cannot clear {} sessions", agent.label))?;
     let handoff = match handoff {
-        Some(f) => {
-            let (path, size) = device_file(&d, &f)?;
-            anyhow::ensure!(size > 0, "{f} is missing or empty; nothing sent");
-            Some(crate::files::decode_path(&path)?.display().to_string())
-        }
+        Some(f) => Some(handoff_file(&d, &f).map_err(|e| anyhow::anyhow!("{e:#}; nothing sent"))?),
         None => None,
     };
     let (s, on_agents) = cycle_ready(&d, s, "clear")?;
@@ -3829,6 +3866,7 @@ pub(crate) fn take_out(d: &Device, s: &Session, view: &serde_json::Value, text: 
             pane_id: pane.to_string(),
             hex: hex(b"\x15"),
             typing: false,
+            sent: None,
         },
     );
 }

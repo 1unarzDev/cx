@@ -35,6 +35,7 @@ mod terminal_preview;
 mod transfers;
 mod transport;
 mod trust_answer;
+mod typed;
 mod ui;
 mod update;
 mod volumes;
@@ -392,7 +393,8 @@ enum Cmd {
     /// conversation read the handoff. Background tasks and subagents keep running. A
     /// prompt, message or report that comes after the request delays the clear until
     /// that turn is over (a person's, until no person has written for 30 s after the
-    /// reply), and what came in is added to the handoff file as its last section.
+    /// reply), and what came in goes to a private file beside the pane's
+    /// history, which the prompt has the new conversation read after the handoff.
     /// `--prompt TEXT` types TEXT instead of the handoff prompt (a `/goal …` line,
     /// typed as given). `--self --status` says how it
     /// went, `--self --cancel` withdraws it (too late once /clear is typed).
@@ -414,8 +416,8 @@ enum Cmd {
         handoff: Option<String>,
         /// Type this after the clear instead of the prompt to read the handoff (one line,
         /// as given: `--prompt "/goal Continue from the handoff at FILE. COND"`). Unless it
-        /// starts with `/`, a self-clear adds where the old transcript is (else the
-        /// handoff file says it).
+        /// starts with `/`, a self-clear adds where the old transcript is, and what came
+        /// in meanwhile (else a line in the handoff file says it).
         #[arg(long, requires = "handoff")]
         prompt: Option<String>,
         /// Clear without a handoff, losing its context.
@@ -994,7 +996,14 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
             ref pane_id,
             ref hex,
             typing,
-        } => sessions::session_pane_input(session, pane_id, hex, typing),
+            ref sent,
+        } => {
+            let done = sessions::session_pane_input(session, pane_id, hex, typing)?;
+            if let Some(text) = typed::entry(sent.as_deref(), typing, hex) {
+                let _ = typed::record(&session.id, text);
+            }
+            Ok(done)
+        }
         Operation::Sessions => Ok(serde_json::to_value(sessions::list()?)?),
         Operation::PinSet {
             ref session,

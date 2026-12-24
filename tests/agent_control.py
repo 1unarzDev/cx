@@ -86,7 +86,8 @@ box() { printf '\n\n\n\n\033[4A\033[s\xe2\x9d\xaf\xc2\xa0'; }
 logj() { [ -e "$HOME/fake-log" ] || return 0; mkdir -p "$HOME/.claude/projects/-proj"
   printf '%s\n' "$1" >> "$HOME/.claude/projects/-proj/$SID.jsonl"; }
 esc() { local v=${1//\\/\\\\}; printf '%s' "${v//\"/\\\"}"; }
-prompt() { logj "{\"type\":\"user\",\"message\":{\"content\":\"$(esc "$1")\"}}"; }
+now() { date -u +%Y-%m-%dT%H:%M:%S.000Z; }
+prompt() { logj "{\"type\":\"user\",\"timestamp\":\"$(now)\",\"message\":{\"content\":\"$(esc "$1")\"}}"; }
 said() { logj "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$(esc "$1")\"}]}}"; }
 tool() { logj "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"$1\",\"name\":\"$2\",\"input\":{\"command\":\"x\"}}]}}"; }
 result() { logj "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$1\",\"content\":\"$(esc "$2")\"}]}}"; }
@@ -833,7 +834,7 @@ def self_clear(cid, lost_only=False):
     """`cx clear --self`: the agent asks as its last action; a detached waiter clears it
     only at the safe point (turn over, its log quiet, no draft, no question, no /btw); what
     is said after the request delays it until that turn is over and is carried over (as
-    text in the handoff's last section, which the prompt names); it saves the
+    text in a private file beside the pane's history, which the prompt names); it saves the
     pane's history first and submits the handoff prompt once. The fake writes Claude's log
     from here on (the waiter reads it)."""
     (home / 'fake-log').touch()
@@ -851,8 +852,9 @@ def self_clear(cid, lost_only=False):
     h.write_text('# handoff\ncarry on\n')
     clears = lambda: count('❯ /clear')
     reads = lambda: count(f'READING {h} and continue')
-    # What stands in the handoff's section on what came after the request.
-    section = lambda: (h.read_text().split('\n## After this handoff was written\n') + [''])[1]
+    # The file on what came in after the request, beside the pane's history.
+    came = lambda: pathlib.Path(record().get('history', '/x')).with_suffix('.after.md')
+    section = lambda: came().read_text() if came().exists() else ''
     typed = lambda: log().split('❯ /clear')[-1]
 
     r = cx('clear', '--self', '--handoff', str(h))
@@ -924,16 +926,16 @@ def self_clear(cid, lost_only=False):
         cx('wait', cid, '--timeout', '20')
 
     def carried(name, base, read, res, before, after=None, holds=()):
-        """Cleared after what came, which is named in the record and written (`holds`) into
-        the handoff's last section, which the prompt points to."""
+        """Cleared after what came, whose kind is in the record and whose words (`holds`) are
+        in the private file the prompt names; none of it is in the handoff."""
         cleared(name, base, read, res, before)
         check(f'{name}: carried over in the record', 'carried over' in events(), events())
-        check(f'{name}: the prompt points to the section on what came',
-              'Its last section is what came in after it was written' in typed(), typed()[-900:])
-        check(f'{name}: the section holds it, once in the handoff',
+        check(f'{name}: the prompt has it read the file on what came',
+              f'Then read {came()} the same way: it is what came in after' in typed(), typed()[-900:])
+        check(f'{name}: the file holds it, private, and the handoff none of it',
               all(w in section() for w in holds or ('\n### ',))
-              and h.read_text().count('<!-- cx self-clear') == 1
-              and h.read_text().startswith('# handoff\ncarry on\n'), h.read_text())
+              and (came().stat().st_mode & 0o777, came().parent.stat().st_mode & 0o777) == (0o600, 0o700)
+              and h.read_text() == '# handoff\ncarry on\n', section() + h.read_text())
         if after:
             check(f'{name}: the clear came after it', log().rfind('❯ /clear') > log().rfind(after),
                   log()[-600:])
@@ -1015,15 +1017,17 @@ def self_clear(cid, lost_only=False):
     tm('send-keys', '-t', target(), 'C-u')
     cleared('after a deleted draft', base, read, res, before)
     check('the clear came after the turn', log().rfind('❯ /clear') > log().rfind('TURN-OVER'))
-    check('nothing came: the handoff is as the agent left it, and the prompt says no more',
-          h.read_text() == '# handoff\ncarry on\n' and 'last section' not in typed()
+    check('nothing came: no file, and the prompt says no more',
+          h.read_text() == '# handoff\ncarry on\n' and not came().exists()
+          and 'the same way' not in typed()
           and 'running at the clear' not in typed(), h.read_text() + typed()[-900:])
     check('the history keeps what was on screen before the clear',
           'HIST-MARK' in pathlib.Path(res['history']).read_text())
 
     # 2. A person writes to it after the request: the reply may ask them something, so the
     # clear waits until nobody has written for a while after that turn (30 s; 15 s here),
-    # then goes ahead; what they wrote is in the handoff, but for what may be a password.
+    # then goes ahead. What they wrote is in the private file, a password too, and nowhere else;
+    # what `cx send` typed is there under another heading than theirs.
     base, read, before = now()
     res, text = run()
     until(lambda: activity() == 'idle', 15)
@@ -1037,12 +1041,20 @@ def self_clear(cid, lost_only=False):
     time.sleep(10)
     check('a person wrote: not cleared soon after the reply', clears() == base
           and record().get('state') == 'waiting' and 'a person wrote' in events(), events())
+    until(lambda: activity() == 'idle', 15)
+    r = cx('send', cid, 'sent by another session')
+    check('and one through cx send', r.returncode == 0 and until(
+        lambda: 'GOT: sent by another' in log(), 10), r.stdout + r.stderr)
     carried('a prompt after the request', base, read, res, before, 'GOT: wait, also check X',
-            ['The user\n\n> wait, also check X\n', 'Left out: it may hold a password', ' (BYTE '])
-    byte = int(section().split('(BYTE ')[1].split(')')[0])
-    there = (home / f'.claude/projects/-proj/{before}.jsonl').read_bytes()[byte - 1:]
-    check('the password is not in the handoff, and its byte leads to it',
-          'sunflower' not in h.read_text() and b'sunflower' in there.split(b'\n')[0], h.read_text())
+            [' The user\n\n> wait, also check X\n', ' The user\n\n> the box password is sunflower\n',
+             ' Sent through cx\n\n> sent by another session\n', 'private and unfiltered'])
+    kept = [str(f.relative_to(home)) for f in (home / '.local/state/cx').rglob('*')
+            if f.is_file() and b'sunflower' in f.read_bytes()]
+    check('the password is only beside the pane\'s history',
+          kept and all('/pane-history/' in f for f in kept), str(kept))
+    st = cx('clear', cid, '--status').stdout
+    check('--status names the file and tells kinds, no words', '.after.md' in st and 'a prompt' in st
+          and not any(w in st for w in ('sunflower', 'also check', 'sent by')), st)
 
     # 3. A question open after its turn: it waits; once the person answers, that turn
     # ends and it clears, carrying the answer over.
@@ -1056,11 +1068,7 @@ def self_clear(cid, lost_only=False):
     tm('send-keys', '-t', target(), 'Enter')
     check('the person answers it', until(lambda: 'ANSWER: blue' in log(), 10), log()[-300:])
     carried('an answer after the request', base, read, res, before, 'ANSWER: blue',
-            ['The user answered\n\nAsked: Pick a color\n\n> blue\n'])
-    check('what came before an earlier clear stays in the handoff, above the section',
-          h.read_text().count('\n## Came in before an earlier clear') == 1
-          and '> wait, also check X' in h.read_text().split('\n## After this')[0], h.read_text())
-
+            [' The user answered\n\nAsked: Pick a color\n\n> blue\n'])
     # 4. A /btw side chat open over an idle prompt: it waits; closed, the clear goes ahead.
     base, read, before = now()
     res, text = run('btw')
@@ -1102,15 +1110,17 @@ def self_clear(cid, lost_only=False):
         f'{clears()} vs {base}')
     carried('a prompt just before the first key', base, read, res, before,
             holds=['> LATE-PROMPT from the person\n'])
-    check('the late prompt is named in the record', 'LATE-PROMPT' in events(), events())
+    check('the record tells its kind, not its words', 'a prompt' in events()
+          and 'LATE-PROMPT' not in STATE.read_text() + CHAIN.read_text(), events())
 
     # 9. A background task's or subagent's report after the request: the old conversation
-    # took it in; it clears after that turn, and the new one finds it in the handoff.
+    # took it in; it clears after that turn, and the new one finds it in the file.
     base, read, before = now()
     res, text = run('report')
     carried('a report after the request', base, read, res, before,
             holds=['Report: W1 finished', "last words after that:\n\n> W1 noted"])
-    check('the report is named in the record', 'W1 finished' in events(), events())
+    check('the report is in the record, by its kind', "subagent's report" in events()
+          and 'W1' not in events(), events())
 
     # 9b. Reports keep coming every few seconds (a busy orchestrator): it still clears,
     # once its log is quiet for a moment, within its bound, after the last one.
@@ -1121,8 +1131,6 @@ def self_clear(cid, lost_only=False):
         lambda: 'W3 noted' in old_log.read_text(), 30) and clears() == base, f'{clears()} vs {base}')
     carried('reports every few seconds', base, read, res, before,
             holds=[f'Report: W{i} finished' for i in range(1, 7)])
-    check('each report carried over, all before the clear', all(
-        f'W{i} finished' in events() for i in range(1, 7)), events())
 
     # 10. A cancel once /clear is being typed: too late, said so; the clear goes through.
     base, read, before = now()
@@ -1255,7 +1263,7 @@ def self_clear(cid, lost_only=False):
           and 'GOAL-SET: Continue from the handoff GOAL-MARK' in log(), f'{clears()} {count(goal)} {reads()}')
     note = h.read_text()
     check('--prompt: the handoff names the old transcript, once, and no section when nothing came',
-          note.count('<!-- cx self-clear') == 1 and section() == ''
+          note.count('<!-- cx self-clear') == 1 and not came().exists()
           and f'previous conversation is {home}/.claude/projects/-proj/{before}.jsonl' in note
           and note.startswith('# handoff\ncarry on\n'), note)
     chain = json.loads(CHAIN.read_text()).get(cid, [])
@@ -1263,6 +1271,17 @@ def self_clear(cid, lost_only=False):
           chain and chain[-1].get('prompt', '').startswith('/goal') and chain[-1].get('after'), json.dumps(chain[-1:]))
     r = cx('clear', '--self', '--handoff', str(h), '--prompt', 'two\nlines')
     check('--prompt of several lines is refused', r.returncode != 0, r.stderr)
+    cx('wait', cid, '--timeout', '20')
+
+    # A handoff that lost its text (zero bytes, after a power cut): refused at once.
+    zeros = tmp / 'zeros.md'
+    zeros.write_bytes(b'\0' * 500)
+    base, read, before = now()
+    out.unlink(missing_ok=True)
+    cx('send', cid, f'selfclear {zeros}')
+    until(lambda: out.exists() and 'TOOK-MS' in out.read_text(), 30)
+    check('a handoff of zero bytes is refused, nothing started', 'is missing or empty' in out.read_text()
+          and record().get('handoff') != str(zeros) and clears() == base, out.read_text())
     cx('wait', cid, '--timeout', '20')
 
     # 14b. The handoff cannot be used (it was removed after the request): nothing is

@@ -352,20 +352,15 @@ impl std::error::Error for DetachFailed {}
 /// for another device is copied there first (`push_file`); a path on that device is
 /// used as it is. Either way it must exist and hold something.
 fn handoff_prompt(d: &Device, provider: &str, file: &str) -> Result<String> {
-    if d.target.is_some() && std::path::Path::new(file).is_file() {
-        let there = crate::agent_control::push_file(d, std::path::Path::new(file))?;
-        return Ok(crate::agent_control::handoff_prompt(provider, &there));
-    }
-    handoff_prompt_on(d, provider, file)
-}
-
-fn handoff_prompt_on(d: &Device, provider: &str, file: &str) -> Result<String> {
-    let (path, size) = crate::agent_control::device_file(d, file)?;
-    anyhow::ensure!(size > 0, "{file} is missing or empty");
-    Ok(crate::agent_control::handoff_prompt(
-        provider,
-        &crate::files::decode_path(&path)?.display().to_string(),
-    ))
+    use crate::agent_control as ac;
+    let local = std::path::Path::new(file);
+    let there = if d.target.is_some() && local.is_file() {
+        anyhow::ensure!(ac::has_text(local), "{file} is missing or empty");
+        ac::push_file(d, local)?
+    } else {
+        ac::handoff_file(d, file)?
+    };
+    Ok(ac::handoff_prompt(provider, &there))
 }
 
 /// The account Claude starts with: `--account` (checked against the device, and

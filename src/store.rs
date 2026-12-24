@@ -170,6 +170,7 @@ fn private_state_name(name: &str) -> Result<()> {
                 | "exit-failed.json"
                 | "self-clear.json"
                 | "clear-chain.json"
+                | "typed-by-cx.json"
         ),
         "invalid private state name"
     );

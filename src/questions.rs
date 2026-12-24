@@ -760,6 +760,7 @@ impl Driver<'_> {
                 pane_id: self.pane.clone(),
                 hex: hex(bytes),
                 typing: false,
+                sent: Some(String::new()),
             },
         )?;
         self.pressed += 1;

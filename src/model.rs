@@ -263,6 +263,11 @@ pub enum Operation {
         /// Old helpers ignore it and reply without `typing`: unknown.
         #[serde(default, skip_serializing_if = "is_false")]
         typing: bool,
+        /// The last keys of something cx typed itself, not a person in its view: the whole
+        /// text's `typed::fingerprint`, or empty for keys. The session's device notes it
+        /// (`typed`), so it is not taken there for a person's words. Old helpers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent: Option<String>,
     },
     /// Subscribe this channel to pushed events (capability `watch-v1`); replaces
     /// the channel's previous watch, and neither field set ends it. The reply is

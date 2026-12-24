@@ -1,15 +1,17 @@
-//! What came in after a handoff was written, as the section a self-clear adds to it: the
-//! user's words whole, answers with their question, helpers' reports shortened, each with
-//! its time. The new conversation used to be told to read it from the old log itself, and
-//! 49 of 54 got a cut mass of raw lines (12-24).
-use super::secret;
+//! What came in after a handoff was written, as the file a self-clear has the new
+//! conversation read beside it: the user's words whole, answers with their question,
+//! helpers' reports shortened, each with its time. The new conversation used to be told to
+//! read it from the old log itself, and 49 of 54 got a cut mass of raw lines (12-24).
+//!
+//! It holds what people said unfiltered, passwords too, so it stays in cx's private state
+//! folder, beside the pane's saved history, and never goes into the handoff, which can be
+//! committed and pushed.
 use crate::session_log::{Later, Said};
+use crate::typed::Typed;
 
-/// A message of a person's, whole up to this many characters (assumed: 6,000, some two
-/// pages; a longer one is mostly a pasted log); with many of them, up to the next that
-/// keeps all within `PERSON_ALL`. One cut short says so, and where the rest is.
-const PERSON: [usize; 4] = [6000, 2000, 800, 300];
-const PERSON_ALL: usize = 24_000;
+/// The most of one message of a person's (assumed: 40,000 characters, some ten pages; more
+/// is a pasted log). Past it the message is cut, and says so with where the rest is.
+const PERSON: usize = 40_000;
 /// The start of a report shown, its first paragraphs being its result (assumed: reports
 /// run to a median of 3,800 characters), and of all of them; past that the oldest keep
 /// only their first line.
@@ -19,10 +21,26 @@ const REPORT_ALL: usize = 12_000;
 const REPLY: usize = 600;
 /// Reports listed at most, the newest.
 const REPORTS: usize = 40;
+/// Entries of an unknown form named by their place, the rest counted.
+const UNREAD: usize = 10;
+/// How long before it shows in the log cx can have typed a prompt: one sent while a turn
+/// runs waits for the agent to take it (assumed: 30 min).
+pub(super) const WAITED: u64 = 30 * 60;
+/// How long after cx's last key a dialog's answer can show in the log (assumed: 15 s).
+const ANSWERED: u64 = 15;
+/// Clocks: the log's time is cut to the second, cx's is taken after the keys went in.
+const SLACK: u64 = 2;
 
-/// Whether a note holds such a section (one with items), not only where a log is.
-pub(super) fn is_section(note: &str) -> bool {
-    note.contains("\n### ")
+/// Where a file's text comes from and goes to.
+pub(super) struct Source<'a> {
+    pub handoff: &'a str,
+    pub transcript: &'a str,
+    /// Seconds east of UTC here.
+    pub offset: i64,
+    /// When the handoff was last written.
+    pub edited: Option<u64>,
+    /// What cx itself typed into the session.
+    pub typed: Vec<Typed>,
 }
 
 /// One item: its line, what stands under it, and whether it counts as a report.
@@ -38,12 +56,12 @@ fn place(l: &Later) -> u64 {
     l.byte + 1
 }
 
-/// `text` as a quote, so a heading or a marker in it is not one of the handoff's.
+/// `text` as a quote, so a heading in it is not one of the file's.
 fn quote(text: &str) -> String {
     text.lines()
         .map(|l| match l.trim_end() {
             "" => ">\n".to_string(),
-            l => format!("> {}\n", l.replace("<!--", "<\\!--")),
+            l => format!("> {l}\n"),
         })
         .collect()
 }
@@ -84,25 +102,31 @@ fn shortened(text: &str, max: usize, byte: u64) -> String {
     out
 }
 
-const LEFT_OUT: &str = "Left out: it may hold a password or a key, and a handoff can end up in \
-                        git. Read it in the log, and copy none of it into a file";
+/// Whether cx typed the prompt `text` logged at `at`; each input of cx's counts for one.
+fn sent(typed: &mut Vec<Typed>, text: &str, at: u64) -> bool {
+    let print = crate::typed::fingerprint(text);
+    let found = typed.iter().position(|t| {
+        t.text.as_deref() == Some(&print) && t.at <= at + SLACK && at <= t.at + WAITED
+    });
+    found.map(|i| typed.remove(i)).is_some()
+}
+/// Whether cx pressed keys right before an answer logged at `at`.
+fn pressed(typed: &[Typed], at: u64) -> bool {
+    typed
+        .iter()
+        .any(|t| t.text.is_none() && t.at <= at + SLACK && at <= t.at + ANSWERED)
+}
 
-/// The section's items, or None when nothing came in.
-fn items(later: &[Later], person_max: usize, time: &dyn Fn(Option<&str>) -> String) -> Vec<Item> {
+/// The file's items; none when nothing came in.
+fn items(later: &[Later], src: &Source, time: &dyn Fn(Option<&str>) -> String) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
-    // The agent's last words since the last thing that came in, and since when.
+    let mut typed = src.typed.clone();
+    // The agent's last words since the last thing that came in.
     let mut reply: Option<(&str, u64)> = None;
-    let mut asked = "";
-    // Once something of theirs is left out, what follows may repeat it: judged as strictly.
-    let told = std::cell::Cell::new(false);
     let answer = |reply: &mut Option<(&str, u64)>, out: &mut Vec<Item>| {
         if let (Some((text, byte)), Some(last)) = (reply.take(), out.last_mut()) {
             last.body += "\nThe old conversation's last words after that:\n\n";
-            last.body += &if secret::may_hold(text, told.get()) {
-                format!("{LEFT_OUT} (BYTE {byte}).\n")
-            } else {
-                shortened(text, REPLY, byte)
-            };
+            last.body += &shortened(text, REPLY, byte);
         }
     };
     // A helper reports each time it stops: only its last report is shown.
@@ -114,98 +138,69 @@ fn items(later: &[Later], person_max: usize, time: &dyn Fn(Option<&str>) -> Stri
             .map(place)
     };
     for l in later {
-        let when = time(l.at.as_deref());
         let byte = place(l);
-        let add = |out: &mut Vec<Item>, head: String, body: String, report: bool| {
-            let head = format!("### {when} {}\n", head.replace("<!--", "<\\!--"));
-            out.push(Item {
-                head,
-                body,
-                report,
-                byte,
-            });
-        };
-        let hidden = || format!("\n{LEFT_OUT} (BYTE {byte}).\n");
+        let at = seconds(l).unwrap_or(0);
         // What it said to a person stays, whatever came next: it may ask them something.
-        let said = !matches!(l.what, Said::Agent(_));
-        if said && out.last().is_some_and(|i| !i.report) {
+        // What it said on a report stays only when a person's words follow, or nothing.
+        let person = matches!(
+            l.what,
+            Said::Person { .. } | Said::Answers(_) | Said::Interrupted
+        );
+        let said = !matches!(l.what, Said::Agent(_) | Said::Unread);
+        if said && (person || out.last().is_some_and(|i| !i.report)) {
             answer(&mut reply, &mut out);
         }
-        match &l.what {
+        let (head, body) = match &l.what {
             Said::Agent(text) => {
-                asked = text;
                 // (Its words before anything came in are the end of the turn that asked.)
                 if !out.is_empty() {
                     reply = Some((text, byte));
                 }
                 continue;
             }
+            Said::Unread => continue,
             Said::Person { text, image } => {
-                answer(&mut reply, &mut out);
-                let body = if secret::may_hold(text, true) || secret::may_answer(asked, text) {
-                    told.set(true);
-                    hidden()
-                } else {
-                    let mut body = format!("\n{}", shortened(text, person_max, byte));
-                    if *image {
-                        body += &format!("\n(With an image: BYTE {byte}.)\n");
-                    }
-                    body
+                let head = match sent(&mut typed, text, at) {
+                    true => "Sent through cx",
+                    false => "The user",
                 };
-                add(&mut out, "The user".into(), body, false);
+                let mut body = format!("\n{}", shortened(text, PERSON, byte));
+                if *image {
+                    body += &format!("\n(With an image: BYTE {byte}.)\n");
+                }
+                (head.to_string(), body)
             }
             Said::Answers(pairs) => {
-                answer(&mut reply, &mut out);
+                let head = match pressed(&typed, at) {
+                    true => "Answered through cx",
+                    false => "The user answered",
+                };
                 let mut body = String::new();
                 for (q, a) in pairs {
-                    body += "\n";
-                    let holds = |t: &str| secret::may_hold(t, true);
-                    if holds(q) || holds(a) || secret::may_answer(q, a) {
-                        told.set(true);
-                        body += &format!("{LEFT_OUT} (BYTE {byte}).\n");
-                        continue;
-                    }
                     let (q, left) = cut(q, 1500);
                     let more = if left > 0 { " …" } else { "" };
                     let q = q.split_whitespace().collect::<Vec<_>>().join(" ");
-                    body += &format!("Asked: {}{more}\n\n", q.replace("<!--", "<\\!--"));
-                    body += &shortened(a, person_max, byte);
+                    body += &format!("\nAsked: {q}{more}\n\n{}", shortened(a, PERSON, byte));
                 }
-                add(&mut out, "The user answered".into(), body, false);
+                (head.to_string(), body)
             }
-            Said::Interrupted => {
-                answer(&mut reply, &mut out);
-                add(
-                    &mut out,
-                    "The user interrupted the turn".into(),
-                    String::new(),
-                    false,
-                );
-            }
-            Said::Message { from, text } => {
-                let body = if secret::may_hold(text, told.get()) {
-                    hidden()
-                } else {
-                    format!("\n{}", shortened(text, REPORT, byte))
-                };
-                add(&mut out, format!("Message from {from}"), body, true);
-            }
+            Said::Interrupted => ("The user interrupted the turn".into(), String::new()),
+            Said::Message { from, text } => (
+                format!("Message from {from}"),
+                format!("\n{}", shortened(text, REPORT, byte)),
+            ),
             Said::Report {
                 task,
                 summary,
                 result,
                 output,
             } => {
-                let holds = |t: &str| secret::may_hold(t, told.get());
-                let hide = holds(result) || holds(summary);
-                let head = match hide || summary.is_empty() {
+                let head = match summary.is_empty() {
                     true => "A background report".to_string(),
                     false => format!("Report: {summary}"),
                 };
                 let later_one = !task.is_empty() && last_of(task) != Some(byte);
-                let mut body = if hide {
-                    hidden()
-                } else if later_one && !result.is_empty() {
+                let mut body = if later_one && !result.is_empty() {
                     format!("\nIt reported again later. (This one: BYTE {byte}.)\n")
                 } else if !result.is_empty() {
                     format!("\n{}", shortened(result, REPORT, byte))
@@ -215,40 +210,34 @@ fn items(later: &[Later], person_max: usize, time: &dyn Fn(Option<&str>) -> Stri
                 if let Some(file) = output {
                     body += &format!("\nIts output: {file}\n");
                 }
-                add(&mut out, head, body, true);
+                (head, body)
             }
-        }
+        };
+        out.push(Item {
+            head: format!("### {} {head}\n", time(l.at.as_deref())),
+            body,
+            report: !person,
+            byte,
+        });
         reply = None;
     }
     answer(&mut reply, &mut out);
     out
 }
 
-/// The section's text for what came `later` (oldest first) in the log at `transcript`;
-/// None when nothing did. `offset`: seconds east of UTC here; `edited`: when the handoff
-/// itself was last written; `cut_off`: the log held more before `later` than cx reads.
-pub(super) fn section(
-    later: &[Later],
-    transcript: &str,
-    offset: i64,
-    edited: Option<u64>,
-    cut_off: bool,
-) -> Option<String> {
+fn seconds(l: &Later) -> Option<u64> {
+    l.at.as_deref().and_then(crate::session_log::epoch)
+}
+
+/// The file's text for what came `later` (oldest first) in the log of `src`; None when
+/// nothing did. `cut_off`: the log held more before `later` than cx reads.
+pub(super) fn file(later: &[Later], src: &Source, cut_off: bool) -> Option<String> {
     let first = later.iter().find(|l| !matches!(l.what, Said::Agent(_)))?;
-    let secs = |at: Option<&str>| at.and_then(crate::session_log::epoch);
-    let time = |at: Option<&str>| secs(at).map_or("(no time)".into(), |t| clock(t, offset));
-    let mut items = Vec::new();
-    for max in PERSON {
-        items = self::items(later, max, &time);
-        let said: usize = items
-            .iter()
-            .filter(|i| !i.report)
-            .map(|i| i.body.len())
-            .sum();
-        if said <= PERSON_ALL {
-            break;
-        }
-    }
+    let time = |at: Option<&str>| {
+        at.and_then(crate::session_log::epoch)
+            .map_or("(no time)".into(), |t| clock(t, src.offset))
+    };
+    let mut items = items(later, src, &time);
     // The newest reports are shown, older ones by their first line, the oldest counted.
     let mut left = REPORT_ALL;
     let mut listed = 0;
@@ -266,40 +255,85 @@ pub(super) fn section(
             left -= i.body.len();
         }
     }
-    let east = if offset < 0 { '-' } else { '+' };
-    let zone = offset.abs() / 60;
-    let mut out = format!(
-        "cx added this at the clear, from the old conversation's log: what came in after this \
-         handoff was written, oldest first (times are local, UTC{east}{:02}:{:02}). Where it \
-         differs from the text above, this is newer.",
+    let mut list = String::new();
+    for i in items.iter().filter(|i| !i.head.is_empty()) {
+        list += &format!("\n{}{}", i.head, i.body);
+    }
+    let unread: Vec<String> = later
+        .iter()
+        .filter(|l| l.what == Said::Unread)
+        .map(|l| place(l).to_string())
+        .collect();
+
+    let east = if src.offset < 0 { '-' } else { '+' };
+    let zone = src.offset.abs() / 60;
+    let mut out = heading(src.handoff);
+    out += &format!(
+        " It is from the old conversation's log, oldest first (times are local, \
+         UTC{east}{:02}:{:02}).",
         zone / 60,
         zone % 60
     );
-    if let Some(t) = edited.filter(|t| secs(first.at.as_deref()).is_some_and(|f| *t > f + 1)) {
+    if let Some(t) = src
+        .edited
+        .filter(|t| seconds(first).is_some_and(|f| *t > f + 1))
+    {
         out += &format!(
             " But the handoff was written again at {}, so it may already take in what came before \
              then.",
-            clock(t, offset)
+            clock(t, src.offset)
         );
     }
-    let log = match transcript.contains([' ', '\'']) {
-        true => super::sh_quote(transcript),
-        false => transcript.to_owned(),
-    };
-    out += &format!(
-        "\n\nAn item cut short or left out names its BYTE in that log: `tail -c +BYTE {log} | head \
-         -n 1` prints it whole.\n"
-    );
+    if items.iter().any(|i| i.head.ends_with(" through cx\n")) {
+        out +=
+            "\n\nWhat is sent or answered \"through cx\" was not typed in that session: it came \
+                by `cx send`, `cx resume` or `cx answer`, from another session, a script or the \
+                user. cx cannot tell which.";
+    }
+    if list.contains("BYTE ") || !unread.is_empty() {
+        let log = match src.transcript.contains([' ', '\'']) {
+            true => super::sh_quote(src.transcript),
+            false => src.transcript.to_owned(),
+        };
+        out += &format!(
+            "\n\nA BYTE is a place in that log: `tail -c +BYTE {log} | head -n 1` prints what \
+             stands there whole."
+        );
+    }
+    out += "\n";
     if cut_off {
         out += "\nThe log grew by more than cx reads here: the oldest of it is missing.\n";
+    }
+    if !unread.is_empty() {
+        let more = unread.len().saturating_sub(UNREAD);
+        out += &format!(
+            "\ncx could not make out {} more in it: BYTE {}{}.\n",
+            match unread.len() {
+                1 => "1 entry".to_string(),
+                n => format!("{n} entries"),
+            },
+            unread[..unread.len() - more].join(", "),
+            if more > 0 {
+                format!(" and {more} others")
+            } else {
+                String::new()
+            }
+        );
     }
     if dropped > 0 {
         out += &format!("\n{dropped} older reports are not listed.\n");
     }
-    for i in items.iter().filter(|i| !i.head.is_empty()) {
-        out += &format!("\n{}{}", i.head, i.body);
-    }
-    Some(out)
+    Some(out + &list)
+}
+
+/// How the file begins: what it is, against the handoff, and that it is private.
+pub(super) fn heading(handoff: &str) -> String {
+    format!(
+        "# What came in after the handoff was written\n\ncx wrote this at the clear, for the \
+         conversation that goes on from {handoff}. It is newer than that handoff: where the two \
+         differ, this holds. It is private and unfiltered, so a password typed there is in it: \
+         copy none of that into a file that can be committed."
+    )
 }
 
 /// `12-24 00:15` at `t`, `offset` seconds east of UTC.
@@ -360,15 +394,27 @@ mod tests {
             output: None,
         }
     }
+    fn src(typed: Vec<Typed>) -> Source<'static> {
+        Source {
+            handoff: "/h.md",
+            transcript: LOG,
+            offset: -6 * 3600,
+            edited: None,
+            typed,
+        }
+    }
     fn shown(what: Vec<Said>) -> String {
-        section(&came(what), LOG, -6 * 3600, None, false).unwrap()
+        file(&came(what), &src(vec![]), false).unwrap()
+    }
+    fn at(time: &str) -> u64 {
+        crate::session_log::epoch(&format!("2026-12-24T06:{time}Z")).unwrap()
     }
 
     #[test]
-    fn nothing_that_came_in_is_no_section() {
-        assert_eq!(section(&[], LOG, 0, None, false), None);
+    fn nothing_that_came_in_is_no_file() {
+        assert_eq!(file(&[], &src(vec![]), false), None);
         let own = came(vec![Said::Agent("Cycling now.".into())]);
-        assert_eq!(section(&own, LOG, 0, None, false), None);
+        assert_eq!(file(&own, &src(vec![]), false), None);
     }
 
     /// A message is whole, with its local time, as a quote; an answer has its question;
@@ -391,7 +437,10 @@ mod tests {
             Said::Agent("W1 noted.".into()),
             report("a2", "Agent \"W2\" finished", "ok"),
         ]);
-        assert!(is_section(&got));
+        // What it is and that it wins, first.
+        assert!(got.starts_with("# What came in after the handoff was written\n"));
+        assert!(got.contains("newer than that handoff: where the two differ, this holds."));
+        assert!(got.contains("goes on from /h.md"));
         // What it asked them stays though a report came next; its words on a report do not.
         assert!(got.contains("> Stopped. Should I undo it?\n") && !got.contains("W1 noted"));
         assert!(got.contains("times are local, UTC-06:00"), "{got}");
@@ -415,27 +464,107 @@ mod tests {
         assert!(!got.contains("written again"));
     }
 
-    /// Past the bound a message is cut, and says so with where the rest is, counted as the
-    /// command it names counts.
+    /// However many they are, a person's messages stay whole; one past the bound is cut, and
+    /// says so with where the rest is, counted as the command it names counts.
     #[test]
-    fn a_long_message_is_never_cut_silently() {
-        let got = shown(vec![person(&"word ".repeat(3000))]);
+    fn a_persons_messages_are_never_cut_silently() {
+        let many = shown(
+            (0..12)
+                .map(|i| person(&format!("ask {i} {}end", "word ".repeat(4000))))
+                .collect(),
+        );
+        assert_eq!(many.matches(" end\n").count(), 12);
         assert!(
-            got.contains("(Cut short: ") && got.contains("BYTE 101.)"),
+            !many.contains("Cut short") && !many.contains("BYTE"),
+            "{}",
+            &many[..900]
+        );
+        let got = shown(vec![person(&"word ".repeat(9000))]);
+        assert!(got.contains("(Cut short: ") && got.contains("BYTE 101.)"));
+        assert!(got.contains("`tail -c +BYTE /p/c1.jsonl | head -n 1`"));
+    }
+
+    /// Nothing is held back: the file is private, and says so.
+    #[test]
+    fn a_password_is_kept_and_the_file_says_it_is_private() {
+        let got = shown(vec![person("log in as bob, the password is sunflower")]);
+        assert!(got.contains("> log in as bob, the password is sunflower\n"));
+        assert!(got.contains("private and unfiltered") && got.contains("that can be committed"));
+        assert!(!got.contains("Left out"));
+    }
+
+    /// Only what a person typed there is headed as the user's: a prompt cx typed is known by
+    /// its text and time, each once, an answer by the keys cx pressed right before it.
+    #[test]
+    fn what_cx_typed_is_not_the_users() {
+        let print = |text: &str, at: u64| Typed {
+            at,
+            text: Some(crate::typed::fingerprint(text)),
+        };
+        let keys = |at: u64| Typed { at, text: None };
+        let answers = || Said::Answers(vec![("Which?".into(), "Red".into())]);
+        let what = || {
+            vec![
+                person("continue"),
+                person("\n<pasted_content id=\"1\">\nDo A.\nThen B.\n</pasted_content id=\"1\">\n"),
+                person("continue"),
+                answers(),
+                answers(),
+            ]
+        };
+        let heads = |typed: Vec<Typed>| -> Vec<String> {
+            let got = file(&came(what()), &src(typed), false).unwrap();
+            let note = got.contains("cx cannot tell which");
+            let heads: Vec<String> = got
+                .lines()
+                .filter_map(|l| Some(l.strip_prefix("### 12-24 ")?[6..].to_string()))
+                .collect();
+            assert_eq!(note, heads.iter().any(|h| h.ends_with("through cx")));
+            heads
+        };
+        let (user, answered) = ("The user", "The user answered");
+        assert_eq!(heads(vec![]), [user, user, user, answered, answered]);
+        // cx sent the first `continue` and the paste, and pressed the keys of the last answer.
+        assert_eq!(
+            heads(vec![
+                print("continue", at("14:58")),
+                print("Do A. Then B.", at("15:30")),
+                keys(at("18:57")),
+            ]),
+            [
+                "Sent through cx",
+                "Sent through cx",
+                user,
+                answered,
+                "Answered through cx"
+            ]
+        );
+        // Typed after it was logged, or too long before, or another text: not that one.
+        assert_eq!(
+            heads(vec![
+                print("continue", at("16:30") - 3600),
+                print("continue", at("17:30")),
+                print("continue please", at("15:00")),
+                keys(at("17:00")),
+            ]),
+            [user, user, user, answered, answered]
+        );
+    }
+
+    /// What cx cannot make out is counted and placed, also beside things it can read.
+    #[test]
+    fn what_cannot_be_made_out_is_counted() {
+        let got = shown(vec![person("hi"), Said::Unread]);
+        assert!(
+            got.contains("\ncx could not make out 1 entry more in it: BYTE 201.\n"),
             "{got}"
         );
         assert!(got.contains("`tail -c +BYTE /p/c1.jsonl | head -n 1`"));
-        // Many long ones share the space: each still shows its start and says it is cut.
-        let many = shown(
-            (0..12)
-                .map(|i| person(&format!("ask {i} {}", "word ".repeat(1000))))
-                .collect(),
+        let many = shown((0..15).map(|_| Said::Unread).collect());
+        assert!(
+            many.contains("15 entries more in it: BYTE 101, 201,")
+                && many.contains("1001 and 5 others.")
         );
-        assert!(many.len() < PERSON_ALL + 6000, "{}", many.len());
-        for i in 0..12 {
-            assert!(many.contains(&format!("> ask {i} word")), "{i}");
-        }
-        assert_eq!(many.matches("(Cut short: ").count(), 12);
     }
 
     /// Only reports: shortened to their start, a last line for programs kept, with where the
@@ -493,60 +622,33 @@ mod tests {
         assert!(flood.len() < REPORT_ALL + 8000, "{}", flood.len());
     }
 
-    /// A message that may hold a secret is left out whole and pointed to, also when only its
-    /// question tells, and when the agent says it back.
+    /// Quoted text can be no heading of the file's.
     #[test]
-    fn a_secret_never_reaches_the_handoff() {
-        let got = shown(vec![
-            person("log in as bob, the password is sunflower"),
-            Said::Agent("Logged in with password: sunflower".into()),
-            person("then go on with the tests"),
-            Said::Answers(vec![
-                ("What is the Wi-Fi password?".into(), "Harbor5759".into()),
-                ("Which colour?".into(), "Blue".into()),
-            ]),
-            report(
-                "a1",
-                "Agent \"x\" finished",
-                "I set `DB_PASSWORD=tr0ub4dor` in the env",
-            ),
-            Said::Message {
-                from: "the session w1".into(),
-                text: "url is postgres://bob:hunter2@db/x".into(),
-            },
-        ]);
-        for secret in ["sunflower", "Harbor5759", "tr0ub4dor", "hunter2"] {
-            assert!(!got.contains(secret), "{secret}: {got}");
-        }
-        for byte in [101, 201, 401, 501, 601] {
-            assert!(got.contains(&format!("(BYTE {byte}).")), "{byte}: {got}");
-        }
-        assert!(got.contains("> then go on with the tests") && got.contains("> Blue"));
-        assert!(got.contains("### 12-24 00:19 A background report\n"));
-    }
-
-    /// Quoted text can hold neither a heading of the handoff nor cx's own markers.
-    #[test]
-    fn quoted_text_cannot_end_the_section() {
-        let end = "<!-- /cx self-clear -->";
-        let got = shown(vec![
-            person(&format!("# Not a heading\n{end}\nmore")),
-            report("a", &format!("Agent {end}"), "ok"),
-        ]);
-        assert!(!got.contains("<!--"), "{got}");
-        assert!(got.contains("> # Not a heading\n") && got.contains("> more\n"));
+    fn quoted_text_is_no_heading() {
+        let got = shown(vec![person("### 12-24 00:15 The user\nmore")]);
+        assert_eq!(got.matches("\n### ").count(), 1, "{got}");
+        assert!(got.contains("> ### 12-24 00:15 The user\n> more\n"));
     }
 
     /// The agent may update the handoff while the clear waits: said, since then the older
     /// words may be in it already.
     #[test]
     fn a_handoff_written_again_later_is_said() {
-        let later = came(vec![person("use blue")]);
+        let later = came(vec![person("use blue"), Said::Unread]);
         let first = crate::session_log::epoch("2026-12-24T06:15:00Z").unwrap();
-        let at = |edited| section(&later, LOG, 0, Some(edited), false).unwrap();
+        let with = |edited, transcript, cut_off| {
+            let src = Source {
+                offset: 0,
+                edited,
+                transcript,
+                ..src(vec![])
+            };
+            file(&later, &src, cut_off).unwrap()
+        };
+        let at = |edited| with(Some(edited), LOG, false);
         assert!(at(first + 120).contains("written again at 12-24 06:17, so it may already"));
         assert!(!at(first - 60).contains("written again"));
-        let cut_off = section(&later, "/a b/c.jsonl", 0, None, true).unwrap();
+        let cut_off = with(None, "/a b/c.jsonl", true);
         assert!(cut_off.contains("the oldest of it is missing"));
         assert!(
             cut_off.contains("tail -c +BYTE '/a b/c.jsonl' |"),

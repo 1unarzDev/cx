@@ -517,6 +517,9 @@ def local():
           and both[0].get('state') == 'timeout', r.stdout + r.stderr)
     cx('kill', a, '--yes')
     cx('kill', b, '--yes')
+    # (Also in the cycle variant, which is too slow to run before every merge.)
+    r = cx('wait', a, '--timeout', '5')
+    check('wait on a stopped session: gone, exit 3', r.returncode == 3, f'{r.returncode} {r.stdout}{r.stderr}')
 
     handoff = tmp / 'handoff.md'
     handoff.write_text('# task\ndo the thing\n')

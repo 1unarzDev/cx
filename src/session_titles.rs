@@ -208,9 +208,9 @@ pub(crate) fn claude_live_conversation(sessions: &Path, pid: u32) -> Option<Stri
     (process_start(pid)? == start).then_some(id).flatten()
 }
 
-/// The name a person gave a live Claude process's session (`claude --name`, `/rename`),
-/// from its session record; None for a name Claude derived itself (its AI title) or when
-/// the record is stale, foreign or unreadable.
+/// The name set for a live Claude process's session, by a person (`claude --name`,
+/// `/rename`) or a hook (`sessionTitle`), from its session record; None for a name Claude
+/// derived itself (its AI title) or when the record is stale, foreign or unreadable.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // test crates include this module without `follow`
 pub(crate) fn claude_chosen_name(pid: u32) -> Option<String> {
@@ -225,6 +225,31 @@ pub(crate) fn claude_chosen_name(pid: u32) -> Option<String> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn claude_chosen_name(_pid: u32) -> Option<String> {
     None
+}
+
+/// The names a live Claude process's session had before (`formerNames` in its record,
+/// which holds the last few): its own, since Claude forwards nothing sent to them.
+#[allow(dead_code)] // test crates include this module without `agent_control`
+pub(crate) fn claude_former_names(pid: u32) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    if let (Some(home), Some(start)) = (std::env::var_os("HOME"), process_start(pid)) {
+        return claude_session_dirs(Path::new(&home))
+            .iter()
+            .find_map(|sessions| claude_live_record(sessions, pid, start))
+            .map(|(record, _)| record_former_names(&record))
+            .unwrap_or_default();
+    }
+    let _ = pid;
+    Vec::new()
+}
+fn record_former_names(record: &Value) -> Vec<String> {
+    record
+        .get("formerNames")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| title(f.get("name")?.as_str()?))
+        .collect()
 }
 
 /// Whether a live Claude sits at its prompt with only background shell tasks running
@@ -242,9 +267,10 @@ pub(crate) fn claude_in_background(pid: u32) -> bool {
     false
 }
 
-/// A record's name when its `nameSource` says a person chose it ("user"), not Claude.
+/// A record's name when its `nameSource` says a person ("user") or a hook ("hook") set
+/// it, not Claude. Claude itself keeps both across `/clear` and a resume.
 fn record_chosen_name(record: &Value) -> Option<String> {
-    (record.get("nameSource")?.as_str()? == "user")
+    matches!(record.get("nameSource")?.as_str()?, "user" | "hook")
         .then(|| record.get("name")?.as_str().and_then(title))
         .flatten()
 }
@@ -982,7 +1008,7 @@ fn index_names(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_a_name_a_person_chose_is_chosen() {
+    fn only_a_name_a_person_or_a_hook_set_is_chosen() {
         let user = serde_json::json!({"name": "Harness coordinator", "nameSource": "user"});
         assert_eq!(
             record_chosen_name(&user).as_deref(),
@@ -991,11 +1017,22 @@ mod tests {
         let auto =
             serde_json::json!({"name": "Scene renders current vs v1 page", "nameSource": "auto"});
         assert_eq!(record_chosen_name(&auto), None);
+        let hook = serde_json::json!({"name": "drone-wiring", "nameSource": "hook"});
+        assert_eq!(record_chosen_name(&hook).as_deref(), Some("drone-wiring"));
         assert_eq!(record_chosen_name(&serde_json::json!({"name": "x"})), None);
         assert_eq!(
             record_chosen_name(&serde_json::json!({"nameSource": "user"})),
             None
         );
+    }
+
+    #[test]
+    fn former_names_come_from_the_record_and_nothing_else_does() {
+        let record = serde_json::json!({"name": "drone-wiring", "formerNames": [
+            {"name": "Wires clean layers", "until": 1, "sessionId": "x"}, {"until": 2}, "odd"]});
+        assert_eq!(record_former_names(&record), ["Wires clean layers"]);
+        assert!(record_former_names(&serde_json::json!({"formerNames": null})).is_empty());
+        assert!(record_former_names(&serde_json::json!({})).is_empty());
     }
 
     use super::*;

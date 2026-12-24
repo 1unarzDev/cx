@@ -11,6 +11,10 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 - A handoff without readable text (a file of zero bytes after a power cut) is refused, not cleared away for. `cx clear --self --status` names what came in by kind (a prompt, a subagent's report), without its words.
 - **The prompt after a clear says how to start.** It tells Claude to open the handoff with the Read tool and read to its end, says how many helpers still run (only when some do), and calls the old conversation something to search, not to read through. The first prompt of `--handoff` launches says the same about reading, and `--replace` names the old conversation. A prompt of your own (`--prompt`) stays as it was.
 
+### Fixes
+- **`cx send NAME` reaches a session by the name it has now, or had before.** Claude and its hooks rename a session as it works, and cx knew only the name it started with. Which sessions you may send to is unchanged; a refusal now gives the id and the current name. Earlier names are known for Claude sessions of this device.
+- **`cx claude --replace` keeps a name a Claude Code hook gave the session**, as it does one you gave it.
+
 ## v0.8.39
 
 ### Fixes

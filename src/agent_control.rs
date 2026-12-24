@@ -757,6 +757,59 @@ fn checked_as(d: &Device, id: &str, workers: bool) -> Result<Session> {
     Ok(s)
 }
 
+/// The one session of `all` called `name`: now, else before (`former`, the names one had
+/// earlier). None when none is, or several are.
+fn once_called<'a>(
+    all: &'a [Session],
+    name: &str,
+    former: impl Fn(&Session) -> Vec<String>,
+) -> Option<&'a Session> {
+    let one = |hits: Vec<&'a Session>| (hits.len() == 1).then(|| hits[0]);
+    let now: Vec<_> = all.iter().filter(|s| s.name == name).collect();
+    if !now.is_empty() {
+        return one(now);
+    }
+    one(all
+        .iter()
+        .filter(|s| former(s).iter().any(|f| f == name))
+        .collect())
+}
+/// `cx send NAME` for a name no `--detach` record holds: an agent's session is renamed as
+/// it works, by Claude or a hook. The session on `d` with that name now, or before (this
+/// device's Claudes only: their records are here), as `may` allows it; else the refusal
+/// says what it is called now. `e`: why the name itself was refused.
+fn renamed(
+    d: &Device,
+    name: &str,
+    e: anyhow::Error,
+    may: impl Fn(&str) -> Result<Session>,
+) -> Result<Session> {
+    if id_shaped(name) {
+        return Err(e);
+    }
+    let all = sessions(d).unwrap_or_default();
+    let former = |s: &Session| match &s.process {
+        Some(p) if d.target.is_none() && s.provider == crate::model::CLAUDE.id => {
+            crate::session_titles::claude_former_names(p.pid)
+        }
+        _ => Vec::new(),
+    };
+    let Some(s) = once_called(&all, name, former) else {
+        return Err(e);
+    };
+    may(&s.id).map_err(|e| {
+        e.context(crate::ui::safe_label(&format!(
+            "{name:?} is {}{}",
+            s.id,
+            if s.name == name {
+                String::new()
+            } else {
+                format!(", now called {:?}", s.name)
+            }
+        )))
+    })
+}
+
 /// Capabilities a device's helper reported, kept this long so each agent command (its
 /// own process) need not ask again. A feature found missing is asked again before cx
 /// refuses it, so an update is seen at once; a helper that lost a feature fails that
@@ -2405,8 +2458,7 @@ pub fn send(
     dry_run: bool,
     force: bool,
 ) -> Result<()> {
-    let (d, id) = target(id, device)?;
-    let id = id.as_str();
+    let (d, name) = target(id, device)?;
     require_capability(&d)?;
     let text = match (text, file) {
         (Some(_), Some(_)) => bail!("give TEXT or --file, not both"),
@@ -2423,12 +2475,15 @@ pub fn send(
     let enter = text.is_some() && !no_enter;
     // --force skips the draft and typing checks, so it stays the starter's even for a
     // named worker: another terminal never types over someone's draft.
-    let s = if force {
-        checked(&d, id)
-            .map_err(|e| e.context("--force is only for the terminal that started it"))?
-    } else {
-        checked_worker(&d, id)?
+    let may = |id: &str| {
+        if force {
+            checked(&d, id)
+                .map_err(|e| e.context("--force is only for the terminal that started it"))
+        } else {
+            checked_worker(&d, id)
+        }
     };
+    let s = may(&name).or_else(|e| renamed(&d, &name, e, may))?;
     let sent = deliver(
         &d,
         &s,
@@ -5347,6 +5402,36 @@ mod tests {
         let mut rows = IDLE.to_vec();
         rows[4] = footer;
         rows
+    }
+
+    #[test]
+    fn a_name_finds_the_one_session_that_has_it_or_had_it() {
+        let named = |id: &str, name: &str| Session {
+            id: id.into(),
+            name: name.into(),
+            ..session(None, None)
+        };
+        let all = [
+            named("cx-1", "drone-wiring"),
+            named("cx-2", "drone-build"),
+            named("cx-3", "drone-build"),
+        ];
+        let former = |s: &Session| match s.id.as_str() {
+            "cx-1" => vec![
+                "Wires clean layers".into(),
+                "drone-build".into(),
+                "Both".into(),
+            ],
+            "cx-2" => vec!["Both".to_owned()],
+            _ => Vec::new(),
+        };
+        let id = |name: &str| once_called(&all, name, former).map(|s| s.id.as_str());
+        assert_eq!(id("drone-wiring"), Some("cx-1"));
+        assert_eq!(id("Wires clean layers"), Some("cx-1"));
+        // Two have it now: never the third that once had it. Two had it: neither.
+        assert_eq!(id("drone-build"), None);
+        assert_eq!(id("Both"), None);
+        assert_eq!(id("nobody-ever"), None);
     }
 
     /// The safe point blocks each thing it must, for each cycle, and passes an idle,

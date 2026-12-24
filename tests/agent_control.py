@@ -73,9 +73,10 @@ START=$(cut -d' ' -f22 /proc/$$/stat)
 # The conversation id, also in a file the fake's background jobs read (`newsid`).
 newsid() { SID=$(cat /proc/sys/kernel/random/uuid); printf '%s' "$SID" > "$HOME/fake-sid-$$"; }
 newsid
-# A name a person gave (`--name`, `/rename`) is recorded as Claude does: nameSource "user".
-NAME=$(sed -n '/^--name$/{n;p;q}' "$HOME/claude-argv" 2>/dev/null)
-rec() { nm=; [ -n "$NAME" ] && nm=$(printf ',"name":"%s","nameSource":"user"' "$NAME")
+# A name a person gave (`--name`, `/rename`) is recorded as Claude does: nameSource "user";
+# one a hook gave (`sessionTitle`): "hook". The names before it are kept in formerNames.
+NAME=$(sed -n '/^--name$/{n;p;q}' "$HOME/claude-argv" 2>/dev/null); SRC=user; FORMER=
+rec() { nm=; [ -n "$NAME" ] && nm=$(printf ',"name":"%s","nameSource":"%s","formerNames":[%s]' "$NAME" "$SRC" "${FORMER#,}")
   printf '{"pid":%d,"procStart":"%s","sessionId":"%s","cwd":"%s","status":"%s"%s}' \
   $$ "$START" "$SID" "$PWD" "$1" "$nm" > "$REC.tmp" && mv "$REC.tmp" "$REC"; }
 # Claude's input row (`❯` and a no-break space), drawn with room below for a wrapped
@@ -127,7 +128,8 @@ while IFS= read -r line; do
     # The same once it answered a background command's report: no spinner row (seen live).
     "bgnote "*) tool t9 Agent; result t9 "Async agent launched"; said "NOTED"; echo NOTED
        bgstart "1 background agent" "${line#bgnote }";;
-    "/rename "*) NAME=${line#/rename }; echo "renamed";;
+    "/rename "*|"/hookname "*) [ -n "$NAME" ] && FORMER="$FORMER,{\"name\":\"$NAME\",\"until\":1}"
+       SRC=user; case "$line" in /hook*) SRC=hook;; esac; NAME=${line#/* }; echo "renamed to $NAME";;
     # Claude's box shows while it works, so --replace's safe point sees it.
     "run: "*) printf '────\n\xe2\x9d\xaf\xc2\xa0\n────\n'; eval "${line#run: }"; echo "RAN-$?";;
     /new) echo "codex-like";;
@@ -804,13 +806,28 @@ def compact_cases(cid, D):
 def replace_keeps_claude_name():
     """A Claude the user named in Claude itself (`/rename`, no -n) hands off with
     `--replace` and no -n: its successor takes that name (Claude's own `--name` too), so
-    peers' messages to the name reach it. Before 0.8.26 it got Claude's AI title."""
+    peers' messages to the name reach it. Before 0.8.26 it got Claude's AI title. A name a
+    hook gave it goes the same way. Until then `cx send` takes the name it has, or had."""
     # Its screen, not Claude's log (the self-clear cases turned the fake's log on).
     screen = lambda sid: cx('read', sid, '--screen').stdout
     a = detach('claude', '--detach', str(proj))['id']
     check('the unnamed claude is idle', until(lambda: session(a) and session(a).get('activity') == 'idle', 30))
     r = cx('send', a, '/rename Coordinator Alpha')
-    check('renamed in Claude', r.returncode == 0 and until(lambda: 'renamed' in screen(a)), r.stderr)
+    check('renamed in Claude', r.returncode == 0 and until(lambda: 'renamed to Coordinator' in screen(a)), r.stderr)
+    r = cx('send', a, '/hookname drone-wiring')
+    check('and by a hook', r.returncode == 0 and until(
+        lambda: (session(a) or {}).get('name') == 'drone-wiring', 20), r.stderr + str(session(a)))
+    for name, word in (('drone-wiring', 'NOW-NAMED'), ('Coordinator Alpha', 'ONCE-NAMED')):
+        r = cx('send', name, word)
+        check(f'cx send reaches it by the name it {"has" if "NOW" in word else "had"}', r.returncode == 0
+              and until(lambda: word in screen(a)), r.stderr)
+    r = cx('send', 'Coordinator Alpha', 'MARK-9', extra={'TMUX': f'{SOCKET},1,9', 'TMUX_PANE': '%99'})
+    check('from a terminal that did not start it, the refusal says what it is called now', r.returncode != 0
+          and 'now called "drone-wiring"' in r.stderr and a in r.stderr and 'owner-only' in r.stderr
+          and 'MARK-9' not in screen(a), r.stderr)
+    r = cx('send', 'nobody-ever', 'MARK-10')
+    check('a name nobody had is refused as before', r.returncode != 0
+          and 'was not started with --detach here' in r.stderr, r.stderr)
     h = tmp / 'replace-handoff.md'
     h.write_text('# handoff\n')
     out = tmp / 'replace-name.out'
@@ -821,12 +838,12 @@ def replace_keeps_claude_name():
     res = next((json.loads(l) for l in text.splitlines() if l.startswith('{')), {})
     b = res.get('id')
     check('handed off', res.get('moved') is True, text)
-    check('the successor has the name given in Claude', b and until(
-        lambda: (session(b) or {}).get('name') == 'Coordinator Alpha', 20),
+    check('the successor has the name the hook gave', b and until(
+        lambda: (session(b) or {}).get('name') == 'drone-wiring', 20),
         str(b and session(b)))
     argv = (home / 'claude-argv').read_text().splitlines()
     check("and Claude's own name (--name)", '--name' in argv
-          and argv[argv.index('--name') + 1] == 'Coordinator Alpha', str(argv))
+          and argv[argv.index('--name') + 1] == 'drone-wiring', str(argv))
     for sid in (b, a):
         if sid:
             cx('kill', sid, '--yes')

@@ -211,10 +211,11 @@ impl Replacing {
         };
         Ok(Self { old, device_id })
     }
-    /// The successor's name when none was given: the name a person gave the old
-    /// session, in cx or in Claude itself (`claude --name`, `/rename`, as Claude's record
-    /// says: `nameSource` "user"), so peers' messages to that name reach the successor. A
-    /// name cx or the agent derived (its AI title) is the successor's own to derive.
+    /// The successor's name when none was given: the name set for the old session, by a
+    /// person in cx or by a person or a hook in Claude itself (`claude --name`, `/rename`,
+    /// `sessionTitle`; `nameSource` "user" or "hook" in Claude's record), so peers'
+    /// messages to that name reach the successor. A name cx or the agent derived (its AI
+    /// title) is the successor's own to derive.
     pub fn name(&self) -> Option<String> {
         let name = crate::sessions::chosen_name(&self.old.id).or_else(|| {
             (self.old.provider == crate::model::CLAUDE.id)

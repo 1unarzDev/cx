@@ -139,7 +139,7 @@ cx keeps what each managed session needs to come back (every 30 s, in `restore/`
 `cx read` and `cx wait` take any managed session by exact id. The commands that type (`send`, `clear`, `compact`, `handoff`) only reach a session that you started with `--detach` from the same terminal: the same tmux pane, or outside tmux. Its ownership is recorded in `~/.local/state/cx/agent-sessions.json`, together with its terminal, process and boot identity. The typing commands refuse, and send nothing, when:
 
 - the target is the user's own session, another orchestrator's, or this terminal itself;
-- a name matches no session this terminal started, or more than one (names select only among those);
+- a name matches no session this terminal started, or more than one (names select only among those). `cx send` also takes the name such a session has now, or had before (Claude sessions of this device), since Claude and its hooks rename a session as it works; when you may not send to it, the refusal gives its id and current name;
 - the session changed since it started (a server restart, a split or respawned pane, a replaced agent process);
 - someone typed into it through an attached terminal in the last 5 s (`--force` sends anyway).
 

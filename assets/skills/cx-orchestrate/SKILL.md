@@ -183,7 +183,7 @@ cx wait NEW_ID                                             # 3. optional: watch 
 cx exit                                                    # 4. you end yourself
 ```
 
-- Run both from your own cx session (`cx exit --help` tells you this cx has them). If you were given a name (by `-n` or a rename), the successor gets it with a small generation mark (`orch ²`); pass `-n` to choose another.
+- Run both from your own cx session (`cx exit --help` tells you this cx has them). If you were given a name (by `-n`, a rename or a Claude Code hook), the successor gets it with a small generation mark (`orch ²`); pass `-n` to choose another.
 - **Give any session that peers will message a name (`-n`), and keep that name across `--replace`** (don't pass a different `-n`). Peers address sessions by name, so a successor with a new or missing name makes every peer learn a new address, and each announcement wakes an idle peer for a full-context turn. The `²` mark is cx's display only: the successor's own Claude name, which session messages use, is the bare name, so a message to `orch` reaches it. While the predecessor is still running, two sessions share the name and a bare-name message is ambiguous (the sender must add the `[ref]`), so `cx exit` as soon as the successor is ready and your background work is done.
 - Once the successor is ready, every viewer of your session, on every device, moves to it at once, and its pin and tile key go with them. The user doesn't have to find it. Only then does it get its prompt. Your session keeps running, out of sight, drawn faint and last as "handed off → name".
 - The JSON line has `"replaces"` (your id) and `"moved"`. Read `moved` first:

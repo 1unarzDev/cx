@@ -15,17 +15,18 @@
 //! request (a person's prompt, an answer, another session's message, a background task's
 //! or subagent's report) does not end it: a busy session always has such events, and
 //! giving up on each never let one cycle. The waiter waits until the turn that event
-//! started is over and the log is quiet again, records it ("carried over"), and writes what
-//! came in as readable text into the handoff (`after`), which does not hold it. Right before the first key of `/clear`, after any
-//! wait for a person at the keyboard (`type_prompt`'s guard), it checks again that
-//! nothing new was logged; from then on the record says `clearing` and a cancel is too
-//! late.
+//! started is over and the log is quiet again, records it ("carried over"), and writes
+//! what came in as readable text into the handoff (`after`), which does not hold it.
+//! Right before the first key of `/clear`, after any wait for a person at the keyboard
+//! (`type_prompt`'s guard), it checks again that nothing new was logged; from then on the
+//! record says `clearing` and a cancel is too late.
 //! Then it saves the pane's history (a `/clear` wipes tmux's history too), types the
 //! agent's `/clear`, confirms the new conversation, records the chain (`clear-chain.json`:
 //! per session, each old and new conversation with its saved history, oldest first), and
-//! submits once the prompt to read the handoff (with where the old transcript is, and which
-//! helpers still run), or the caller's own `--prompt`. Without a safe point within `SAFE_WAIT` it gives up having
-//! typed nothing. `cx clear --self --status` prints the record.
+//! submits once the prompt to read the handoff (with where the old transcript is, and how
+//! many helpers still run), or the caller's own `--prompt`. Without a safe point within
+//! `SAFE_WAIT` it gives up having typed nothing. `cx clear --self --status` prints the
+//! record.
 //!
 //! A `/clear` keeps the process, so background tasks and subagents keep running and
 //! report to the new conversation once it is cleared (seen live with Claude Code 2.1.353);

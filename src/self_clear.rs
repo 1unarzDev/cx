@@ -811,7 +811,12 @@ fn last_read(
     let note = handoff_note(p, transcript, came.as_deref());
     if note != had.note {
         // (The new conversation is told of the file by its prompt or by this.)
-        add_note(&p.handoff, note.as_deref())?;
+        add_note(&p.handoff, note.as_deref()).with_context(|| {
+            format!(
+                "it is in {}, which the handoff could not be made to name",
+                file.display()
+            )
+        })?;
     }
     Ok(Some(Along {
         came,
@@ -1337,6 +1342,22 @@ fn run(p: &Pending) -> End {
             || (ac::between_turns(s, ac::preview(&d, s, false).ok().as_ref())
                 && ac::log_digest(&d, s, None, Some(LOG_ENTRIES)).is_ok_and(|l| new_quiet(&l)))
     };
+    // `/clear` went in, or may have: what was taken along stays for the new conversation,
+    // with what the old one's log got since.
+    let take_last = || {
+        let edited = back.edited();
+        back.keep();
+        let last = last_read(p, transcript.borrow().as_deref(), &along.borrow(), edited);
+        let what = match last {
+            Ok(None) => return,
+            Ok(Some(more)) => {
+                *along.borrow_mut() = more;
+                "more was logged before /clear took effect; taken along too".to_string()
+            }
+            Err(e) => format!("what came in last could not be taken along: {e:#}"),
+        };
+        note(id, &p.token, |p| event(p, &what));
+    };
     // 1 and 2 again when a person's typing took `/clear` with it (a few times).
     let s = 'clear: loop {
         // 1. The safe point, then the history, then the clear.
@@ -1555,12 +1576,12 @@ fn run(p: &Pending) -> End {
             let s = match ac::find(&d, id) {
                 Ok(Some(s)) => s,
                 Ok(None) => {
-                    back.keep();
+                    take_last();
                     return End::Failed("the session ended after /clear was typed".into());
                 }
                 Err(_) if Instant::now() < until => continue,
                 Err(e) => {
-                    back.keep();
+                    take_last();
                     return End::Failed(format!("typed /clear, then cannot list it: {e:#}"));
                 }
             };
@@ -1569,7 +1590,7 @@ fn run(p: &Pending) -> End {
                 break 'clear s;
             }
             if let Some(why) = changed(p, &s, &s.conversation.clone()) {
-                back.keep();
+                take_last();
                 return End::Failed(format!("typed /clear, then {why}; no handoff prompt typed"));
             }
             let lost = if renewed {
@@ -1598,7 +1619,7 @@ fn run(p: &Pending) -> End {
                 if Instant::now() < until {
                     continue;
                 }
-                back.keep();
+                take_last();
                 return End::Failed(format!(
                     "typed /clear, but no new conversation showed within {} s; no handoff prompt \
                  typed (look at the session; send it with `cx resume {id} {}`)",
@@ -1625,29 +1646,7 @@ fn run(p: &Pending) -> End {
             continue 'clear;
         }
     };
-    // `/clear` went in: what was taken along stays for the new conversation, with what the
-    // old one's log got since.
-    let edited = back.edited();
-    back.keep();
-    let last = last_read(p, transcript.borrow().as_deref(), &along.borrow(), edited);
-    match last {
-        Ok(None) => {}
-        Ok(Some(more)) => {
-            note(id, &p.token, |p| {
-                event(
-                    p,
-                    "more was logged before /clear took effect; taken along too",
-                )
-            });
-            *along.borrow_mut() = more;
-        }
-        Err(e) => note(id, &p.token, |p| {
-            event(
-                p,
-                &format!("what came in last could not be taken along: {e:#}"),
-            )
-        }),
-    }
+    take_last();
     let carried = carried.into_inner();
     let prompt = prompt_for(
         p,
@@ -2165,6 +2164,13 @@ mod tests {
                 let was = read();
                 assert!(last_read(&p, None, &got, None).is_err());
                 assert_eq!(read(), was);
+                // The handoff cannot take the line that names the file: the error does.
+                if prompt.is_some() && first.is_empty() {
+                    std::fs::write(h.path(), "\0").unwrap();
+                    let e = format!("{:#}", last_read(&p, Some(&log), &had, None).unwrap_err());
+                    assert!(e.contains(file.to_str().unwrap()), "{e}");
+                    assert_eq!(read(), was);
+                }
                 std::fs::remove_file(&file).unwrap();
             }
         }

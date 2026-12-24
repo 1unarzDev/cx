@@ -125,6 +125,8 @@ while IFS= read -r line; do
   case "$line" in
     /clear) # A turn that began right before it ran first: only in the old log.
        [ -e "$HOME/at-clear" ] && { rm "$HOME/at-clear"; prompt "and in time for noon"; said "By noon, then."; }
+       # The session ends before a new conversation begins.
+       [ -e "$HOME/end-at-clear" ] && { box; rec idle; sleep 8; exit 0; }
        newsid; cmd /clear; echo "(no content)";;
     "/goal "*) echo "GOAL-SET: ${line#/goal }";;
     # Its turn ends with a background subagent running (`cx clear ID` meets it so).
@@ -1039,6 +1041,15 @@ def self_clear(cid, lost_only=False):
         check('what came in while /clear was on its way is in the file, and the prompt names it',
               '> and in time for noon\n' in section() and f'Then read {came()} the same way' in typed()
               and 'more was logged before /clear' in events(), section() + typed()[-900:] + events())
+
+        # (Last: it ends the session.) No new conversation at all: what came is still kept.
+        (home / 'at-clear').touch()
+        (home / 'end-at-clear').touch()
+        run()
+        check('the session ended after /clear: said so', until(
+            lambda: 'ended after /clear' in (record().get('why') or ''), 90), json.dumps(record()))
+        check('the session ended after /clear: what came last is in the file',
+              '> and in time for noon\n' in section(), section() + events())
 
     cx('send', cid, 'before HIST-MARK')
     cx('wait', cid, '--timeout', '20')

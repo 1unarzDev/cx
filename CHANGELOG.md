@@ -2,7 +2,7 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
-## Unreleased
+## v0.8.40
 
 ### Features
 - **After `cx clear --self`, the new conversation reads what came in after the handoff was written.** cx used to name a byte in the old conversation's log and leave the new one to dig it out, which mostly gave it a cut mass of raw lines. Now cx writes what came in to a file of its own, as text: your messages and answers whole with their time (an answer with its question), helpers' reports and other sessions' messages shortened, with where the rest is, and text a hook showed the agent (an answer you gave on a review page, say). What arrives while `/clear` is being typed is in it too. The prompt has the new conversation read that file after the handoff. Text sent through cx (`cx send`) stands there as that, not as yours. The file is on the session's device beside the pane's saved history, readable by you alone, and goes after a week; nothing is filtered out of it, so a password you typed stands in it. The handoff is left as it is, since handoffs can land in git.

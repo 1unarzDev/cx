@@ -1,6 +1,6 @@
 [package]
 name = "cx"
-version = "0.8.39"
+version = "0.8.40"
 edition = "2021"
 rust-version = "1.85"
 description = "Context, woven across your machines: one terminal workspace for your devices, sessions and agents"

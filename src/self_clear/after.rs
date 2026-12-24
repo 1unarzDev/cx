@@ -126,6 +126,11 @@ fn items(later: &[Later], person_max: usize, time: &dyn Fn(Option<&str>) -> Stri
             });
         };
         let hidden = || format!("\n{LEFT_OUT} (BYTE {byte}).\n");
+        // What it said to a person stays, whatever came next: it may ask them something.
+        let said = !matches!(l.what, Said::Agent(_));
+        if said && out.last().is_some_and(|i| !i.report) {
+            answer(&mut reply, &mut out);
+        }
         match &l.what {
             Said::Agent(text) => {
                 asked = text;
@@ -381,8 +386,14 @@ mod tests {
                 ("Which\nfont?".into(), "Mono\nas in the docs".into()),
             ]),
             Said::Interrupted,
+            Said::Agent("Stopped. Should I undo it?".into()),
+            report("a1", "Agent \"W1\" finished", "ok"),
+            Said::Agent("W1 noted.".into()),
+            report("a2", "Agent \"W2\" finished", "ok"),
         ]);
         assert!(is_section(&got));
+        // What it asked them stays though a report came next; its words on a report do not.
+        assert!(got.contains("> Stopped. Should I undo it?\n") && !got.contains("W1 noted"));
         assert!(got.contains("times are local, UTC-06:00"), "{got}");
         assert!(got.contains("\n### 12-24 00:16 The user\n\n> Use the blue one"));
         assert_eq!(

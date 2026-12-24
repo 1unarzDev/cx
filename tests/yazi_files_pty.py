@@ -161,31 +161,32 @@ def local_flows():
 
 
 def bitmap_size(name, raw):
-    """The pixel size of the bitmap a protocol sent: kitty's PNG (IHDR), sixel's raster
-    attributes, iTerm2's decoded file."""
+    """The pixel size of the last bitmap a protocol sent (the first can go out before the
+    columns have their final width): kitty's PNG (IHDR), sixel's raster attributes, iTerm2's
+    decoded file."""
     import base64
     import struct as st
     if 'kitty' in name:
         data = raw.replace(b'\x1b\x1b', b'\x1b')
-        chunks, on = [], False
+        whole, chunks, on = [], [], False
         for keys, payload in re.findall(rb'\x1b_G([^;\x1b]*);([A-Za-z0-9+/=]*)\x1b\\', data):
             if b'a=T' in keys and b'f=100' in keys:
                 chunks, on = [], True
             if on:
                 chunks.append(payload)
-                if b'm=0' in keys:
-                    break
-        png = base64.b64decode(b''.join(chunks)) if chunks else b''
+                if b'm=1' not in keys:
+                    whole, on = chunks, False
+        png = base64.b64decode(b''.join(whole)) if whole else b''
         return st.unpack('>II', png[16:24]) if png[:8] == b'\x89PNG\r\n\x1a\n' else None
     if 'sixel' in name:
-        m = re.search(rb'\x1bP[0-9;]*q"1;1;(\d+);(\d+)', raw)
-        return (int(m.group(1)), int(m.group(2))) if m else None
-    m = re.search(rb'\x1b\]1337;File=[^:]*:([A-Za-z0-9+/=]+)', raw)
-    if not m:
+        found = re.findall(rb'\x1bP[0-9;]*q"1;1;(\d+);(\d+)', raw)
+        return tuple(map(int, found[-1])) if found else None
+    found = re.findall(rb'\x1b\]1337;File=[^:]*:([A-Za-z0-9+/=]+)', raw)
+    if not found:
         return None
     from PIL import Image
     import io
-    return Image.open(io.BytesIO(base64.b64decode(m.group(1)))).size
+    return Image.open(io.BytesIO(base64.b64decode(found[-1]))).size
 
 
 def image_flows():

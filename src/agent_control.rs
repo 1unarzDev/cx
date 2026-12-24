@@ -6630,7 +6630,7 @@ mod tests {
              user's wording), don't read it through."
         );
         // Too long to show whole: the use is said in fewer words.
-        let long = format!("/{}.jsonl", "p".repeat(560));
+        let long = format!("/{}.jsonl", "p".repeat(600));
         let got = with_transcript(prompt, Some(&long));
         assert!(got.ends_with(".jsonl: search it, don't read it through."));
         assert!(got.len() <= PROMPT_SHOWN, "{}", got.len());

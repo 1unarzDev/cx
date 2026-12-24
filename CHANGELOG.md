@@ -2,6 +2,14 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## Unreleased
+
+### Features
+- **After `cx clear --self`, the new conversation finds what came in after the handoff in the handoff itself.** cx used to name a byte in the old conversation's log and leave the new one to dig it out, which mostly gave it a cut mass of raw lines. Now what came in is the handoff's last section, as text: your messages and answers whole with their time (an answer with its question), helpers' reports and other sessions' messages shortened, with where the rest is. When nothing came in, the handoff stays as you left it. A message that may hold a password or a key is left out, with where to read it, since handoffs can land in git.
+
+### Changes
+- **The prompt after a clear says how to start.** It tells Claude to open the handoff with the Read tool and read to its end, says how many helpers still run (only when some do), and calls the old conversation something to search, not to read through. The first prompt of `--handoff` launches says the same about reading, and `--replace` names the old conversation. A prompt of your own (`--prompt`) stays as it was.
+
 ## v0.8.39
 
 ### Fixes

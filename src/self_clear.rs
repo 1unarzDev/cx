@@ -944,7 +944,7 @@ fn add_note(path: &str, note: Option<&str>) -> Result<Option<String>> {
 fn take_note(path: &str, ours: &str, replaced: Option<&str>) -> Result<()> {
     edit_handoff(path, |text| {
         (note_in(text) == Some(ours.trim_end())).then(|| match replaced {
-            Some(old) => with_note(text, Some(old)),
+            Some(old) => with_note(&without_note(text), Some(old)),
             None => format!("{}\n", without_note(text).trim_end()),
         })
     })?;
@@ -1003,7 +1003,15 @@ struct NoteBack<'a> {
     section: Cell<bool>,
     edited: Cell<Option<u64>>,
 }
-impl NoteBack<'_> {
+impl<'a> NoteBack<'a> {
+    fn new(handoff: &'a str) -> Self {
+        NoteBack {
+            handoff,
+            wrote: RefCell::new(None),
+            section: Cell::new(false),
+            edited: Cell::new(None),
+        }
+    }
     /// `begin_clear`, noting the note once it is written. What an earlier try of this
     /// waiter wrote is taken out first.
     fn begin(&self, id: &str, token: &str, note: Option<&str>) -> std::result::Result<(), End> {
@@ -1099,12 +1107,7 @@ fn run(p: &Pending) -> End {
     // A person's prompt or answer after the request: None, or since when the turn it
     // started is over (None while it runs). The clear waits `person_quiet` after that.
     let mut person: Option<Option<Instant>> = None;
-    let back = NoteBack {
-        handoff: &p.handoff,
-        wrote: RefCell::new(None),
-        section: Cell::new(false),
-        edited: Cell::new(None),
-    };
+    let back = NoteBack::new(&p.handoff);
     // The log's path, looked for again at the clear when a loaded machine did not give it.
     let locate = || {
         let found = crate::session_log::locate(&p.provider, p.conversation.as_deref()?);
@@ -1935,63 +1938,102 @@ mod tests {
         }
     }
 
-    /// The note on what came after the handoff goes into the handoff whatever prompt
-    /// follows; written again it replaces itself, and the agent's own text around it is
-    /// kept.
+    /// A log of the old conversation: what stood there at the request, then `lines`. The
+    /// request's byte is in the cursor.
+    fn old_log(lines: &[&str]) -> (tempfile::TempDir, String, Pending) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c1.jsonl");
+        let before = r#"{"type":"user","timestamp":"2026-12-24T05:00:00.000Z","message":{"content":"before the handoff"}}"#;
+        std::fs::write(&path, format!("{before}\n{}", lines.join("\n") + "\n")).unwrap();
+        let mut p = pending("waiting", 1);
+        p.cursor = format!("c1:{}", before.len() + 1);
+        (dir, path.display().to_string(), p)
+    }
+    const SAID: &str = r#"{"type":"user","timestamp":"2026-12-24T06:15:00.000Z","origin":{"kind":"human"},"message":{"content":"use the blue one"}}"#;
+
+    /// What came in after the handoff goes into it whatever prompt follows; when nothing
+    /// did, nothing is written, save where the old log is for a caller's slash command.
+    #[test]
+    fn self_clear_note_holds_what_came_in_and_nothing_when_nothing_did() {
+        let goal = Some("/goal Continue from the handoff at /h.md. Done when x.".to_string());
+        let (_dir, log, mut p) = old_log(&[]);
+        assert_eq!(handoff_note(&p, Some(&log), &[], None), None);
+        p.prompt = Some("Go on from /h.md.".into());
+        assert_eq!(handoff_note(&p, Some(&log), &[], None), None);
+        p.prompt = goal.clone();
+        let line = handoff_note(&p, Some(&log), &[], None).unwrap();
+        assert!(line.contains(&format!("The previous conversation is {log}: search it")));
+        assert!(!line.contains(SECTION), "{line}");
+
+        let (_dir, log, mut p) = old_log(&[SAID]);
+        for prompt in [None, goal] {
+            p.prompt = prompt;
+            let went = handoff_note(&p, Some(&log), &[], None).unwrap();
+            assert!(
+                went.starts_with(&format!("{NOTE_START}{SECTION}\n")),
+                "{went}"
+            );
+            assert!(went.ends_with(&format!("\n{NOTE_END}\n")), "{went}");
+            assert!(went.contains("> use the blue one\n") && !went.contains("before the"));
+        }
+        // Its text cannot be had: that something came, and where, is still said.
+        let seen = ["a prompt (\"x\")".to_string()];
+        let lost = handoff_note(&p, None, &seen, None).unwrap();
+        assert!(
+            lost.contains(SECTION)
+                && lost.contains("(a prompt)")
+                && lost.contains("conversation c1"),
+            "{lost}"
+        );
+        assert_eq!(handoff_note(&pending("waiting", 1), None, &[], None), None);
+    }
+
+    /// Written again, the note replaces itself; the agent's own text around it is kept, and
+    /// so is what people said before an earlier clear with the same handoff.
     #[test]
     fn self_clear_note_is_added_once_and_keeps_the_agents_text() {
-        let mut p = pending("waiting", 1);
-        p.cursor = "c1:1234".into();
-        p.prompt = Some("/goal Continue from the handoff at /h.md. Done when x.".into());
-        let t = Some("/p/c1.jsonl");
-        let quiet = handoff_note(&p, t, &[]);
-        assert!(quiet.contains("/p/c1.jsonl") && quiet.contains("tail -c +1235 /p/c1.jsonl"));
-        let went = handoff_note(
-            &p,
-            t,
-            &["a background task's or subagent's report (\"W2\")".into()],
-        );
-        assert!(
-            went.contains(
-                "It went on after this handoff was written (a background task's or \
-                           subagent's report): read it from byte 1234 on (`tail -c +1235 \
-                           /p/c1.jsonl`)"
-            ),
-            "{went}"
-        );
-        let lost = handoff_note(&p, None, &["a prompt (\"x\")".into()]);
-        assert!(
-            lost.contains("conversation c1")
-                && lost.contains("byte 1234")
-                && lost.contains("a prompt")
-        );
+        let old = format!("{NOTE_START}{SECTION}\n\nThe transcript is /p/c0.jsonl.\n{NOTE_END}\n");
+        let section = |said: &str| {
+            format!("{NOTE_START}{SECTION}\n\nIntro.\n\n### 12-24 00:15 The user\n\n> {said}\n{NOTE_END}\n")
+        };
+        let went = section("use the blue one");
         let h = "# handoff\nnext: finish\n";
-        let once = with_note(h, &quiet);
-        assert!(once.starts_with("# handoff\nnext: finish\n\n") && once.ends_with(&quiet));
-        // Retried with more carried over: one note, the newer.
-        let twice = with_note(&once, &went);
-        assert_eq!(twice.matches(NOTE_START).count(), 1);
-        assert!(twice.contains("It went on") && !twice.contains("Nothing more was logged"));
-        assert_eq!(
-            with_note(&twice, &went),
-            twice,
-            "the same note again changes nothing"
-        );
+        assert_eq!(with_note(h, None), h, "nothing came: as it was");
+        // An older cx's note, which only says where the log is, is replaced or goes.
+        let once = with_note(h, Some(&old));
+        assert_eq!(once, format!("{h}\n{old}"));
+        assert_eq!(with_note(&once, Some(&went)), format!("{h}\n{went}"));
+        assert_eq!(with_note(&once, None), h);
         // The agent edited the handoff after an earlier note: its text stays.
         let edited = format!("{once}\nmore from the agent\n");
-        let again = with_note(&edited, &went);
+        let again = with_note(&edited, Some(&went));
         assert!(again.contains("more from the agent") && again.matches(NOTE_START).count() == 1);
+        // The same handoff cleared with again: what they said then is kept as its text.
+        let first = with_note(h, Some(&went));
+        let second = with_note(&first, Some(&section("no, the red one")));
+        assert_eq!(second.matches(NOTE_START).count(), 1);
+        assert_eq!(second.matches(EARLIER).count(), 1);
+        assert_eq!(second.matches(SECTION).count(), 1);
+        let at = |what: &str| {
+            second
+                .find(what)
+                .unwrap_or_else(|| panic!("{what}: {second}"))
+        };
+        assert!(at("> use the blue one") < at(SECTION) && at(SECTION) < at("> no, the red one"));
+        let quiet = with_note(&first, None);
+        assert!(quiet.contains("> use the blue one") && !quiet.contains(NOTE_START));
+        assert_eq!(with_note(&quiet, None), quiet);
         // A start marker without its end is the agent's text: kept, the note added.
         let open = format!("{h}{NOTE_START}\nmine\n");
-        assert!(with_note(&open, &quiet).contains("mine\n\n"));
+        assert!(with_note(&open, Some(&went)).contains("mine\n\n"));
         // An unclosed start the agent wrote before a real note: only the note goes.
-        let both = format!("{h}{NOTE_START}\nmine, kept\n\n{quiet}more of mine\n");
-        let replaced = with_note(&both, &went);
+        let both = format!("{h}{NOTE_START}\nmine, kept\n\n{old}more of mine\n");
+        let replaced = with_note(&both, Some(&went));
         assert!(
             replaced.starts_with(&format!("{h}{NOTE_START}\nmine, kept\n"))
                 && replaced.contains("more of mine")
                 && replaced.ends_with(&went)
-                && !replaced.contains("Nothing more was logged"),
+                && !replaced.contains("/p/c0.jsonl"),
             "{replaced}"
         );
         assert_eq!(
@@ -2001,8 +2043,13 @@ mod tests {
         // An end marker with no start before it is the agent's too.
         let stray = format!("{h}{NOTE_END}\n");
         assert_eq!(without_note(&stray), stray);
-        // An unreadable handoff is an error (the waiter then clears nothing).
-        assert!(add_note("/nonexistent/cx-h.md", &quiet).is_err());
+        // An unreadable or empty handoff is an error (the waiter then clears nothing),
+        // also when there is nothing to add.
+        for note in [None, Some(went.as_str())] {
+            assert!(add_note("/nonexistent/cx-h.md", note).is_err());
+            let empty = tempfile::NamedTempFile::new().unwrap();
+            assert!(add_note(empty.path().to_str().unwrap(), note).is_err());
+        }
     }
 
     /// The note goes into the handoff only once the record says `clearing`: a request
@@ -2032,7 +2079,7 @@ mod tests {
         for gone in ["cancelled", "cleared"] {
             set(gone);
             assert_eq!(
-                begin_clear("cx-1", "t1", path, &note),
+                begin_clear("cx-1", "t1", path, Some(&note)),
                 Err(End::Withdrawn),
                 "{gone}"
             );
@@ -2041,13 +2088,16 @@ mod tests {
         }
         set("waiting");
         assert_eq!(
-            begin_clear("cx-2", "t1", path, &note),
+            begin_clear("cx-2", "t1", path, Some(&note)),
             Err(End::Withdrawn),
             "another session's record"
         );
-        assert_eq!(begin_clear("cx-1", "t9", path, &note), Err(End::Withdrawn));
+        assert_eq!(
+            begin_clear("cx-1", "t9", path, Some(&note)),
+            Err(End::Withdrawn)
+        );
         assert_eq!(read(), orig);
-        assert_eq!(begin_clear("cx-1", "t1", path, &note), Ok(None));
+        assert_eq!(begin_clear("cx-1", "t1", path, Some(&note)), Ok(None));
         assert_eq!(state(), "clearing");
         let text = read();
         assert!(text.starts_with(orig) && text.ends_with(&note));
@@ -2062,7 +2112,7 @@ mod tests {
         // A symlinked handoff: its target takes the note, the link stays a link.
         let link = dir.path().join("link.md");
         symlink(&h, &link).unwrap();
-        add_note(link.to_str().unwrap(), &note).unwrap();
+        add_note(link.to_str().unwrap(), Some(&note)).unwrap();
         assert!(std::fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
@@ -2072,16 +2122,16 @@ mod tests {
         // A handoff that is gone, or whose folder takes no new file: Failed, untouched.
         set("waiting");
         let missing = dir.path().join("gone.md");
-        let e = begin_clear("cx-1", "t1", missing.to_str().unwrap(), &note);
+        let e = begin_clear("cx-1", "t1", missing.to_str().unwrap(), Some(&note));
         assert!(
-            matches!(&e, Err(End::Failed(w)) if w.contains("cannot add the note")),
+            matches!(&e, Err(End::Failed(w)) if w.contains("cannot use the handoff")),
             "{e:?}"
         );
         // (root writes into a read-only folder anyway: that half needs a plain user.)
         if unsafe { libc::geteuid() } != 0 {
             set("waiting");
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
-            let e = begin_clear("cx-1", "t1", path, &note);
+            let e = begin_clear("cx-1", "t1", path, Some(&note));
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
             assert!(
                 matches!(&e, Err(End::Failed(w)) if w.contains("must be writable")),
@@ -2176,46 +2226,54 @@ mod tests {
         // Cancelled before the note: nothing of the handoff is touched at the end.
         std::fs::write(&h, &kept).unwrap();
         set("cancelled");
-        let back = NoteBack {
-            handoff: path,
-            wrote: RefCell::new(None),
-        };
-        assert_eq!(back.begin("cx-1", "t1", &ours), Err(End::Withdrawn));
+        let back = NoteBack::new(path);
+        assert_eq!(back.begin("cx-1", "t1", Some(&ours)), Err(End::Withdrawn));
         drop(back);
         assert_eq!(read(), kept);
         // Written twice (a /clear try that did not go in), then the waiter ends: the
         // earlier cycle's note is back, the agent's later text kept.
         set("waiting");
-        let back = NoteBack {
-            handoff: path,
-            wrote: RefCell::new(None),
-        };
-        back.begin("cx-1", "t1", &ours).unwrap();
+        let back = NoteBack::new(path);
+        back.begin("cx-1", "t1", Some(&ours)).unwrap();
         assert!(read().ends_with(&ours) && !read().contains("an earlier cycle's"));
         set("waiting");
         let ours2 = ours.replace("this cycle's", "this cycle's, again");
-        back.begin("cx-1", "t1", &ours2).unwrap();
+        back.begin("cx-1", "t1", Some(&ours2)).unwrap();
         std::fs::write(&h, read().replace("# handoff\n", "# handoff\nmore\n")).unwrap();
         drop(back);
         assert_eq!(read(), format!("# handoff\nmore\n\n{old}"));
         // Kept once /clear went in (or may have).
         set("waiting");
-        let back = NoteBack {
-            handoff: path,
-            wrote: RefCell::new(None),
-        };
-        back.begin("cx-1", "t1", &ours).unwrap();
+        let back = NoteBack::new(path);
+        back.begin("cx-1", "t1", Some(&ours)).unwrap();
         back.keep();
         drop(back);
         assert!(read().ends_with(&ours));
+        // A section with what people said is taken back out as whole, not kept as an
+        // earlier cycle's.
+        set("waiting");
+        std::fs::write(&h, &kept).unwrap();
+        let back = NoteBack::new(path);
+        let said =
+            format!("{NOTE_START}{SECTION}\n\n### 12-24 00:15 The user\n\n> x\n{NOTE_END}\n");
+        back.begin("cx-1", "t1", Some(&said)).unwrap();
+        assert!(back.section.get() && read().contains("> x"));
+        drop(back);
+        assert_eq!(read(), kept);
+        // Nothing came: the handoff is as the agent left it, whatever becomes of the clear.
+        set("waiting");
+        std::fs::write(&h, "# handoff\n").unwrap();
+        let back = NoteBack::new(path);
+        back.begin("cx-1", "t1", None).unwrap();
+        assert!(!back.section.get());
+        assert_eq!(read(), "# handoff\n");
+        drop(back);
+        assert_eq!(read(), "# handoff\n");
         // A note that is not this waiter's (the agent rewrote it) stays.
         set("waiting");
         std::fs::write(&h, &kept).unwrap();
-        let back = NoteBack {
-            handoff: path,
-            wrote: RefCell::new(None),
-        };
-        back.begin("cx-1", "t1", &ours).unwrap();
+        let back = NoteBack::new(path);
+        back.begin("cx-1", "t1", Some(&ours)).unwrap();
         std::fs::write(&h, format!("# handoff\n\n{NOTE_START}\nmine\n{NOTE_END}\n")).unwrap();
         drop(back);
         assert!(read().contains("\nmine\n"));
@@ -2461,51 +2519,79 @@ mod tests {
         assert!(!retry(&anyhow::anyhow!("the session shows no pane")));
     }
 
-    /// The new conversation is told where the old transcript is, when it is known, and
-    /// from which byte to read it first when something was carried over; the caller's own
-    /// prompt is typed instead, and a slash command as given.
+    /// cx's own prompt: the section only when there is one, the helpers only when some ran,
+    /// the old transcript when it is known; short enough to be seen whole in the box.
     #[test]
-    fn self_clear_prompt_names_the_old_transcript_and_what_was_carried() {
+    fn self_clear_prompt_says_only_what_holds() {
         let mut p = pending("waiting", 1);
         p.handoff = "/h.md".into();
-        p.cursor = "c1:1234".into();
         let t = Some("/p/c1.jsonl");
+        let read =
+            "Read /h.md and continue from it. Open it with the Read tool and read to its end.";
+        let last =
+            " Its last section is what came in after it was written, and wins where the two \
+                    differ.";
+        let old = " The previous conversation is /p/c1.jsonl: search it when you need something \
+                   the handoff lacks (an exact command, a helper's report, the user's wording), \
+                   don't read it through.";
+        assert_eq!(prompt_for(&p, t, false, None), format!("{read}{old}"));
+        assert_eq!(prompt_for(&p, None, false, None), read);
         assert_eq!(
-            prompt_for(&p, t, &[]),
-            "Read /h.md and continue from it. The previous conversation's transcript is \
-             /p/c1.jsonl."
-        );
-        assert_eq!(
-            prompt_for(&p, None, &[]),
-            "Read /h.md and continue from it."
-        );
-        assert_eq!(
-            prompt_for(&p, Some("/p/\nc1"), &[]),
-            "Read /h.md and continue from it.",
+            prompt_for(&p, Some("/p/\nc1"), false, None),
+            read,
             "a path with control characters is not typed"
         );
-        let carried = [
-            "a background task's or subagent's report".to_string(),
-            "a prompt (\"x\")".into(),
-            "a prompt (\"y\")".into(),
-        ];
+        assert_eq!(prompt_for(&p, t, true, None), format!("{read}{last}{old}"));
+        for (helpers, say) in [
+            (
+                Some(1),
+                "The helper running at the clear still runs and reports to you",
+            ),
+            (
+                Some(3),
+                "The 3 helpers running at the clear still run and report to you",
+            ),
+            (
+                None,
+                "Helpers running at the clear still run and report to you",
+            ),
+        ] {
+            assert_eq!(
+                prompt_for(&p, t, true, Some(helpers)),
+                format!("{read}{last} {say}; finished ones can't be messaged.{old}")
+            );
+        }
+        // Another agent has no Read tool.
+        p.provider = "codex".into();
         assert_eq!(
-            prompt_for(&p, t, &carried),
-            "Read /h.md and continue from it. The previous conversation's transcript is \
-             /p/c1.jsonl. It went on after the handoff was written (a background task's or \
-             subagent's report, a prompt): read it from byte 1234 on (`tail -c +1235 \
-             /p/c1.jsonl`) before you act, since that is not in the handoff."
+            prompt_for(&p, None, false, None),
+            "Read /h.md and continue from it."
         );
-        p.prompt = Some("/goal Continue from the handoff at /h.md. Done when x.".into());
-        assert_eq!(
-            prompt_for(&p, t, &carried),
-            "/goal Continue from the handoff at /h.md. Done when x.",
-            "a slash command stays one line of its own"
-        );
+        // With paths as long as real ones get (assumed: 230 bytes together, over the
+        // longest of 257 clears) the whole form fits.
+        p.provider = "claude".into();
+        p.handoff = format!("/{}.md", "h".repeat(96));
+        let t = format!("/{}.jsonl", "p".repeat(124));
+        let got = prompt_for(&p, Some(&t), true, Some(Some(12)));
+        assert!(got.len() <= ac::PROMPT_SHOWN, "{}", got.len());
+        assert!(got.ends_with("the user's wording), don't read it through."));
+    }
+
+    /// The caller's own prompt stays: a slash command as given, another with where the old
+    /// transcript is and, when there is one, the section.
+    #[test]
+    fn self_clear_callers_prompt_stays() {
+        let mut p = pending("waiting", 1);
+        let t = Some("/p/c1.jsonl");
+        let goal = "/goal Continue from the handoff at /h.md. Done when x.";
+        p.prompt = Some(goal.into());
+        assert_eq!(prompt_for(&p, t, true, Some(Some(2))), goal);
         p.prompt = Some("Go on from /h.md.".into());
+        let old = "Go on from /h.md. The previous conversation's transcript is /p/c1.jsonl.";
+        assert_eq!(prompt_for(&p, t, false, Some(Some(2))), old);
         assert_eq!(
-            prompt_for(&p, t, &[]),
-            "Go on from /h.md. The previous conversation's transcript is /p/c1.jsonl."
+            prompt_for(&p, t, true, None),
+            format!("{old} What came in after the handoff was written is in its last section.")
         );
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
     }

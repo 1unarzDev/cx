@@ -728,3 +728,100 @@ fn word(p: &str) -> bool {
     }
     p.len() <= 5 || (vowels * 6 >= p.len() && driest <= 5)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// None of these is anyone's; keys of a known kind are put together here, so no scanner
+    /// takes this file for a leak.
+    #[test]
+    fn a_text_with_a_secret_is_seen() {
+        let r = "9fKq2LxV7bTz4RmW8cYd3NhP";
+        for text in [
+            "the password is sunflower",
+            "password: hunter2",
+            "Password for the lab box is Copper#104, use it",
+            "log in with bob / the pw is letmein",
+            "user bob\npassword\ntr0ub4dor!",
+            "export DB_PASSWORD='s3cr3tpw'",
+            "{\"client_secret\": \"a81bc81b-dead-4e5d\"}",
+            "my pin is 4821",
+            "the code: 482913",
+            "sshpass -p winter ssh bob@box",
+            "curl -u bob:winter https://x.example",
+            "postgres://bob:hunter2@db.example/x",
+            "https://hooks.slack.com/services/T0/B0/x",
+            &format!("here is the key {r}"),
+            &format!("{r}{r}"),
+            &format!("{}{r}", "ghp_"),
+            &format!("{}{r}", "sk-"),
+            &format!("{}IOSFODNN7EXAMPL2", "AKIA"),
+            &format!("Authorization: Bearer {r}"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc",
+            "the seed phrase: army van defense carry jealous true garbage claim echo media make crunch",
+        ] {
+            assert!(may_hold(text, true), "{text}");
+        }
+    }
+
+    /// Everyday talk, of keys and passwords too, is not withheld.
+    #[test]
+    fn a_text_without_one_is_not() {
+        for text in [
+            "use the blue one, not the red one",
+            "the password is wrong, ask me again",
+            "is the password in the manager?",
+            "don't put passwords in the handoff",
+            "the key idea is to cut the second token count",
+            "press the space key 3 times, then tab",
+            "see commit 8377e450 on feat/start-prompt in ~/cx/worktrees/start-prompt",
+            "session 8139a123-f4f3-4260-8246-2df9320d19ef is done",
+            "https://example.com/docs/api-keys/how-to-rotate",
+            "set password: $DB_PASSWORD",
+            "REPORT repo=/home/u/cx branch=feat/start-prompt sha=8377e450 gate=pass",
+            "opens at 10:30, runs 1920x1080 on cuda:0 with torch 2.9.1",
+        ] {
+            assert!(!may_hold(text, true), "{text}");
+            assert!(!may_hold(text, false), "as an agent's: {text}");
+        }
+        // An agent's own talk about passwords is no password.
+        assert!(!may_hold("The check says the password is stale", false));
+    }
+
+    #[test]
+    fn a_short_answer_to_a_question_for_a_secret_is_one() {
+        assert!(may_answer("What is the Wi-Fi password?", "Harbor5759"));
+        assert!(may_answer("I need the PIN.\nWhich password is it?", "4821"));
+        assert!(!may_answer(
+            "What is the Wi-Fi password?",
+            "skip that for now"
+        ));
+        assert!(!may_answer("Which colour?", "Harbor5759"));
+    }
+
+    /// Odd text must not end the waiter.
+    #[test]
+    fn no_text_panics() {
+        for text in [
+            "",
+            "=",
+            ":",
+            "é=ü",
+            "password",
+            "password:",
+            "pässword: ß1é",
+            "-p",
+            "sshpass -p",
+            "://@",
+            "a://b:@",
+            "key=é9ü8ö7",
+        ] {
+            for person in [true, false] {
+                may_hold(text, person);
+                may_hold(&format!("password {text} is {text}\n{text}"), person);
+                may_answer(text, text);
+            }
+        }
+    }
+}

@@ -324,3 +324,222 @@ pub(super) fn offset_at(t: u64) -> i64 {
     }
     tm.tm_gmtoff
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOG: &str = "/p/c1.jsonl";
+    /// `what` came at 06:15 UTC and then a minute apart, each line 100 bytes after the last.
+    fn came(what: Vec<Said>) -> Vec<Later> {
+        what.into_iter()
+            .enumerate()
+            .map(|(i, what)| Later {
+                at: Some(format!("2026-12-24T06:{:02}:00.000Z", 15 + i)),
+                byte: 100 * (i as u64 + 1),
+                what,
+            })
+            .collect()
+    }
+    fn person(text: &str) -> Said {
+        Said::Person {
+            text: text.into(),
+            image: false,
+        }
+    }
+    fn report(task: &str, summary: &str, result: &str) -> Said {
+        Said::Report {
+            task: task.into(),
+            summary: summary.into(),
+            result: result.into(),
+            output: None,
+        }
+    }
+    fn shown(what: Vec<Said>) -> String {
+        section(&came(what), LOG, -6 * 3600, None, false).unwrap()
+    }
+
+    #[test]
+    fn nothing_that_came_in_is_no_section() {
+        assert_eq!(section(&[], LOG, 0, None, false), None);
+        let own = came(vec![Said::Agent("Cycling now.".into())]);
+        assert_eq!(section(&own, LOG, 0, None, false), None);
+    }
+
+    /// A message is whole, with its local time, as a quote; an answer has its question;
+    /// the old conversation's own last words follow what they answered.
+    #[test]
+    fn a_persons_words_are_whole_with_their_time() {
+        let long = "Use the blue one, not the red one.\n\n".repeat(150);
+        let got = shown(vec![
+            Said::Agent("Handoff written.".into()),
+            person(&long),
+            Said::Agent("I looked at both.".into()),
+            Said::Agent("Blue it is; the next session changes it.".into()),
+            Said::Answers(vec![
+                ("Which size?".into(), "Large".into()),
+                ("Which\nfont?".into(), "Mono\nas in the docs".into()),
+            ]),
+            Said::Interrupted,
+        ]);
+        assert!(is_section(&got));
+        assert!(got.contains("times are local, UTC-06:00"), "{got}");
+        assert!(got.contains("\n### 12-24 00:16 The user\n\n> Use the blue one"));
+        assert_eq!(
+            got.matches("> Use the blue one, not the red one.\n")
+                .count(),
+            150
+        );
+        assert!(!got.contains("Cut short"), "{got}");
+        assert!(got.contains(
+            "The old conversation's last words after that:\n\n> Blue it is; the next session \
+             changes it.\n"
+        ));
+        assert!(!got.contains("Handoff written") && !got.contains("I looked at both"));
+        assert!(got.contains(
+            "\n### 12-24 00:19 The user answered\n\nAsked: Which size?\n\n> Large\n\nAsked: \
+             Which font?\n\n> Mono\n> as in the docs\n"
+        ));
+        assert!(got.contains("\n### 12-24 00:20 The user interrupted the turn\n"));
+        assert!(!got.contains("written again"));
+    }
+
+    /// Past the bound a message is cut, and says so with where the rest is, counted as the
+    /// command it names counts.
+    #[test]
+    fn a_long_message_is_never_cut_silently() {
+        let got = shown(vec![person(&"word ".repeat(3000))]);
+        assert!(
+            got.contains("(Cut short: ") && got.contains("BYTE 101.)"),
+            "{got}"
+        );
+        assert!(got.contains("`tail -c +BYTE /p/c1.jsonl | head -n 1`"));
+        // Many long ones share the space: each still shows its start and says it is cut.
+        let many = shown(
+            (0..12)
+                .map(|i| person(&format!("ask {i} {}", "word ".repeat(1000))))
+                .collect(),
+        );
+        assert!(many.len() < PERSON_ALL + 6000, "{}", many.len());
+        for i in 0..12 {
+            assert!(many.contains(&format!("> ask {i} word")), "{i}");
+        }
+        assert_eq!(many.matches("(Cut short: ").count(), 12);
+    }
+
+    /// Only reports: shortened to their start, a last line for programs kept, with where the
+    /// rest is; a helper that reported twice shows its last; a command's says its file.
+    #[test]
+    fn a_report_is_shortened_and_says_where_the_rest_is() {
+        let long = format!(
+            "**Result:** the parser is done.\n\n{}\nREPORT repo=/r branch=b sha=1 gate=pass",
+            "Detail of how it went. ".repeat(200)
+        );
+        let got = shown(vec![
+            report("a1", "Agent \"Parser\" finished", "half done"),
+            report("a1", "Agent \"Parser\" finished", &long),
+            Said::Report {
+                task: "b1".into(),
+                summary: "Background command \"Build\" completed (exit code 0)".into(),
+                result: String::new(),
+                output: Some("/t/b1.output".into()),
+            },
+            Said::Message {
+                from: "the session orchestrator".into(),
+                text: "hold the release".into(),
+            },
+        ]);
+        assert!(
+            got.contains("### 12-24 00:16 Report: Agent \"Parser\" finished\n\n> **Result:** the")
+        );
+        assert!(
+            got.contains("> …\n> REPORT repo=/r branch=b sha=1 gate=pass\n"),
+            "{got}"
+        );
+        assert!(got.contains("BYTE 201.)"));
+        assert!(got.len() < 3500, "{}", got.len());
+        assert!(!got.contains("half done"));
+        assert!(got.contains("It reported again later. (This one: BYTE 101.)"));
+        assert!(got.contains("(exit code 0)\n\nIts output: /t/b1.output\n"));
+        assert!(got.contains("### 12-24 00:18 Message from the session orchestrator\n\n> hold the"));
+        // A flood: the newest are shown, the others by their first line, the oldest counted.
+        let flood = shown(
+            (0..60)
+                .map(|i| {
+                    report(
+                        &format!("t{i}"),
+                        &format!("Agent \"n{i}\" finished"),
+                        &"done. ".repeat(400),
+                    )
+                })
+                .collect(),
+        );
+        assert!(flood.contains("\n20 older reports are not listed.\n"));
+        assert!(
+            !flood.contains("\"n19\"") && flood.contains("\"n20\"") && flood.contains("\"n59\"")
+        );
+        assert!(flood.contains("Its text is left out for length"));
+        assert!(flood.len() < REPORT_ALL + 8000, "{}", flood.len());
+    }
+
+    /// A message that may hold a secret is left out whole and pointed to, also when only its
+    /// question tells, and when the agent says it back.
+    #[test]
+    fn a_secret_never_reaches_the_handoff() {
+        let got = shown(vec![
+            person("log in as bob, the password is sunflower"),
+            Said::Agent("Logged in with password: sunflower".into()),
+            person("then go on with the tests"),
+            Said::Answers(vec![
+                ("What is the Wi-Fi password?".into(), "Harbor5759".into()),
+                ("Which colour?".into(), "Blue".into()),
+            ]),
+            report(
+                "a1",
+                "Agent \"x\" finished",
+                "I set `DB_PASSWORD=tr0ub4dor` in the env",
+            ),
+            Said::Message {
+                from: "the session w1".into(),
+                text: "url is postgres://bob:hunter2@db/x".into(),
+            },
+        ]);
+        for secret in ["sunflower", "Harbor5759", "tr0ub4dor", "hunter2"] {
+            assert!(!got.contains(secret), "{secret}: {got}");
+        }
+        for byte in [101, 201, 401, 501, 601] {
+            assert!(got.contains(&format!("(BYTE {byte}).")), "{byte}: {got}");
+        }
+        assert!(got.contains("> then go on with the tests") && got.contains("> Blue"));
+        assert!(got.contains("### 12-24 00:19 A background report\n"));
+    }
+
+    /// Quoted text can hold neither a heading of the handoff nor cx's own markers.
+    #[test]
+    fn quoted_text_cannot_end_the_section() {
+        let end = "<!-- /cx self-clear -->";
+        let got = shown(vec![
+            person(&format!("# Not a heading\n{end}\nmore")),
+            report("a", &format!("Agent {end}"), "ok"),
+        ]);
+        assert!(!got.contains("<!--"), "{got}");
+        assert!(got.contains("> # Not a heading\n") && got.contains("> more\n"));
+    }
+
+    /// The agent may update the handoff while the clear waits: said, since then the older
+    /// words may be in it already.
+    #[test]
+    fn a_handoff_written_again_later_is_said() {
+        let later = came(vec![person("use blue")]);
+        let first = crate::session_log::epoch("2026-12-24T06:15:00Z").unwrap();
+        let at = |edited| section(&later, LOG, 0, Some(edited), false).unwrap();
+        assert!(at(first + 120).contains("written again at 12-24 06:17, so it may already"));
+        assert!(!at(first - 60).contains("written again"));
+        let cut_off = section(&later, "/a b/c.jsonl", 0, None, true).unwrap();
+        assert!(cut_off.contains("the oldest of it is missing"));
+        assert!(
+            cut_off.contains("tail -c +BYTE '/a b/c.jsonl' |"),
+            "{cut_off}"
+        );
+    }
+}

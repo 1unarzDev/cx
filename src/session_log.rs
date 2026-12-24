@@ -1272,6 +1272,158 @@ mod tests {
         assert_eq!(d.entries[0].text, "(from orchestrator) Check the tests");
     }
 
+    /// What came into a log after a handoff: as Claude 2.1.35x writes each kind (a message
+    /// typed while a turn ran, a report and a helper's message come as attachments too).
+    #[test]
+    fn later_reads_what_came_in_and_leaves_out_the_noise() {
+        let user = |rest: &str| format!(r#"{{"type":"user","timestamp":"T",{rest}}}"#);
+        let queued = |origin: &str, prompt: &str| {
+            format!(
+                r#"{{"type":"attachment","timestamp":"T","attachment":{{"type":"queued_command","prompt":{prompt},"origin":{{{origin}}}}}}}"#
+            )
+        };
+        let human = r#""kind":"human""#;
+        let note = |id: &str, summary: &str, rest: &str| {
+            format!(
+                "<task-notification>\\n<task-id>{id}</task-id>\\n<output-file>/t/{id}.output</output-file>\\n<status>completed</status>\\n<summary>{summary}</summary>\\n{rest}</task-notification>"
+            )
+        };
+        let person = |text: &str| Said::Person {
+            text: text.into(),
+            image: false,
+        };
+        let long = "x".repeat(TEXT_MAX * 3);
+        let cases: Vec<(String, Option<Said>)> = vec![
+            (user(r#""message":{"content":"before"}"#), None),
+            (
+                user(&format!(r#""message":{{"content":"go\non {long}"}}"#)),
+                Some(person(&format!("go\non {long}"))),
+            ),
+            (
+                queued(human, r#""typed while it ran""#),
+                Some(person("typed while it ran")),
+            ),
+            (
+                queued(human, r#"[{"type":"text","text":"look"},{"type":"image","source":{}}]"#),
+                Some(Said::Person {
+                    text: "look".into(),
+                    image: true,
+                }),
+            ),
+            (
+                user(r#""message":{"content":[{"type":"tool_result","tool_use_id":"q","content":"x"}]},"toolUseResult":{"questions":[{"question":"B?"},{"question":"A?"}],"answers":{"A?":"one","B?":"two"},"annotations":{"A?":{"notes":"but small"}}}"#),
+                Some(Said::Answers(vec![
+                    ("B?".into(), "two".into()),
+                    ("A?".into(), "one\nbut small".into()),
+                ])),
+            ),
+            (
+                user(r#""message":{"content":[{"type":"tool_result","is_error":true,"content":"The user doesn't want to proceed with this tool use. To tell you how to proceed, the user said:\nuse uv"}]}"#),
+                Some(person("use uv")),
+            ),
+            (
+                user(r#""message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}"#),
+                Some(Said::Interrupted),
+            ),
+            (
+                user(r#""message":{"content":"<command-name>/deploy</command-name><command-args>now</command-args>"}"#),
+                Some(person("/deploy now")),
+            ),
+            (
+                user(&format!(
+                    r#""origin":{{"kind":"task-notification"}},"message":{{"content":"{}"}}"#,
+                    note("a1", r#"Agent \"W\" finished"#, "<result>All done.\\nSee x.</result>\\n<usage>9</usage>")
+                )),
+                Some(Said::Report {
+                    task: "a1".into(),
+                    summary: "Agent \"W\" finished".into(),
+                    result: "All done.\nSee x.".into(),
+                    output: None,
+                }),
+            ),
+            (
+                queued(
+                    r#""kind":"task-notification""#,
+                    &format!(r#""{}""#, note("b1", "Background command done", "")),
+                ),
+                Some(Said::Report {
+                    task: "b1".into(),
+                    summary: "Background command done".into(),
+                    result: String::new(),
+                    output: Some("/t/b1.output".into()),
+                }),
+            ),
+            (
+                queued(
+                    r#""kind":"peer","name":"reviewer""#,
+                    r#""<agent-message from=\"a9\">two majors</agent-message>""#,
+                ),
+                Some(Said::Message {
+                    from: "the helper reviewer".into(),
+                    text: "two majors".into(),
+                }),
+            ),
+            (
+                user(r#""isMeta":true,"message":{"content":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/x\" from-name=\"orch\">\nCheck it\n</cross-session-message>"}"#),
+                Some(Said::Message {
+                    from: "the session orch".into(),
+                    text: "Check it".into(),
+                }),
+            ),
+            (
+                r#"{"type":"assistant","timestamp":"T","message":{"content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":"On it."},{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#.into(),
+                Some(Said::Agent("On it.".into())),
+            ),
+            // Noise: hooks, reminders, tool results, Claude's own commands, other files.
+            (user(r#""isMeta":true,"message":{"content":"Stop hook feedback: x"}"#), None),
+            (user(r#""message":{"content":"<system-reminder>x</system-reminder>"}"#), None),
+            (user(r#""message":{"content":[{"type":"tool_result","content":"output"}]}"#), None),
+            (user(r#""message":{"content":[{"type":"tool_result","is_error":true,"content":"exit 1"}]}"#), None),
+            (user(r#""message":{"content":"<command-name>/model</command-name><command-args>x</command-args>"}"#), None),
+            (user(r#""message":{"content":"<local-command-stdout>x</local-command-stdout>"}"#), None),
+            (user(r#""isSidechain":true,"message":{"content":"a helper's own"}"#), None),
+            (user(r#""isCompactSummary":true,"message":{"content":"This session is being continued"}"#), None),
+            (queued(r#""kind":"cron""#, r#""tick""#), None),
+            (r#"{"type":"attachment","attachment":{"type":"hook_success","content":"x"}}"#.into(), None),
+            (r#"{"type":"file-history-snapshot"}"#.into(), None),
+            ("{not json".into(), None),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        // A line still being written at the end is not read.
+        let log: String = cases.iter().map(|(l, _)| format!("{l}\n")).collect();
+        fs::write(
+            &path,
+            format!("{log}{}", user(r#""message":{"content":"half"#)),
+        )
+        .unwrap();
+        let from = cases[0].0.len() as u64 + 1;
+        let (got, cut_off) = later(&path, from).unwrap();
+        assert!(!cut_off);
+        let mut byte = 0;
+        let want: Vec<Later> = cases
+            .into_iter()
+            .filter_map(|(line, what)| {
+                let here = byte;
+                byte += line.len() as u64 + 1;
+                Some(Later {
+                    at: Some("T".into()),
+                    byte: here,
+                    what: what?,
+                })
+            })
+            .collect();
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(g, w);
+        }
+        assert_eq!(got.len(), want.len());
+        // The byte is where that line starts, as `tail -c +N` (counted from 1) finds it.
+        let all = fs::read(&path).unwrap();
+        assert!(all[got[1].byte as usize..].starts_with(br#"{"type":"attachment""#));
+        assert_eq!(later(&path, all.len() as u64).unwrap().0, []);
+        assert!(later(&path, all.len() as u64 + 1).is_err());
+    }
+
     #[test]
     fn codex_digest_reads_calls_outputs_and_skips_injected_context() {
         let log = [

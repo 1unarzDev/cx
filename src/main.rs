@@ -392,8 +392,8 @@ enum Cmd {
     /// conversation read the handoff. Background tasks and subagents keep running. A
     /// prompt, message or report that comes after the request delays the clear until
     /// that turn is over (a person's, until no person has written for 30 s after the
-    /// reply), and a note added to the handoff file says to read the old transcript from
-    /// there. `--prompt TEXT` types TEXT instead of the handoff prompt (a `/goal …` line,
+    /// reply), and what came in is added to the handoff file as its last section.
+    /// `--prompt TEXT` types TEXT instead of the handoff prompt (a `/goal …` line,
     /// typed as given). `--self --status` says how it
     /// went, `--self --cancel` withdraws it (too late once /clear is typed).
     Clear {
@@ -414,8 +414,8 @@ enum Cmd {
         handoff: Option<String>,
         /// Type this after the clear instead of the prompt to read the handoff (one line,
         /// as given: `--prompt "/goal Continue from the handoff at FILE. COND"`). Unless it
-        /// starts with `/`, a self-clear adds where the old transcript is (the handoff
-        /// file gets that note either way).
+        /// starts with `/`, a self-clear adds where the old transcript is (else the
+        /// handoff file says it).
         #[arg(long, requires = "handoff")]
         prompt: Option<String>,
         /// Clear without a handoff, losing its context.

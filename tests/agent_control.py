@@ -831,8 +831,8 @@ def replace_keeps_claude_name():
 def self_clear(cid, lost_only=False):
     """`cx clear --self`: the agent asks as its last action; a detached waiter clears it
     only at the safe point (turn over, its log quiet, no draft, no question, no /btw); what
-    is said after the request delays it until that turn is over and is carried over (the
-    new conversation is told to read the old transcript from the request on); it saves the
+    is said after the request delays it until that turn is over and is carried over (as
+    text in the handoff's last section, which the prompt names); it saves the
     pane's history first and submits the handoff prompt once. The fake writes Claude's log
     from here on (the waiter reads it)."""
     (home / 'fake-log').touch()
@@ -850,8 +850,10 @@ def self_clear(cid, lost_only=False):
     h.write_text('# handoff\ncarry on\n')
     clears = lambda: count('❯ /clear')
     reads = lambda: count(f'READING {h} and continue')
-    # The handoff prompt's sentence about what came after the request (A2).
-    carries = lambda: count('before you act, since that is not in the handoff')
+    # The handoff prompt's sentence about what came after the request, and the section.
+    carries = lambda: count('Its last section is what came in after it was written')
+    section = lambda: (h.read_text().split('\n## After this handoff was written\n') + [''])[1]
+    typed = lambda: log().split('❯ /clear')[-1]
 
     r = cx('clear', '--self', '--handoff', str(h))
     check('--self outside a cx session is refused', r.returncode != 0 and '$TMUX' in r.stderr, r.stderr)
@@ -903,7 +905,8 @@ def self_clear(cid, lost_only=False):
         check(f'{name}: /clear typed once', clears() == base + 1, f'{clears()} vs {base}')
         check(f'{name}: the handoff prompt submitted once', reads() == read + 1, str(reads()))
         check(f'{name}: it names the old transcript',
-              f"transcript is {home}/.claude/projects/-proj/{before}.jsonl" in log(), log()[-400:])
+              f"previous conversation is {home}/.claude/projects/-proj/{before}.jsonl: search it"
+              in typed() and "don't read it through." in typed(), typed()[-900:])
         hist = pathlib.Path(res.get('history', '/nonexistent'))
         check(f'{name}: the history file was written first', hist.exists() and '\x1b' not in hist.read_text()
               and 'TURN-OVER' in hist.read_text(), str(hist))
@@ -920,13 +923,18 @@ def self_clear(cid, lost_only=False):
               and any(r.get('sessionId') == last.get('to') for r in recs), str(session(cid)))
         cx('wait', cid, '--timeout', '20')
 
-    def carried(name, base, read, res, before, after=None):
-        """Cleared after what came, which is named in the record and the prompt."""
+    def carried(name, base, read, res, before, after=None, holds=()):
+        """Cleared after what came, which is named in the record and written (`holds`) into
+        the handoff's last section, which the prompt points to."""
         cr = carries()
         cleared(name, base, read, res, before)
         check(f'{name}: carried over in the record', 'carried over' in events(), events())
-        check(f'{name}: the prompt says to read the old transcript from the request on',
-              carries() > cr and 'read it from byte' in log().split('❯ /clear')[-1], log()[-600:])
+        check(f'{name}: the prompt points to the section on what came', carries() == cr + 1,
+              typed()[-900:])
+        check(f'{name}: the section holds it, once in the handoff',
+              all(w in section() for w in holds or ('\n### ',))
+              and h.read_text().count('<!-- cx self-clear') == 1
+              and h.read_text().startswith('# handoff\ncarry on\n'), h.read_text())
         if after:
             check(f'{name}: the clear came after it', log().rfind('❯ /clear') > log().rfind(after),
                   log()[-600:])
@@ -946,16 +954,17 @@ def self_clear(cid, lost_only=False):
         """`/clear` lost: taken into a person's message (seen live 12-23, the request then
         failed ten minutes later), or dropped with nothing logged. The waiter waits again
         and clears."""
-        typed = lambda: events().count('typing /clear')
+        tries = lambda: events().count('typing /clear')
         base, read, before = now()
         (home / 'swallow-clear').touch()
         res, text = run()
         check('a swallowed /clear: it went into their message', until(
             lambda: 'GOT: light well/clear' in log(), 60), log()[-300:])
         # Its echo, `/clear` alone, is in the log for each try.
-        carried('a swallowed /clear', base + 1, read, res, before, 'GOT: light well/clear')
+        carried('a swallowed /clear', base + 1, read, res, before, 'GOT: light well/clear',
+                ['The user\n\n> light well/clear\n'])
         check('a swallowed /clear: said so, typed twice', 'took /clear with it' in events()
-              and typed() == 2, events())
+              and tries() == 2, events())
         (home / 'swallowed').unlink()
 
         # The same with their next words already in the box: a draft, waited out.
@@ -1007,22 +1016,34 @@ def self_clear(cid, lost_only=False):
     tm('send-keys', '-t', target(), 'C-u')
     cleared('after a deleted draft', base, read, res, before)
     check('the clear came after the turn', log().rfind('❯ /clear') > log().rfind('TURN-OVER'))
+    check('nothing came: the handoff is as the agent left it, and the prompt says no more',
+          h.read_text() == '# handoff\ncarry on\n' and carries() == 0
+          and 'running at the clear' not in typed(), h.read_text() + typed()[-900:])
     check('the history keeps what was on screen before the clear',
           'HIST-MARK' in pathlib.Path(res['history']).read_text())
 
     # 2. A person writes to it after the request: the reply may ask them something, so the
     # clear waits until nobody has written for a while after that turn (30 s; 15 s here),
-    # then goes ahead; the new conversation is told to read what came after the handoff.
+    # then goes ahead; what they wrote is in the handoff, but for what may be a password.
     base, read, before = now()
     res, text = run()
     until(lambda: activity() == 'idle', 15)
     tm('send-keys', '-t', target(), '-l', 'wait, also check X')
     tm('send-keys', '-t', target(), 'Enter')
     check('the person\'s prompt is taken', until(lambda: 'GOT: wait, also check X' in log(), 10))
+    until(lambda: activity() == 'idle', 15)
+    tm('send-keys', '-t', target(), '-l', 'the box password is sunflower')
+    tm('send-keys', '-t', target(), 'Enter')
+    check('and one with a password', until(lambda: 'GOT: the box password' in log(), 10))
     time.sleep(10)
     check('a person wrote: not cleared soon after the reply', clears() == base
           and record().get('state') == 'waiting' and 'a person wrote' in events(), events())
-    carried('a prompt after the request', base, read, res, before, 'GOT: wait, also check X')
+    carried('a prompt after the request', base, read, res, before, 'GOT: wait, also check X',
+            ['The user\n\n> wait, also check X\n', 'Left out: it may hold a password', ' (BYTE '])
+    byte = int(section().split('(BYTE ')[1].split(')')[0])
+    there = (home / f'.claude/projects/-proj/{before}.jsonl').read_bytes()[byte - 1:]
+    check('the password is not in the handoff, and its byte leads to it',
+          'sunflower' not in h.read_text() and b'sunflower' in there.split(b'\n')[0], h.read_text())
 
     # 3. A question open after its turn: it waits; once the person answers, that turn
     # ends and it clears, carrying the answer over.
@@ -1036,6 +1057,9 @@ def self_clear(cid, lost_only=False):
     tm('send-keys', '-t', target(), 'Enter')
     check('the person answers it', until(lambda: 'ANSWER: blue' in log(), 10), log()[-300:])
     carried('an answer after the request', base, read, res, before, 'ANSWER: blue')
+    check('what came before an earlier clear stays in the handoff, above the section',
+          h.read_text().count('\n## Came in before an earlier clear') == 1
+          and '> wait, also check X' in h.read_text().split('\n## After this')[0], h.read_text())
 
     # 4. A /btw side chat open over an idle prompt: it waits; closed, the clear goes ahead.
     base, read, before = now()
@@ -1076,14 +1100,16 @@ def self_clear(cid, lost_only=False):
     check('not typed while that turn ran', until(lambda: 'late done' in pathlib.Path(
         home / f'.claude/projects/-proj/{before}.jsonl').read_text(), 20) and clears() == base,
         f'{clears()} vs {base}')
-    carried('a prompt just before the first key', base, read, res, before)
+    carried('a prompt just before the first key', base, read, res, before,
+            holds=['> LATE-PROMPT from the person\n'])
     check('the late prompt is named in the record', 'LATE-PROMPT' in events(), events())
 
     # 9. A background task's or subagent's report after the request: the old conversation
-    # took it in; it clears after that turn, and the new one is told where to read it.
+    # took it in; it clears after that turn, and the new one finds it in the handoff.
     base, read, before = now()
     res, text = run('report')
-    carried('a report after the request', base, read, res, before)
+    carried('a report after the request', base, read, res, before,
+            holds=['Report: W1 finished', "last words after that:\n\n> W1 noted"])
     check('the report is named in the record', 'W1 finished' in events(), events())
 
     # 9b. Reports keep coming every few seconds (a busy orchestrator): it still clears,
@@ -1093,7 +1119,8 @@ def self_clear(cid, lost_only=False):
     old_log = home / f'.claude/projects/-proj/{before}.jsonl'
     check('reports keep coming: not cleared meanwhile', until(
         lambda: 'W3 noted' in old_log.read_text(), 30) and clears() == base, f'{clears()} vs {base}')
-    carried('reports every few seconds', base, read, res, before)
+    carried('reports every few seconds', base, read, res, before,
+            holds=[f'Report: W{i} finished' for i in range(1, 7)])
     check('each report carried over, all before the clear', all(
         f'W{i} finished' in events() for i in range(1, 7)), events())
 
@@ -1153,6 +1180,8 @@ def self_clear(cid, lost_only=False):
     check('a turn waiting on a subagent: cleared before the subagent ended', until(
         lambda: record().get('state') == 'cleared', 60) and at_work(), json.dumps(record()))
     cleared('a turn waiting on a subagent', base, read, res, before)
+    check('and the prompt says it still runs', 'The helper running at the clear still runs and '
+          "reports to you; finished ones can't be messaged." in typed(), typed()[-900:])
     (home / 'update-notice').unlink()
     until(lambda: not at_work(), 60)
     cx('wait', cid, '--timeout', '20')
@@ -1184,6 +1213,9 @@ def self_clear(cid, lost_only=False):
           and record().get('state') == 'waiting' and 'draft' in events(), events())
     tm('send-keys', '-t', target(), 'C-u')
     cleared('after a draft in the background wait', base, read, res, before)
+    # (The fake lists one row for its two: the prompt gives no number then.)
+    check('subagents the screen counts two ways: no number', 'Helpers running at the clear still '
+          'run and report to you' in typed(), typed()[-900:])
 
     # 12b. A subagent's report starts a turn in the new conversation right after /clear,
     # before the handoff prompt goes in: that turn is waited out, then the prompt is typed
@@ -1222,8 +1254,9 @@ def self_clear(cid, lost_only=False):
           clears() == base + 1 and count(goal) == goals + 1 and reads() == read
           and 'GOAL-SET: Continue from the handoff GOAL-MARK' in log(), f'{clears()} {count(goal)} {reads()}')
     note = h.read_text()
-    check('--prompt: the handoff gained the note on the old transcript, once',
-          note.count('<!-- cx self-clear') == 1 and f'{before}.jsonl' in note and 'tail -c +' in note
+    check('--prompt: the handoff names the old transcript, once, and no section when nothing came',
+          note.count('<!-- cx self-clear') == 1 and section() == ''
+          and f'previous conversation is {home}/.claude/projects/-proj/{before}.jsonl' in note
           and note.startswith('# handoff\ncarry on\n'), note)
     chain = json.loads(CHAIN.read_text()).get(cid, [])
     check('--prompt: the chain records it and where the request was',
@@ -1232,7 +1265,7 @@ def self_clear(cid, lost_only=False):
     check('--prompt of several lines is refused', r.returncode != 0, r.stderr)
     cx('wait', cid, '--timeout', '20')
 
-    # 14b. The handoff cannot take the note (it was removed after the request): nothing is
+    # 14b. The handoff cannot be used (it was removed after the request): nothing is
     # cleared, and the record says why.
     gone = tmp / 'gone.md'
     gone.write_text('# handoff\n')
@@ -1241,8 +1274,8 @@ def self_clear(cid, lost_only=False):
     cx('send', cid, f'selfclear {gone}')
     until(lambda: out.exists() and 'TOOK-MS' in out.read_text(), 30)
     gone.unlink()
-    check('a handoff that cannot take the note: not cleared, and why', until(
-        lambda: record().get('state') == 'failed', 60) and 'cannot add the note' in (record().get('why') or ''),
+    check('a handoff that is gone: not cleared, and why', until(
+        lambda: record().get('state') == 'failed', 60) and 'cannot use the handoff' in (record().get('why') or ''),
         json.dumps(record()))
     time.sleep(2)
     check('and typed nothing', clears() == base and reads() == read, f'{clears()} vs {base}')
@@ -1283,6 +1316,9 @@ def replace_with_background():
     check('and the successor is told', new and until(
         lambda: 'stillrunsbackgroundwork' in ''.join(cx('read', new).stdout.split()), 20),  # wrapped mid-word
         cx('read', new).stdout if new else '')
+    told = ''.join(cx('read', new).stdout.split()) if new else ''
+    check('and where the old conversation is, with no word of helpers', 'Thepreviousconversationis'
+          in told and '.jsonl:searchit' in told and 'runningattheclear' not in told, told)
     check('cx exit is refused while it runs', done('exit-bg', 30) and 'RC 1' in text('exit-bg')
           and 'background work that would end with it' in text('exit-bg') and session(old), text('exit-bg'))
     check('and while only a subagent runs, mid-turn', done('exit-agent', 30)

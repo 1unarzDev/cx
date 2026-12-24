@@ -1918,11 +1918,11 @@ fn record_chain(id: &str, c: Cycled) {
         store::write_state_quick(CHAIN, &chain, CHAIN_LIMIT)?;
         Ok(dropped)
     })();
+    drop_old(&store::state_dir().join(HISTORY_DIR), AFTER_KEEP);
     match saved {
         // Histories the chain no longer names go with their entries, and what came in too.
         Ok(dropped) => {
             let root = store::state_dir().join(HISTORY_DIR);
-            drop_old(&root, AFTER_KEEP);
             for h in dropped {
                 let h = std::path::PathBuf::from(h);
                 if h.starts_with(&root) {

@@ -2,6 +2,13 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## v0.8.39
+
+### Fixes
+- **A prompt or `/clear` no longer sits in the input box while you look at that session.** cx presses Enter only when nobody is typing, and tmux counts a moving mouse as input, so watching the session held the Enter back for up to a minute. When the box stays as cx left it and the agent keeps drawing, cx now takes that input for the mouse and submits.
+- When cx can't submit a prompt, it says what held Enter back and for how long.
+- **`cx wait` says `gone` (exit 3) for a session that closes just as cx reads it**, not `invalid tmux inventory metadata`.
+
 ## v0.8.38
 
 ### Fixes

@@ -1139,6 +1139,12 @@ const LOG_LAG: Duration = Duration::from_secs(3);
 const EMPTY_HOLD: Duration = Duration::from_secs(1);
 /// A look at the keyboard older than this is taken again before the first key.
 const GUARD_QUICK: Duration = Duration::from_millis(200);
+/// Input that goes on this long there, while the box keeps showing only cx's text and the
+/// program keeps drawing, is a mouse or focus, not typing: keys would have shown by now
+/// (assumed: 3 s). Without it a mouse moved over the window held every Enter back.
+const INPUT_HOLD: Duration = Duration::from_secs(3);
+/// How long after that input began the program must have drawn, so a key would show.
+const DRAWN_AFTER: Duration = Duration::from_secs(1);
 /// All of `submit`'s typing and waiting; clearing cx's own text after it is bounded apart.
 const SUBMIT_DEADLINE: Duration = Duration::from_secs(60);
 /// After this long, `submit` says on stderr that it is still at it.
@@ -1265,6 +1271,45 @@ fn one_paste(seen: &str) -> bool {
         && seen.ends_with(']')
         && seen.matches('[').count() == 1
         && seen.matches(']').count() == 1
+}
+
+/// What kept `submit` from pressing Enter, and for how long: said when it gives up, since
+/// nobody can tell afterwards (a `/clear` that sat 86 s in a box, 12-24).
+#[derive(Default)]
+struct Held {
+    why: Vec<(&'static str, Duration)>,
+    slowest: Duration,
+}
+impl Held {
+    fn add(&mut self, why: &'static str, by: Duration) {
+        match self.why.iter_mut().find(|h| h.0 == why) {
+            Some(h) => h.1 += by,
+            None => self.why.push((why, by)),
+        }
+    }
+}
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let long: Vec<String> = self
+            .why
+            .iter()
+            .filter(|h| h.1 >= Duration::from_secs(1))
+            .map(|(why, by)| format!("{why}, {} s", by.as_secs()))
+            .collect();
+        if !long.is_empty() {
+            write!(f, " (Enter held back: {}", long.join("; "))?;
+            write!(f, "; slowest look {:.1} s)", self.slowest.as_secs_f32())?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether input that every look since `since` showed there, over a box that kept showing
+/// only cx's text, is a mouse or focus: it went on for `INPUT_HOLD`, and the program drew
+/// (`drawn`: its screen's last change) well after it began, so typed keys would show. A
+/// program that draws nothing may hold unread keys, so there it stays unknown.
+fn mouse_only(since: Option<Instant>, drawn: Option<Instant>, now: Instant) -> bool {
+    since.is_some_and(|s| now - s >= INPUT_HOLD && drawn.is_some_and(|d| d >= s + DRAWN_AFTER))
 }
 
 /// Whether the pane is in tmux's scroll/copy mode (a person scrolled back): keys typed
@@ -1786,7 +1831,9 @@ fn squeeze(s: &str) -> String {
 ///   or inside it, its end in a scrolled box or, for a paste, one collapsed paste), since
 ///   a wheel, a click or focus is input too. Input before or while cx typed, with a box
 ///   that does not show all of it, is not known to be harmless: no Enter. Enter goes only on a read
-///   that shows cx's text settled and no input newer than the last read; it repeats with backoff
+///   that shows cx's text settled and no input newer than the last read (or input that went
+///   on for `INPUT_HOLD` over a box that did not change, in a program that kept drawing:
+///   `mouse_only`); it repeats with backoff
 ///   (`ENTER_WAITS`), never the text, and only while the box shows what it showed at the
 ///   last Enter (other text there is not known to be cx's: it is neither submitted nor
 ///   cleared);
@@ -2063,6 +2110,12 @@ fn submit(
     let mut settled: Option<String> = None;
     let mut at_enter: Option<String> = None;
     let mut other: Option<(String, Instant)> = None;
+    // Since when every read showed new input and only cx's settled text; when the screen
+    // last changed.
+    let mut input_since: Option<Instant> = None;
+    let mut drawn: (Vec<String>, Option<Instant>) = (Vec::new(), None);
+    let mut held = Held::default();
+    let mut last_look = Instant::now();
     if failed.is_none() {
         loop {
             let (any_turn, ours) = if presses > 0 { turns() } else { (false, false) };
@@ -2079,6 +2132,14 @@ fn submit(
                 typed_within(v, read_at.map_or(u64::MAX, |r| (at - r).as_secs() + 1))
             }) != Some(false);
             read_at = Some(at);
+            held.slowest = held.slowest.max(now - at);
+            if let Some(v) = &v {
+                let lines = lines_of(v);
+                if lines != drawn.0 {
+                    let first = drawn.0.is_empty();
+                    drawn = (lines, (!first).then_some(now));
+                }
+            }
             if presses > 0 && b == InputBox::Empty {
                 if now - *empty_since.get_or_insert(now) >= EMPTY_HOLD {
                     return Ok(());
@@ -2133,16 +2194,34 @@ fn submit(
             } else {
                 other = None;
             }
-            if b == InputBox::Text
+            let shown = b == InputBox::Text
                 && still
                 && typed.is_some()
-                && !fresh
                 && scrolled_since.is_none()
                 && settled.is_some()
-                && rows == *(if presses == 0 { &settled } else { &at_enter })
-                && !any_turn
-                && now >= next
-            {
+                && rows == *(if presses == 0 { &settled } else { &at_enter });
+            if shown && fresh {
+                input_since.get_or_insert(now);
+            } else {
+                input_since = None;
+            }
+            let quiet = !fresh || mouse_only(input_since, drawn.1, now);
+            if !(shown && quiet && !any_turn) && now >= next {
+                let why = if scrolled_since.is_some() {
+                    "the pane was scrolled back"
+                } else if typed.is_none() {
+                    "its screen or who typed there could not be read"
+                } else if any_turn {
+                    "a new turn had begun"
+                } else if shown {
+                    "there was input in its window (the mouse, focus or keys)"
+                } else {
+                    "its input box was changing"
+                };
+                held.add(why, now - last_look);
+            }
+            last_look = now;
+            if shown && quiet && !any_turn && now >= next {
                 let Some(wait) = waits.next() else { break };
                 let _ = key(b"\r");
                 presses += 1;
@@ -2168,13 +2247,14 @@ fn submit(
         format!("{id}: the pane is in scroll/copy mode (someone scrolled back to read), so cx pressed no more Enter")
     } else if presses > 0 {
         format!(
-            "{id}: the prompt is in its input box but {presses} Enter presses did not submit it"
+            "{id}: the prompt is in its input box but {presses} Enter presses did not submit it{held}"
         )
     } else if unknown {
         format!("{id}: cx could not tell whether someone was typing there (tmux answered slowly), so it pressed no Enter")
     } else {
         format!(
-            "{id}: the prompt did not show in its input box within {} s; not submitted",
+            "{id}: the prompt did not show alone and settled in its input box within {} s; not \
+             submitted{held}",
             SUBMIT_DEADLINE.as_secs()
         )
     };
@@ -3179,7 +3259,16 @@ fn wait_one(d: &Device, id: &str, quiet: u64, timeout: Duration, text: Option<&s
                 out.state = "gone".into();
                 return Ok(());
             };
-            let screen = screen_text(&lines_of(&preview(d, &s, false)?), None);
+            let view = match preview(d, &s, false) {
+                Ok(v) => v,
+                // It closed between the two reads.
+                Err(_) if find(d, id)?.is_none() => {
+                    out.state = "gone".into();
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            let screen = screen_text(&lines_of(&view), None);
             if let Some(line) = screen.iter().find(|l| l.contains(text)) {
                 out.state = "matched".into();
                 out.matched = Some(line.clone());
@@ -4709,6 +4798,32 @@ mod tests {
     /// A scrolled box whose visible rows end cx's text is cx's however far it scrolled or
     /// how it re-wraps (N1, N2); anything typed or pasted after cx's text shows at its end
     /// and never is. One collapsed paste is told from a paste next to text or another.
+    #[test]
+    fn submit_takes_long_input_for_a_mouse_only_when_the_program_draws() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        assert!(!mouse_only(None, Some(t + s(9)), t + s(9)));
+        // Too short; drew nothing; drew only at once (a key may be unread); drew since.
+        assert!(!mouse_only(Some(t), Some(t + s(2)), t + s(2)));
+        assert!(!mouse_only(Some(t), None, t + s(9)));
+        assert!(!mouse_only(Some(t), Some(t), t + s(9)));
+        assert!(mouse_only(Some(t), Some(t + s(2)), t + s(3)));
+    }
+
+    #[test]
+    fn submit_says_what_held_enter_back() {
+        let mut h = Held::default();
+        h.add("a", Duration::from_millis(400));
+        assert_eq!(h.to_string(), "");
+        h.add("b", Duration::from_millis(700));
+        h.add("b", Duration::from_millis(700));
+        h.slowest = Duration::from_millis(250);
+        assert_eq!(
+            h.to_string(),
+            " (Enter held back: b, 1 s; slowest look 0.2 s)"
+        );
+    }
+
     #[test]
     fn agent_control_box_seen_keeps_a_scrolled_box_of_cxs_text() {
         let mine = squeeze("one two three four five six seven eight nine ten");

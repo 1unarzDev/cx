@@ -68,6 +68,8 @@ TORN = conf.get('torn_ms', 0) / 1000
 LOG_LAG = conf.get('log_lag_secs', 0)
 STALE = conf.get('stale_enter', False)
 STALL = conf.get('stall_secs', 0)  # once, right after drawing typed text: reads nothing
+TICK = conf.get('tick', False)  # its footer counts, as Claude's agent rows do
+ticks = 0
 hide_until = None
 def rec(status):
     with open(REC + '.tmp', 'w') as f:
@@ -116,7 +118,7 @@ def draw():
     hidden = max(0, len(rows) - 7)
     rows = rows[hidden:]
     top = (f'\u2500\u2500\u2500 \u2191 {hidden} more ' if hidden else '').ljust(W - 7, '\u2500') + ' name \u2500'
-    box = [top] + rows + ['\u2500' * W, '  \u23f5\u23f5 bypass permissions on']
+    box = [top] + rows + ['\u2500' * W, '  \u23f5\u23f5 bypass permissions on' + (f' {ticks}s' if TICK else '')]
     room = H - len(box)
     above = (hist[-room:] if room > 0 else [])
     above = above + [''] * (room - len(above))
@@ -138,6 +140,8 @@ while True:
     if not r:
         if hide_until and time.monotonic() >= hide_until:
             hide_until = 0; draw()
+        if TICK:
+            ticks += 1; draw()
         continue
     data = os.read(fd, 65536)
     if not data:
@@ -717,6 +721,55 @@ exit 0
     sent_once('starved after the first Enter', st, text,
               subprocess.CompletedProcess(p.args, p.returncode, out, err), 0)
 
+    # --- a mouse that never rests over the window (12-24: a `/clear` sat in the box while its
+    # user looked at it). tmux counts it as input, so every look sees some. A Claude that keeps
+    # drawing would show typed keys, so cx submits; one that draws nothing may hold unread
+    # keys, so cx does not, and says what held it back ---
+    def restless(name, tick):
+        fake(tick=tick)
+        m = launch(name)
+        check(f'{name}: the fake is idle', until(lambda: session(m), 30) and idle(m))
+        ms = session(m)['terminal']['session_id']
+        them = person(ms)
+        stop = threading.Event()
+        def move():
+            while not stop.wait(0.2):
+                them.type('\x1b[I')
+        mover = threading.Thread(target=move, daemon=True)
+        text = f'asked under a moving mouse ({name})'
+        try:
+            time.sleep(6)
+            load(2, 0)  # the mouse moves before cx's first look at its text
+            p = subprocess.Popen([str(CX), 'resume', m, text], env=env, cwd=proj,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            check(f'{name}: the text is in the box', until(lambda: input_row(m, ms) == text, 15))
+            mover.start()
+            out, err = p.communicate(timeout=120)
+            load()
+        finally:
+            stop.set()
+            if mover.is_alive():
+                mover.join(5)
+            them.leave()
+        return m, text, subprocess.CompletedProcess(p.args, p.returncode, out, err)
+    m1, text, r = restless('mouse-live', True)
+    sent_once('a moving mouse, a Claude that draws', m1, text, r, 0)
+    m2, text, r = restless('mouse-still', False)
+    why = last_json(r).get('why') or ''
+    check('a moving mouse, a Claude that draws nothing: not sent, says what held Enter back',
+          last_json(r).get('sent') is False and prompts(m2) == []
+          and 'there was input in its window' in why, r.stdout + r.stderr)
+
+    # --- a session that ends while cx reads it is gone, not an error (12-23) ---
+    r = cx('shell', '--detach', str(proj), '-n', 'closing')
+    z = json.loads(r.stdout.splitlines()[0])['id']
+    check('the closing shell is there', until(lambda: session(z), 20))
+    tm('set-hook', '-g', 'after-display-message', f'kill-session -t ={z}')
+    r = cx('wait', z, '--for', 'never shown', '--timeout', '20')
+    tm('set-hook', '-gu', 'after-display-message')
+    check('a session that ends during the look: gone, exit 3', r.returncode == 3,
+          f'{r.returncode} ' + r.stdout + r.stderr)
+
     # --- a person types after cx's text while its Enter is being lost: no Enter after that,
     # so their half-written words are never submitted ---
     fake(swallow_ms=4000)
@@ -881,7 +934,7 @@ exit 0
     tm('send-keys', '-t', sid, 'C-u')
     idle(a)
 
-    for sid_ in (a, b, c, e, f, g, h, n, o, tn, st, rz):
+    for sid_ in (a, b, c, e, f, g, h, n, o, tn, st, rz, m1, m2):
         if sid_:
             cx('kill', sid_, '--yes')
 

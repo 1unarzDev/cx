@@ -1857,16 +1857,8 @@ pub fn external_scanned() -> Result<(Vec<Session>, bool)> {
     Ok((rows, complete))
 }
 
-/// One managed session by exact id, without listing the others: the session's own row
-/// (`display-message -t =ID:`), inspected as `list` would. Anything `list` treats
-/// specially (a container scope) is answered from the full listing instead.
-pub fn observe(id: &str) -> Result<Option<Session>> {
-    let managed_id =
-        id.len() == 67 && id.starts_with("cx-") && id[3..].bytes().all(|b| b.is_ascii_hexdigit());
-    let full = || -> Result<Option<Session>> { Ok(list()?.into_iter().find(|s| s.id == id)) };
-    if !managed_id {
-        return full();
-    }
+/// Managed session `id`'s row as tmux has it now; None when there is none or it has ended.
+fn observe_row(id: &str) -> Result<Option<SessionSnapshot>> {
     let mut c = tmux(true)?;
     c.args([
         "display-message",
@@ -1896,16 +1888,33 @@ pub fn observe(id: &str) -> Result<Option<Session>> {
     if text.trim().is_empty() || text.starts_with('\t') {
         return Ok(None);
     }
-    let mut rows = parse_snapshot(&text)?;
-    let Some(observed) = rows.first_mut() else {
+    Ok(parse_snapshot(&text)?
+        .into_iter()
+        .next()
+        .filter(|o| !o.ended()))
+}
+
+/// One managed session by exact id, without listing the others: the session's own row
+/// (`display-message -t =ID:`), inspected as `list` would. Anything `list` treats
+/// specially (a container scope) is answered from the full listing instead.
+pub fn observe(id: &str) -> Result<Option<Session>> {
+    let managed_id =
+        id.len() == 67 && id.starts_with("cx-") && id[3..].bytes().all(|b| b.is_ascii_hexdigit());
+    let full = || -> Result<Option<Session>> { Ok(list()?.into_iter().find(|s| s.id == id)) };
+    if !managed_id {
+        return full();
+    }
+    let Some(mut observed) = observe_row(id)? else {
         return Ok(None);
     };
     observed.server_start = process_start_ticks(observed.server_pid);
-    let observed = &*observed;
-    if observed.ended() {
-        return Ok(None);
-    }
-    let s = inspect_observed(true, observed, &identity())?;
+    let s = match inspect_observed(true, &observed, &identity()) {
+        Ok(s) => s,
+        // It ended while it was read: gone, not an error (tmux 3.8 answers the later reads
+        // with empty fields, which read as malformed metadata; seen live 12-23).
+        Err(_) if observe_row(id)?.is_none() => return Ok(None),
+        Err(e) => return Err(e),
+    };
     if s.id != id {
         return Ok(None);
     }

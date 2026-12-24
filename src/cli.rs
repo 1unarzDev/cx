@@ -236,7 +236,7 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
     }
     let mut first = match (&a.prompt, &a.handoff) {
         (Some(p), _) => Some(p.clone()),
-        (None, Some(f)) => Some(handoff_prompt(&d, f)?),
+        (None, Some(f)) => Some(handoff_prompt(&d, provider, f)?),
         _ => None,
     };
     if let Some(text) = &mut first {
@@ -351,18 +351,19 @@ impl std::error::Error for DetachFailed {}
 /// The first prompt for `--handoff FILE`, checked before anything starts. A local file
 /// for another device is copied there first (`push_file`); a path on that device is
 /// used as it is. Either way it must exist and hold something.
-fn handoff_prompt(d: &Device, file: &str) -> Result<String> {
+fn handoff_prompt(d: &Device, provider: &str, file: &str) -> Result<String> {
     if d.target.is_some() && std::path::Path::new(file).is_file() {
         let there = crate::agent_control::push_file(d, std::path::Path::new(file))?;
-        return Ok(crate::agent_control::handoff_prompt(&there));
+        return Ok(crate::agent_control::handoff_prompt(provider, &there));
     }
-    handoff_prompt_on(d, file)
+    handoff_prompt_on(d, provider, file)
 }
 
-fn handoff_prompt_on(d: &Device, file: &str) -> Result<String> {
+fn handoff_prompt_on(d: &Device, provider: &str, file: &str) -> Result<String> {
     let (path, size) = crate::agent_control::device_file(d, file)?;
     anyhow::ensure!(size > 0, "{file} is missing or empty");
     Ok(crate::agent_control::handoff_prompt(
+        provider,
         &crate::files::decode_path(&path)?.display().to_string(),
     ))
 }

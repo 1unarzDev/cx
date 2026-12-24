@@ -1814,6 +1814,34 @@ fn background(rows: &[String]) -> Option<String> {
     (agents > 0).then(|| format!("{agents} subagent(s)"))
 }
 
+/// Whether subagents run in the Claude whose screen is `view`, and how many when it says so
+/// surely (Some(None): some, their number unknown). Background commands are not counted.
+pub(crate) fn helpers_running(view: Option<&serde_json::Value>) -> Option<Option<u32>> {
+    helpers_in(&plain_rows(view?))
+}
+/// Two places say it: the row over the box, written when the turn ended, and a `◯` row for
+/// each under it, the rest of a long list as `↓ N more`. They differed in 62 of 144
+/// screens saved at clears (a helper that ended since, a helper's own helpers).
+fn helpers_in(rows: &[String]) -> Option<Option<u32>> {
+    let (_, _, bottom) = box_frame(rows)?;
+    let mut listed = 0;
+    for r in rows[bottom + 1..].iter().map(|r| r.trim_start()) {
+        if r.starts_with("\u{25ef} ") {
+            listed += u32::from(!r.starts_with("\u{25ef} main"));
+        } else if let Some(n) = r
+            .strip_prefix(['↓', '↑'])
+            .and_then(|r| r.trim().strip_suffix(" more")?.parse::<u32>().ok())
+        {
+            listed += n;
+        }
+    }
+    match (waits_on_agents(rows), listed) {
+        (None, 0) => None,
+        (Some(n), 0) | (None, n) => Some(Some(n)),
+        (Some(a), b) => Some((a == b).then_some(a)),
+    }
+}
+
 /// Text without whitespace, to find a prompt in Claude's log however it was wrapped.
 fn squeeze(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
@@ -3482,8 +3510,37 @@ pub fn push_bytes(d: &Device, name: &str, bytes: &[u8]) -> Result<String> {
     Ok(crate::files::decode_path(path)?.display().to_string())
 }
 
-pub fn handoff_prompt(path: &str) -> String {
-    format!("Read {path} and continue from it.")
+/// The prompt that has an agent (`provider`) go on from the handoff at `path`. Its first
+/// sentence is fixed: tools that read transcripts know cx's own prompt by it. Claude shows
+/// only part of a long file it reads through its shell, so it is told which tool to use.
+pub fn handoff_prompt(provider: &str, path: &str) -> String {
+    let mut prompt = format!("Read {path} and continue from it.");
+    if provider == crate::model::CLAUDE.id {
+        prompt += " Open it with the Read tool and read to its end.";
+    }
+    prompt
+}
+
+/// The most bytes of a prompt cx types in one piece that stays readable in Claude's input
+/// box, so cx sees all of its text there before it presses Enter.
+pub(crate) const PROMPT_SHOWN: usize = COLLAPSED;
+
+/// `prompt` with where the conversation before it is logged, and what that is good for:
+/// shorter when the whole would pass `PROMPT_SHOWN`. Unchanged for a path that cannot be
+/// typed.
+pub(crate) fn with_transcript(prompt: &str, transcript: Option<&str>) -> String {
+    let Some(t) = transcript.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) else {
+        return prompt.to_owned();
+    };
+    let whole = format!(
+        "{prompt} The previous conversation is {t}: search it when you need something the \
+         handoff lacks (an exact command, a helper's report, the user's wording), don't read it \
+         through."
+    );
+    if whole.len() <= PROMPT_SHOWN {
+        return whole;
+    }
+    format!("{prompt} The previous conversation is {t}: search it, don't read it through.")
 }
 
 /// `cx clear ID (--handoff FILE | --discard)`: the agent's clear, then (with a handoff)
@@ -3549,9 +3606,11 @@ pub fn clear(
         enter: true,
         force: false,
     };
-    let text = handoff
-        .as_deref()
-        .map(|path| prompt.clone().unwrap_or_else(|| handoff_prompt(path)));
+    let text = handoff.as_deref().map(|path| {
+        prompt
+            .clone()
+            .unwrap_or_else(|| handoff_prompt(&s.provider, path))
+    });
     if dry_run {
         let sent = deliver(&d, &s, &input(command.into()), true)?;
         println!("would send to {}: {}", label(&s), show_bytes(&sent));
@@ -4396,7 +4455,7 @@ pub fn move_session(
             yolo: owned.yolo,
             normal: !owned.yolo,
             detach: true,
-            prompt: Some(handoff_prompt(&landed)),
+            prompt: Some(handoff_prompt(agent.id, &landed)),
             // A named worker keeps its name, and so stays named; an unnamed one's name was
             // derived, and passing it would make the new one named (peer-drivable).
             name: (owned.named && !owned.name.is_empty()).then(|| owned.name.clone()),
@@ -6547,9 +6606,62 @@ mod tests {
     #[test]
     fn handoff_prompt_names_the_file() {
         assert_eq!(
-            handoff_prompt("/tmp/h.md"),
+            handoff_prompt("codex", "/tmp/h.md"),
             "Read /tmp/h.md and continue from it."
         );
+        // Only Claude has a Read tool. The first sentence stays as other tools know it.
+        assert_eq!(
+            handoff_prompt("claude", "/tmp/h.md"),
+            "Read /tmp/h.md and continue from it. Open it with the Read tool and read to its end."
+        );
+    }
+
+    /// Where the old conversation is, with its use, within what Claude's box shows whole.
+    #[test]
+    fn a_prompt_names_the_old_transcript_and_stays_short() {
+        let prompt = "Read /h.md and continue from it.";
+        assert_eq!(with_transcript(prompt, None), prompt);
+        assert_eq!(with_transcript(prompt, Some("")), prompt);
+        assert_eq!(with_transcript(prompt, Some("/p/\nrm")), prompt);
+        assert_eq!(
+            with_transcript(prompt, Some("/p/c1.jsonl")),
+            "Read /h.md and continue from it. The previous conversation is /p/c1.jsonl: search it \
+             when you need something the handoff lacks (an exact command, a helper's report, the \
+             user's wording), don't read it through."
+        );
+        // Too long to show whole: the use is said in fewer words.
+        let long = format!("/{}.jsonl", "p".repeat(560));
+        let got = with_transcript(prompt, Some(&long));
+        assert!(got.ends_with(".jsonl: search it, don't read it through."));
+        assert!(got.len() <= PROMPT_SHOWN, "{}", got.len());
+    }
+
+    /// How many helpers run, as Claude's screen shows them: by its row over the box, by
+    /// their rows under it, and with no number when the two disagree.
+    #[test]
+    fn helpers_running_are_counted_only_when_the_screen_agrees() {
+        let screen = |over: &str, under: &[&str]| -> Vec<String> {
+            let mut rows = vec!["● done".to_string(), over.into(), "────".into()];
+            rows.push(format!("{INPUT_ROW} "));
+            rows.push("────".into());
+            rows.extend(under.iter().map(|r| r.to_string()));
+            rows
+        };
+        let two = "✻ Waiting for 2 background agents to finish";
+        let status = "  ⏵⏵ bypass permissions on · 3 background tasks · ← 3 agents";
+        let main = "  ● main";
+        let a = "  ◯ reviewer     waiting on 1 shell";
+        let b = "  ◯ implementer  Editing  5s";
+        let known = |over, under: &[&str]| helpers_in(&screen(over, under));
+        assert_eq!(known(two, &[status, main, a, b]), Some(Some(2)));
+        assert_eq!(known(two, &[status]), Some(Some(2)));
+        assert_eq!(known("", &[status, main, a]), Some(Some(1)));
+        assert_eq!(known("", &[status, main, a, "  ↓ 4 more"]), Some(Some(5)));
+        assert_eq!(known(two, &[status, main, a]), Some(None), "they disagree");
+        // Background commands alone are no helpers, nor is the way to the agents' view.
+        assert_eq!(known("", &[status]), None);
+        assert_eq!(known("", &["  1 shell · ← 3 agents"]), None);
+        assert_eq!(helpers_in(&["no box".into()]), None);
     }
 
     #[test]

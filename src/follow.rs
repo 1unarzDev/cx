@@ -304,6 +304,13 @@ impl Replacing {
                 ),
                 _ => text.to_owned(),
             };
+            // (Its log is on this device; a successor elsewhere cannot open it.)
+            let transcript = (handoff && d.target.is_none())
+                .then_some(self.old.conversation.as_deref())
+                .flatten()
+                .and_then(|c| crate::session_log::locate(&self.old.provider, c).ok())
+                .map(|t| t.display().to_string());
+            let text = crate::agent_control::with_transcript(&text, transcript.as_deref());
             match crate::agent_control::first_prompt(d, s, Some(&text), yolo) {
                 Ok(_) => out["prompted"] = serde_json::json!(true),
                 // Handed off already (`moved`): the viewers are on it; only the prompt is due.

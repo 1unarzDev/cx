@@ -204,14 +204,14 @@ fn private_file(path: &Path) -> Result<File> {
 }
 
 /// The whole lines of an open log from byte `start` to its end, at most the last
-/// [`TAIL`] bytes: (bytes, the offset after them, whether the start was moved up to the
+/// `most` bytes: (bytes, the offset after them, whether the start was moved up to the
 /// bound). A line cut by the bound is left out; a line still being written is read next
 /// time.
-fn whole_lines(file: &mut File, len: u64, start: u64) -> Result<(Vec<u8>, u64, bool)> {
-    let truncated = len - start > TAIL;
+fn whole_lines(file: &mut File, len: u64, start: u64, most: u64) -> Result<(Vec<u8>, u64, bool)> {
+    let truncated = len - start > most;
     // When cut, read one byte before the bound: a newline there means the first line
     // read is whole.
-    let start = if truncated { len - TAIL - 1 } else { start };
+    let start = if truncated { len - most - 1 } else { start };
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::with_capacity((len - start) as usize);
     file.take(len - start).read_to_end(&mut bytes)?;
@@ -238,7 +238,7 @@ pub fn lines_from(path: &Path, from: Option<u64>) -> Result<(Vec<u8>, u64)> {
     let mut file = private_file(path)?;
     let len = file.metadata()?.len();
     let start = from.filter(|o| *o <= len).unwrap_or(0);
-    let (bytes, end, _) = whole_lines(&mut file, len, start)?;
+    let (bytes, end, _) = whole_lines(&mut file, len, start, TAIL)?;
     Ok((bytes, end))
 }
 
@@ -330,7 +330,7 @@ pub fn digest_file(
         Some(Err(e)) => return Err(e),
         None => 0,
     };
-    let (bytes, end, truncated) = whole_lines(&mut file, len, start)?;
+    let (bytes, end, truncated) = whole_lines(&mut file, len, start, TAIL)?;
     let mut d = digest_lines(provider, &bytes, limit);
     d.conversation = conversation.to_owned();
     d.cursor = format!("{conversation}:{end}");
@@ -390,6 +390,9 @@ pub fn digest_lines(provider: &str, bytes: &[u8], limit: usize) -> Digest {
 /// Printable, bounded text: control and bidi characters dropped (newlines kept when
 /// `lines`), at most TEXT_MAX bytes.
 pub fn clean(s: &str, lines: bool) -> String {
+    clean_to(s, lines, TEXT_MAX)
+}
+fn clean_to(s: &str, lines: bool, max: usize) -> String {
     let mut out = String::new();
     for c in s.chars() {
         let c = match c {
@@ -405,7 +408,7 @@ pub fn clean(s: &str, lines: bool) -> String {
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' => continue,
             c => c,
         };
-        if out.len() + c.len_utf8() > TEXT_MAX {
+        if out.len() + c.len_utf8() > max {
             out.push('…');
             break;
         }
@@ -586,8 +589,289 @@ fn claude_line(v: &Value, out: &mut Vec<Entry>) {
     }
 }
 
+/// Something in a Claude log that a handoff written before it does not hold (`later`), its
+/// text whole.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Later {
+    /// When (its own timestamp).
+    pub at: Option<String>,
+    /// The byte its line starts at in the log.
+    pub byte: u64,
+    pub what: Said,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Said {
+    /// A person's prompt, also one typed while a turn ran, a slash command of theirs, or
+    /// what they said when they refused a tool call. `image`: with an image.
+    Person { text: String, image: bool },
+    /// Their answers to a question dialog: (the question, the answer).
+    Answers(Vec<(String, String)>),
+    /// They interrupted the turn.
+    Interrupted,
+    /// Another session's or a subagent's message.
+    Message { from: String, text: String },
+    /// A background task's or subagent's report: whose (`task`), what became of it, what
+    /// it said, and the file its output is in (a command's; a subagent's is its raw log).
+    Report {
+        task: String,
+        summary: String,
+        result: String,
+        output: Option<String>,
+    },
+    /// The agent's own words.
+    Agent(String),
+}
+
+/// Claude's own commands: typed to work the program, nothing said to the agent.
+const OWN_COMMANDS: &[&str] = &[
+    "clear",
+    "compact",
+    "model",
+    "effort",
+    "fast",
+    "rename",
+    "color",
+    "theme",
+    "config",
+    "cost",
+    "usage",
+    "context",
+    "status",
+    "statusline",
+    "resume",
+    "login",
+    "logout",
+    "exit",
+    "quit",
+    "help",
+    "mcp",
+    "hooks",
+    "permissions",
+    "plugin",
+    "agents",
+    "tasks",
+    "btw",
+    "doctor",
+    "ide",
+    "vim",
+    "voice",
+    "terminal-setup",
+    "reload-plugins",
+    "keybindings",
+    "copy",
+    "export",
+];
+/// At most this much of a log is read by `later` (its newest part).
+const LATER: u64 = 32 * 1024 * 1024;
+
+/// What came into Claude's log at `path` from byte `from` on, oldest first, and whether
+/// the first of it was left out (the read bound).
+pub fn later(path: &Path, from: u64) -> Result<(Vec<Later>, bool)> {
+    let mut file = private_file(path)?;
+    let len = file.metadata()?.len();
+    anyhow::ensure!(from <= len, "the log is shorter than it was");
+    let (bytes, end, truncated) = whole_lines(&mut file, len, from, LATER)?;
+    Ok((claude_later(&bytes, end - bytes.len() as u64), truncated))
+}
+
+/// The text blocks of a message's content, and whether it holds an image.
+fn text_of(content: Option<&Value>) -> (String, bool) {
+    match content {
+        Some(Value::String(s)) => (s.clone(), false),
+        Some(Value::Array(parts)) => (
+            parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            parts
+                .iter()
+                .any(|p| p.get("type").and_then(Value::as_str) == Some("image")),
+        ),
+        _ => (String::new(), false),
+    }
+}
+
+/// `later` on whole log lines, the first of them at byte `base`.
+fn claude_later(bytes: &[u8], base: u64) -> Vec<Later> {
+    let mut out = Vec::new();
+    let mut byte = base;
+    for line in bytes.split(|b| *b == b'\n') {
+        let here = byte;
+        byte += line.len() as u64 + 1;
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let is = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+        if is("isSidechain") || is("isCompactSummary") || is("isVisibleInTranscriptOnly") {
+            continue;
+        }
+        let mut said = Vec::new();
+        match v.get("type").and_then(Value::as_str) {
+            Some("user") => user_later(&v, is("isMeta"), &mut said),
+            // What came while a turn ran is logged as this.
+            Some("attachment") => {
+                let a = v.get("attachment").unwrap_or(&Value::Null);
+                if a.get("type").and_then(Value::as_str) == Some("queued_command") {
+                    let (text, image) = text_of(a.get("prompt"));
+                    let meta = a.get("isMeta").and_then(Value::as_bool) == Some(true);
+                    said.extend(incoming(&text, image, a.get("origin"), meta));
+                }
+            }
+            Some("assistant") => {
+                let (text, _) = text_of(v.get("message").and_then(|m| m.get("content")));
+                let text = clean_to(&text, true, usize::MAX);
+                if !text.is_empty() {
+                    said.push(Said::Agent(text));
+                }
+            }
+            _ => {}
+        }
+        out.extend(said.into_iter().map(|what| Later {
+            at: at(&v),
+            byte: here,
+            what,
+        }));
+    }
+    out
+}
+
+/// What a `user` line of the log says: a prompt, or the results in it that are a person's
+/// words (their answers; what they said when they refused a call).
+fn user_later(v: &Value, meta: bool, out: &mut Vec<Said>) {
+    let content = v.get("message").and_then(|m| m.get("content"));
+    let (text, image) = text_of(content);
+    out.extend(incoming(&text, image, v.get("origin"), meta));
+    let answers = v.get("toolUseResult").and_then(|r| r.get("answers"));
+    if let Some(answers) = answers.and_then(Value::as_object) {
+        let result = &v["toolUseResult"];
+        let asked = result["questions"].as_array().into_iter().flatten();
+        // In the order asked, each once.
+        let mut said: Vec<(String, String)> = Vec::new();
+        for q in asked
+            .filter_map(|q| q["question"].as_str())
+            .chain(answers.keys().map(String::as_str))
+        {
+            let text = |s: &str| clean_to(s, true, usize::MAX);
+            let Some(a) = answers
+                .get(q)
+                .filter(|_| !said.iter().any(|s| s.0 == text(q)))
+            else {
+                continue;
+            };
+            let mut answer = a.as_str().map_or_else(|| a.to_string(), str::to_owned);
+            if let Some(notes) = result["annotations"][q]["notes"].as_str() {
+                answer += &format!("\n{notes}");
+            }
+            said.push((text(q), text(&answer)));
+        }
+        if !said.is_empty() {
+            out.push(Said::Answers(said));
+        }
+        return;
+    }
+    for block in content.and_then(Value::as_array).into_iter().flatten() {
+        if block["type"] == "tool_result" && block["is_error"] == true {
+            let (text, image) = text_of(block.get("content"));
+            // Claude's own wording of a refusal, their words after it.
+            let theirs = text
+                .starts_with("The user doesn't want to")
+                .then(|| text.split_once("the user said:"))
+                .flatten();
+            if let Some((_, said)) = theirs {
+                let text = clean_to(said, true, usize::MAX);
+                out.push(Said::Person { text, image });
+            }
+        }
+    }
+}
+
+/// One incoming text: whose it is and what it says; None for Claude's own bookkeeping.
+fn incoming(text: &str, image: bool, origin: Option<&Value>, meta: bool) -> Option<Said> {
+    let whole = |s: &str| clean_to(s, true, usize::MAX);
+    let t = text.trim_start();
+    let tag = |name: &str| -> Option<&str> {
+        let start = t.find(&format!("<{name}>"))? + name.len() + 2;
+        let rest = &t[start..];
+        // (A report may quote its own closing tag: to the last one.)
+        Some(&rest[..rest.rfind(&format!("</{name}>")).unwrap_or(rest.len())])
+    };
+    if t.starts_with("<task-notification") {
+        let first = |name| {
+            tag(name)
+                .map(|s| clean_to(s, false, 400))
+                .unwrap_or_default()
+        };
+        let result = tag("result").or(tag("event")).unwrap_or("");
+        let mut summary = first("summary");
+        if summary.is_empty() && result.is_empty() {
+            let body = t.trim_start_matches("<task-notification>");
+            summary = one_line(
+                body.trim_end().trim_end_matches("</task-notification>"),
+                200,
+            );
+        }
+        return Some(Said::Report {
+            task: first("task-id"),
+            output: tag("output-file")
+                .map(|s| clean_to(s, false, 400))
+                .filter(|s| !s.is_empty() && !summary.starts_with("Agent ")),
+            summary,
+            result: whole(result),
+        });
+    }
+    // (A person may quote either tag inside their own words.)
+    let sent = |tag: &str| (meta && t.starts_with("Another Claude session")) || t.starts_with(tag);
+    if sent("<cross-session-message") {
+        if let Some((from, text)) = peer_message_to(t, usize::MAX) {
+            let from = format!("the session {from}");
+            return Some(Said::Message { from, text });
+        }
+    }
+    if let Some(at) = t.find("<agent-message").filter(|_| sent("<agent-message")) {
+        let body = t[at..].split_once('>')?.1;
+        let body = &body[..body.rfind("</agent-message>").unwrap_or(body.len())];
+        let from = origin.and_then(|o| o.get("name")).and_then(Value::as_str);
+        return Some(Said::Message {
+            from: format!(
+                "the helper {}",
+                clean_to(from.unwrap_or("(unnamed)"), false, 80)
+            ),
+            text: whole(body),
+        });
+    }
+    let kind = origin.and_then(|o| o.get("kind")).and_then(Value::as_str);
+    if meta || kind.is_some_and(|k| k != "human") {
+        return None;
+    }
+    if let Some(c) = claude_command_to(t, usize::MAX) {
+        let name = c.split_whitespace().next().unwrap_or("");
+        return (!OWN_COMMANDS.contains(&name.trim_start_matches('/')))
+            .then_some(Said::Person { text: c, image });
+    }
+    if t.starts_with("[Request interrupted") {
+        return Some(Said::Interrupted);
+    }
+    if let Some(c) = tag("bash-input").filter(|_| t.starts_with("<bash-input>")) {
+        let text = format!("! {}", whole(c));
+        return Some(Said::Person { text, image });
+    }
+    if bookkeeping(t) || t.starts_with("<bash-std") {
+        return image.then(|| Said::Person {
+            text: String::new(),
+            image,
+        });
+    }
+    let text = whole(t);
+    Some(Said::Person { text, image })
+}
+
 /// `<cross-session-message from-name="X" …>body</cross-session-message>` as `(from X) body`.
 fn peer_message(s: &str) -> Option<String> {
+    let (from, body) = peer_message_to(s, TEXT_MAX)?;
+    Some(clean(&format!("(from {from}) {body}"), true))
+}
+fn peer_message_to(s: &str, max: usize) -> Option<(String, String)> {
     let start = s.find("<cross-session-message")?;
     let rest = &s[start..];
     let open_end = rest.find('>')?;
@@ -602,13 +886,16 @@ fn peer_message(s: &str) -> Option<String> {
         .nth(1)
         .and_then(|r| r.split('"').next())
         .unwrap_or("another session");
-    Some(clean(&format!("(from {from}) {}", body.trim()), true))
+    Some((clean(from, false), clean_to(body, true, max)))
 }
 
 /// A slash command Claude logged (`<command-name>/goal</command-name>…<command-args>x
 /// </command-args>`, Claude Code 2.1.353) as `/goal x`: what was typed, so a typed
 /// command can be found in the log like a prompt.
 fn claude_command(s: &str) -> Option<String> {
+    claude_command_to(s, TEXT_MAX)
+}
+fn claude_command_to(s: &str, max: usize) -> Option<String> {
     let t = s.trim_start();
     if !(t.starts_with("<command-name>") || t.starts_with("<command-message>")) {
         return None;
@@ -629,19 +916,23 @@ fn claude_command(s: &str) -> Option<String> {
         Some(args) => format!("{name} {args}"),
         None => name,
     };
-    Some(clean(&line, true))
+    Some(clean_to(&line, true, max))
+}
+
+/// Text Claude logs as a user's that nobody typed: command echoes, reminders.
+fn bookkeeping(t: &str) -> bool {
+    t.is_empty()
+        || t.starts_with("<command-")
+        || t.starts_with("<local-command")
+        || t.starts_with("<system-reminder>")
+        || t.starts_with("Caveat:")
 }
 
 /// A user message that is a person's (or orchestrator's) prompt, not Claude's own
 /// bookkeeping (command echoes, reminders, interrupt notes).
 fn claude_prompt(s: &str) -> Option<String> {
     let t = s.trim_start();
-    if t.is_empty()
-        || t.starts_with("<command-")
-        || t.starts_with("<local-command")
-        || t.starts_with("<system-reminder>")
-        || t.starts_with("Caveat:")
-    {
+    if bookkeeping(t) {
         return None;
     }
     if t.starts_with("[Request interrupted") {

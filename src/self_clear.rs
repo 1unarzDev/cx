@@ -15,17 +15,16 @@
 //! request (a person's prompt, an answer, another session's message, a background task's
 //! or subagent's report) does not end it: a busy session always has such events, and
 //! giving up on each never let one cycle. The waiter waits until the turn that event
-//! started is over and the log is quiet again, records it ("carried over"), and the new
-//! conversation is told to read the old transcript from where the request was made,
-//! since the handoff does not hold it. Right before the first key of `/clear`, after any
+//! started is over and the log is quiet again, records it ("carried over"), and writes what
+//! came in as readable text into the handoff (`after`), which does not hold it. Right before the first key of `/clear`, after any
 //! wait for a person at the keyboard (`type_prompt`'s guard), it checks again that
 //! nothing new was logged; from then on the record says `clearing` and a cancel is too
 //! late.
 //! Then it saves the pane's history (a `/clear` wipes tmux's history too), types the
 //! agent's `/clear`, confirms the new conversation, records the chain (`clear-chain.json`:
 //! per session, each old and new conversation with its saved history, oldest first), and
-//! submits once the prompt to read the handoff (and where the old transcript is), or the
-//! caller's own `--prompt`. Without a safe point within `SAFE_WAIT` it gives up having
+//! submits once the prompt to read the handoff (with where the old transcript is, and which
+//! helpers still run), or the caller's own `--prompt`. Without a safe point within `SAFE_WAIT` it gives up having
 //! typed nothing. `cx clear --self --status` prints the record.
 //!
 //! A `/clear` keeps the process, so background tasks and subagents keep running and
@@ -40,6 +39,9 @@ use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
+
+mod after;
+mod secret;
 
 const STATE: &str = "self-clear.json";
 const STATE_LIMIT: usize = 512 * 1024;
@@ -78,10 +80,15 @@ const QUIET: Duration = Duration::from_secs(5);
 /// they are reading it (assumed: 30 s; it was 2 min, which the user found slow; typing
 /// and drafts are waited for on their own).
 const PERSON_QUIET: Duration = Duration::from_secs(30);
-/// The section the waiter adds to the handoff file right before `/clear`, between these
-/// lines (replaced, never added twice; text outside them is the agent's and kept).
+/// What the waiter adds to the handoff file right before `/clear` stands between these
+/// lines (replaced, never added twice; text outside them is the agent's and kept). An older
+/// cx knows its own by the same lines, so they stay as they are.
 const NOTE_START: &str = "<!-- cx self-clear: added after this handoff was written -->";
 const NOTE_END: &str = "<!-- /cx self-clear -->";
+/// Its heading when something came in (`handoff_note`).
+const SECTION: &str = "\n## After this handoff was written";
+/// The heading an earlier cycle's section gets when the same handoff is cleared with again.
+const EARLIER: &str = "\n## Came in before an earlier clear";
 /// Idle this much longer with a log that still ends in a tool call or result: the turn
 /// ended without a last word.
 const TURN_GRACE: Duration = Duration::from_secs(5);
@@ -450,7 +457,7 @@ pub fn start(handoff: &str, prompt: Option<&str>) -> Result<()> {
             "note": "end your turn now. Once it is over, this session is cleared and the new \
                      conversation reads the handoff. If someone writes to you, or a background \
                      task or subagent reports, first, the clear waits until that turn is over \
-                     and the new conversation is told to read the old transcript from here; \
+                     and what came in is added to the handoff as its last section; \
                      the handoff is read only then, so you may update it in place. \
                      `cx clear --self --status` says where it is",
         })
@@ -679,35 +686,51 @@ fn retry(e: &anyhow::Error) -> bool {
     }
 }
 
-/// The prompt typed after the clear: the caller's own (`--prompt`) or the one to read the
-/// handoff, then (unless it starts with `/`: a slash command stays one of its own) where
-/// the old conversation's transcript is when it is known, and, when something was carried
-/// over, from which byte on to read it first (that part is not in the handoff).
-fn prompt_for(p: &Pending, transcript: Option<&str>, carried: &[String]) -> String {
-    let base = p
-        .prompt
-        .clone()
-        .unwrap_or_else(|| ac::handoff_prompt(&p.handoff));
-    if base.starts_with('/') {
-        return base;
+/// The prompt typed after the clear: the caller's own (`--prompt`; one that starts with `/`
+/// as it is, since a slash command stays one of its own), or the one to read the handoff.
+/// Each says when the handoff has a section on what came in after it was written
+/// (`section`) and where the old conversation's transcript is, when it is known; cx's own
+/// also which helpers still run (`helpers`, as the screen showed them at the clear).
+fn prompt_for(
+    p: &Pending,
+    transcript: Option<&str>,
+    section: bool,
+    helpers: Option<Option<u32>>,
+) -> String {
+    if let Some(own) = &p.prompt {
+        let mut out = own.clone();
+        if own.starts_with('/') {
+            return out;
+        }
+        if let Some(t) = transcript.filter(|t| typeable(t)) {
+            out += &format!(" The previous conversation's transcript is {t}.");
+        }
+        if section {
+            out += " What came in after the handoff was written is in its last section.";
+        }
+        return out;
     }
-    let Some(t) = transcript.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) else {
-        return base;
+    let mut out = ac::handoff_prompt(&p.provider, &p.handoff);
+    if section {
+        out += " Its last section is what came in after it was written, and wins where the two \
+                differ.";
+    }
+    let running = match helpers {
+        Some(Some(1)) => "The helper running at the clear still runs and reports to you".into(),
+        Some(Some(n)) => {
+            format!("The {n} helpers running at the clear still run and report to you")
+        }
+        Some(None) => "Helpers running at the clear still run and report to you".into(),
+        None => String::new(),
     };
-    let mut out = format!("{base} The previous conversation's transcript is {t}.");
-    let from = p
-        .cursor
-        .rsplit_once(':')
-        .and_then(|(_, b)| b.parse::<u64>().ok());
-    if let (Some(from), false) = (from, carried.is_empty()) {
-        out += &format!(
-            " It went on after the handoff was written ({}): read it from byte {from} on \
-             (`tail -c +{} {t}`) before you act, since that is not in the handoff.",
-            kinds(carried),
-            from + 1
-        );
+    if !running.is_empty() {
+        out += &format!(" {running}; finished ones can't be messaged.");
     }
-    out
+    ac::with_transcript(&out, transcript)
+}
+/// Whether a path can be typed or written on one line.
+fn typeable(path: &str) -> bool {
+    !path.is_empty() && !path.chars().any(char::is_control)
 }
 
 /// The kinds of what was carried over, each once, in order ("a prompt, an answer …").
@@ -722,40 +745,48 @@ fn kinds(carried: &[String]) -> String {
     what.join(", ")
 }
 
-/// The section added to the handoff right before the clear: where the old conversation's
-/// transcript is and, from the request's byte on, what came there that the handoff does
-/// not hold. Whatever prompt is typed after the clear (a `/goal` line too), the new
-/// conversation reads this with the handoff.
-fn handoff_note(p: &Pending, transcript: Option<&str>, carried: &[String]) -> String {
+/// The section added to the handoff right before the clear: what came into the old
+/// conversation after the request, as text (`after::section`). None when nothing did, save
+/// for a caller's slash command, which says nothing of the old transcript: then one line
+/// names it, so the new conversation still learns where it is.
+/// `edited`: when the agent last wrote the handoff.
+fn handoff_note(
+    p: &Pending,
+    transcript: Option<&str>,
+    carried: &[String],
+    edited: Option<u64>,
+) -> Option<String> {
     let (conversation, from) = match p.cursor.rsplit_once(':') {
         Some((c, b)) => (c, b.parse::<u64>().unwrap_or(0)),
         None => (p.cursor.as_str(), 0),
     };
-    let body = match transcript.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
-        Some(t) if carried.is_empty() => format!(
-            "The previous conversation's transcript is {t}. Nothing more was logged there \
-             after this handoff was written, as far as cx saw before the clear; anything \
-             later starts at byte {from} (`tail -c +{} {t}`).",
-            from + 1
-        ),
-        Some(t) => format!(
-            "The previous conversation's transcript is {t}. It went on after this handoff \
-             was written ({}): read it from byte {from} on (`tail -c +{} {t}`) before you \
-             act, since that is not in this handoff.",
-            kinds(carried),
-            from + 1
-        ),
-        None => format!(
-            "cx did not find the previous conversation's transcript (conversation \
-             {conversation}); this handoff was written when it stood at byte {from}{}.",
-            if carried.is_empty() {
-                String::new()
-            } else {
-                format!(", and it went on after that ({})", kinds(carried))
-            }
-        ),
+    let transcript = transcript.filter(|t| typeable(t));
+    let read = match transcript {
+        Some(t) => crate::session_log::later(std::path::Path::new(t), from),
+        None => Err(anyhow::anyhow!("its log was not found")),
     };
-    format!("{NOTE_START}\n## After this handoff was written\n\n{body}\n{NOTE_END}\n")
+    let body = match (read, transcript) {
+        (Ok((later, cut_off)), Some(t)) => {
+            after::section(&later, t, after::offset_at(p.since), edited, cut_off)
+        }
+        // What the waiter saw come in is said, when its text cannot be had.
+        (Err(e), _) if !carried.is_empty() => Some(format!(
+            "Something came in after this handoff was written ({}), but cx could not read it \
+             ({e:#}). It is in the log of conversation {conversation}{}, from byte {from} on.\n",
+            kinds(carried),
+            transcript.map(|t| format!(" ({t})")).unwrap_or_default(),
+        )),
+        _ => None,
+    };
+    let slash = p.prompt.as_deref().is_some_and(|t| t.starts_with('/'));
+    match (body, transcript) {
+        (Some(body), _) => Some(format!("{NOTE_START}{SECTION}\n\n{body}{NOTE_END}\n")),
+        (None, Some(t)) if slash => Some(format!(
+            "{NOTE_START}\nThe previous conversation is {t}: search it when you need something \
+             this handoff lacks, don't read it through.\n{NOTE_END}\n"
+        )),
+        _ => None,
+    }
 }
 
 /// Where the waiter's note is in `text`: from the `NOTE_START` nearest the first
@@ -783,10 +814,27 @@ fn without_note(text: &str) -> String {
     }
 }
 
-/// `text` with the waiter's note (between `NOTE_START` and `NOTE_END`) in place of an
-/// earlier one, else after the agent's text. An unclosed start is the agent's text, kept.
-fn with_note(text: &str, note: &str) -> String {
-    format!("{}\n\n{note}", without_note(text).trim_end())
+/// `text` with the waiter's `note` after the agent's text, in place of an earlier one. An
+/// earlier cycle's section holds what people said, and the agent kept it when it wrote this
+/// handoff again: that stays, as text of the handoff's own. An unclosed start is the agent's
+/// text, kept.
+fn with_note(text: &str, note: Option<&str>) -> String {
+    let said = note_span(text).filter(|(a, b)| after::is_section(&text[*a..*b]));
+    let base = match said {
+        Some((a, b)) => {
+            let old = text[a..b]
+                .replacen(NOTE_START, "", 1)
+                .replacen(NOTE_END, "", 1)
+                .replacen(SECTION, EARLIER, 1);
+            format!("{}{}\n{}", &text[..a], old.trim(), &text[b..])
+        }
+        None => without_note(text),
+    };
+    match note {
+        Some(note) => format!("{}\n\n{note}", base.trim_end()),
+        None if base == text => base,
+        None => format!("{}\n", base.trim_end()),
+    }
 }
 
 /// The waiter's note in `text`, from its start marker to its end marker, if there is one.
@@ -873,15 +921,20 @@ fn edit_handoff_with(
     anyhow::bail!("{path} kept changing while cx edited it")
 }
 
-/// Add the note to the handoff file (it is read only when the prompt is typed). The
-/// note it replaced, if any (an earlier one of this waiter's, or an earlier cycle's the
-/// agent kept).
-fn add_note(path: &str, note: &str) -> Result<Option<String>> {
+/// Add the note, if there is one, to the handoff file (it is read only when the prompt is
+/// typed). The note it replaced, if any (an earlier cycle's; not a section that `with_note`
+/// kept). A handoff that is gone or empty is an error either way.
+fn add_note(path: &str, note: Option<&str>) -> Result<Option<String>> {
     let before = std::cell::RefCell::new(None);
+    let empty = Cell::new(false);
     edit_handoff(path, |text| {
-        *before.borrow_mut() = note_in(text).map(|n| format!("{n}\n"));
-        Some(with_note(text, note))
+        empty.set(text.trim().is_empty());
+        *before.borrow_mut() = note_in(text)
+            .filter(|n| !after::is_section(n))
+            .map(|n| format!("{n}\n"));
+        (!empty.get()).then(|| with_note(text, note))
     })?;
+    anyhow::ensure!(!empty.get(), "{path} is empty");
     Ok(before.into_inner())
 }
 
@@ -891,7 +944,7 @@ fn add_note(path: &str, note: &str) -> Result<Option<String>> {
 fn take_note(path: &str, ours: &str, replaced: Option<&str>) -> Result<()> {
     edit_handoff(path, |text| {
         (note_in(text) == Some(ours.trim_end())).then(|| match replaced {
-            Some(old) => with_note(text, old),
+            Some(old) => with_note(text, Some(old)),
             None => format!("{}\n", without_note(text).trim_end()),
         })
     })?;
@@ -907,7 +960,7 @@ fn begin_clear(
     id: &str,
     token: &str,
     handoff: &str,
-    note: &str,
+    note: Option<&str>,
 ) -> std::result::Result<Option<String>, End> {
     let clearing = change(|all| {
         Ok(
@@ -935,7 +988,7 @@ fn begin_clear(
     }
     add_note(handoff, note).map_err(|e| {
         End::Failed(format!(
-            "cannot add the note on what came after it to the handoff: {e:#}; nothing typed"
+            "cannot use the handoff (or add what came in after it): {e:#}; nothing typed"
         ))
     })
 }
@@ -946,29 +999,43 @@ fn begin_clear(
 struct NoteBack<'a> {
     handoff: &'a str,
     wrote: RefCell<Option<(String, Option<String>)>>,
+    /// Whether the note last written has a section on what came in.
+    section: Cell<bool>,
+    edited: Cell<Option<u64>>,
 }
 impl NoteBack<'_> {
-    /// `begin_clear`, noting the note once it is written. On a later try the note that
-    /// try replaces is this waiter's own: the one to put back stays the first one's.
-    fn begin(&self, id: &str, token: &str, note: &str) -> std::result::Result<(), End> {
+    /// `begin_clear`, noting the note once it is written. What an earlier try of this
+    /// waiter wrote is taken out first.
+    fn begin(&self, id: &str, token: &str, note: Option<&str>) -> std::result::Result<(), End> {
+        self.undo();
         let replaced = begin_clear(id, token, self.handoff, note)?;
-        let mut wrote = self.wrote.borrow_mut();
-        let replaced = match wrote.take() {
-            Some((_, first)) => first,
-            None => replaced,
-        };
-        *wrote = Some((note.to_owned(), replaced));
+        *self.wrote.borrow_mut() = note.map(|n| (n.to_owned(), replaced));
+        self.section.set(note.is_some_and(|n| n.contains(SECTION)));
         Ok(())
+    }
+    /// When the agent last wrote the handoff (before a note of this waiter's went in).
+    fn edited(&self) -> Option<u64> {
+        if self.wrote.borrow().is_none() {
+            let at = std::fs::metadata(self.handoff).and_then(|m| m.modified());
+            let at = at
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            self.edited.set(at.map(|t| t.as_secs()));
+        }
+        self.edited.get()
     }
     fn keep(&self) {
         self.wrote.borrow_mut().take();
     }
-}
-impl Drop for NoteBack<'_> {
-    fn drop(&mut self) {
+    fn undo(&self) {
         if let Some((ours, replaced)) = self.wrote.borrow_mut().take() {
             let _ = take_note(self.handoff, &ours, replaced.as_deref());
         }
+    }
+}
+impl Drop for NoteBack<'_> {
+    fn drop(&mut self) {
+        self.undo();
     }
 }
 
@@ -1032,11 +1099,29 @@ fn run(p: &Pending) -> End {
     // A person's prompt or answer after the request: None, or since when the turn it
     // started is over (None while it runs). The clear waits `person_quiet` after that.
     let mut person: Option<Option<Instant>> = None;
-    let transcript = p.conversation.as_deref().and_then(|c| {
-        crate::session_log::locate(&p.provider, c)
-            .ok()
-            .map(|t| t.display().to_string())
-    });
+    let back = NoteBack {
+        handoff: &p.handoff,
+        wrote: RefCell::new(None),
+        section: Cell::new(false),
+        edited: Cell::new(None),
+    };
+    // The log's path, looked for again at the clear when a loaded machine did not give it.
+    let locate = || {
+        let found = crate::session_log::locate(&p.provider, p.conversation.as_deref()?);
+        found.ok().map(|t| t.display().to_string())
+    };
+    let transcript = RefCell::new(locate());
+    let note_now = || {
+        if transcript.borrow().is_none() {
+            *transcript.borrow_mut() = locate();
+        }
+        handoff_note(
+            p,
+            transcript.borrow().as_deref(),
+            &carried.borrow(),
+            back.edited(),
+        )
+    };
     // The session as it is now, if it is still the one that asked, in the same
     // conversation; else how the waiter ends. Also its log after the request.
     let check = || -> std::result::Result<(Session, serde_json::Value), End> {
@@ -1077,10 +1162,8 @@ fn run(p: &Pending) -> End {
     // Where its log was right before `/clear`'s first key.
     let typed_at: RefCell<Option<String>> = RefCell::new(None);
     let passed = Cell::new(false);
-    let back = NoteBack {
-        handoff: &p.handoff,
-        wrote: RefCell::new(None),
-    };
+    // The helpers its screen showed at the last look before `/clear`.
+    let helpers: Cell<Option<Option<u32>>> = Cell::new(None);
     let guard = || -> Result<()> {
         let (s, log) = match check() {
             Ok(x) => x,
@@ -1100,8 +1183,8 @@ fn run(p: &Pending) -> End {
         anyhow::ensure!(ready(&s, &log), "{id} is working again; nothing sent");
         *typed_at.borrow_mut() = log["cursor"].as_str().map(str::to_owned);
         // What came after the handoff was written goes into it, whatever prompt follows.
-        let note = handoff_note(p, transcript.as_deref(), &carried.borrow());
-        match back.begin(id, &p.token, &note) {
+        let note = note_now();
+        match back.begin(id, &p.token, note.as_deref()) {
             Ok(()) => {
                 passed.set(true);
                 Ok(())
@@ -1174,8 +1257,8 @@ fn run(p: &Pending) -> End {
                     continue;
                 }
                 Err(_) if went_in_late(tries) => {
-                    let note = handoff_note(p, transcript.as_deref(), &carried.borrow());
-                    match back.begin(id, &p.token, &note) {
+                    let note = note_now();
+                    match back.begin(id, &p.token, note.as_deref()) {
                         Ok(()) => break,
                         Err(end) => return end,
                     }
@@ -1244,6 +1327,7 @@ fn run(p: &Pending) -> End {
                 }
                 continue;
             }
+            helpers.set(ac::helpers_running(view.as_ref()));
             let settled = over && log_quiet;
             let point = ac::safe_point(Cycle::Clear, &s, view.as_ref(), settled);
             held_by_dialog = matches!(point, Err(ac::Unsafe::Question));
@@ -1396,7 +1480,12 @@ fn run(p: &Pending) -> End {
                     "typed /clear, but no new conversation showed within {} s; no handoff prompt \
                  typed (look at the session; send it with `cx resume {id} {}`)",
                     CLEAR_WAIT.as_secs(),
-                    sh_quote(&prompt_for(p, transcript.as_deref(), &carried.borrow()))
+                    sh_quote(&prompt_for(
+                        p,
+                        transcript.borrow().as_deref(),
+                        back.section.get(),
+                        helpers.get()
+                    ))
                 ));
             };
             if !reopen(id, &p.token) {
@@ -1416,7 +1505,12 @@ fn run(p: &Pending) -> End {
     // `/clear` went in: the note stays for the new conversation.
     back.keep();
     let carried = carried.into_inner();
-    let prompt = prompt_for(p, transcript.as_deref(), &carried);
+    let prompt = prompt_for(
+        p,
+        transcript.borrow().as_deref(),
+        back.section.get(),
+        helpers.get(),
+    );
     let new = s.conversation.clone();
     record_chain(
         id,
@@ -1424,7 +1518,7 @@ fn run(p: &Pending) -> End {
             from: p.conversation.clone(),
             to: new.clone(),
             history: p.history.clone(),
-            transcript,
+            transcript: transcript.into_inner(),
             at: transport::now(),
             after: Some(p.cursor.clone()),
             carried: carried.clone(),

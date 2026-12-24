@@ -1629,7 +1629,8 @@ fn run(p: &Pending) -> End {
     // old one's log got since.
     let edited = back.edited();
     back.keep();
-    match last_read(p, transcript.borrow().as_deref(), &along.borrow(), edited) {
+    let last = last_read(p, transcript.borrow().as_deref(), &along.borrow(), edited);
+    match last {
         Ok(None) => {}
         Ok(Some(more)) => {
             note(id, &p.token, |p| {

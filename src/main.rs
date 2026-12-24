@@ -1085,7 +1085,16 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
             ref boot_id,
             ref replaces,
             generation,
-        } => sessions::mark_succession(id, pid, started, boot_id, replaces, generation),
+            ref name_from,
+        } => sessions::mark_succession(
+            id,
+            pid,
+            started,
+            boot_id,
+            replaces,
+            generation,
+            name_from.as_ref(),
+        ),
         Operation::CommandPanel {
             ref request,
             cols,

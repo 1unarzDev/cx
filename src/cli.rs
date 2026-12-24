@@ -130,7 +130,7 @@ pub fn start_detached(provider: &str, a: LaunchArgs) -> Result<serde_json::Value
 fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Value>> {
     let d = crate::device(a.device.clone())?;
     // Refused before anything starts: outside a cx session, or a helper that predates it.
-    let replacing = if a.replace {
+    let mut replacing = if a.replace {
         Some(crate::follow::Replacing::begin(&d)?)
     } else {
         None
@@ -177,7 +177,7 @@ fn launch_inner(provider: &str, a: LaunchArgs) -> Result<Option<serde_json::Valu
     let name = a
         .name
         .clone()
-        .or_else(|| replacing.as_ref().and_then(|r| r.name()))
+        .or_else(|| replacing.as_mut().and_then(|r| r.name()))
         .unwrap_or_default();
     anyhow::ensure!(
         name.is_empty() || crate::sessions::valid_session_name(&name),

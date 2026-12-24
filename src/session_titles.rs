@@ -28,6 +28,9 @@ pub struct NativeMetadata {
     /// The agent's current conversation (Claude's session id, Codex's exact thread):
     /// changes when the agent starts a new one in place.
     pub conversation: Option<String>,
+    /// `title` is not the name it was given: another live Claude had that one, so Claude
+    /// added two words to it.
+    pub suffixed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -208,12 +211,22 @@ pub(crate) fn claude_live_conversation(sessions: &Path, pid: u32) -> Option<Stri
     (process_start(pid)? == start).then_some(id).flatten()
 }
 
+/// Who set a Claude session's name, as Claude's record says.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NamedBy {
+    /// Also a hook's name after a resume, and any name Claude was started with.
+    User,
+    Hook,
+    /// Set by either, with two words added: another live Claude had the name.
+    Suffixed,
+}
 /// The name set for a live Claude process's session, by a person (`claude --name`,
-/// `/rename`) or a hook (`sessionTitle`), from its session record; None for a name Claude
-/// derived itself (its AI title) or when the record is stale, foreign or unreadable.
+/// `/rename`) or a hook (`sessionTitle`), and which, from its session record; None for a
+/// name Claude derived itself (its AI title) or when the record is stale, foreign or
+/// unreadable.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // test crates include this module without `follow`
-pub(crate) fn claude_chosen_name(pid: u32) -> Option<String> {
+pub(crate) fn claude_chosen_name(pid: u32) -> Option<(String, NamedBy)> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let start = process_start(pid)?;
     let name = claude_session_dirs(&home).iter().find_map(|sessions| {
@@ -223,7 +236,7 @@ pub(crate) fn claude_chosen_name(pid: u32) -> Option<String> {
     (process_start(pid)? == start).then_some(name)
 }
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn claude_chosen_name(_pid: u32) -> Option<String> {
+pub(crate) fn claude_chosen_name(_pid: u32) -> Option<(String, NamedBy)> {
     None
 }
 
@@ -269,10 +282,14 @@ pub(crate) fn claude_in_background(pid: u32) -> bool {
 
 /// A record's name when its `nameSource` says a person ("user") or a hook ("hook") set
 /// it, not Claude. Claude itself keeps both across `/clear` and a resume.
-fn record_chosen_name(record: &Value) -> Option<String> {
-    matches!(record.get("nameSource")?.as_str()?, "user" | "hook")
-        .then(|| record.get("name")?.as_str().and_then(title))
-        .flatten()
+fn record_chosen_name(record: &Value) -> Option<(String, NamedBy)> {
+    let by = match record.get("nameSource")?.as_str()? {
+        "user" => NamedBy::User,
+        "hook" => NamedBy::Hook,
+        "collision" => NamedBy::Suffixed,
+        _ => return None,
+    };
+    Some((record.get("name")?.as_str().and_then(title)?, by))
 }
 
 #[cfg(target_os = "linux")]
@@ -333,6 +350,7 @@ fn claude_record_metadata(record: &Value, pid: u32, start: u64) -> Option<Native
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        suffixed: record.get("nameSource").and_then(Value::as_str) == Some("collision"),
     })
 }
 
@@ -1010,15 +1028,24 @@ mod tests {
     #[test]
     fn only_a_name_a_person_or_a_hook_set_is_chosen() {
         let user = serde_json::json!({"name": "Harness coordinator", "nameSource": "user"});
+        let set = |name: &str, by| Some((name.to_owned(), by));
         assert_eq!(
-            record_chosen_name(&user).as_deref(),
-            Some("Harness coordinator")
+            record_chosen_name(&user),
+            set("Harness coordinator", NamedBy::User)
         );
         let auto =
             serde_json::json!({"name": "Scene renders current vs v1 page", "nameSource": "auto"});
         assert_eq!(record_chosen_name(&auto), None);
         let hook = serde_json::json!({"name": "drone-wiring", "nameSource": "hook"});
-        assert_eq!(record_chosen_name(&hook).as_deref(), Some("drone-wiring"));
+        assert_eq!(
+            record_chosen_name(&hook),
+            set("drone-wiring", NamedBy::Hook)
+        );
+        let taken = serde_json::json!({"name": "drone-wiring-soft-gem", "nameSource": "collision"});
+        assert_eq!(
+            record_chosen_name(&taken),
+            set("drone-wiring-soft-gem", NamedBy::Suffixed)
+        );
         assert_eq!(record_chosen_name(&serde_json::json!({"name": "x"})), None);
         assert_eq!(
             record_chosen_name(&serde_json::json!({"nameSource": "user"})),

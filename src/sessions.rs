@@ -682,10 +682,12 @@ fn automatically_named(prior: &Session) -> bool {
 
 /// Whether the live provider title replaces the saved name. An adopted terminal's
 /// saved name is the title it had when it moved, so a later rename in the agent must
-/// still win (the saved name is only the fallback); a rename in cx (`named`) wins over
-/// both until it is cleared.
+/// still win (the saved name is only the fallback), and so is the name a successor took
+/// over from its predecessor's Claude; a rename in cx (`named`) wins over all of these
+/// until it is cleared.
 fn follows_provider_title(prior: &Session) -> bool {
-    !prior.named && (automatically_named(prior) || prior.origin.is_some())
+    !prior.named
+        && (automatically_named(prior) || prior.origin.is_some() || prior.name_from.is_some())
 }
 
 /// The name the user gave managed session `id` (at its start, or a rename in cx), from
@@ -710,6 +712,19 @@ fn current_session_name(prior: &Session, provider: &str, directory: &str) -> Str
     } else {
         prior.name.clone()
     }
+}
+
+/// Whether Claude only added words to the name successor `prior` took over, because
+/// another session (its predecessor, mostly) still has it: cx shows the name itself, with
+/// its generation mark.
+fn still_carried(
+    prior: Option<&Session>,
+    native: Option<&crate::session_titles::NativeMetadata>,
+) -> bool {
+    prior
+        .and_then(|s| s.name_from.as_ref())
+        .zip(native.filter(|m| m.suffixed).and_then(|m| m.title.as_ref()))
+        .is_some_and(|(from, title)| from.suffixed(title))
 }
 
 fn automatic_provider_name(
@@ -925,6 +940,8 @@ fn inspect_observed(
             .unwrap_or(saved_name)
     } else if automatic && provider == "shell" {
         shell_activity(managed, target).unwrap_or(saved_name)
+    } else if automatic && still_carried(prior.as_ref(), native.as_ref()) {
+        saved_name
     } else if automatic {
         automatic_provider_name(
             provider,
@@ -1026,6 +1043,7 @@ fn inspect_observed(
         id: if managed { name } else { observed.id.clone() },
         name: display_name,
         named: prior.as_ref().is_some_and(|s| s.named),
+        name_from: prior.as_ref().and_then(|s| s.name_from.clone()),
         directory: prior
             .as_ref()
             .and_then(|s| s.container.as_ref())
@@ -1336,6 +1354,7 @@ fn external_terminal(terminal: &crate::adoption::Terminal) -> Option<Session> {
         origin: Some(origin(terminal)),
         successor: None,
         replaces: None,
+        name_from: None,
         generation: None,
         switched: false,
     })
@@ -2469,6 +2488,7 @@ pub fn rename_session(
         record.name = clean.to_string();
         record.named = true;
     }
+    record.name_from = None;
     write_record(&root, id, &record)?;
     for session_id in ids(true)? {
         if field(true, &session_id, "#{session_name}")? == id {
@@ -2482,7 +2502,8 @@ pub fn rename_session(
     Ok(serde_json::json!({"name": record.name, "named": record.named}))
 }
 /// `SessionSucceeds`: mark managed session `id` as the successor of the session with
-/// runtime key `replaces`, after the same runtime check a rename makes.
+/// runtime key `replaces`, after the same runtime check a rename makes. `name_from`: its
+/// name is that session's Claude's, not one given in cx.
 pub fn mark_succession(
     id: &str,
     pid: u32,
@@ -2490,12 +2511,19 @@ pub fn mark_succession(
     boot_id: &str,
     replaces: &str,
     generation: u32,
+    name_from: Option<&crate::model::NameFrom>,
 ) -> Result<serde_json::Value> {
     anyhow::ensure!(
-        crate::succession::valid_key(replaces) && (2..=10_000).contains(&generation),
+        crate::succession::valid_key(replaces)
+            && (2..=10_000).contains(&generation)
+            && name_from.is_none_or(|f| valid_session_name(&f.name)),
         "invalid succession"
     );
-    let (_lock, _root, _record) = owned_record(id, pid, started, boot_id)?;
+    let (_lock, root, mut record) = owned_record(id, pid, started, boot_id)?;
+    if name_from.is_some() {
+        record.name_from = name_from.cloned();
+        write_record(&root, id, &record)?;
+    }
     let target = format!("={id}:");
     let generation = generation.to_string();
     let mut c = tmux(true)?;
@@ -4604,6 +4632,7 @@ fn create_with_permissions(
         container: container.cloned(),
         successor: None,
         replaces: None,
+        name_from: None,
         generation: None,
         switched: false,
     };
@@ -8081,6 +8110,7 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
             container: None,
             successor: None,
             replaces: None,
+            name_from: None,
             generation: None,
             switched: false,
         };
@@ -8145,6 +8175,44 @@ exec "$CX_CHECK_EXEC" --exact sessions::tests::runtime_inventory_fixture_child -
         assert_eq!(chosen(&session).as_deref(), Some("crane-ml-e4"));
         session.name = default_session_name("claude", "/projects/cx");
         assert!(!automatically_named(&session));
+        // The same holds for a name a successor took over from its predecessor's Claude.
+        session.name = "drone-wiring".into();
+        let origin = session.origin.take();
+        assert_eq!(chosen(&session).as_deref(), Some("drone-wiring"));
+        session.named = false;
+        assert_eq!(chosen(&session).as_deref(), Some("drone-wiring"), "by -n");
+        session.name_from = Some(crate::model::NameFrom {
+            session: "cx-1".into(),
+            name: "drone-wiring".into(),
+            hook: true,
+        });
+        assert_eq!(chosen(&session), None);
+        assert_eq!(
+            current_session_name(&session, "claude", "/projects/cx"),
+            "drone-wiring"
+        );
+        let native = |title: &str, suffixed| crate::session_titles::NativeMetadata {
+            title: Some(title.into()),
+            suffixed,
+            ..Default::default()
+        };
+        for (title, suffixed, carried) in [
+            ("drone-wiring-soft-gem", true, true),
+            ("drone-wiring-board", false, false),
+            ("boat-tests-soft-gem", true, false),
+        ] {
+            let native = native(title, suffixed);
+            assert_eq!(
+                still_carried(Some(&session), Some(&native)),
+                carried,
+                "{title}"
+            );
+        }
+        session.named = true;
+        assert_eq!(chosen(&session).as_deref(), Some("drone-wiring"));
+        session.name_from = None;
+        session.name = default_session_name("claude", "/projects/cx");
+        session.origin = origin;
         let (name, origin) = (session.name.clone(), session.origin.take());
         session.named = false;
         session.name = default_session_name(&session.provider, &session.directory);

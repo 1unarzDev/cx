@@ -76,6 +76,11 @@ newsid
 # A name a person gave (`--name`, `/rename`) is recorded as Claude does: nameSource "user";
 # one a hook gave (`sessionTitle`): "hook". The names before it are kept in formerNames.
 NAME=$(sed -n '/^--name$/{n;p;q}' "$HOME/claude-argv" 2>/dev/null); SRC=user; FORMER=
+# Started with the name of another live one, Claude (2.1.358) adds two words to its own.
+[ -n "$NAME" ] && for r in "$HOME"/.claude/sessions/*.json; do
+  p=${r##*/}; p=${p%.json}
+  if [ "$p" != $$ ] && [ -d "/proc/$p" ] && grep -q "\"name\":\"$NAME\"" "$r"; then NAME="$NAME-soft-gem"; SRC=collision; break; fi
+done
 rec() { nm=; [ -n "$NAME" ] && nm=$(printf ',"name":"%s","nameSource":"%s","formerNames":[%s]' "$NAME" "$SRC" "${FORMER#,}")
   printf '{"pid":%d,"procStart":"%s","sessionId":"%s","cwd":"%s","status":"%s"%s}' \
   $$ "$START" "$SID" "$PWD" "$1" "$nm" > "$REC.tmp" && mv "$REC.tmp" "$REC"; }
@@ -282,6 +287,14 @@ def tm(*args):
     assert str(SOCKET).startswith(str(tmp)), 'only the fixture server'
     return subprocess.run(['tmux', '-S', str(SOCKET), *args], env=env, capture_output=True,
                           text=True, timeout=10).stdout
+
+
+def helper(op, args):
+    """One request to cx's helper, as the viewer makes it."""
+    ask = json.dumps(dict(version=1, id='ask', op=dict(op=op, args=args))).encode()
+    r = subprocess.run([str(CX), 'helper'], input=b'CX1 %d\n' % len(ask) + ask, env=env, cwd=proj,
+                       capture_output=True, timeout=60)
+    return json.loads(r.stdout.split(b'\n', 1)[1])
 
 
 def detach(*args):
@@ -844,6 +857,19 @@ def replace_keeps_claude_name():
     argv = (home / 'claude-argv').read_text().splitlines()
     check("and Claude's own name (--name)", '--name' in argv
           and argv[argv.index('--name') + 1] == 'drone-wiring', str(argv))
+    # Its Claude records `--name` as a person's, so cx's record says whose it is, and the
+    # name follows Claude's from here on, as before the hand-off.
+    rec = json.loads((home / f'.local/state/cx/{b}.json').read_text()) if b else {}
+    check("cx's record says a hook gave it, and in which session", rec.get('name_from') == {
+        'session': a, 'name': 'drone-wiring', 'hook': True}, str(rec))
+    tm('send-keys', '-t', f'={b}:', '/hookname drone-build', 'Enter')
+    check('the hook can still rename the successor', until(
+        lambda: (session(b) or {}).get('name') == 'drone-build', 20), str(session(b)))
+    now = session(b)
+    r = helper('rename_session', dict({k: now[k] for k in ('id', 'pid', 'started', 'boot_id')}, name='Mine'))
+    rec = json.loads((home / f'.local/state/cx/{b}.json').read_text())
+    check("a rename in cx is a person's, whatever came before", r['error'] is None and rec.get('named') is True
+          and 'name_from' not in rec and session(b).get('name') == 'Mine', str(r) + str(rec))
     for sid in (b, a):
         if sid:
             cx('kill', sid, '--yes')

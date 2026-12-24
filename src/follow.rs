@@ -1,6 +1,7 @@
 //! Following a replacing handoff (`succession`): where a viewer goes when the session it
 //! attached handed off, and the `--replace` launch's own steps.
-use crate::model::{Device, Operation, Session};
+use crate::model::{Device, NameFrom, Operation, Session};
+use crate::session_titles::NamedBy;
 use crate::succession::{
     follows, parse_successor, runtime_key, successor_value, takes_over, this_device_id, CAPABILITY,
 };
@@ -176,11 +177,28 @@ pub fn resolve(from: &Device, value: &str, mut seen: Vec<String>) -> Follow {
     }
 }
 
+/// The name a successor takes from a Claude named `name`, set `by`, and whether a hook
+/// gave it. `from`: the name that Claude was itself started with, as a successor. It
+/// records that one as the user's, and with two words added while its predecessor ran.
+fn carried(from: Option<&NameFrom>, name: String, by: NamedBy) -> Option<(String, bool)> {
+    match by {
+        NamedBy::Hook => Some((name, true)),
+        NamedBy::User => {
+            let hook = from.is_some_and(|f| f.hook && f.name == name);
+            Some((name, hook))
+        }
+        NamedBy::Suffixed => from
+            .filter(|f| f.suffixed(&name))
+            .map(|f| (f.name.clone(), f.hook)),
+    }
+}
+
 /// A `--replace` launch, checked before anything starts: the caller's own cx session
 /// and the successor's device id as every device knows it.
 pub struct Replacing {
     pub old: Session,
     device_id: String,
+    name_from: Option<NameFrom>,
 }
 impl Replacing {
     pub fn begin(to: &Device) -> Result<Self> {
@@ -209,21 +227,38 @@ impl Replacing {
                 info["account"].as_str().unwrap_or_default()
             )
         };
-        Ok(Self { old, device_id })
+        Ok(Self {
+            old,
+            device_id,
+            name_from: None,
+        })
     }
     /// The successor's name when none was given: the name set for the old session, by a
     /// person in cx or by a person or a hook in Claude itself (`claude --name`, `/rename`,
     /// `sessionTitle`; `nameSource` "user" or "hook" in Claude's record), so peers'
     /// messages to that name reach the successor. A name cx or the agent derived (its AI
-    /// title) is the successor's own to derive.
-    pub fn name(&self) -> Option<String> {
-        let name = crate::sessions::chosen_name(&self.old.id).or_else(|| {
-            (self.old.provider == crate::model::CLAUDE.id)
-                .then_some(self.old.process.as_ref()?.pid)
-                .and_then(crate::session_titles::claude_chosen_name)
-        })?;
-        let name = name.trim();
-        crate::sessions::valid_session_name(name).then(|| name.to_owned())
+    /// title) is the successor's own to derive. One set in Claude is marked as such on the
+    /// successor (`name_from`), so it can still change there.
+    pub fn name(&mut self) -> Option<String> {
+        let valid = |name: &str| {
+            let name = name.trim();
+            crate::sessions::valid_session_name(name).then(|| name.to_owned())
+        };
+        if let Some(name) = crate::sessions::chosen_name(&self.old.id) {
+            return valid(&name);
+        }
+        if self.old.provider != crate::model::CLAUDE.id {
+            return None;
+        }
+        let (name, by) = crate::session_titles::claude_chosen_name(self.old.process.as_ref()?.pid)?;
+        let (name, hook) = carried(self.old.name_from.as_ref(), name, by)?;
+        let name = valid(&name)?;
+        self.name_from = Some(NameFrom {
+            session: self.old.id.clone(),
+            name: name.clone(),
+            hook,
+        });
+        Some(name)
     }
     /// Whether the old session is a named worker (started with `-n`, or a successor of
     /// one), as this device's record of it says: its successor is one too. Nothing else
@@ -336,6 +371,7 @@ impl Replacing {
                 boot_id: s.boot_id.clone(),
                 replaces: runtime_key(&self.old),
                 generation: self.old.generation.unwrap_or(1).saturating_add(1),
+                name_from: self.name_from.clone(),
             },
         )
         .map(|_| ())
@@ -538,6 +574,32 @@ mod tests {
             after_return(&[a2.clone(), b], &a2),
             Return::Usual(Some(true))
         ));
+    }
+
+    #[test]
+    fn a_hooks_name_stays_the_hooks_down_a_chain_until_someone_changes_it() {
+        let from = |hook| NameFrom {
+            session: "cx-1".into(),
+            name: "drone-wiring".into(),
+            hook,
+        };
+        let got =
+            |from: Option<NameFrom>, name: &str, by| carried(from.as_ref(), name.to_owned(), by);
+        let is = |name: &str, hook| Some((name.to_owned(), hook));
+        use NamedBy::*;
+        assert_eq!(got(None, "drone-wiring", Hook), is("drone-wiring", true));
+        assert_eq!(got(None, "drone-wiring", User), is("drone-wiring", false));
+        for hook in [true, false] {
+            let f = || Some(from(hook));
+            assert_eq!(got(f(), "drone-wiring", User), is("drone-wiring", hook));
+            assert_eq!(got(f(), "typed-by-hand", User), is("typed-by-hand", false));
+            assert_eq!(
+                got(f(), "drone-wiring-soft-gem", Suffixed),
+                is("drone-wiring", hook)
+            );
+            assert_eq!(got(f(), "boat-tests-soft-gem", Suffixed), None);
+        }
+        assert_eq!(got(None, "drone-wiring-soft-gem", Suffixed), None);
     }
 
     #[test]

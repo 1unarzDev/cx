@@ -13,7 +13,7 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 
 ### Fixes
 - **`cx send NAME` reaches a session by the name it has now, or had before.** Claude and its hooks rename a session as it works, and cx knew only the name it started with. Which sessions you may send to is unchanged; a refusal now gives the id and the current name. Earlier names are known for Claude sessions of this device.
-- **`cx claude --replace` keeps a name a Claude Code hook gave the session**, as it does one you gave it.
+- **`cx claude --replace` keeps a name a Claude Code hook gave the session**, as it does one you gave it. A name that was set in Claude (by a hook, or `/rename`) goes on following Claude's own after the hand-off, so the hook or you can still change it there; one given in cx stays fixed. cx shows the name itself while Claude Code adds two words to it, which it does as long as the session before still runs.
 
 ## v0.8.39
 

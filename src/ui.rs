@@ -1888,6 +1888,7 @@ fn command_panel_session(panel: &CommandPanel) -> Session {
         terminal: None,
         successor: None,
         replaces: None,
+        name_from: None,
         generation: None,
         switched: false,
     }

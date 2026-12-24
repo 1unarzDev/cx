@@ -78,6 +78,10 @@ pub struct Session {
     /// The exact runtime key of the session this one replaced (`--replace`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// Its name came along from the session it replaced, whose Claude had it: the name
+    /// follows Claude's own from there on. Older helpers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_from: Option<NameFrom>,
     /// Its place along a replacing chain: 2 for the first successor, then 3, ...
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u32>,
@@ -90,6 +94,25 @@ pub struct Session {
     /// later was on the successor, and left it. Omitted when false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub switched: bool,
+}
+/// Where a successor's name came from (`--replace`), when it was set in Claude and not in
+/// cx. The successor's Claude is started with `--name` and so records every such name as
+/// the user's; a hook that names sessions reads this to tell its own names from a person's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameFrom {
+    /// The cx id of the session it replaced.
+    pub session: String,
+    pub name: String,
+    /// A Claude Code hook gave it, there or in a session before it.
+    pub hook: bool,
+}
+impl NameFrom {
+    /// Whether `name` is what Claude Code makes of this name while another live session
+    /// has it (2.1.358: `drone-wiring-soft-gem`), as its predecessor does at first.
+    pub fn suffixed(&self, name: &str) -> bool {
+        name.strip_prefix(self.name.as_str())
+            .is_some_and(|rest| rest.starts_with('-'))
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalOrigin {
@@ -354,6 +377,9 @@ pub enum Operation {
         boot_id: String,
         replaces: String,
         generation: u32,
+        /// Older helpers ignore it: the name then counts as one given in cx.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name_from: Option<NameFrom>,
     },
     /// Pin (`pinned`) or unpin a session on the device that runs it, keyed by its
     /// runtime identity; `pinned_at` keeps a pin's original time (a viewer's own pin

@@ -622,12 +622,101 @@ pub enum Said {
         result: String,
         output: Option<String>,
     },
+    /// Text the agent was given that nobody typed there: a hook's (it can carry a person's
+    /// words, such as their answer on a web page), a schedule's. `by`: whose. `brief`: a
+    /// hook's plain output, which mostly steers the turn it came in.
+    Given {
+        by: String,
+        text: String,
+        brief: bool,
+    },
     /// The agent's own words.
     Agent(String),
     /// Something else than those that cx cannot make out: from a sender it does not know,
-    /// of a content it cannot read, or a broken line.
+    /// of a kind or content it does not know, or a broken line.
     Unread,
 }
+
+/// What Claude logs as an attachment of its own accord (seen in 1,849 logs, Claude Code
+/// 2.1.353): its state, reminders, what a tool or a mention loaded. Any other kind is
+/// `Said::Unread`, so what a new kind carries is not dropped in silence.
+const OWN_ATTACHMENTS: &[&str] = &[
+    "agent_listing_delta",
+    "auto_mode",
+    "budget_usd",
+    "command_permissions",
+    "compact_file_reference",
+    "credential_org",
+    "critical_system_reminder",
+    "date",
+    "deferred_tools_delta",
+    "deferred_tools_record",
+    "directory",
+    "edited_text_file",
+    "environment",
+    "file",
+    "goal_status",
+    "hook_cancelled",
+    "instructions",
+    "invoked_skills",
+    "max_turns_reached",
+    "mcp_instructions_delta",
+    "model",
+    "nested_memory",
+    "output_style",
+    "output_style_instructions",
+    "plan_file_reference",
+    "plan_mode",
+    "plan_mode_exit",
+    "plan_mode_reentry",
+    "prompt_snapshot",
+    "read_truncation_notice",
+    "remote_session_change",
+    "session_context",
+    "session_cron_carry",
+    "silent_turn_reminder",
+    "skill_listing",
+    "task_reminder",
+];
+/// The same for its lines that are neither a message nor an attachment. (A message still
+/// queued there is logged again as a prompt or an attachment once the agent takes it.)
+const OWN_LINES: &[&str] = &[
+    "agent-name",
+    "agent-setting",
+    "ai-title",
+    "api-request",
+    "api-request-blob",
+    "api-request-route",
+    "api-request-shape",
+    "artifact-autoreact-ledger",
+    "atis-latch",
+    "call-started",
+    "continued-in",
+    "cost-state",
+    "custom-title",
+    "data-flow-records",
+    "file-history-delta",
+    "file-history-snapshot",
+    "last-prompt",
+    "mode",
+    "permission-mode",
+    "queue-operation",
+    "session-owner",
+    "summary",
+    "tools-used",
+];
+/// And for its `system` lines.
+const OWN_NOTICES: &[&str] = &[
+    "api_error",
+    "away_summary",
+    "compact_boundary",
+    "informational",
+    "local_command",
+    "model_refusal_fallback",
+    "scheduled_task_fire",
+    "stop_hook_summary",
+    "turn_duration",
+];
 
 /// Claude's own commands: typed to work the program, nothing said to the agent.
 const OWN_COMMANDS: &[&str] = &[
@@ -733,12 +822,7 @@ fn claude_later(bytes: &[u8], base: u64) -> Vec<Later> {
             Some("user") => user_later(&v, is("isMeta"), &mut said),
             // What came while a turn ran is logged as this.
             Some("attachment") => {
-                let a = v.get("attachment").unwrap_or(&Value::Null);
-                if a.get("type").and_then(Value::as_str) == Some("queued_command") {
-                    let (text, image) = text_of(a.get("prompt"));
-                    let meta = a.get("isMeta").and_then(Value::as_bool) == Some(true);
-                    said.extend(incoming(&text, image, a.get("origin"), meta));
-                }
+                said.extend(attached(v.get("attachment").unwrap_or(&Value::Null)));
             }
             Some("assistant") => {
                 let (text, _) = text_of(v.get("message").and_then(|m| m.get("content")));
@@ -747,7 +831,23 @@ fn claude_later(bytes: &[u8], base: u64) -> Vec<Later> {
                     said.push(Said::Agent(text));
                 }
             }
-            _ => {}
+            Some("system") => {
+                let kind = v.get("subtype").and_then(Value::as_str).unwrap_or("");
+                if kind == "agents_killed" {
+                    said.push(Said::Given {
+                        by: "All its running helpers were stopped".into(),
+                        text: String::new(),
+                        brief: false,
+                    });
+                } else if !OWN_NOTICES.contains(&kind) && has_words(&v) {
+                    said.push(Said::Unread);
+                }
+            }
+            kind => {
+                if !kind.is_some_and(|k| OWN_LINES.contains(&k)) && has_words(&v) {
+                    said.push(Said::Unread);
+                }
+            }
         }
         out.extend(said.into_iter().map(|what| Later {
             at: at(&v),
@@ -757,6 +857,78 @@ fn claude_later(bytes: &[u8], base: u64) -> Vec<Later> {
     }
     out
 }
+
+/// Whether a line of a kind cx does not know carries anything said (Claude's own records
+/// mostly hold numbers and names).
+fn has_words(v: &Value) -> bool {
+    ["content", "text", "prompt", "message"].iter().any(|k| {
+        v.get(k)
+            .is_some_and(|c| !c.is_null() && c.as_str() != Some(""))
+    })
+}
+
+/// What an `attachment` line gave the agent; None for Claude's own bookkeeping.
+fn attached(a: &Value) -> Option<Said> {
+    let is = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("");
+    let given = |text: &str, brief: bool| {
+        let text = printable(text);
+        (!text.is_empty()).then(|| Said::Given {
+            by: format!(
+                "Shown to it by a hook ({})",
+                clean_to(is("hookName"), false, 80)
+            ),
+            text,
+            brief,
+        })
+    };
+    match is("type") {
+        "queued_command" => {
+            let (text, image) = text_of(a.get("prompt"));
+            let meta = a.get("isMeta").and_then(Value::as_bool) == Some(true);
+            incoming(&text, image, a.get("origin"), meta)
+        }
+        // (What hooks say as a session starts is said to the new one too.)
+        kind if kind.starts_with("hook_") && is("hookEvent") == "SessionStart" => None,
+        "hook_additional_context" => match a.get("content") {
+            Some(Value::Array(parts)) => {
+                let parts: Vec<_> = parts.iter().filter_map(Value::as_str).collect();
+                given(&parts.join("\n"), false)
+            }
+            c => given(c.and_then(Value::as_str).unwrap_or(""), false),
+        },
+        // (Its `stdout` is the hook's raw reply; what of it was shown is logged as above.)
+        "hook_success" => given(is("content"), true),
+        // (A Stop hook's follows as a user line, `Stop hook feedback:`.)
+        "hook_blocking_error" if matches!(is("hookEvent"), "Stop" | "SubagentStop") => None,
+        "hook_blocking_error" => {
+            let e = a.get("blockingError").and_then(|e| e.get("blockingError"));
+            given(e.and_then(Value::as_str).unwrap_or("(no text)"), false)
+        }
+        // How its tasks stand, after a compaction.
+        "task_status" if is("status") == "running" => None,
+        "task_status" => Some(Said::Report {
+            task: String::new(),
+            summary: clean_to(
+                &format!("\"{}\" {}", is("description"), is("status")),
+                false,
+                400,
+            ),
+            result: printable(is("deltaSummary")),
+            output: None,
+        }),
+        kind if OWN_ATTACHMENTS.contains(&kind) => None,
+        _ => Some(Said::Unread),
+    }
+}
+
+/// How Claude's own user lines nobody typed begin.
+const OWN_META: &[&str] = &[
+    "Base directory for this skill:",
+    "(Reload of /",
+    "[Image: ",
+    "## Context Usage",
+    "A session-scoped Stop hook is now active",
+];
 
 /// What a `user` line of the log says: a prompt, or the results in it that are a person's
 /// words (their answers; what they said when they refused a call).
@@ -879,7 +1051,17 @@ fn incoming(text: &str, image: bool, origin: Option<&Value>, meta: bool) -> Opti
         return Some(Said::Unread);
     }
     if meta {
-        return None;
+        let own = OWN_META.iter().any(|b| t.starts_with(b));
+        let (by, text) = match t.strip_prefix("Stop hook feedback:") {
+            Some(said) => ("Shown to it by a hook (Stop)", said),
+            None => ("Not typed by anyone (a schedule, or Claude Code itself)", t),
+        };
+        let text = whole(text);
+        return (!own && !bookkeeping(t) && !text.is_empty()).then(|| Said::Given {
+            by: by.into(),
+            text,
+            brief: false,
+        });
     }
     if let Some(c) = claude_command_to(t, usize::MAX) {
         return (!own_command(&c)).then_some(Said::Person { text: c, image });
@@ -1317,6 +1499,16 @@ mod tests {
                 r#"{{"type":"attachment","timestamp":"T","attachment":{{"type":"queued_command","prompt":{prompt},"origin":{{{origin}}}}}}}"#
             )
         };
+        let attached = |rest: &str| {
+            format!(r#"{{"type":"attachment","timestamp":"T","attachment":{{{rest}}}}}"#)
+        };
+        let given = |by: &str, text: &str, brief| {
+            Some(Said::Given {
+                by: by.into(),
+                text: text.into(),
+                brief,
+            })
+        };
         let human = r#""kind":"human""#;
         let note = |id: &str, summary: &str, rest: &str| {
             format!(
@@ -1410,7 +1602,6 @@ mod tests {
                 Some(Said::Agent("On it.".into())),
             ),
             // Noise: hooks, reminders, tool results, Claude's own commands, other files.
-            (user(r#""isMeta":true,"message":{"content":"Stop hook feedback: x"}"#), None),
             (user(r#""message":{"content":"<system-reminder>x</system-reminder>"}"#), None),
             (user(r#""message":{"content":[{"type":"tool_result","content":"output"}]}"#), None),
             (user(r#""message":{"content":[{"type":"tool_result","is_error":true,"content":"exit 1"}]}"#), None),
@@ -1425,8 +1616,29 @@ mod tests {
             // Their own words, though they begin like Claude's own caveat.
             (user(r#""message":{"content":"Caveat: only on the lab box"}"#), Some(person("Caveat: only on the lab box"))),
             (user(r#""message":{"content":"Caveat: The messages below were generated by the user while running local commands. DO NOT respond"}"#), None),
-            (r#"{"type":"attachment","attachment":{"type":"hook_success","content":"x"}}"#.into(), None),
             (r#"{"type":"file-history-snapshot"}"#.into(), None),
+            // What nobody typed but the agent was given: a hook's text, a schedule's prompt.
+            (attached(r#""type":"hook_additional_context","hookEvent":"PostToolUse","hookName":"PostToolUse:Bash","content":["Board answer: blue","and large"]"#), given("Shown to it by a hook (PostToolUse:Bash)", "Board answer: blue\nand large", false)),
+            (attached(r#""type":"hook_success","hookEvent":"UserPromptSubmit","hookName":"UserPromptSubmit","content":"Load x"}"#.trim_end_matches('}')), given("Shown to it by a hook (UserPromptSubmit)", "Load x", true)),
+            (attached(r#""type":"hook_success","hookEvent":"PostToolUse","hookName":"PostToolUse:Bash","content":"","stdout":"{}""#), None),
+            (attached(r#""type":"hook_blocking_error","hookEvent":"PreToolUse","hookName":"PreToolUse:Bash","blockingError":{"blockingError":"ask first"}"#), given("Shown to it by a hook (PreToolUse:Bash)", "ask first", false)),
+            (attached(r#""type":"hook_blocking_error","hookEvent":"Stop","hookName":"Stop","blockingError":{"blockingError":"not yet"}"#), None),
+            (user(r#""isMeta":true,"message":{"content":"Stop hook feedback:\nnot yet"}"#), given("Shown to it by a hook (Stop)", "not yet", false)),
+            (user(r#""isMeta":true,"message":{"content":"Check the printer"}"#), given("Not typed by anyone (a schedule, or Claude Code itself)", "Check the printer", false)),
+            (r#"{"type":"system","timestamp":"T","subtype":"agents_killed"}"#.into(), given("All its running helpers were stopped", "", false)),
+            (attached(r#""type":"task_status","description":"Count","status":"completed","deltaSummary":"41""#), Some(Said::Report { task: String::new(), summary: "\"Count\" completed".into(), result: "41".into(), output: None })),
+            // Of a kind it does not know: said so.
+            (attached(r#""type":"selected_lines","content":"x""#), Some(Said::Unread)),
+            (r#"{"type":"side-message","timestamp":"T","content":"x"}"#.into(), Some(Said::Unread)),
+            (r#"{"type":"system","timestamp":"T","subtype":"new","content":"x"}"#.into(), Some(Said::Unread)),
+            // Its own bookkeeping, and what a session's start hooks say (the new one's too).
+            (attached(r#""type":"hook_additional_context","hookEvent":"SessionStart","hookName":"SessionStart","content":["x"]"#), None),
+            (attached(r#""type":"task_status","description":"Count","status":"running""#), None),
+            (attached(r#""type":"silent_turn_reminder","text":"x""#), None),
+            (user(r#""isMeta":true,"message":{"content":"Base directory for this skill: /s"}"#), None),
+            (r#"{"type":"new-counter","timestamp":"T","n":3}"#.into(), None),
+            (r#"{"type":"system","timestamp":"T","subtype":"informational","content":"x"}"#.into(), None),
+            (r#"{"type":"queue-operation","timestamp":"T","operation":"enqueue","content":"x"}"#.into(), None),
             ("{not json".into(), Some(Said::Unread)),
             ("\0\0\0".into(), None),
         ];

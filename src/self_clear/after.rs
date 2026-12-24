@@ -19,7 +19,11 @@ const REPORT: usize = 1500;
 const REPORT_ALL: usize = 12_000;
 /// The old conversation's last words after what came in.
 const REPLY: usize = 600;
-/// Reports listed at most, the newest.
+/// The most shown of a text a hook gave the agent (assumed: they run to 350 characters, the
+/// longest seen 1,500, and can hold a person's words), and of a hook's plain output.
+const GIVEN: usize = 6000;
+const BRIEF: usize = 200;
+/// Reports listed at most, the newest; also of the texts nobody typed.
 const REPORTS: usize = 40;
 /// Entries of an unknown form named by their place, the rest counted.
 const UNREAD: usize = 10;
@@ -43,11 +47,17 @@ pub(super) struct Source<'a> {
     pub typed: Vec<Typed>,
 }
 
-/// One item: its line, what stands under it, and whether it counts as a report.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Person,
+    Report,
+    Given,
+}
+/// One item: its line, what stands under it, and what it counts as.
 struct Item {
     head: String,
     body: String,
-    report: bool,
+    kind: Kind,
     byte: u64,
 }
 
@@ -110,7 +120,15 @@ fn sent(typed: &mut Vec<Typed>, text: &str, at: u64) -> bool {
     });
     found.map(|i| typed.remove(i)).is_some()
 }
-/// Whether cx pressed keys right before an answer logged at `at`.
+/// Leave out of `typed` what the log shows was taken `before` (oldest first).
+pub(super) fn take_used<'a>(typed: &mut Vec<Typed>, before: impl Iterator<Item = &'a Later>) {
+    for l in before {
+        if let (Said::Person { text, .. }, Some(at)) = (&l.what, seconds(l)) {
+            sent(typed, text, at);
+        }
+    }
+}
+/// Whether cx pressed keys right before an answer or an interruption logged at `at`.
 fn pressed(typed: &[Typed], at: u64) -> bool {
     typed
         .iter()
@@ -121,6 +139,8 @@ fn pressed(typed: &[Typed], at: u64) -> bool {
 fn items(later: &[Later], src: &Source, time: &dyn Fn(Option<&str>) -> String) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
     let mut typed = src.typed.clone();
+    // A hook can say the same after every tool call: shown once.
+    let mut given: Vec<&str> = Vec::new();
     // The agent's last words since the last thing that came in.
     let mut reply: Option<(&str, u64)> = None;
     let answer = |reply: &mut Option<(&str, u64)>, out: &mut Vec<Item>| {
@@ -147,7 +167,7 @@ fn items(later: &[Later], src: &Source, time: &dyn Fn(Option<&str>) -> String) -
             Said::Person { .. } | Said::Answers(_) | Said::Interrupted
         );
         let said = !matches!(l.what, Said::Agent(_) | Said::Unread);
-        if said && (person || out.last().is_some_and(|i| !i.report)) {
+        if said && (person || out.last().is_some_and(|i| i.kind == Kind::Person)) {
             answer(&mut reply, &mut out);
         }
         let (head, body) = match &l.what {
@@ -184,7 +204,25 @@ fn items(later: &[Later], src: &Source, time: &dyn Fn(Option<&str>) -> String) -
                 }
                 (head.to_string(), body)
             }
-            Said::Interrupted => ("The user interrupted the turn".into(), String::new()),
+            Said::Interrupted => {
+                let head = match pressed(&typed, at) {
+                    true => "Interrupted through cx",
+                    false => "The user interrupted the turn",
+                };
+                (head.to_string(), String::new())
+            }
+            Said::Given { by, text, brief } => {
+                if !text.is_empty() && given.contains(&text.as_str()) {
+                    continue;
+                }
+                given.push(text);
+                let max = if *brief { BRIEF } else { GIVEN };
+                let body = match text.is_empty() {
+                    true => String::new(),
+                    false => format!("\n{}", shortened(text, max, byte)),
+                };
+                (by.clone(), body)
+            }
             Said::Message { from, text } => (
                 format!("Message from {from}"),
                 format!("\n{}", shortened(text, REPORT, byte)),
@@ -216,7 +254,11 @@ fn items(later: &[Later], src: &Source, time: &dyn Fn(Option<&str>) -> String) -
         out.push(Item {
             head: format!("### {} {head}\n", time(l.at.as_deref())),
             body,
-            report: !person,
+            kind: match &l.what {
+                _ if person => Kind::Person,
+                Said::Given { .. } => Kind::Given,
+                _ => Kind::Report,
+            },
             byte,
         });
         reply = None;
@@ -238,23 +280,29 @@ pub(super) fn file(later: &[Later], src: &Source, cut_off: bool) -> Option<Strin
             .map_or("(no time)".into(), |t| clock(t, src.offset))
     };
     let mut items = items(later, src, &time);
-    // The newest reports are shown, older ones by their first line, the oldest counted.
-    let mut left = REPORT_ALL;
-    let mut listed = 0;
-    let mut dropped = 0;
-    for i in items.iter_mut().rev().filter(|i| i.report) {
-        listed += 1;
-        if listed > REPORTS {
-            i.head.clear();
-            i.body.clear();
-            dropped += 1;
-        } else if i.body.len() > left {
-            i.body = format!("\n(Its text is left out for length: BYTE {}.)\n", i.byte);
-            left = 0;
-        } else {
-            left -= i.body.len();
+    // The newest reports are shown, older ones by their first line, the oldest counted; the
+    // same for the texts nobody typed.
+    let mut shorten = |kind: Kind| {
+        let mut left = REPORT_ALL;
+        let mut listed = 0;
+        let mut dropped = Vec::new();
+        for i in items.iter_mut().rev().filter(|i| i.kind == kind) {
+            listed += 1;
+            if listed > REPORTS {
+                i.head.clear();
+                i.body.clear();
+                dropped.push(i.byte);
+            } else if i.body.len() > left {
+                i.body = format!("\n(Its text is left out for length: BYTE {}.)\n", i.byte);
+                left = 0;
+            } else {
+                left -= i.body.len();
+            }
         }
-    }
+        dropped
+    };
+    let dropped = shorten(Kind::Report);
+    let dropped_given = shorten(Kind::Given);
     let mut list = String::new();
     for i in items.iter().filter(|i| !i.head.is_empty()) {
         list += &format!("\n{}{}", i.head, i.body);
@@ -290,7 +338,17 @@ pub(super) fn file(later: &[Later], src: &Source, cut_off: bool) -> Option<Strin
                 by `cx send`, `cx resume` or `cx answer`, from another session, a script or the \
                 user. cx cannot tell which.";
     }
-    if list.contains("BYTE ") || !unread.is_empty() {
+    if items.iter().any(|i| i.head.contains(" The user")) {
+        out += "\n\n\"The user\" is what was typed in that session with nothing on record that cx \
+                typed it.";
+    }
+    if items.iter().any(|i| i.head.contains(" by a hook (")) {
+        out += "\n\nNobody typed there what a hook showed, but it can carry the user's words \
+                (their answer on a web page, say).";
+    }
+    if list.contains("BYTE ")
+        || !(unread.is_empty() && dropped.is_empty() && dropped_given.is_empty())
+    {
         let log = match src.transcript.contains([' ', '\'']) {
             true => super::sh_quote(src.transcript),
             false => src.transcript.to_owned(),
@@ -320,8 +378,14 @@ pub(super) fn file(later: &[Later], src: &Source, cut_off: bool) -> Option<Strin
             }
         );
     }
-    if dropped > 0 {
-        out += &format!("\n{dropped} older reports are not listed.\n");
+    for (gone, what) in [
+        (dropped, "reports"),
+        (dropped_given, "texts from hooks or schedules"),
+    ] {
+        if let Some(first) = gone.last() {
+            let n = gone.len();
+            out += &format!("\n{n} older {what} are not listed, the first at BYTE {first}.\n");
+        }
     }
     Some(out + &list)
 }
@@ -331,8 +395,9 @@ pub(super) fn heading(handoff: &str) -> String {
     format!(
         "# What came in after the handoff was written\n\ncx wrote this at the clear, for the \
          conversation that goes on from {handoff}. It is newer than that handoff: where the two \
-         differ, this holds. It is private and unfiltered, so a password typed there is in it: \
-         copy none of that into a file that can be committed."
+         differ, this holds. What the user asked for or decided here belongs in your next \
+         handoff too, in short: the conversation after yours is not given this file. It is \
+         unfiltered, so never copy a password or key from it into another file."
     )
 }
 
@@ -489,8 +554,45 @@ mod tests {
     fn a_password_is_kept_and_the_file_says_it_is_private() {
         let got = shown(vec![person("log in as bob, the password is sunflower")]);
         assert!(got.contains("> log in as bob, the password is sunflower\n"));
-        assert!(got.contains("private and unfiltered") && got.contains("that can be committed"));
-        assert!(!got.contains("Left out"));
+        assert!(got.contains("never copy a password or key from it into another file"));
+        // The file goes to one conversation only: what was asked must go on from there.
+        assert!(got.contains("asked for or decided here belongs in your next handoff too"));
+    }
+
+    /// Text a hook gave the agent is there (it can carry a person's words), once, under a
+    /// heading that is not the user's; a hook's plain output by its start.
+    #[test]
+    fn a_hooks_text_is_shown_as_that() {
+        let hook = |text: &str, brief| Said::Given {
+            by: "Shown to it by a hook (PostToolUse:Bash)".into(),
+            text: text.into(),
+            brief,
+        };
+        let got = shown(vec![
+            person("go on"),
+            hook("Board answer: the blue one", false),
+            hook("Board answer: the blue one", false),
+            hook(&format!("Load the skill {}end", "x ".repeat(400)), true),
+        ]);
+        let head = "Shown to it by a hook (PostToolUse:Bash)\n\n> Board answer: the blue one\n";
+        assert_eq!(got.matches(head).count(), 1, "{got}");
+        assert!(got.contains("it can carry the user's words"));
+        assert!(got.contains("> Load the skill x") && !got.contains("end\n"));
+        assert!(got.contains("BYTE 401.)"));
+        assert!(!shown(vec![person("go on")]).contains("a hook"));
+        // A flood of them does not push a report out, and the reverse.
+        let mut flood: Vec<Said> = (0..60)
+            .map(|i| hook(&format!("{i} {}", "word ".repeat(300)), false))
+            .collect();
+        flood.insert(0, report("a1", "Agent \"W1\" finished", "ok"));
+        let got = shown(flood);
+        assert!(got.contains("\"W1\" finished\n\n> ok\n"));
+        assert!(
+            got.contains(
+                "\n20 older texts from hooks or schedules are not listed, the first at BYTE 201."
+            ),
+            "{got}"
+        );
     }
 
     /// Only what a person typed there is headed as the user's: a prompt cx typed is known by
@@ -539,6 +641,15 @@ mod tests {
                 "Answered through cx"
             ]
         );
+        let interrupted = |typed| file(&came(vec![Said::Interrupted]), &src(typed), false).unwrap();
+        assert!(interrupted(vec![]).contains(" The user interrupted the turn\n"));
+        assert!(interrupted(vec![keys(at("14:58"))]).contains(" Interrupted through cx\n"));
+        // What stood in the log before the request is used up: the same words after are theirs.
+        let mut typed = vec![print("continue", at("14:20")), print("go", at("14:30"))];
+        let mut before = came(vec![person("continue")]);
+        before[0].at = Some("2026-12-24T06:14:21.000Z".into());
+        take_used(&mut typed, before.iter());
+        assert_eq!(typed, [print("go", at("14:30"))]);
         // Typed after it was logged, or too long before, or another text: not that one.
         assert_eq!(
             heads(vec![
@@ -614,7 +725,7 @@ mod tests {
                 })
                 .collect(),
         );
-        assert!(flood.contains("\n20 older reports are not listed.\n"));
+        assert!(flood.contains("\n20 older reports are not listed, the first at BYTE 101.\n"));
         assert!(
             !flood.contains("\"n19\"") && flood.contains("\"n20\"") && flood.contains("\"n59\"")
         );

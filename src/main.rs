@@ -998,9 +998,10 @@ pub fn dispatch(op: Operation) -> Result<serde_json::Value> {
             typing,
             ref sent,
         } => {
+            let at = transport::now();
             let done = sessions::session_pane_input(session, pane_id, hex, typing)?;
             if let Some(text) = typed::entry(sent.as_deref(), typing, hex) {
-                let _ = typed::record(&session.id, text);
+                let _ = typed::record(&session.id, text, at);
             }
             Ok(done)
         }

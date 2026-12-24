@@ -18,7 +18,7 @@ const TOGETHER: u64 = 10;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Typed {
-    /// When its last keys went in.
+    /// When its last keys were about to go in.
     pub at: u64,
     /// The text's `fingerprint`; None for keys (an answer to a dialog).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,15 +77,16 @@ pub fn entry(sent: Option<&str>, typing: bool, hex: &str) -> Option<Option<Strin
         .then(|| Some(fingerprint(&text)))
 }
 
-/// Note that cx typed `text` (`entry`) into session `id` just now.
-pub fn record(id: &str, text: Option<String>) -> Result<()> {
+/// Note that cx typed `text` (`entry`) into session `id`, from `at` on (taken before its keys
+/// went in, so it is never later than what the agent logs of them).
+pub fn record(id: &str, text: Option<String>, at: u64) -> Result<()> {
     let dir = store::ensure()?;
     let _lock = store::private_lock(&dir, LOCK, true)?;
     // (Unreadable: begun anew. It only tells speakers apart for a while.)
     let mut all: All = store::read_state(STATE, LIMIT as u64)
         .unwrap_or_default()
         .unwrap_or_default();
-    add(&mut all, id, text, crate::transport::now());
+    add(&mut all, id, text, at);
     store::write_state_quick(STATE, &all, LIMIT).context("cannot note what cx typed")
 }
 fn add(all: &mut All, id: &str, text: Option<String>, at: u64) {
@@ -169,8 +170,8 @@ mod tests {
     #[test]
     fn entries_are_kept_per_session_and_bounded() {
         store::isolate_test_state();
-        record("cx-1", Some("a".into())).unwrap();
-        record("cx-2", None).unwrap();
+        record("cx-1", Some("a".into()), crate::transport::now()).unwrap();
+        record("cx-2", None, crate::transport::now()).unwrap();
         assert_eq!(since("cx-1", 0).len(), 1);
         assert_eq!(since("cx-1", u64::MAX), []);
         assert_eq!(since("cx-3", 0), []);

@@ -302,9 +302,15 @@ fn history_path(session: &str, since: u64, token: &str) -> Result<std::path::Pat
         .join(session)
         .join(format!("{since}-{token}.txt")))
 }
+/// How far before the request its log is read for what cx had typed by then.
+const BEFORE: u64 = 8 * 1024 * 1024;
+const AFTER_EXT: &str = ".after.md";
+/// How long that file is kept (assumed: a week, for a new conversation that was not begun or
+/// was interrupted right after its clear).
+const AFTER_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 /// The file on what came in after the handoff, beside the pane's history (`history`).
 fn after_path(history: &str) -> std::path::PathBuf {
-    std::path::Path::new(history).with_extension("after.md")
+    std::path::Path::new(history).with_extension(&AFTER_EXT[1..])
 }
 fn private_dir(dir: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -458,9 +464,9 @@ pub fn start(handoff: &str, prompt: Option<&str>) -> Result<()> {
             "note": "end your turn now. Once it is over, this session is cleared and the new \
                      conversation reads the handoff. If someone writes to you, or a background \
                      task or subagent reports, first, the clear waits until that turn is over \
-                     and the new conversation is given what came in to read too, so don't copy it \
-                     into the handoff (a password least of all); you may still correct the \
-                     handoff in place, it is read only then. \
+                     and the new conversation is given what came in to read too, whole; you may \
+                     still correct the handoff in place, it is read only then, but never copy \
+                     a password or key into it. \
                      `cx clear --self --status` says where it is",
         })
     );
@@ -745,12 +751,74 @@ fn kinds(carried: &[&str]) -> String {
 /// What a clear takes along, made ready before the last look at the keyboard.
 #[derive(Debug, Default, PartialEq)]
 struct Along {
+    /// The file's text.
+    text: Option<String>,
     /// The file on what came in, when something did.
     came: Option<String>,
     /// The note for the handoff (`handoff_note`).
     note: Option<String>,
     /// The old log as far as it was read for this: its path and the byte after that.
     read: Option<(String, u64)>,
+}
+
+/// The text of the file on what came into the old conversation's log at `transcript` from
+/// byte `from` on (None: nothing did), and the byte after what was read of it.
+fn what_came(
+    p: &Pending,
+    transcript: Option<&str>,
+    from: u64,
+    edited: Option<u64>,
+) -> Result<(Option<String>, u64)> {
+    let log = std::path::Path::new(transcript.context("its log was not found")?);
+    let (later, cut_off, end) = crate::session_log::later(log, from)?;
+    let mut typed = crate::typed::since(&p.session, p.since.saturating_sub(after::WAITED));
+    // What cx typed before the request and Claude took before it is none of what came since.
+    if typed.iter().any(|t| t.text.is_some() && t.at <= p.since) {
+        let (before, _, _) = crate::session_log::later(log, from.saturating_sub(BEFORE))?;
+        after::take_used(&mut typed, before.iter().filter(|l| l.byte < from));
+    }
+    let src = after::Source {
+        handoff: &p.handoff,
+        transcript: transcript.unwrap_or(""),
+        offset: after::offset_at(p.since),
+        edited,
+        typed,
+    };
+    Ok((after::file(&later, &src, cut_off), end))
+}
+
+/// The old conversation's log read once more after `/clear` went in, when it is final: a
+/// turn that began right before runs first, with `/clear` queued behind it, and what it was
+/// about came in after `take_along`. The file is written again if it holds more (and the
+/// handoff's note, when it names the file now); None when `had` is all. An error leaves
+/// what there is.
+fn last_read(
+    p: &Pending,
+    transcript: Option<&str>,
+    had: &Along,
+    edited: Option<u64>,
+) -> Result<Option<Along>> {
+    let from = p.cursor.rsplit_once(':');
+    let from = from.map_or(0, |(_, b)| b.parse::<u64>().unwrap_or(0));
+    let transcript = transcript.filter(|t| typeable(t));
+    let (text, end) = what_came(p, transcript, from, edited)?;
+    let Some(text) = text.filter(|t| had.text.as_ref() != Some(t)) else {
+        return Ok(None);
+    };
+    let file = after_path(&p.history);
+    save_private(&file, &text)?;
+    let came = Some(file.display().to_string());
+    let note = handoff_note(p, transcript, came.as_deref());
+    if note != had.note {
+        // (The new conversation is told of the file by its prompt or by this.)
+        add_note(&p.handoff, note.as_deref())?;
+    }
+    Ok(Some(Along {
+        came,
+        text: Some(text),
+        note,
+        read: transcript.map(|t| (t.to_owned(), end)),
+    }))
 }
 
 /// Write what came into the old conversation since the request into its private file (`after`;
@@ -767,22 +835,11 @@ fn take_along(
         None => (p.cursor.as_str(), 0),
     };
     let transcript = transcript.filter(|t| typeable(t));
-    let read = match transcript {
-        Some(t) => crate::session_log::later(std::path::Path::new(t), from),
-        None => Err(anyhow::anyhow!("its log was not found")),
+    let (text, end) = match what_came(p, transcript, from, edited) {
+        Ok((text, end)) => (Ok(text), Some(end)),
+        Err(e) => (Err(e), None),
     };
-    let end = read.as_ref().ok().map(|(_, _, end)| *end);
-    let text = read.and_then(|(later, cut_off, _)| {
-        let src = after::Source {
-            handoff: &p.handoff,
-            transcript: transcript.unwrap_or(""),
-            offset: after::offset_at(p.since),
-            edited,
-            typed: crate::typed::since(&p.session, p.since.saturating_sub(after::WAITED)),
-        };
-        after::file(&later, &src, cut_off).context("nothing in the log reads as that")
-    });
-    let text = match text {
+    let text = match text.and_then(|t| t.context("nothing in the log reads as that")) {
         Ok(text) => Some(text),
         // What the waiter saw come in is said, also when its text cannot be had.
         Err(e) if !carried.is_empty() => Some(format!(
@@ -808,6 +865,7 @@ fn take_along(
     Ok(Along {
         note: handoff_note(p, transcript, came.as_deref()),
         came,
+        text,
         read: transcript.map(str::to_owned).zip(end),
     })
 }
@@ -819,7 +877,12 @@ fn nothing_since(read: &Option<(String, u64)>) -> Result<()> {
         return Ok(());
     };
     let (new, _, _) = crate::session_log::later(std::path::Path::new(log), *end)?;
-    let own = |l: &crate::session_log::Later| matches!(l.what, crate::session_log::Said::Agent(_));
+    // (A hook's text or an entry of an unknown kind says nothing of a turn that began, which
+    // `ready` sees; `last_read` takes it along.)
+    use crate::session_log::Said;
+    let own = |l: &crate::session_log::Later| {
+        matches!(l.what, Said::Agent(_) | Said::Given { .. } | Said::Unread)
+    };
     anyhow::ensure!(new.iter().all(own), "more came in just now");
     Ok(())
 }
@@ -980,12 +1043,13 @@ fn add_note(path: &str, note: Option<&str>) -> Result<Option<String>> {
     Ok(before.into_inner())
 }
 
-/// Take the note this waiter wrote (`ours`, exactly) back out of the handoff, putting
-/// back the one it replaced (`replaced`), whatever the agent wrote around it meanwhile.
+/// Take the note this waiter wrote (`ours`, exactly; None: it only took one out) back out of
+/// the handoff, putting back the one it replaced (`replaced`), whatever the agent wrote
+/// around it meanwhile.
 /// Any other note there is not this waiter's and stays.
-fn take_note(path: &str, ours: &str, replaced: Option<&str>) -> Result<()> {
+fn take_note(path: &str, ours: Option<&str>, replaced: Option<&str>) -> Result<()> {
     edit_handoff(path, |text| {
-        (note_in(text) == Some(ours.trim_end())).then(|| match replaced {
+        (note_in(text) == ours.map(str::trim_end)).then(|| match replaced {
             Some(old) => with_note(text, Some(old)),
             None => format!("{}\n", without_note(text).trim_end()),
         })
@@ -1039,7 +1103,7 @@ fn begin_clear(
 struct NoteBack<'a> {
     handoff: &'a str,
     after: std::path::PathBuf,
-    wrote: RefCell<Option<(String, Option<String>)>>,
+    wrote: RefCell<Option<(Option<String>, Option<String>)>>,
     kept: Cell<bool>,
     edited: Cell<Option<u64>>,
 }
@@ -1058,7 +1122,8 @@ impl<'a> NoteBack<'a> {
     fn begin(&self, id: &str, token: &str, note: Option<&str>) -> std::result::Result<(), End> {
         self.undo();
         let replaced = begin_clear(id, token, self.handoff, note)?;
-        *self.wrote.borrow_mut() = note.map(|n| (n.to_owned(), replaced));
+        *self.wrote.borrow_mut() =
+            (note.is_some() || replaced.is_some()).then(|| (note.map(str::to_owned), replaced));
         Ok(())
     }
     /// When the agent last wrote the handoff (before a note of this waiter's went in).
@@ -1078,7 +1143,7 @@ impl<'a> NoteBack<'a> {
     }
     fn undo(&self) {
         if let Some((ours, replaced)) = self.wrote.borrow_mut().take() {
-            let _ = take_note(self.handoff, &ours, replaced.as_deref());
+            let _ = take_note(self.handoff, ours.as_deref(), replaced.as_deref());
         }
     }
 }
@@ -1560,8 +1625,28 @@ fn run(p: &Pending) -> End {
             continue 'clear;
         }
     };
-    // `/clear` went in: what was taken along stays for the new conversation.
+    // `/clear` went in: what was taken along stays for the new conversation, with what the
+    // old one's log got since.
+    let edited = back.edited();
     back.keep();
+    match last_read(p, transcript.borrow().as_deref(), &along.borrow(), edited) {
+        Ok(None) => {}
+        Ok(Some(more)) => {
+            note(id, &p.token, |p| {
+                event(
+                    p,
+                    "more was logged before /clear took effect; taken along too",
+                )
+            });
+            *along.borrow_mut() = more;
+        }
+        Err(e) => note(id, &p.token, |p| {
+            event(
+                p,
+                &format!("what came in last could not be taken along: {e:#}"),
+            )
+        }),
+    }
     let carried = carried.into_inner();
     let prompt = prompt_for(
         p,
@@ -1836,6 +1921,7 @@ fn record_chain(id: &str, c: Cycled) {
         // Histories the chain no longer names go with their entries, and what came in too.
         Ok(dropped) => {
             let root = store::state_dir().join(HISTORY_DIR);
+            drop_old(&root, AFTER_KEEP);
             for h in dropped {
                 let h = std::path::PathBuf::from(h);
                 if h.starts_with(&root) {
@@ -1852,6 +1938,20 @@ fn record_chain(id: &str, c: Cycled) {
                 }
                 Ok(())
             });
+        }
+    }
+}
+/// Remove what came in (`after_path`) at clears more than `keep` ago, of every session, also
+/// of a waiter that was killed: the new conversation reads it right after its clear.
+fn drop_old(root: &std::path::Path, keep: Duration) {
+    let list = |dir: &std::path::Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    for f in list(root).flat_map(|s| list(&s.path())) {
+        let old = f
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > keep));
+        if old && f.file_name().to_string_lossy().ends_with(AFTER_EXT) {
+            let _ = std::fs::remove_file(f.path());
         }
     }
 }
@@ -2025,6 +2125,74 @@ mod tests {
     }
     const SAID: &str = r#"{"type":"user","timestamp":"2026-12-24T06:15:00.000Z","origin":{"kind":"human"},"message":{"content":"use the blue one"}}"#;
 
+    /// What reached the old log after the file was written, up to `/clear` taking effect, is
+    /// added to it; when it is the first to come, the handoff of a slash command gets the
+    /// file's name too. A look that fails, or finds no more, leaves the file as it was.
+    #[test]
+    fn self_clear_what_came_in_last_is_added() {
+        store::isolate_test_state();
+        let more = |log: &str, text: &str| {
+            use std::io::Write;
+            let line = SAID.replace("use the blue one", text);
+            let mut f = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+            writeln!(f, "{line}").unwrap();
+        };
+        let h = tempfile::NamedTempFile::new().unwrap();
+        for prompt in [None, Some("/goal go on".to_string())] {
+            for first in [&[][..], &[SAID]] {
+                let (_dir, log, mut p) = old_log(first);
+                std::fs::write(h.path(), "# handoff\n").unwrap();
+                p.handoff = h.path().display().to_string();
+                p.prompt = prompt.clone();
+                let file = after_path(&p.history);
+                let read = || std::fs::read_to_string(&file).unwrap_or_default();
+                let had = take_along(&p, Some(&log), &[], None).unwrap();
+                add_note(&p.handoff, had.note.as_deref()).unwrap();
+                assert_eq!(last_read(&p, Some(&log), &had, None).unwrap(), None);
+                assert_eq!(had.came.is_some(), !first.is_empty());
+                more(&log, "and in time for noon");
+                let got = last_read(&p, Some(&log), &had, None).unwrap().unwrap();
+                assert_eq!(got.came.as_deref(), file.to_str());
+                assert!(read().contains("> and in time for noon\n"));
+                assert_eq!(read().contains("use the blue one"), !first.is_empty());
+                let handoff = std::fs::read_to_string(h.path()).unwrap();
+                assert_eq!(handoff.contains(file.to_str().unwrap()), prompt.is_some());
+                assert_eq!(
+                    handoff.matches(NOTE_START).count(),
+                    usize::from(prompt.is_some())
+                );
+                let was = read();
+                assert!(last_read(&p, None, &got, None).is_err());
+                assert_eq!(read(), was);
+                std::fs::remove_file(&file).unwrap();
+            }
+        }
+    }
+
+    /// Files on what came in go after `AFTER_KEEP`, of every session; histories and newer
+    /// ones stay.
+    #[test]
+    fn self_clear_old_files_on_what_came_in_go() {
+        let root = tempfile::tempdir().unwrap();
+        let day = Duration::from_secs(24 * 3600);
+        let now = std::time::SystemTime::now();
+        let make = |name: &str, age: Duration| {
+            let path = root.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&path).unwrap();
+            f.set_modified(now - age).unwrap();
+            path
+        };
+        let old = make("cx-1/1-t.after.md", 8 * day);
+        let kept = [
+            make("cx-1/2-t.after.md", 6 * day),
+            make("cx-1/1-t.txt", 90 * day),
+            make(".gitignore", 90 * day),
+        ];
+        drop_old(root.path(), AFTER_KEEP);
+        assert!(!old.exists() && kept.iter().all(|p| p.exists()));
+    }
+
     /// What came in goes into the private file, whatever prompt follows, and none of it into
     /// the handoff: there a slash command gets one line naming the file and the old log.
     #[test]
@@ -2084,10 +2252,16 @@ mod tests {
         take_along(&p, None, &seen, None).unwrap();
         let lost = std::fs::read_to_string(&file).unwrap();
         assert!(lost.contains("came in (a prompt), but") && lost.contains("conversation c1"));
-        let (_dir, log, p) = old_log(&[r#"{"type":"new-kind","text":"x"}"#]);
-        take_along(&p, Some(&log), &seen, None).unwrap();
-        let odd = std::fs::read_to_string(&file).unwrap();
-        assert!(odd.contains(&format!("({log})")) && odd.starts_with("# What came in"));
+        for (line, says) in [
+            (r#"{"type":"new-kind","n":1}"#, "came in (a prompt), but"),
+            (r#"{"type":"new-kind","text":"x"}"#, "not make out 1 entry"),
+        ] {
+            let (_dir, log, p) = old_log(&[line]);
+            take_along(&p, Some(&log), &seen, None).unwrap();
+            let odd = std::fs::read_to_string(&file).unwrap();
+            assert!(odd.contains(says) && odd.contains(&log), "{odd}");
+            assert!(odd.starts_with("# What came in"));
+        }
         // A file that cannot be written: an error, so nothing is cleared away from it.
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
@@ -2280,7 +2454,7 @@ mod tests {
         assert_eq!(left.len(), 1, "no temporary left behind");
         // The agent wrote more meanwhile; the clear did not happen: its text stays.
         std::fs::write(&h, format!("{text}late words\n")).unwrap();
-        take_note(path, &note, None).unwrap();
+        take_note(path, Some(&note), None).unwrap();
         assert_eq!(read(), format!("{orig}late words\n"));
         // A symlinked handoff: its target takes the note, the link stays a link.
         let link = dir.path().join("link.md");
@@ -2291,7 +2465,7 @@ mod tests {
             .file_type()
             .is_symlink());
         assert!(read().ends_with(&note));
-        take_note(link.to_str().unwrap(), &note, None).unwrap();
+        take_note(link.to_str().unwrap(), Some(&note), None).unwrap();
         // A handoff that is gone, or whose folder takes no new file: Failed, untouched.
         set("waiting");
         let missing = dir.path().join("gone.md");
@@ -2443,6 +2617,22 @@ mod tests {
         assert_eq!(read(), "# handoff\n");
         drop(back);
         assert_eq!(read(), "# handoff\n");
+        // An earlier cycle's note taken out for that is put back, and cx's own edit is not
+        // taken for the agent's.
+        set("waiting");
+        std::fs::write(&h, &kept).unwrap();
+        let back = NoteBack::new(path, &history);
+        let edited = back.edited();
+        back.begin("cx-1", "t1", None).unwrap();
+        assert!(!read().contains("an earlier cycle's"));
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::open(&h)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(back.edited(), edited);
+        drop(back);
+        assert_eq!(read(), kept);
         // A note that is not this waiter's (the agent rewrote it) stays.
         set("waiting");
         std::fs::write(&h, &kept).unwrap();

@@ -117,7 +117,9 @@ while IFS= read -r line; do
   [ "$line" = /clear ] && [ -e "$HOME/drop-clear" ] && { mv "$HOME/drop-clear" "$HOME/dropped"; echo DROPPED; box; rec idle; continue; }
   case "$line" in /clear|/compact*) ;; /*) cmd "$line";; *) prompt "$line";; esac
   case "$line" in
-    /clear) newsid; cmd /clear; echo "(no content)";;
+    /clear) # A turn that began right before it ran first: only in the old log.
+       [ -e "$HOME/at-clear" ] && { rm "$HOME/at-clear"; prompt "and in time for noon"; said "By noon, then."; }
+       newsid; cmd /clear; echo "(no content)";;
     "/goal "*) echo "GOAL-SET: ${line#/goal }";;
     # Its turn ends with a background subagent running (`cx clear ID` meets it so).
     "bgwait "*) tool t9 Agent; result t9 "Async agent launched"; said "LAUNCHED"
@@ -988,7 +990,12 @@ def self_clear(cid, lost_only=False):
         (home / 'drop-clear').touch()
         res, text = run()
         check('a dropped /clear: waits again', until(lambda: '/clear did nothing' in events(), 90), events())
+        # What came in while /clear was on its way: nothing before it, so no file till then.
+        (home / 'at-clear').touch()
         cleared('a dropped /clear', base + 1, read, res, before)
+        check('what came in while /clear was on its way is in the file, and the prompt names it',
+              '> and in time for noon\n' in section() and f'Then read {came()} the same way' in typed()
+              and 'more was logged before /clear' in events(), section() + typed()[-900:] + events())
 
     cx('send', cid, 'before HIST-MARK')
     cx('wait', cid, '--timeout', '20')
@@ -1047,7 +1054,7 @@ def self_clear(cid, lost_only=False):
         lambda: 'GOT: sent by another' in log(), 10), r.stdout + r.stderr)
     carried('a prompt after the request', base, read, res, before, 'GOT: wait, also check X',
             [' The user\n\n> wait, also check X\n', ' The user\n\n> the box password is sunflower\n',
-             ' Sent through cx\n\n> sent by another session\n', 'private and unfiltered'])
+             ' Sent through cx\n\n> sent by another session\n', 'never copy a password or key'])
     kept = [str(f.relative_to(home)) for f in (home / '.local/state/cx').rglob('*')
             if f.is_file() and b'sunflower' in f.read_bytes()]
     check('the password is only beside the pane\'s history',

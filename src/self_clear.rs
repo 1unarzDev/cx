@@ -464,7 +464,7 @@ pub fn start(handoff: &str, prompt: Option<&str>) -> Result<()> {
             "note": "end your turn now. Once it is over, this session is cleared and the new \
                      conversation reads the handoff. If someone writes to you, or a background \
                      task or subagent reports, first, the clear waits until that turn is over \
-                     and the new conversation is given what came in to read too, whole; you may \
+                     and the new conversation is given what came in to read too; you may \
                      still correct the handoff in place, it is read only then, but never copy \
                      a password or key into it. \
                      `cx clear --self --status` says where it is",

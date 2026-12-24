@@ -32,7 +32,7 @@ const UNREAD: usize = 10;
 pub(super) const WAITED: u64 = 30 * 60;
 /// How long after cx's last key a dialog's answer can show in the log (assumed: 15 s).
 const ANSWERED: u64 = 15;
-/// Clocks: the log's time is cut to the second, cx's is taken after the keys went in.
+/// Clocks: both times are cut to the second, and the clock may be set between them.
 const SLACK: u64 = 2;
 
 /// Where a file's text comes from and goes to.
@@ -344,7 +344,9 @@ pub(super) fn file(later: &[Later], src: &Source, cut_off: bool) -> Option<Strin
     }
     if items.iter().any(|i| i.head.contains(" by a hook (")) {
         out += "\n\nNobody typed there what a hook showed, but it can carry the user's words \
-                (their answer on a web page, say).";
+                (their answer on a web page, say). What it told that conversation about itself \
+                (its context size, an order to hand off or clear) ended with it and is not \
+                about you.";
     }
     if list.contains("BYTE ")
         || !(unread.is_empty() && dropped.is_empty() && dropped_given.is_empty())
@@ -579,6 +581,13 @@ mod tests {
         assert!(got.contains("it can carry the user's words"));
         assert!(got.contains("> Load the skill x") && !got.contains("end\n"));
         assert!(got.contains("BYTE 401.)"));
+        // What it said of the old conversation itself is not taken for the new one's.
+        let got = shown(vec![
+            hook("Context is past 180k: hand off now.", false),
+            hook("Board answer: the blue one", false),
+        ]);
+        assert!(got.contains("(its context size, an order to hand off or clear) ended with it"));
+        assert!(got.contains("> Context is past 180k") && got.contains("> Board answer: the blue"));
         assert!(!shown(vec![person("go on")]).contains("a hook"));
         // A flood of them does not push a report out, and the reverse.
         let mut flood: Vec<Said> = (0..60)

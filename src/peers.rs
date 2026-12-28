@@ -17,6 +17,11 @@ fn identity(info: &serde_json::Value) -> Result<String> {
     Ok(format!("{machine}:{account}"))
 }
 
+/// This device's own identity, as the others list it.
+pub(crate) fn own_identity() -> Result<String> {
+    identity(&crate::info()?)
+}
+
 fn validate(peer: &Device) -> Result<()> {
     let target = peer
         .target
@@ -33,12 +38,11 @@ fn validate(peer: &Device) -> Result<()> {
             && account == peer.account,
         "invalid peer endpoint/account"
     );
-    for value in [&peer.id, &peer.name, &peer.host, &peer.account] {
-        anyhow::ensure!(
-            !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control),
-            "invalid peer identity"
-        );
-    }
+    store::plain_identity(peer).context("invalid peer identity")?;
+    anyhow::ensure!(
+        !peer.name.is_empty() && peer.name.len() <= 256 && !peer.name.chars().any(char::is_control),
+        "invalid peer name"
+    );
     anyhow::ensure!(peer.id != "local", "remote peer requires stable identity");
     Ok(())
 }

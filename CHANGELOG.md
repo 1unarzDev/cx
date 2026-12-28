@@ -2,6 +2,13 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## Unreleased
+
+### Fixes
+- **A device can no longer take another one's place on your list.** cx knows a device by the machine id and account it reports, so one that reported those of your laptop got its entry, and `cx add --one-way` then took the laptop's own keys off your other core devices. Now an entry changes hands only at the address it had, or for a device that shows the SSH host key cx or your `known_hosts` has for the old one. Two devices from copies of one disk are told apart, and `cx add` says what to do.
+- **`cx add` takes only plain account names, host names and machine ids from a device**: letters, digits, `.`, `_` and `-`. They end up in SSH commands and files.
+- Accounts with a dot, such as `first.last`, get cx's keys too.
+
 ## v0.8.41
 
 ### Features

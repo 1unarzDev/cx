@@ -30,7 +30,8 @@ if command == 'uname -sm; id -un':
         sys.stderr.write('fixture@example.test: \\x1b[31mPermission denied (publickey).\\n')
         sys.exit(255)
     sys.exit(0)
-sys.exit(subprocess.call(['/bin/sh','-c',command]))
+# (Another account: a device that says it is this one itself is not added.)
+sys.exit(subprocess.call(['/bin/sh','-c',command], env=dict(os.environ, USER='fixture')))
 '''); ssh.chmod(0o700)
         local = home/'.local'
         if scenario in SAFE:

@@ -1201,14 +1201,7 @@ fn key_alias(target: &str, known: &crate::store::Addresses) -> String {
     known
         .alias
         .clone()
-        .or_else(|| {
-            let (host, port) = ssh_config(target)?;
-            Some(if port == "22" {
-                host
-            } else {
-                format!("[{host}]:{port}")
-            })
-        })
+        .or_else(|| key_name(target))
         .unwrap_or(own)
 }
 
@@ -1433,6 +1426,81 @@ fn ssh_config(name: &str) -> Option<(String, String)> {
         field("hostname ")?,
         field("port ").unwrap_or_else(|| "22".into()),
     ))
+}
+
+/// Whether the device at `target` shows the host key kept for `known`, another way to a device
+/// (or what may be another device). What a device says of itself proves nothing.
+pub(crate) fn shows_key_of(target: &str, known: &str) -> bool {
+    let Ok(route) = crate::store::ssh_mode(target, crate::store::SshMode::Direct) else {
+        return false;
+    };
+    let mut c = Command::new("ssh");
+    // First on the command line, so these win.
+    match crate::peer_ssh::options(known) {
+        Ok(Some((_, trust))) => {
+            let trust = trust.display().to_string();
+            let trust = trust.replace('\\', "\\\\").replace('"', "\\\"");
+            let host = known.rsplit_once('@').map_or(known, |(_, h)| h);
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            c.arg("-o").arg(format!("HostKeyAlias={host}"));
+            c.arg("-o").arg(format!("UserKnownHostsFile=\"{trust}\""));
+            c.args(["-o", "GlobalKnownHostsFile=/dev/null"]);
+            c.args(["-o", "HostKeyAlgorithms=ssh-ed25519"]);
+        }
+        Ok(None) => {
+            let alias = key_alias(known, &crate::store::addresses(known));
+            c.arg("-o").arg(format!("HostKeyAlias={alias}"));
+            if !matches!(crate::peer_ssh::options(target), Ok(None)) {
+                // (Its own pin would name another file.)
+                c.args(["-o", "UserKnownHostsFile=~/.ssh/known_hosts"]);
+            }
+        }
+        Err(_) => return false,
+    }
+    c.args(["-o", "StrictHostKeyChecking=yes", "-o", "CheckHostIP=no"]);
+    c.args(["-o", "LogLevel=FATAL"]);
+    c.args(route.get_args()).arg("exit 0").stdin(Stdio::null());
+    use std::os::unix::process::CommandExt;
+    c.process_group(0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = c.spawn() else {
+        return false;
+    };
+    let stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut said = Vec::new();
+        if let Some(from) = stderr {
+            let _ = from.take(64 * 1024).read_to_end(&mut said);
+        }
+        String::from_utf8_lossy(&said).into_owned()
+    });
+    let pid = child.id() as i32;
+    let ended = wait_bounded(&mut child, std::time::Duration::from_secs(12));
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+    let said = reader.join().unwrap_or_default();
+    ended == Some(true) || (ended.is_some() && refused_login(&said))
+}
+/// Whether ssh ended because the login was refused, which comes after the host key was checked.
+/// Only its own first line counts (with LogLevel=FATAL): a device can put words of its own into
+/// the others, and could so claim a key it does not have.
+pub(crate) fn refused_login(said: &str) -> bool {
+    said.lines().next().is_some_and(|line| {
+        line.split_once(": ").is_some_and(|(who, why)| {
+            who.contains('@')
+                && !who.contains(char::is_whitespace)
+                && why.starts_with("Permission denied (")
+        })
+    })
+}
+/// The name a target's key is under in the user's known_hosts.
+fn key_name(target: &str) -> Option<String> {
+    let (host, port) = ssh_config(target)?;
+    Some(if port == "22" {
+        host
+    } else {
+        format!("[{host}]:{port}")
+    })
 }
 
 /// One BatchMode probe of `target` at `address`, its key checked as `alias`'s.
@@ -2251,6 +2319,23 @@ fn run_bounded_update_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_sshs_own_refusal_proves_the_host_key() {
+        assert!(refused_login(
+            "robot@10.0.0.5: Permission denied (publickey,password).\r\n"
+        ));
+        // Before its key is checked, a device can already have ssh print words of its choice.
+        let line = "robot@10.0.0.5: Permission denied (publickey).\r\n";
+        for before in [
+            "Unable to negotiate with 10.0.0.5 port 22: no matching host key type found. Their offer: x\n",
+            "Received disconnect from 10.0.0.5 port 22:2: x\n",
+            "kex_exchange_identification: ",
+        ] {
+            assert!(!refused_login(&format!("{before}{line}")), "{before:?}");
+        }
+        assert!(!refused_login("Host key verification failed.\r\n"));
+        assert!(!refused_login(""));
+    }
 
     #[test]
     fn a_route_search_is_shared_by_every_process_through_the_store() {

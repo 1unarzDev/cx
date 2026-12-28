@@ -269,6 +269,45 @@ static ADDRESSES: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None)
 const ADDRESS_FILE: &str = "addresses.json";
 /// A host name or IP literal (or a `[host]:port` key alias) fit for an `-o` value: no
 /// spaces, quotes, `%` or `@`.
+/// A plain account name. A device reports its own, and it ends up in SSH endpoints and in
+/// files ssh reads: anything else is refused where it comes in.
+pub fn valid_account(s: &str) -> bool {
+    s.len() <= 64
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+/// What a device says of itself, before any of it is kept: a plain account, host name and id.
+pub fn plain_identity(d: &Device) -> Result<()> {
+    let plain = |s: &str, more: &[u8]| {
+        s.len() <= 253
+            && s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || more.contains(&b))
+    };
+    let shown = |s: &str| {
+        s.chars()
+            .take(80)
+            .flat_map(char::escape_default)
+            .collect::<String>()
+    };
+    anyhow::ensure!(
+        valid_account(&d.account),
+        "its account name is not a plain one: {}",
+        shown(&d.account)
+    );
+    anyhow::ensure!(
+        plain(&d.host, b"._-"),
+        "its host name is not a plain one: {}",
+        shown(&d.host)
+    );
+    anyhow::ensure!(
+        plain(&d.id, b"._-:"),
+        "its machine id is not a plain one: {}",
+        shown(&d.id)
+    );
+    Ok(())
+}
 pub fn valid_address(s: &str) -> bool {
     !s.is_empty()
         && s.len() < 254

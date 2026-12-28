@@ -348,14 +348,7 @@ fn endpoint(target: &str) -> Result<(&str, &str)> {
     let (account, host) = target
         .split_once('@')
         .context("pairing requires account@hostname")?;
-    anyhow::ensure!(
-        !account.is_empty()
-            && !account.starts_with('-')
-            && account
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
-        "invalid SSH account"
-    );
+    anyhow::ensure!(crate::store::valid_account(account), "invalid SSH account");
     if host.starts_with('[') && host.ends_with(']') {
         host[1..host.len() - 1]
             .parse::<std::net::Ipv6Addr>()
@@ -795,6 +788,7 @@ mod tests {
         assert!(public_key("ssh-ed25519 AAAA").is_err());
         assert!(public_key(&format!("{}\n{}", key(1), key(2))).is_err());
         assert!(endpoint("alice@[2001:db8::1]").is_ok());
+        assert!(endpoint("first.last@robot.example").is_ok());
         for target in [
             "alias",
             "alice@-option",

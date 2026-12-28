@@ -60,6 +60,12 @@ if '-G' in args:
     raise AssertionError('unknown fixture resolver target')
 assert 'ForwardAgent=no' in args,'credentials must never be forwarded'
 if args[-1]!='exec ~/.local/bin/cx helper':
+    asked=[a.split('=',1)[1] for a in args if a.startswith('HostKeyAlias=')]
+    if args[-1]=='exit 0' and 'LogLevel=FATAL' in args and asked:
+        # Whether it shows the host key kept for another address: each device here has its own.
+        hosts=lambda n:[h.split('@')[-1] for h in names(n)]
+        same=any(args[-2] in names(n) and asked[0] in hosts(n) for n in peers)
+        sys.stderr.write('' if same else 'Host key verification failed.\r\n');sys.exit(0 if same else 255)
     # `cx add` installs: the platform check, the enrollment script, the tmux check. The shared
     # connection it starts (-N) is refused, so every step comes here by itself.
     if '-N' in args or args[-1] in ('exit 0','true') or '-O' in args:sys.exit(255)
@@ -118,6 +124,8 @@ try:
                 assert time.monotonic()<deadline,'reverse-probe barrier timed out'
                 time.sleep(.01)
         write(child.stdin,request);response=read(child.stdout)
+        if endpoint=='robot' and request['op']['op']=='info' and (root/'says.json').exists():
+            response['result'].update(json.loads((root/'says.json').read_text()))
         if request['op']['op']=='peer_enroll' and response.get('error'):
             with (root/'errors.jsonl').open('a') as log:
                 log.write(json.dumps(dict(target=endpoint,error=response['error']))+'\n')
@@ -542,6 +550,31 @@ with tempfile.TemporaryDirectory(prefix="cx-one-way-", dir=CACHE, ignore_cleanup
     fixture.sync()
     untouched()
 
+    # What a device says of itself proves nothing: a robot that says it is a core device takes
+    # neither its record nor its keys, and an account that is no plain name is not taken at all.
+    def kept():
+        files = [fixture.state("ironbridge") / f for f in ("devices.json", "device-policies.json")]
+        return [f.read_text() for f in files], [fixture.authorized(n) for n in ("ironbridge", "thistledown")]
+
+    before = kept()
+    for says, why in ((dict(account="carol"), "SSH host key"), (dict(account="tester"), "this device itself"),
+                      (dict(account="robot\nMatch all\n ProxyCommand touch owned"), "account name"),
+                      (dict(host="a b"), "host name"), (dict(machine_id="x\ny"), "machine id")):
+        (fixture.root / "says.json").write_text(json.dumps(says))
+        for posture in (["--one-way"], []) if "account" in says else ([],):
+            refused = subprocess.run([BINARY, "add", *posture, "robot@robot.example"], env=fixture.env(), umask=0o022,
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            assert refused.returncode != 0 and why in refused.stderr, (says, refused.stdout, refused.stderr)
+            assert kept() == before, (says, "a refused device changed something")
+    (fixture.root / "says.json").unlink()
+    # The robot itself, at another address: it shows the key kept for it, and its record moves.
+    moved = fixture.add("robot@robot.local")
+    assert "one-way" in moved, moved
+    listed = [d for d in fixture.read("ironbridge", "devices.json") if d["id"] == robot]
+    assert [d["target"] for d in listed] == ["robot@robot.local"], listed
+    fixture.sync()
+    untouched()
+
     # A core device added again as one-way loses the keys cx installed for it, here and on the
     # other core devices; keys of others and the user's own lines stay.
     concerto = fixture.key("concerto")
@@ -625,7 +658,7 @@ with tempfile.TemporaryDirectory(prefix="cx-given-") as temporary:
     fixture.security_invariants()
 
 print(json.dumps(dict(result="PASS", real_helpers=True, one_way_add_beside_running_syncs=True,
-                      one_way_takes_core_keys_back=True, pending_and_busy_in_words=True,
+                      one_way_takes_core_keys_back=True, impostor_takes_no_record_or_key=True, pending_and_busy_in_words=True,
                       mesh_addresses_exported_at_home=True, stored_mesh_address_kept=True, three_core_devices=True, one_way_core_edge=True,
                       normal_ui_startup_bootstraps=True, stored_gateway_route_not_exported=True,
                       stale_core_alias_adopts_verified_portable_endpoint=True,

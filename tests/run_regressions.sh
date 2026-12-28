@@ -151,6 +151,7 @@ SSH=(
     "access_routes_cli|sshd|BIN"
     "peer_pairing_cli|sshd|BIN"
     "peer_mesh_cli|sshd hostids|BIN"
+    "device_identity|sshd userns|BIN"
     "peer_managed_ssh|sshd hostids|BIN"
     "mesh_ssh_overlay|sshd hostids|BIN"
     "edge_policy_ssh|sshd hostids|BIN"

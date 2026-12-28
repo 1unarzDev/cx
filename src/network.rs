@@ -16,6 +16,18 @@ use std::{
 const OUTPUT_LIMIT: usize = 256 * 1024;
 /// Execute an allowlisted observation with a strict wall clock and output bound.
 pub(crate) fn bounded_command(program: &str, args: &[&str]) -> Result<String> {
+    let (success, text) = bounded_output(program, args, Duration::from_secs(2))?;
+    if !success {
+        bail!("observation unavailable");
+    }
+    Ok(text)
+}
+/// The same with a wall clock of the caller's: whether it succeeded, and what it printed.
+pub(crate) fn bounded_output(
+    program: &str,
+    args: &[&str],
+    limit: Duration,
+) -> Result<(bool, String)> {
     // RHEL-family installations place ip outside ordinary users' PATH.
     let executable = if program == "ip" {
         ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip"]
@@ -41,7 +53,7 @@ pub(crate) fn bounded_command(program: &str, args: &[&str]) -> Result<String> {
             .read_to_end(&mut bytes);
         let _ = tx.send((result, bytes));
     });
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + limit;
     let outcome = loop {
         if let Some(status) = child.try_wait()? {
             break Ok(status);
@@ -59,10 +71,7 @@ pub(crate) fn bounded_command(program: &str, args: &[&str]) -> Result<String> {
     if bytes.len() > OUTPUT_LIMIT {
         bail!("observation exceeded output limit");
     }
-    if !status.success() {
-        bail!("observation unavailable");
-    }
-    Ok(String::from_utf8(bytes)?)
+    Ok((status.success(), String::from_utf8(bytes)?))
 }
 fn observation(program: &str, args: &[&str]) -> Value {
     match bounded_command(program, args) {

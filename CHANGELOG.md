@@ -5,8 +5,10 @@ Each stable release describes user-visible changes here before tagging. GitHub r
 ## Unreleased
 
 ### Fixes
-- **A device can no longer take another one's place on your list.** cx knows a device by the machine id and account it reports, so one that reported those of your laptop got its entry, and `cx add --one-way` then took the laptop's own keys off your other core devices. Now an entry changes hands only at the address it had, or for a device that shows the SSH host key cx or your `known_hosts` has for the old one. Two devices from copies of one disk are told apart, and `cx add` says what to do.
-- **`cx add` takes only plain account names, host names and machine ids from a device**: letters, digits, `.`, `_` and `-`. They end up in SSH commands and files.
+- **A device can no longer take another one's place on your list by what it says about itself.** cx knows a device by the machine id and account it reports, so one that reported those of your laptop got the laptop's entry, and `cx add --one-way` then took the laptop's own keys off your other core devices. Now an entry moves to another address only when every SSH host key kept for the new address, by cx or in your `known_hosts`, is one kept for the old. Otherwise nothing changes and `cx add` says what to do: remove the old entry first if it is that device. You need that too for a device that has no host key kept at one of the two addresses, and where your SSH config sets `StrictHostKeyChecking no`.
+- **`cx add --one-way` leaves a core device alone when it meets it at a new address.** A robot can pass your login on to one of your own devices. When an entry does move, `cx add` names the old address and the new one.
+- **A second device at an address that is on your list already is refused**, instead of being mixed up with the first. A device set up anew at its old address keeps its entry when its host name and account are the same.
+- **`cx add` takes only plain account names, host names and machine ids from a device**: letters, digits, `.`, `_` and `-`. They end up in SSH commands and files. So accounts such as `DOM\user` or `user@realm` can't be added any more, nor added again; devices you already have with one stay on the list.
 - Accounts with a dot, such as `first.last`, get cx's keys too.
 
 ## v0.8.41

@@ -7,6 +7,7 @@ no network, installed helper, personal trust or configuration is touched.
 Also: `cx add` one-way and core beside running syncs, what it says is still pending, and
 the addresses other devices are given while an SSH config picks NAME.local at home.
 """
+import base64
 import concurrent.futures
 import fcntl
 import json
@@ -55,17 +56,13 @@ if '-G' in args and os.environ['CX_MESH_SSH_CONFIG']:
 if '-G' in args:
     target=args[-1]
     for name,(account,host) in peers.items():
-        if target in (name,account+'@'+host):
-            print('hostname '+host+'\nuser '+account+'\nport 22');sys.exit(0)
+        if target in names(name):
+            host=host if target==name else target.split('@')[1]
+            print('hostname '+host+'\nuser '+account+'\nport 22\nstricthostkeychecking ask')
+            print('userknownhostsfile '+str(root/'trust')+'\nglobalknownhostsfile /dev/null');sys.exit(0)
     raise AssertionError('unknown fixture resolver target')
 assert 'ForwardAgent=no' in args,'credentials must never be forwarded'
 if args[-1]!='exec ~/.local/bin/cx helper':
-    asked=[a.split('=',1)[1] for a in args if a.startswith('HostKeyAlias=')]
-    if args[-1]=='exit 0' and 'LogLevel=FATAL' in args and asked:
-        # Whether it shows the host key kept for another address: each device here has its own.
-        hosts=lambda n:[h.split('@')[-1] for h in names(n)]
-        same=any(args[-2] in names(n) and asked[0] in hosts(n) for n in peers)
-        sys.stderr.write('' if same else 'Host key verification failed.\r\n');sys.exit(0 if same else 255)
     # `cx add` installs: the platform check, the enrollment script, the tmux check. The shared
     # connection it starts (-N) is refused, so every step comes here by itself.
     if '-N' in args or args[-1] in ('exit 0','true') or '-O' in args:sys.exit(255)
@@ -158,6 +155,11 @@ class Fixture:
         wrapper = tools / "ssh"
         wrapper.write_text(SSH_WRAPPER)
         wrapper.chmod(0o700)
+        # What ssh keeps after a login: each device has a host key of its own.
+        with (root / "trust").open("w") as trust:
+            for i, (name, (_, host)) in enumerate(PEERS.items(), 1):
+                blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes([i]) * 32
+                trust.write(f"{name},{host},{name}.local ssh-ed25519 {base64.b64encode(blob).decode()}\n")
         for endpoint in PEERS:
             (root / endpoint / "home/.ssh").mkdir(parents=True)
             (root / endpoint / "home/.ssh/config").write_text("# untouched fixture config\n")
@@ -557,7 +559,7 @@ with tempfile.TemporaryDirectory(prefix="cx-one-way-", dir=CACHE, ignore_cleanup
         return [f.read_text() for f in files], [fixture.authorized(n) for n in ("ironbridge", "thistledown")]
 
     before = kept()
-    for says, why in ((dict(account="carol"), "SSH host key"), (dict(account="tester"), "this device itself"),
+    for says, why in ((dict(account="carol"), "SSH host keys"), (dict(account="tester"), "this device itself"),
                       (dict(account="robot\nMatch all\n ProxyCommand touch owned"), "account name"),
                       (dict(host="a b"), "host name"), (dict(machine_id="x\ny"), "machine id")):
         (fixture.root / "says.json").write_text(json.dumps(says))
@@ -567,7 +569,7 @@ with tempfile.TemporaryDirectory(prefix="cx-one-way-", dir=CACHE, ignore_cleanup
             assert refused.returncode != 0 and why in refused.stderr, (says, refused.stdout, refused.stderr)
             assert kept() == before, (says, "a refused device changed something")
     (fixture.root / "says.json").unlink()
-    # The robot itself, at another address: it shows the key kept for it, and its record moves.
+    # The robot itself, at another address: its host key is the one kept for it, and its record moves.
     moved = fixture.add("robot@robot.local")
     assert "one-way" in moved, moved
     listed = [d for d in fixture.read("ironbridge", "devices.json") if d["id"] == robot]

@@ -267,8 +267,6 @@ type AddressBook = std::collections::BTreeMap<String, Addresses>;
 type Cached = (PathBuf, Option<std::time::SystemTime>, AddressBook);
 static ADDRESSES: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None);
 const ADDRESS_FILE: &str = "addresses.json";
-/// A host name or IP literal (or a `[host]:port` key alias) fit for an `-o` value: no
-/// spaces, quotes, `%` or `@`.
 /// A plain account name. A device reports its own, and it ends up in SSH endpoints and in
 /// files ssh reads: anything else is refused where it comes in.
 pub fn valid_account(s: &str) -> bool {
@@ -308,6 +306,8 @@ pub fn plain_identity(d: &Device) -> Result<()> {
     );
     Ok(())
 }
+/// A host name or IP literal (or a `[host]:port` key alias) fit for an `-o` value: no
+/// spaces, quotes, `%` or `@`.
 pub fn valid_address(s: &str) -> bool {
     !s.is_empty()
         && s.len() < 254

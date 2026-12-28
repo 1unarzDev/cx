@@ -54,6 +54,7 @@ The `clap` command tree (`enum Cmd`), `run` (which dispatches subcommands, and w
 ### Devices, trust and network
 
 - `src/peers.rs`, `src/peer_ssh.rs`: enrollment between devices over existing SSH routes, and the dedicated per-device SSH identity and pinned host keys for core peers. `peers::sync` pairs the core devices; `CoreNode::offered` picks the address each gets of another (a mesh one over one that works only at home), and `peers::withdraw` takes the keys of a device made one-way back.
+- `src/host_keys.rs`: whether two addresses are one device, by the SSH host keys kept for them (`kept`, `same_device`). `cx add` asks it before an entry moves to another address.
 - `src/edges.rs`, `src/access.rs`: per-link, per-direction access policy (`edges.json`, `cx edge`) and the guard that `transport` checks before opening SSH.
 - `src/network.rs`, `src/sharing_lan.rs`, `src/metrics.rs`: read-only network observation, LAN sharing plans, and host vitals.
 - `src/mesh/`: `cx mesh` backends. `mod.rs` runs the standalone `mesh/mesh.py` util and the `mesh/worker/` scripts from copies embedded in the binary; `ssh_overlay.rs`, `cloudflare.rs` and `tailscale.rs` are the backends; `ranges.rs` checks address ranges against local LANs; `code.rs` makes pair codes.
@@ -80,6 +81,7 @@ The `clap` command tree (`enum Cmd`), `run` (which dispatches subcommands, and w
 - One protocol version (`version: 1`). New fields are optional with serde defaults, and new behaviour is gated by capability strings, so an old helper refuses an unknown operation explicitly instead of doing something weaker.
 - The local device and a remote device go through the same `dispatch`, so a handler cannot tell which one called it and must not depend on it.
 - Identity is observed, never guessed: a session is its tmux server, session, pane and process start time; a container is its engine, start time, user, full ID and folder. Names, folders and recency never select one.
+- What a device says of itself (machine id, host name, account) proves nothing, and neither does a second login that asks it for another device's key, since it can pass that login on. A device on the list is told by the host key kept for the address cx logged in to (`src/host_keys.rs`).
 - Reads may retry after a disconnect; mutations never replay.
 - Previews and discovery are bounded and inert: they read with size and time limits and never execute what they read.
 - Private keys never leave the device that generated them, and cx never edits the user's SSH config or known_hosts.

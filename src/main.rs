@@ -8,6 +8,7 @@ mod edges;
 mod files;
 mod follow;
 mod history;
+mod host_keys;
 mod markdown_links;
 mod markdown_math;
 mod markdown_tables;
@@ -1816,7 +1817,13 @@ fn enroll_target(target: &str, _minimal: bool, one_way: bool) -> Result<Enrolled
     d.status = "reachable".into();
     d.observed_at = transport::now();
     let asked = one_way;
-    let (one_way, before) = record_enrolled(&d, one_way, shown_key(&d)?.as_deref())?;
+    let recorded = record_enrolled(&d, one_way, same_as(&d)?.as_deref())?;
+    let (one_way, before) = (recorded.one_way, recorded.was_core);
+    if let Some(old) = &recorded.moved_from {
+        notes.push(format!(
+            "it was at {old} on your list, and is at {target} now"
+        ));
+    }
     let cli = !auth::active();
     if cli {
         println!("Added {} · {}@{} · {}", d.name, d.account, d.host, {
@@ -1888,44 +1895,70 @@ fn record_of(devices: &[Device], d: &Device) -> Option<usize> {
         .or_else(|| find(&named))
 }
 /// A device added at another address than the record it would replace has to be that device:
-/// the target of the record whose SSH host key it showed, if it showed one.
-fn shown_key(d: &Device) -> Result<Option<String>> {
+/// the target of the record, if the host keys kept for the two addresses say so.
+fn same_as(d: &Device) -> Result<Option<String>> {
     let devices = store::devices()?;
     let old = record_of(&devices, d).and_then(|i| devices[i].target.clone());
     let new = d.target.as_deref().context("an SSH target is needed")?;
-    Ok(old.filter(|old| old != new && transport::shows_key_of(new, old)))
+    Ok(match old.filter(|old| old != new) {
+        Some(old) if host_keys::same_device(new, &old)? => Some(old),
+        _ => None,
+    })
+}
+/// What `record_enrolled` did.
+#[derive(Debug, Default)]
+struct Recorded {
+    one_way: bool,
+    /// The record it replaced, when that one was core.
+    was_core: Option<Device>,
+    /// The address of the record it replaced, when that was another one.
+    moved_from: Option<String>,
 }
 /// Save an enrolled device with its posture: one-way when asked, or when it already was
 /// (also under an id from before a reinstall), else core. A one-way posture is written before
 /// the device is listed, and both under the inventory lock, so no other cx process, such as
-/// a core sync, ever sees a new device as core. Returns whether it is one-way, and the
-/// record it replaced when that one was core.
+/// a core sync, ever sees a new device as core.
 ///
 /// Its id, host name and account are only what the device says. So a record changes hands only
-/// at the address it had, where the login just checked the host key, or when the device showed
-/// the key kept for the record at `shown` (`shown_key`).
-fn record_enrolled(
-    d: &Device,
-    one_way: bool,
-    shown: Option<&str>,
-) -> Result<(bool, Option<Device>)> {
+/// at the address it had, where the login just checked the host key, or from the address
+/// `same` (`same_as`). A core device is made one-way only at the address it had: a robot can
+/// pass every login on to one, and the user means the robot.
+fn record_enrolled(d: &Device, one_way: bool, same: Option<&str>) -> Result<Recorded> {
     let _guard = store::device_guard()?;
     let mut ds = store::devices()?;
+    let target = d.target.as_deref().context("an SSH target is needed")?;
+    let shown = |o: &Device| files::display(&o.name);
     let at = match record_of(&ds, d) {
-        Some(i) if ds[i].target == d.target || ds[i].target.as_deref() == shown => Some(i),
+        Some(i) if ds[i].target == d.target || ds[i].target.as_deref() == same => Some(i),
         Some(i) if ds[i].id == d.id => bail!(
-            "{} says it is {}, which you have at {}, but it does not show that one's SSH host key. Nothing is changed. If it is {1} with a new key, remove the old one first (cx device remove {1}) and add it again; if it is another device, a copy of the same disk say, give it its own /etc/machine-id",
-            d.target.as_deref().unwrap_or_default(),
-            files::display(&ds[i].name),
+            "{target} says it is {}, which you have at {}, but the SSH host keys kept for the two addresses do not show that. Nothing is changed. If it is {0}, remove the old one first (cx device remove {0}) and add it again; if it is another device, a copy of the same disk say, give it its own /etc/machine-id",
+            shown(&ds[i]),
             ds[i].target.as_deref().unwrap_or_default(),
         ),
         // Another device with the same host name and account, as robots of one kind have.
         _ => None,
     };
+    let mut others = ds.iter().enumerate().filter(|(i, _)| Some(*i) != at);
+    if let Some((_, other)) = others.find(|(_, o)| o.target == d.target) {
+        bail!(
+            "{target} is {}'s address on your list, and the device there now is another one. Nothing is changed. cx tells your devices apart by their addresses, so give this one a name or address of its own, such as its mesh address. If {0} is gone or was set up anew, remove it first: cx device remove {0}",
+            shown(other),
+        );
+    }
     let before = match at {
         Some(i) => Some((ds[i].clone(), store::policy(&ds[i])?.access)),
         None => None,
     };
+    let old = before.as_ref().and_then(|(o, _)| o.target.clone());
+    let moved_from = old.filter(|old| old != target);
+    if let (true, Some(old), Some((core, store::AccessMode::Core))) =
+        (one_way, &moved_from, &before)
+    {
+        bail!(
+            "{target} leads to {}, a core device you have at {old}, so it is not made one-way. Nothing is changed. If you meant another device, what answers at {target} passes you on to {0}. If {0} is there now and is to be one-way, add it there without --one-way first, then with it",
+            shown(core),
+        );
+    }
     let one_way = one_way
         || before
             .as_ref()
@@ -1945,7 +1978,11 @@ fn record_enrolled(
         store::set_access(d, store::AccessMode::Core)?;
     }
     let core = before.filter(|(_, access)| *access == store::AccessMode::Core);
-    Ok((one_way, core.map(|(device, _)| device)))
+    Ok(Recorded {
+        one_way,
+        was_core: core.map(|(device, _)| device),
+        moved_from,
+    })
 }
 fn run() -> Result<()> {
     match Cli::parse().command {
@@ -2912,12 +2949,12 @@ mod enrollment_tests {
         };
         let access = |d: &Device| store::policy(d).unwrap().access;
         let robot = device("m1", "robot", "r");
-        let (one_way, before) = record_enrolled(&robot, true, None).unwrap();
-        assert!(one_way && before.is_none());
-        assert!(record_enrolled(&robot, false, None).unwrap().0);
+        let first = record_enrolled(&robot, true, None).unwrap();
+        assert!(first.one_way && first.was_core.is_none());
+        assert!(record_enrolled(&robot, false, None).unwrap().one_way);
         // A new machine id after a reinstall: the same host and account.
         let reinstalled = device("m2", "robot", "r");
-        assert!(record_enrolled(&reinstalled, false, None).unwrap().0);
+        assert!(record_enrolled(&reinstalled, false, None).unwrap().one_way);
         assert_eq!(access(&reinstalled), store::AccessMode::Directed);
         assert_eq!(
             store::devices().unwrap().len(),
@@ -2926,10 +2963,10 @@ mod enrollment_tests {
         );
         // Core stays the default; its record is handed back when it becomes one-way.
         let laptop = device("m3", "laptop", "u");
-        assert!(!record_enrolled(&laptop, false, None).unwrap().0);
+        assert!(!record_enrolled(&laptop, false, None).unwrap().one_way);
         assert_eq!(access(&laptop), store::AccessMode::Core);
-        let (one_way, before) = record_enrolled(&laptop, true, None).unwrap();
-        assert!(one_way && before.unwrap().id == laptop.id);
+        let now = record_enrolled(&laptop, true, None).unwrap();
+        assert!(now.one_way && now.was_core.unwrap().id == laptop.id);
         assert_eq!(access(&laptop), store::AccessMode::Directed);
         // A device with this one's host name and account is another device, not a replacement.
         let local = store::local_device();
@@ -2962,9 +2999,9 @@ mod enrollment_tests {
         let before = listed();
         // Another machine that says it is the laptop, by its id: nothing changes for the laptop.
         let claims = device("m1", "laptop", "u@robot.example");
-        for shown in [None, Some("u@other.example")] {
+        for same in [None, Some("u@other.example")] {
             for one_way in [true, false] {
-                let error = record_enrolled(&claims, one_way, shown).unwrap_err();
+                let error = record_enrolled(&claims, one_way, same).unwrap_err();
                 assert!(error.to_string().contains("host key"), "{error:#}");
                 assert_eq!(listed(), before);
                 assert_eq!(
@@ -2975,18 +3012,57 @@ mod enrollment_tests {
         }
         // By its host name and account only: another device, as two robots of one kind are.
         let twin = device("m2", "laptop", "u@robot.example");
-        let (_, replaced) = record_enrolled(&twin, true, None).unwrap();
-        assert!(replaced.is_none());
+        let added = record_enrolled(&twin, true, None).unwrap();
+        assert!(added.was_core.is_none() && added.moved_from.is_none());
         assert_eq!(listed().len(), 2);
         assert_eq!(
             store::policy(&laptop).unwrap().access,
             store::AccessMode::Core
         );
-        // The laptop itself, at another address, showed the key kept for it.
+        // At another address with the key kept for the laptop: the laptop, or a robot that passes
+        // every login on to it. The user who asks for one-way means a robot.
         let moved = device("m1", "laptop", "u@100.96.0.7");
-        record_enrolled(&moved, false, Some("u@laptop.example")).unwrap();
+        let before = listed();
+        let error = record_enrolled(&moved, true, Some("u@laptop.example")).unwrap_err();
+        assert!(error.to_string().contains("core device"), "{error:#}");
+        assert_eq!(listed(), before);
+        assert_eq!(
+            store::policy(&laptop).unwrap().access,
+            store::AccessMode::Core
+        );
+        let now = record_enrolled(&moved, false, Some("u@laptop.example")).unwrap();
+        assert_eq!(now.moved_from.as_deref(), Some("u@laptop.example"));
         assert!(listed().contains(&("m1:u".into(), "u@100.96.0.7".into())));
         assert_eq!(listed().len(), 2);
+    }
+    /// Two robots behind different routers can have one address. On one list they would be one
+    /// device: the second would get the first one's host key, ways and keys.
+    #[test]
+    fn a_second_device_at_an_address_on_the_list_is_refused() {
+        store::isolate_test_state();
+        let device = |id: &str, host: &str, target: &str| Device {
+            id: format!("{id}:u"),
+            name: host.into(),
+            target: Some(target.into()),
+            account: "u".into(),
+            host: host.into(),
+            status: "reachable".into(),
+            observed_at: 0,
+        };
+        let rover = device("m1", "rover", "u@192.168.8.5");
+        record_enrolled(&rover, true, None).unwrap();
+        for one_way in [true, false] {
+            let otter = device("m2", "otter", "u@192.168.8.5");
+            let error = record_enrolled(&otter, one_way, None).unwrap_err();
+            assert!(error.to_string().contains("rover's address"), "{error:#}");
+        }
+        // Nor by moving there.
+        record_enrolled(&device("m2", "otter", "u@192.168.8.6"), true, None).unwrap();
+        let moved = device("m2", "otter", "u@192.168.8.5");
+        assert!(record_enrolled(&moved, true, Some("u@192.168.8.6")).is_err());
+        let listed = store::devices().unwrap();
+        let targets: Vec<_> = listed.iter().filter_map(|d| d.target.as_deref()).collect();
+        assert_eq!(targets, ["u@192.168.8.5", "u@192.168.8.6"]);
     }
     #[test]
     fn what_a_device_says_of_itself_is_taken_only_when_plain() {

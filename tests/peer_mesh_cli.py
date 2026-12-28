@@ -506,7 +506,9 @@ with tempfile.TemporaryDirectory(prefix="cx-one-way-", dir=CACHE, ignore_cleanup
             assert name == "ironbridge" or all(d["id"] != robot for d in fixture.read(name, "devices.json"))
         fixture.security_invariants()
 
-    # Other cx processes sync without a pause while the robot is added.
+    # Other cx processes sync without a pause while the robot is added, and at no moment do the
+    # files they choose from show it as core. (The sync before keeps their rounds short.)
+    fixture.sync()
     running = True
 
     def syncing():
@@ -514,8 +516,13 @@ with tempfile.TemporaryDirectory(prefix="cx-one-way-", dir=CACHE, ignore_cleanup
             result = fixture.sync()
             assert result.returncode == 0, result.stderr
 
+    def watching():
+        while running:
+            policies = fixture.read("ironbridge", "device-policies.json")["devices"]
+            assert policies.get(robot, {}).get("access") != "core", "the robot was core for a moment"
+
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        loops = [pool.submit(syncing) for _ in range(3)]
+        loops = [pool.submit(syncing), pool.submit(syncing), pool.submit(watching)]
         try:
             shown = fixture.add("--one-way", "robot@robot.example")
             assert fixture.access("robot") == "directed"

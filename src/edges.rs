@@ -614,7 +614,7 @@ pub fn apply(plan: &Plan) -> Result<Applied> {
 }
 
 /// Take back what cx gave a device that is one-way from now on: every recorded direction
-/// from it becomes `none`, and its cx-managed key is removed here and on the core devices.
+/// from it to this device or a core one becomes `none`, and its cx-managed key there is removed.
 /// Nothing is contacted for a device cx never gave a key (`had_keys` false and no record).
 /// Returns each receiver's id and name with what its step did.
 pub fn withdraw(id: &str, had_keys: bool) -> Result<Vec<(String, String, Result<()>)>> {
@@ -624,7 +624,9 @@ pub fn withdraw(id: &str, had_keys: bool) -> Result<Vec<(String, String, Result<
         let now = snapshot.now;
         let mut changed = false;
         for e in snapshot.file.edges.iter_mut() {
-            if e.from == id && e.policy != Policy::None {
+            // (An edge to another directed device, such as robot to robot, is the user's.)
+            let mine = e.to == LOCAL || snapshot.core.contains(&e.to);
+            if mine && e.from == id && e.policy != Policy::None {
                 e.policy = Policy::None;
                 e.updated_at = now;
                 changed = true;
@@ -1270,6 +1272,48 @@ mod tests {
     }
     /// TR-8: no evidence store without a writer; an older file that has an
     /// `evidence` list still loads (the field is ignored).
+    #[test]
+    fn withdrawing_refuses_the_device_here_and_leaves_the_users_other_edges() {
+        store::isolate_test_state();
+        let device = |name: &str| Device {
+            id: format!("m-{name}:r"),
+            name: name.into(),
+            target: Some(format!("r@{name}.example.invalid")),
+            account: "r".into(),
+            host: name.into(),
+            status: "unknown".into(),
+            observed_at: 0,
+        };
+        let (arm, base) = (device("arm"), device("base"));
+        store::save_devices(&[store::local_device(), arm.clone(), base.clone()]).unwrap();
+        let record = |from: &str, to: &str| EdgePolicy {
+            from: from.into(),
+            to: to.into(),
+            policy: Policy::Key,
+            updated_at: 1,
+        };
+        write(&EdgeFile {
+            version: 1,
+            edges: vec![
+                record(&arm.id, LOCAL),
+                record(&arm.id, &base.id),
+                record(LOCAL, &arm.id),
+            ],
+            enforcement: Vec::new(),
+        })
+        .unwrap();
+        let done = withdraw(&arm.id, false).unwrap();
+        assert!(done.len() == 1 && done[0].0 == LOCAL && done[0].2.is_ok());
+        let file = read().unwrap();
+        let policy = |from: &str, to: &str| file.record(from, to).unwrap().policy;
+        assert_eq!(policy(&arm.id, LOCAL), Policy::None);
+        assert_eq!(policy(&arm.id, &base.id), Policy::Key);
+        assert_eq!(policy(LOCAL, &arm.id), Policy::Key);
+        assert!(
+            withdraw(&arm.id, false).unwrap().is_empty(),
+            "nothing left to do"
+        );
+    }
     #[test]
     fn edge_files_carry_no_evidence_and_older_files_still_load() {
         let file: EdgeFile = serde_json::from_value(serde_json::json!({"version": 1,

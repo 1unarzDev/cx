@@ -508,7 +508,7 @@ pub fn withdraw(device: &Device, before: Option<&Device>) -> Result<Vec<String>>
             if let Err(reason) = result {
                 left.push(format!(
                     "Its old key could not be taken back on {receiver}: {}. Add it again with --one-way to retry.",
-                    crate::plain_line(&format!("{reason:#}"), 200)
+                    transport::plain_line(&format!("{reason:#}"), 200)
                 ));
             }
             if to != crate::edges::LOCAL {
@@ -536,7 +536,7 @@ pub fn describe(setup: &Result<serde_json::Value>) -> Vec<String> {
             return vec![
                 format!(
                     "Keys are not set up yet: {}",
-                    crate::plain_line(&format!("{error:#}"), 240)
+                    transport::plain_line(&format!("{error:#}"), 240)
                 ),
                 RETRY.into(),
             ]
@@ -548,7 +548,7 @@ pub fn describe(setup: &Result<serde_json::Value>) -> Vec<String> {
             "It takes this device in on its next round; or run cx device sync in a minute.".into(),
         ];
     }
-    let text = |v: &serde_json::Value| crate::plain_line(v.as_str().unwrap_or("?"), 80);
+    let text = |v: &serde_json::Value| transport::plain_line(v.as_str().unwrap_or("?"), 80);
     let rows = |key: &str| {
         report[key]
             .as_array()
@@ -561,7 +561,7 @@ pub fn describe(setup: &Result<serde_json::Value>) -> Vec<String> {
                     _ => text(&p["device"]),
                 };
                 let reason =
-                    crate::plain_line(p["reason"].as_str().unwrap_or("no reason given"), 240);
+                    transport::plain_line(p["reason"].as_str().unwrap_or("no reason given"), 240);
                 format!("  {who}: {reason}")
             })
             .collect::<Vec<_>>()

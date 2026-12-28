@@ -1599,51 +1599,16 @@ mod robot_target_tests {
         );
     }
 }
-/// One line of another program's output, fit to show: no control or bidirectional
-/// characters, single spaces, at most `limit` characters.
-pub(crate) fn plain_line(text: &str, limit: usize) -> String {
-    let shown: String = text
-        .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-        })
-        .collect();
-    let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
-    if shown.chars().count() <= limit {
-        return shown;
-    }
-    let cut: String = shown.chars().take(limit.saturating_sub(1)).collect();
-    format!("{cut}…")
-}
-/// What the enrollment scripts said on stderr: their notes (`cx: note: ...`, something they
-/// changed) and why they refused (`cx: ...`). Every other line, such as what a login shell
-/// prints there, is left out: it is not cx's and may hold anything.
-pub(crate) fn installer_words(stderr: &[u8]) -> (Vec<String>, Option<String>) {
-    let (mut notes, mut reason) = (Vec::new(), None);
-    for line in String::from_utf8_lossy(stderr).lines() {
-        let Some(line) = line.strip_prefix("cx: ") else {
-            continue;
-        };
-        match line.strip_prefix("note: ") {
-            Some(note) if notes.len() < 4 => notes.push(plain_line(note, 400)),
-            Some(_) => {}
-            None => reason = Some(plain_line(line, 400)),
-        }
-    }
-    (notes, reason)
-}
 /// Why an enrollment step failed: the script's own reason, else ssh's last words when ssh
 /// itself failed (exit 255), else the exit status.
 fn enrollment_failure(out: &std::process::Output) -> String {
-    if let Some(reason) = installer_words(&out.stderr).1 {
+    if let Some(reason) = transport::installer_words(&out.stderr).1 {
         return reason;
     }
     let text = String::from_utf8_lossy(&out.stderr);
     let last = text.lines().rev().find(|line| !line.trim().is_empty());
     match (out.status.code(), last) {
-        (Some(255), Some(line)) => plain_line(line, 200),
+        (Some(255), Some(line)) => transport::plain_line(line, 200),
         (Some(255), None) => "the SSH connection failed or closed".into(),
         (Some(code), _) => format!("it stopped with exit status {code} and gave no reason"),
         (None, _) => "it was stopped by a signal".into(),
@@ -1791,7 +1756,7 @@ fn enroll_target(target: &str, _minimal: bool, one_way: bool) -> Result<Enrolled
             enrollment_failure(&installed)
         )
     };
-    let mut notes = installer_words(&installed.stderr).0;
+    let mut notes = transport::installer_words(&installed.stderr).0;
     // Existing system or user tmux is retained; provision only when absent.
     let mut probe = transport::ssh(target, true)?;
     probe.arg("PATH=\"$HOME/.local/bin:$PATH\"; export PATH; if command -v tmux >/dev/null 2>&1; then timeout 10 tmux -V; else exit 77; fi");
@@ -1816,7 +1781,7 @@ fn enroll_target(target: &str, _minimal: bool, one_way: bool) -> Result<Enrolled
                 enrollment_failure(&installed)
             )
         }
-        notes.extend(installer_words(&installed.stderr).0);
+        notes.extend(transport::installer_words(&installed.stderr).0);
     } else if !available.status.success() || !available.stdout.starts_with(b"tmux ") {
         bail!("Helper installed, but the existing remote tmux could not run; repair it and retry adding this device")
     }
@@ -1869,11 +1834,15 @@ fn enroll_target(target: &str, _minimal: bool, one_way: bool) -> Result<Enrolled
                 );
             }
         }
+        // Added again without the option it only stays one-way: nothing is taken back then.
+        if !asked {
+            return Ok(Enrolled { one_way, notes });
+        }
         // The device is saved: what fails from here on is said, not a failed enrollment.
         let left = peers::withdraw(&d, before.as_ref()).unwrap_or_else(|error| {
             vec![format!(
                 "Its old keys could not be taken back: {}. Add it again with --one-way to retry.",
-                plain_line(&format!("{error:#}"), 200)
+                transport::plain_line(&format!("{error:#}"), 200)
             )]
         });
         if cli {

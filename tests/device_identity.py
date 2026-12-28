@@ -12,6 +12,9 @@ Real sshd and `cx add` on machines of their own (tests/machines.py):
   also when it passes on to the hub the one login that follows, or every login;
 - nor when ssh keeps the hub's key for the robot's address beside the robot's own, or does not
   insist on the key it keeps;
+- one with the hub's host name gets a name of its own, and the user hears which entry is the hub;
+- when a robot passes every login on and the hub's entry moves, cx says so and how to put it back,
+  and not to make that entry one-way;
 - the hub itself keeps its record at a new address, also with a key cx pinned or a HostKeyAlias
   of the user's, and after a reinstall at its old one.
 """
@@ -162,12 +165,27 @@ with tempfile.TemporaryDirectory(prefix="cx-identity-", ignore_cleanup_errors=Tr
                         continue
                     # By its name and account it is another device, as robots of one kind are.
                     case.nothing_of_the_hub_changed()
-                    listed = {d["id"]: d["target"] for d in viewer.state("devices.json") if d["target"]}
-                    assert listed == {identity("hub"): HUB, identity("robot"): ROBOT}, (case.said, listed)
+                    listed = {d["name"]: (d["id"], d["target"]) for d in viewer.state("devices.json") if d["target"]}
+                    assert listed == {"hub": (identity("hub"), HUB), "hub-2": (identity("robot"), ROBOT)}, (case.said, listed)
+                    assert "hub-2" in case.said and HUB in case.said and "cx device remove hub" in case.said, case.said
+                    viewer.cx("device", "remove", "hub-2")
+                    case.nothing_of_the_hub_changed()
 
         # It passes everything on, from the first login: what answers is the hub, and shows its key.
         for pinned in (False, True):
             Case([hub.host_key], pinned=pinned).add("--one-way", ROBOT, plan="hub").refused("core device")
+        # Without --one-way the hub's entry moves. What cx says then must not cost the hub its login here.
+        for access in ("core", "directed"):
+            case = Case([hub.host_key])
+            viewer.knows({"hub"} if access == "core" else set(), hub=HUB)
+            case.add(ROBOT, plan="hub")
+            record, now, _, _ = case.of_hub()
+            assert case.code == 0 and now == access and [d["target"] for d in record] == [ROBOT], case.said
+            back = f"cx device edit hub {HUB}"
+            assert back in case.said and "--one-way" not in case.said, case.said
+            viewer.cx(*back.split()[1:])
+            record, now, _, _ = case.of_hub()
+            assert now == access and [d["target"] for d in record] == [HUB], record
 
         # ssh kept the hub's key for the robot's address, from a login the robot passed on, and does not
         # insist on it now...

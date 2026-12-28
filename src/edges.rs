@@ -860,17 +860,10 @@ pub fn resolve(name: &str) -> Result<String> {
     {
         return Ok(LOCAL.into());
     }
-    let matches: Vec<_> = devices
-        .iter()
-        .filter(|d| {
-            d.target.is_some()
-                && (d.name == name || d.id == name || d.target.as_deref() == Some(name))
-        })
-        .collect();
-    match matches.as_slice() {
-        [d] => Ok(d.id.clone()),
-        [] => bail!("device not enrolled: {name}"),
-        _ => bail!("ambiguous device name: {name}"),
+    let remote = devices.iter().filter(|d| d.target.is_some());
+    match store::find_device(remote, name)? {
+        Some(d) => Ok(d.id),
+        None => bail!("device not enrolled: {name}"),
     }
 }
 

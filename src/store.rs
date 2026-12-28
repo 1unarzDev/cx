@@ -1044,6 +1044,34 @@ pub fn save_devices(d: &[Device]) -> Result<()> {
     fs::rename(tmp, p).context("save enrolled devices")
 }
 
+/// The device a command means by its name, id or SSH target. A name of two devices (0.8.41
+/// gave a second one of the same host name the same) is refused: it would be the wrong one's.
+pub fn find_device<'a>(
+    devices: impl Iterator<Item = &'a Device>,
+    name: &str,
+) -> Result<Option<Device>> {
+    let mut found = Vec::new();
+    for d in devices {
+        if d.id == name {
+            return Ok(Some(d.clone()));
+        }
+        if d.name == name || d.target.as_deref() == Some(name) {
+            found.push(d);
+        }
+    }
+    if let [_, _, ..] = found[..] {
+        let all = found.iter().map(|d| match &d.target {
+            Some(target) => format!("{target} (id {})", d.id),
+            None => "this device (local)".into(),
+        });
+        let all = all.collect::<Vec<_>>().join(", ");
+        anyhow::bail!(
+            "ambiguous device name: {name} is each of {all}. Give the address or the id instead"
+        );
+    }
+    Ok(found.first().map(|d| (*d).clone()))
+}
+
 /// Remove an enrolled remote device and its local policy/route records.
 /// The local execution device is never removable.
 pub fn remove_device(name: &str) -> Result<Device> {
@@ -1058,13 +1086,12 @@ pub fn remove_device(name: &str) -> Result<Device> {
 fn remove_device_record(name: &str) -> Result<Device> {
     let _guard = device_guard()?;
     let mut devices = devices()?;
-    let index = devices
-        .iter()
-        .position(|d| {
-            d.target.is_some()
-                && (d.name == name || d.id == name || d.target.as_deref() == Some(name))
-        })
-        .context("device not enrolled")?;
+    let remote = devices.iter().filter(|d| d.target.is_some());
+    let id = find_device(remote, name)?
+        .context("device not enrolled")?
+        .id;
+    let index = devices.iter().position(|d| d.id == id);
+    let index = index.context("device not enrolled")?;
     let removed = devices.remove(index);
     save_devices(&devices)?;
 

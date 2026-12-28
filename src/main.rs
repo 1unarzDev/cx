@@ -1463,10 +1463,7 @@ fn edge_cli(command: EdgeCommand) -> Result<()> {
 /// Local management lookup without the edge guard; callers that open SSH
 /// (pairing, core sync) check edge policy themselves.
 fn enrolled_device(name: &str) -> Result<Device> {
-    store::devices()?
-        .into_iter()
-        .find(|d| d.name == name || d.id == name || d.target.as_deref() == Some(name))
-        .context("device not enrolled; use cx add")
+    store::find_device(store::devices()?.iter(), name)?.context("device not enrolled; use cx add")
 }
 
 fn device_policy_report(name: &str) -> Result<serde_json::Value> {
@@ -1818,12 +1815,9 @@ fn enroll_target(target: &str, _minimal: bool, one_way: bool) -> Result<Enrolled
     d.observed_at = transport::now();
     let asked = one_way;
     let recorded = record_enrolled(&d, one_way, same_as(&d)?.as_deref())?;
+    d.name = recorded.name.clone();
+    notes.extend(recorded.notes(&d));
     let (one_way, before) = (recorded.one_way, recorded.was_core);
-    if let Some(old) = &recorded.moved_from {
-        notes.push(format!(
-            "it was at {old} on your list, and is at {target} now"
-        ));
-    }
     let cli = !auth::active();
     if cli {
         println!("Added {} · {}@{} · {}", d.name, d.account, d.host, {
@@ -1871,7 +1865,10 @@ fn enroll_target(target: &str, _minimal: bool, one_way: bool) -> Result<Enrolled
         println!(
             "  It and your other core devices can log in to each other, with keys cx sets up now."
         );
-        println!("  If it is a robot or a shared machine, add it again with --one-way.");
+        // (Moved, it is one of the user's own, whose login that would take: `Recorded::notes`.)
+        if recorded.moved_from.is_none() {
+            println!("  If it is a robot or a shared machine, add it again with --one-way.");
+        }
     }
     let setup = peers::sync();
     if cli {
@@ -1908,11 +1905,61 @@ fn same_as(d: &Device) -> Result<Option<String>> {
 /// What `record_enrolled` did.
 #[derive(Debug, Default)]
 struct Recorded {
+    /// Its own, or with a number when another device on the list has that one.
+    name: String,
+    /// Another device on the list with its host name and account, or with its name.
+    twin: Option<Device>,
     one_way: bool,
     /// The record it replaced, when that one was core.
     was_core: Option<Device>,
     /// The address of the record it replaced, when that was another one.
     moved_from: Option<String>,
+}
+impl Recorded {
+    /// What the user has to know of the other entries: only they can tell whether the machine
+    /// that answered is the one they meant.
+    fn notes(&self, d: &Device) -> Vec<String> {
+        let (name, target) = (&self.name, d.target.as_deref().unwrap_or_default());
+        let mut notes = Vec::new();
+        if let Some(old) = &self.moved_from {
+            notes.push(format!(
+                "this entry was moved: it was at {old} on your list, and is at {target} now. If the machine at {target} is not {name}, that machine passes your login on to {name}. Then put the entry back: cx device edit {name} {old}"
+            ));
+        }
+        if let Some(twin) = &self.twin {
+            let other = files::display(&twin.name);
+            let alike = twin.host == d.host && twin.account == d.account;
+            notes.push(match &twin.target {
+                Some(at) if alike => format!(
+                    "it is on your list as {name}. {other} ({at}) has the same host name and account, and stays as it is: the SSH host keys do not show that they are one device. If they are, set up anew or moved, remove the old entry: cx device remove {other}"
+                ),
+                Some(at) => format!("it is on your list as {name}, because {other} ({at}) has that name already"),
+                None => format!("it is on your list as {name}, because this device has that name"),
+            });
+        }
+        notes
+    }
+}
+/// Whether a command that names `n` may mean this device.
+fn goes_by(o: &Device, n: &str) -> bool {
+    o.name.eq_ignore_ascii_case(n) || o.target.as_deref() == Some(n)
+}
+/// The name for a device: its own, unless another one on the list has it. Then the one with a
+/// number it got before, or the first free one.
+fn free_name(devices: &[Device], at: Option<usize>, name: &str) -> Result<String> {
+    let taken = |n: &str| {
+        let mut others = devices.iter().enumerate().filter(|(i, _)| Some(*i) != at);
+        others.any(|(_, o)| goes_by(o, n))
+    };
+    let numbered = |n: &&str| {
+        let number = n.strip_prefix(name).and_then(|n| n.strip_prefix('-'));
+        number.is_some_and(|n| n.parse::<u16>().is_ok())
+    };
+    let had = at.map(|i| devices[i].name.as_str()).filter(numbered);
+    let own = had.into_iter().chain([name]).map(str::to_owned);
+    own.chain((2..200).map(|n| format!("{name}-{n}")))
+        .find(|n| !taken(n))
+        .context("no free name for it on your list")
 }
 /// Save an enrolled device with its posture: one-way when asked, or when it already was
 /// (also under an id from before a reinstall), else core. A one-way posture is written before
@@ -1959,6 +2006,16 @@ fn record_enrolled(d: &Device, one_way: bool, same: Option<&str>) -> Result<Reco
             shown(core),
         );
     }
+    // A device that is new here, or gets another name than it had, may be taken for another.
+    let name = free_name(&ds, at, &d.name)?;
+    let had = at.map(|i| ds[i].name.as_str());
+    let other = |same: &dyn Fn(&Device) -> bool| {
+        let mut others = ds.iter().enumerate().filter(|(i, _)| Some(*i) != at);
+        others.find(|(_, o)| same(o)).map(|(_, o)| o.clone())
+    };
+    let twin = other(&|o| o.target.is_some() && o.host == d.host && o.account == d.account)
+        .or_else(|| other(&|o| goes_by(o, &d.name)))
+        .filter(|_| had != Some(&name));
     let one_way = one_way
         || before
             .as_ref()
@@ -1966,9 +2023,13 @@ fn record_enrolled(d: &Device, one_way: bool, same: Option<&str>) -> Result<Reco
     if one_way {
         store::set_access(d, store::AccessMode::Directed)?;
     }
+    let saved = Device {
+        name: name.clone(),
+        ..d.clone()
+    };
     match at {
-        Some(i) => ds[i] = d.clone(),
-        None => ds.push(d.clone()),
+        Some(i) => ds[i] = saved,
+        None => ds.push(saved),
     }
     store::allow_explicit_enrollment(&d.id)?;
     store::save_devices(&ds)?;
@@ -1979,6 +2040,8 @@ fn record_enrolled(d: &Device, one_way: bool, same: Option<&str>) -> Result<Reco
     }
     let core = before.filter(|(_, access)| *access == store::AccessMode::Core);
     Ok(Recorded {
+        name,
+        twin,
         one_way,
         was_core: core.map(|(device, _)| device),
         moved_from,
@@ -3019,6 +3082,15 @@ mod enrollment_tests {
             store::policy(&laptop).unwrap().access,
             store::AccessMode::Core
         );
+        // Each has a name of its own, and the user hears of the other one and where it is.
+        assert_eq!(added.name, "laptop-2");
+        let said = added.notes(&twin).join(" ");
+        for part in ["laptop-2", "u@laptop.example", "cx device remove laptop"] {
+            assert!(said.contains(part), "{said}");
+        }
+        let again = record_enrolled(&twin, true, None).unwrap();
+        assert_eq!(again.name, "laptop-2");
+        assert!(again.notes(&twin).is_empty(), "{:?}", again.notes(&twin));
         // At another address with the key kept for the laptop: the laptop, or a robot that passes
         // every login on to it. The user who asks for one-way means a robot.
         let moved = device("m1", "laptop", "u@100.96.0.7");
@@ -3032,8 +3104,59 @@ mod enrollment_tests {
         );
         let now = record_enrolled(&moved, false, Some("u@laptop.example")).unwrap();
         assert_eq!(now.moved_from.as_deref(), Some("u@laptop.example"));
+        assert_eq!(now.name, "laptop");
+        let said = now.notes(&moved).join(" ");
+        assert!(
+            said.ends_with("cx device edit laptop u@laptop.example"),
+            "{said}"
+        );
         assert!(listed().contains(&("m1:u".into(), "u@100.96.0.7".into())));
         assert_eq!(listed().len(), 2);
+    }
+    /// 0.8.41 gave a second device with the same host name the same name: a command for that name
+    /// acted on the first one, which may be the user's own.
+    #[test]
+    fn a_name_two_devices_have_is_refused_and_not_given_again() {
+        store::isolate_test_state();
+        let device = |id: &str, target: &str| Device {
+            id: format!("{id}:u"),
+            name: "hub".into(),
+            target: Some(target.into()),
+            account: "u".into(),
+            host: "hub".into(),
+            status: "reachable".into(),
+            observed_at: 0,
+        };
+        let mut both = store::devices().unwrap();
+        both.extend([device("m1", "u@one.example"), device("m2", "u@two.example")]);
+        store::save_devices(&both).unwrap();
+        for error in [
+            enrolled_device("hub").unwrap_err(),
+            store::remove_device("hub").unwrap_err(),
+            edges::resolve("hub").unwrap_err(),
+        ] {
+            let error = error.to_string();
+            assert!(
+                error.contains("u@one.example") && error.contains("u@two.example"),
+                "{error}"
+            );
+        }
+        assert_eq!(store::devices().unwrap().len(), 3);
+        // Added again, the second one gets a name of its own.
+        let again = record_enrolled(&device("m2", "u@two.example"), true, None).unwrap();
+        assert_eq!(again.name, "hub-2");
+        assert_eq!(enrolled_device("hub").unwrap().id, "m1:u");
+        assert_eq!(enrolled_device("m2:u").unwrap().name, "hub-2");
+        assert_eq!(store::remove_device("u@two.example").unwrap().id, "m2:u");
+        // Another account of the same machine, and an SSH alias that is one's address, too.
+        let mut root = device("m1", "root@one.example");
+        (root.id, root.account) = ("m1:root".into(), "root".into());
+        let added = record_enrolled(&root, true, None).unwrap();
+        assert_eq!(added.name, "hub-2");
+        assert!(added.notes(&root)[0].contains("u@one.example"));
+        let mut alias = device("m3", "Hub");
+        (alias.name, alias.host) = ("Hub".into(), "otter".into());
+        assert_eq!(record_enrolled(&alias, true, None).unwrap().name, "Hub-3");
     }
     /// Two robots behind different routers can have one address. On one list they would be one
     /// device: the second would get the first one's host key, ways and keys.

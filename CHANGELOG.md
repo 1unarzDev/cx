@@ -2,7 +2,7 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
-## Unreleased
+## v0.8.41
 
 ### Features
 - **`cx add --one-way` for robots and shared machines.** You log in to the device, and it never gets a key to yours: it is one-way from the start, also while another cx is open, and adding it again keeps it so. On a device that was core it takes back the keys cx installed for it, here and on your other core devices. In cx, press Tab in the **Add by SSH address** prompt. `cx add` now says which way a device was added.

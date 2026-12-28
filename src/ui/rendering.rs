@@ -392,6 +392,17 @@ fn render_frame(
                 0
             };
             let scroll = cursor_width.saturating_sub(rect.width.saturating_sub(3));
+            // Which way keys go is chosen here: a robot never gets one to the user's machines.
+            let access = (input == Input::Add && app.pending_edit.is_none()).then(|| {
+                Line::from(Span::styled(
+                    if app.add_one_way {
+                        " Tab · one-way: it can't log in to yours "
+                    } else {
+                        " Tab · both ways: it can log in to yours "
+                    },
+                    muted(),
+                ))
+            });
             frame.render_widget(
                 Paragraph::new(if matches!(input, Input::Rename | Input::Add) {
                     format!("> {}", safe_label(&app.text))
@@ -399,32 +410,35 @@ fn render_frame(
                     format!("> {}\nEnter confirm · Escape cancel", safe_label(&app.text))
                 })
                 .scroll((0, scroll))
-                .block(block(
-                    if input == Input::Add && app.network_add_target.is_some() {
-                        let (d, address) = app.network_add_target.as_ref().unwrap();
-                        format!(
-                            "SSH account · {} via {}",
-                            safe_label(address),
-                            safe_label(&app.devices[*d].name)
-                        )
-                    } else if input == Input::Add && app.pending_add_via.is_some() {
-                        format!(
-                            "Add by SSH address via {} · user@host",
-                            safe_label(&app.pending_add_via.as_ref().unwrap().name)
-                        )
-                    } else if input == Input::Rename && app.session_rename.is_some() {
-                        "Rename session · empty: the agent's own name".into()
-                    } else {
-                        match input {
-                            Input::Search | Input::PreviewSearch => "Search",
-                            Input::Add => "Add by SSH address · alias or user@host",
-                            Input::Rename => "Rename",
-                            _ => "Directory name",
-                        }
-                        .into()
-                    },
-                    true,
-                )),
+                .block(
+                    block(
+                        if input == Input::Add && app.network_add_target.is_some() {
+                            let (d, address) = app.network_add_target.as_ref().unwrap();
+                            format!(
+                                "SSH account · {} via {}",
+                                safe_label(address),
+                                safe_label(&app.devices[*d].name)
+                            )
+                        } else if input == Input::Add && app.pending_add_via.is_some() {
+                            format!(
+                                "Add by SSH address via {} · user@host",
+                                safe_label(&app.pending_add_via.as_ref().unwrap().name)
+                            )
+                        } else if input == Input::Rename && app.session_rename.is_some() {
+                            "Rename session · empty: the agent's own name".into()
+                        } else {
+                            match input {
+                                Input::Search | Input::PreviewSearch => "Search",
+                                Input::Add => "Add by SSH address · alias or user@host",
+                                Input::Rename => "Rename",
+                                _ => "Directory name",
+                            }
+                            .into()
+                        },
+                        true,
+                    )
+                    .title_bottom(access.unwrap_or_default()),
+                ),
                 rect,
             );
             if editing {

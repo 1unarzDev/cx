@@ -697,6 +697,15 @@ fn remove_authorized_at(ssh: &Path, drop: impl Fn(&str) -> bool) -> Result<usize
     result.map(|()| removed)
 }
 
+/// Whether core sync has ever set up this peer here (its endpoint and key are pinned).
+pub fn pinned(device_id: &str) -> Result<bool> {
+    if !root().try_exists()? {
+        return Ok(false);
+    }
+    let pins = Locked::new(root())?.pins()?;
+    Ok(pins.endpoints.values().any(|p| p.device_id == device_id))
+}
+
 /// Remove an enrolled device and revoke the SSH access cx installed for it
 /// (known_hosts pin and `cx-managed-peer` authorized_keys line). Every device
 /// removal path uses this so a removed device cannot keep logging in.

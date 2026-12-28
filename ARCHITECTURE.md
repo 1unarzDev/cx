@@ -53,7 +53,7 @@ The `clap` command tree (`enum Cmd`), `run` (which dispatches subcommands, and w
 
 ### Devices, trust and network
 
-- `src/peers.rs`, `src/peer_ssh.rs`: enrollment between devices over existing SSH routes, and the dedicated per-device SSH identity and pinned host keys for core peers.
+- `src/peers.rs`, `src/peer_ssh.rs`: enrollment between devices over existing SSH routes, and the dedicated per-device SSH identity and pinned host keys for core peers. `peers::sync` pairs the core devices; `CoreNode::offered` picks the address each gets of another (a mesh one over one that works only at home), and `peers::withdraw` takes the keys of a device made one-way back.
 - `src/edges.rs`, `src/access.rs`: per-link, per-direction access policy (`edges.json`, `cx edge`) and the guard that `transport` checks before opening SSH.
 - `src/network.rs`, `src/sharing_lan.rs`, `src/metrics.rs`: read-only network observation, LAN sharing plans, and host vitals.
 - `src/mesh/`: `cx mesh` backends. `mod.rs` runs the standalone `mesh/mesh.py` util and the `mesh/worker/` scripts from copies embedded in the binary; `ssh_overlay.rs`, `cloudflare.rs` and `tailscale.rs` are the backends; `ranges.rs` checks address ranges against local LANs; `code.rs` makes pair codes.

@@ -613,6 +613,45 @@ pub fn apply(plan: &Plan) -> Result<Applied> {
     })
 }
 
+/// Take back what cx gave a device that is one-way from now on: every recorded direction
+/// from it becomes `none`, and its cx-managed key is removed here and on the core devices.
+/// Nothing is contacted for a device cx never gave a key (`had_keys` false and no record).
+/// Returns each receiver's id and name with what its step did.
+pub fn withdraw(id: &str, had_keys: bool) -> Result<Vec<(String, String, Result<()>)>> {
+    let snapshot = {
+        let _guard = store::device_guard()?;
+        let mut snapshot = load()?;
+        let now = snapshot.now;
+        let mut changed = false;
+        for e in snapshot.file.edges.iter_mut() {
+            if e.from == id && e.policy != Policy::None {
+                e.policy = Policy::None;
+                e.updated_at = now;
+                changed = true;
+            }
+        }
+        if changed {
+            write(&snapshot.file)?;
+        }
+        if !changed && !had_keys {
+            return Ok(Vec::new());
+        }
+        snapshot
+    };
+    let receivers = std::iter::once(LOCAL.to_string())
+        .chain(snapshot.core.iter().filter(|c| *c != id).cloned());
+    Ok(receivers
+        .map(|to| {
+            let step = Step::RemoveKey {
+                from: id.into(),
+                to: to.clone(),
+            };
+            let name = snapshot.name(&to);
+            (to, name, enforce(&step).map(|_| ()))
+        })
+        .collect())
+}
+
 /// Keep the latest outcome per direction; at the cap, the oldest go first.
 fn record_enforcement(records: &mut Vec<Enforcement>, results: &[StepResult], now: u64) {
     for r in results {

@@ -871,6 +871,40 @@ fn palette_add_gateway_and_cancel_keep_the_selected_view() {
     a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(a.pending_add_via.is_none());
 }
+/// Tab in the add prompt chooses one-way; the prompt says which it is at every width, the
+/// choice goes with the device, and Escape forgets it.
+#[test]
+fn add_prompt_chooses_which_way_keys_go() {
+    let (mut a, _rx) = queued_app();
+    let press = |a: &mut App, code| a.key(KeyEvent::new(code, KeyModifiers::NONE));
+    let shown = |a: &App, width| {
+        let mut t = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        t.draw(|f| render(f, a)).unwrap();
+        t.backend().to_string()
+    };
+    a.input = Some(Input::Add);
+    for width in [48, 80] {
+        assert!(shown(&a, width).contains("both ways: it can log in to yours"));
+    }
+    press(&mut a, KeyCode::Tab);
+    for width in [48, 80] {
+        assert!(shown(&a, width).contains("one-way: it can't log in to yours"));
+    }
+    press(&mut a, KeyCode::Esc);
+    assert!(!a.add_one_way);
+    a.input = Some(Input::Add);
+    a.text = "robot@host".into();
+    press(&mut a, KeyCode::Tab);
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(a.pending_add.as_deref(), Some("robot@host"));
+    assert!(a.add_one_way);
+    // Changing an endpoint changes no access: no choice there.
+    let (mut a, _rx) = queued_app();
+    a.input = Some(Input::Add);
+    a.pending_edit = Some(1);
+    press(&mut a, KeyCode::Tab);
+    assert!(!a.add_one_way && !shown(&a, 80).contains("Tab ·"));
+}
 #[test]
 fn palette_scope_and_device_chooser_render_at_terminal_widths() {
     for width in [48, 80, 120] {

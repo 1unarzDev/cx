@@ -106,8 +106,6 @@ fn disk() -> Option<f32> {
     Some(1.0 - s.f_bavail as f32 / s.f_blocks as f32)
 }
 
-/// This host's IPv4 interface addresses (loopback excluded, at most 16) as
-/// `{"if", "addr"}`: what a viewer remembers to reach it by when its name fails.
 /// What kind of link an interface is, from sysfs: `wireless`, `virtual` (bridges,
 /// tunnels, VPNs, containers), `wired`, or `unknown` (no sysfs entry).
 fn link_kind(name: &str) -> &'static str {
@@ -125,7 +123,28 @@ fn link_kind(name: &str) -> &'static str {
     }
 }
 
+/// This host's IPv4 interface addresses (loopback excluded, at most 16) as
+/// `{"if", "addr"}`: what a viewer remembers to reach it by when its name fails.
 pub fn addresses() -> Vec<Value> {
+    addresses_up_to(16)
+}
+
+/// This host's own address on a mesh (WARP, Tailscale), if it has one: an overlay-range
+/// address on a virtual link, since carriers number modems from the same range.
+pub fn mesh_address() -> Option<String> {
+    // A fixture's devices share this machine's interfaces: it says which address each has.
+    #[cfg(debug_assertions)]
+    if let Ok(address) = std::env::var("CX_TEST_MESH_ADDRESS") {
+        return Some(address).filter(|a| !a.is_empty());
+    }
+    addresses_up_to(256).into_iter().find_map(|a| {
+        let ip = a["addr"].as_str()?;
+        let overlay = crate::mesh::ranges::overlay_ip(&ip.parse().ok()?);
+        (overlay && a["kind"] == "virtual").then(|| ip.to_owned())
+    })
+}
+
+fn addresses_up_to(limit: usize) -> Vec<Value> {
     let mut out = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills a list freed below; entries are read-only views.
@@ -133,7 +152,7 @@ pub fn addresses() -> Vec<Value> {
         return out;
     }
     let mut at = list;
-    while !at.is_null() && out.len() < 16 {
+    while !at.is_null() && out.len() < limit {
         let entry = unsafe { &*at };
         at = entry.ifa_next;
         if entry.ifa_addr.is_null()

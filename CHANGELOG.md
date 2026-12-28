@@ -2,6 +2,18 @@
 
 Each stable release describes user-visible changes here before tagging. GitHub release descriptions are generated from the matching version section; missing notes block publication. Unreleased work is not included in published descriptions.
 
+## Unreleased
+
+### Features
+- **`cx add --one-way` for robots and shared machines.** You log in to the device, and it never gets a key to yours: it is one-way from the start, also while another cx is open, and adding it again keeps it so. On a device that was core it takes back the keys cx installed for it, here and on your other core devices. In cx, press Tab in the **Add by SSH address** prompt. `cx add` now says which way a device was added.
+
+### Fixes
+- **`cx add` works on a plain Ubuntu machine**, where `~/.local` is often writable by your group. cx removes that permission from its own directories there and says so, instead of stopping.
+- **`cx add` says why it failed**, with the path and the fix, or what `ssh` said, not `Broken pipe`. An update cx sends to a device does too.
+- **`cx add` names the devices that are not connected yet and why**, or says that another cx process is at it, instead of `core setup is pending`.
+- **Devices no longer get addresses of each other that work only at home.** When your SSH config picks `NAME.local` or a private address at home, core sync gave that to your other devices, and they lost the device once away. They now get the mesh address (WARP, Tailscale) when there is one, and entries core sync wrote before are corrected at the next sync. All devices need this version for that.
+- A device with this one's host name and account is added beside it.
+
 ## v0.8.40
 
 ### Features

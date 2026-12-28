@@ -109,6 +109,11 @@ pub const WARP_V4: &str = "100.96.0.0/12";
 pub const TAILSCALE_V4: &str = "100.64.0.0/10";
 pub const TAILSCALE_V6: &str = "fd7a:115c:a1e0::/48";
 
+/// An address on an overlay (WARP's range lies inside Tailscale's IPv4 one).
+pub fn overlay_ip(ip: &IpAddr) -> bool {
+    net(TAILSCALE_V4).contains(ip) || net(TAILSCALE_V6).contains(ip)
+}
+
 /// A range with who claims it ("warp", "tailscale", "lan:enp5s0", ...).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claim {

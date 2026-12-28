@@ -1998,7 +1998,14 @@ fn mediated_host_update(
         UPDATE_OUTPUT_LIMIT,
         Stdio::from(input),
     )?;
-    anyhow::ensure!(installed.success, "verified remote update transfer failed");
+    anyhow::ensure!(
+        installed.success,
+        "verified remote update transfer failed: {}",
+        installed
+            .refusal
+            .as_deref()
+            .unwrap_or("the connection or the device ended it")
+    );
     let after = fresh_info(target)?;
     anyhow::ensure!(
         mediated_identity(&observed, &after)
@@ -2093,8 +2100,10 @@ fn update_claim(modern: bool, output: &UpdateOutput) -> Result<UpdateClaim> {
 struct UpdateOutput {
     success: bool,
     stdout: Vec<u8>,
+    /// Why the enrollment script refused, if it did.
+    refusal: Option<String>,
 }
-/// Output is never printed, and stderr is discarded rather than retained as evidence.
+/// Output is never printed; of stderr only the enrollment script's own words are kept.
 fn run_bounded_update(
     command: Command,
     timeout: std::time::Duration,
@@ -2138,39 +2147,37 @@ fn run_bounded_update_input(
         }
     }
     let stopping = Arc::new(AtomicBool::new(false));
-    let reader = |mut stream: Box<dyn Read + Send>,
-                  keep: bool,
-                  count: Arc<AtomicUsize>,
-                  stopping: Arc<AtomicBool>| {
-        std::thread::spawn(move || {
-            let mut saved = Vec::new();
-            let mut buffer = [0; 4096];
-            loop {
-                let n = match stream.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        if stopping.load(Ordering::Relaxed) {
-                            break;
+    let reader =
+        |mut stream: Box<dyn Read + Send>, count: Arc<AtomicUsize>, stopping: Arc<AtomicBool>| {
+            std::thread::spawn(move || {
+                let mut saved = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let n = match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if stopping.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        continue;
+                        Err(_) => break,
+                    };
+                    let old = count.fetch_add(n, Ordering::Relaxed);
+                    if old < limit {
+                        saved.extend_from_slice(&buffer[..n.min(limit - old)]);
                     }
-                    Err(_) => break,
-                };
-                let old = count.fetch_add(n, Ordering::Relaxed);
-                if keep && old < limit {
-                    saved.extend_from_slice(&buffer[..n.min(limit - old)]);
+                    if old.saturating_add(n) > limit {
+                        break;
+                    }
                 }
-                if old.saturating_add(n) > limit {
-                    break;
-                }
-            }
-            saved
-        })
-    };
-    let out = reader(Box::new(stdout), true, count.clone(), stopping.clone());
-    let err = reader(Box::new(stderr), false, count.clone(), stopping.clone());
+                saved
+            })
+        };
+    let out = reader(Box::new(stdout), count.clone(), stopping.clone());
+    let err = reader(Box::new(stderr), count.clone(), stopping.clone());
     let started = std::time::Instant::now();
     let outcome = loop {
         if count.load(Ordering::Relaxed) > limit {
@@ -2195,12 +2202,16 @@ fn run_bounded_update_input(
     let stdout = out
         .join()
         .map_err(|_| anyhow!("update output reader failed"))?;
-    let _ = err.join();
+    let refusal = crate::installer_words(&err.join().unwrap_or_default()).1;
     let success = outcome?;
     if count.load(Ordering::Relaxed) > limit {
         bail!("update output exceeded limit");
     }
-    Ok(UpdateOutput { success, stdout })
+    Ok(UpdateOutput {
+        success,
+        stdout,
+        refusal,
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -2754,6 +2765,7 @@ mod tests {
         let output = |text: &str| UpdateOutput {
             success: true,
             stdout: text.as_bytes().to_vec(),
+            refusal: None,
         };
         assert_eq!(
             update_claim(false, &output("Updated cx to 0.2.0")).unwrap(),
@@ -2783,7 +2795,8 @@ mod tests {
                 false,
                 &UpdateOutput {
                     success: false,
-                    stdout: Vec::new()
+                    stdout: Vec::new(),
+                    refusal: None,
                 }
             )
             .unwrap(),
@@ -2808,6 +2821,15 @@ mod tests {
         let result =
             run_bounded_update(shell("exit 7"), std::time::Duration::from_secs(2), 65536).unwrap();
         assert!(!result.success);
+        assert_eq!(result.refusal, None);
+        // Of stderr only the enrollment script's own reason is kept.
+        let result = run_bounded_update(
+            shell("printf 'synthetic-private\ncx: /x is a symbolic link\n' >&2; exit 1"),
+            std::time::Duration::from_secs(2),
+            65536,
+        )
+        .unwrap();
+        assert_eq!(result.refusal.as_deref(), Some("/x is a symbolic link"));
     }
     #[test]
     fn bounded_process_caps_combined_output_and_kills_flood() {

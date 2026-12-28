@@ -49,6 +49,7 @@ impl App {
                 self.command_target = None;
                 self.network_add_target = None;
                 self.pending_add_via = None;
+                self.add_one_way = false;
                 self.pending_edit = None;
             }
             KeyCode::Backspace => {
@@ -160,6 +161,11 @@ impl App {
                 self.cycle_focus(
                     key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT),
                 );
+            }
+            KeyCode::Tab | KeyCode::BackTab
+                if mode == Input::Add && self.pending_edit.is_none() =>
+            {
+                self.add_one_way = !self.add_one_way
             }
             KeyCode::Down if mode == Input::Palette => {
                 let n = self.palette_view().len();

@@ -1,49 +1,83 @@
 #!/bin/sh
 # Install only an absent user tool, under the same lock as helper maintenance.
 set -eu
-[ "$(id -u)" -ne 0 ] || exit 1
-PATH="$HOME/.local/bin:$PATH"
-export PATH
-umask 077
+# -- directory check: the same lines in enroll-helper.sh and enroll-tmux.sh --
+# cx shows the "cx: " lines to the user: every refusal names what and which path.
+refuse() { printf 'cx: %s\n' "$*" >&2; exit 1; }
+writable() { [ "$((0$(stat -c %a "$1") & 0022))" != 0 ]; }
 check_dir() {
     path=$1
     while [ "$path" != / ]; do
-        [ ! -L "$path" ] || exit 1
+        if [ -L "$path" ]; then
+            case "$path" in
+                "$HOME"/*) refuse "$path is a symbolic link, and cx installs only into real directories. Fix: rm $path && mkdir $path (what it points to stays)";;
+                *) refuse "the home directory $HOME is reached through a symbolic link ($path), and cx installs only into real directories. Use an account whose home is a real path";;
+            esac
+        fi
         if [ -e "$path" ]; then
-            [ -d "$path" ] || exit 1
-            owner=$(stat -c %u "$path")
-            [ "$owner" = "$(id -u)" ] || [ "$owner" = 0 ] || exit 1
-            mode=$(stat -c %a "$path")
-            [ "$((0$mode & 0022))" = 0 ] || exit 1
+            [ -d "$path" ] || refuse "$path is not a directory. Move it out of the way: mv $path $path.old"
+            owner=$(stat -c %u "$path") || refuse "$path cannot be read"
+            [ "$owner" = "$(id -u)" ] || [ "$owner" = 0 ] || refuse "$path belongs to another user (uid $owner). Fix: sudo chown $(id -u) $path"
+            if writable "$path"; then
+                # Your own directories below home are repaired by tighten; nothing else is.
+                [ "$((0$(stat -c %a "$path") & 01000))" = 0 ] || refuse "$path is a directory all users of this device share, so nothing below it is safe to install into. Use an account whose home is elsewhere"
+                [ "$owner" = "$(id -u)" ] || refuse "$path is root's and other users can change it. Fix: sudo chmod go-w $path"
+                case "$path" in
+                    "$HOME"/*) ;;
+                    *) refuse "$path can be changed by other users of this device. Fix: chmod go-w $path";;
+                esac
+            fi
+        elif [ "$path" = "$HOME" ]; then
+            refuse "the home directory $path does not exist"
         fi
         path=${path%/*}; [ -n "$path" ] || path=/
     done
 }
-case "$HOME" in /*) ;; *) exit 1;; esac
+tighten() {
+    tightened=
+    for path in "$HOME/.local" "$HOME/.local/bin" "$HOME/.local/state" "$HOME/.local/state/cx"; do
+        if [ -d "$path" ] && writable "$path"; then
+            chmod go-w "$path" || refuse "$path can be changed by other users, and cx could not take that away. Fix: chmod go-w $path"
+            tightened="$tightened ~${path#"$HOME"}"
+        fi
+    done
+    [ -z "$tightened" ] || printf 'cx: note: removed write permission for other users (group and others) from%s\n' "$tightened" >&2
+}
+case "$HOME" in /*) HOME=${HOME%/};; *) refuse "HOME is not an absolute path: $HOME";; esac
+# -- end of the directory check --
+[ "$(id -u)" -ne 0 ] || refuse 'this is the root account; add an ordinary account of this device instead (user@host)'
+PATH="$HOME/.local/bin:$PATH"
+export PATH
+umask 077
 check_dir "$HOME/.local/bin"
 check_dir "$HOME/.local/state/cx"
-mkdir -p "$HOME/.local/bin" "$HOME/.local/state/cx"
-for path in "$HOME/.local/state/cx/maintenance.lock" "$HOME/.local/bin/tmux"; do
-    [ ! -L "$path" ] || exit 1
+tighten
+mkdir -p "$HOME/.local/bin" "$HOME/.local/state/cx" || refuse "cannot create $HOME/.local/bin and $HOME/.local/state/cx"
+lock="$HOME/.local/state/cx/maintenance.lock"
+for path in "$lock" "$HOME/.local/bin/tmux"; do
+    [ ! -L "$path" ] || refuse "$path is a symbolic link; cx does not replace links. Remove it: rm $path"
     if [ -e "$path" ]; then
-        if [ ! -f "$path" ] || [ "$(stat -c %u "$path")" != "$(id -u)" ] || [ "$(stat -c %h "$path")" != 1 ]; then exit 1; fi
+        if [ ! -f "$path" ] || [ "$(stat -c %u "$path")" != "$(id -u)" ] || [ "$(stat -c %h "$path")" != 1 ]; then
+            refuse "$path is not a plain file of this account (another owner, a second hard link, or not a file). Move it away: mv $path $path.old"
+        fi
     fi
 done
-exec 9>>"$HOME/.local/state/cx/maintenance.lock"
-flock -n 9 || exit 75
+( : >>"$lock" ) 2>/dev/null || refuse "cannot write $lock"
+exec 9>>"$lock"
+flock -n 9 || { echo "cx: another cx install or update holds $lock on this device; try again in a minute" >&2; exit 75; }
 
 # Recheck after locking: another enrollment may have installed it meanwhile.
 if command -v tmux >/dev/null 2>&1; then
-    timeout 10 tmux -V >/dev/null || exit 1
+    timeout 10 tmux -V >/dev/null || refuse "$(command -v tmux) does not run; repair or remove it"
     exit 0
 fi
 # Preserve even a broken existing tool. The user must decide how to repair it.
-[ ! -e "$HOME/.local/bin/tmux" ] || exit 1
-tmp=$(mktemp "$HOME/.local/bin/.tmux-install.XXXXXX")
+[ ! -e "$HOME/.local/bin/tmux" ] || refuse "$HOME/.local/bin/tmux exists but cannot run; repair or remove it"
+tmp=$(mktemp "$HOME/.local/bin/.tmux-install.XXXXXX") || refuse "cannot write in $HOME/.local/bin"
 trap 'rm -f "$tmp"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
-cat > "$tmp"
+cat > "$tmp" || refuse "cannot write in $HOME/.local/bin (is its disk full?)"
 chmod 700 "$tmp"
-[ "$(timeout 10 "$tmp" -V)" = 'tmux 3.7c' ] || exit 1
-mv "$tmp" "$HOME/.local/bin/tmux"
+[ "$(timeout 10 "$tmp" -V)" = 'tmux 3.7c' ] || refuse "the tmux cx brought does not run from $HOME/.local/bin on this device (a disk mounted noexec, or an incomplete transfer)"
+mv "$tmp" "$HOME/.local/bin/tmux" || refuse "cannot install $HOME/.local/bin/tmux"

@@ -159,6 +159,13 @@ enum Cmd {
             help = "Enroll an immutable/minimal Linux host without requiring optional terminal/PDF utilities"
         )]
         minimal: bool,
+        /// For robots and shared machines: you log in to it, it never gets a key to yours.
+        ///
+        /// Without this a new device becomes a core device: it and your other core devices
+        /// exchange keys, so each can log in to the others. Adding the device again keeps it
+        /// one-way; on a core device this takes back the keys cx installed for it.
+        #[arg(long)]
+        one_way: bool,
     },
     Devices,
     /// Per-edge, per-direction access policy: key, password, one-way or none.
@@ -1472,10 +1479,22 @@ fn device_policy_report(name: &str) -> Result<serde_json::Value> {
         "availability": policy.availability,
     }))
 }
-fn add_via(target: &str, via: Option<&Device>) -> Result<()> {
-    add_via_mode(target, via, true)
+/// What an enrollment did, for the UI to say (`cx add` prints it itself).
+#[derive(Clone, Debug, Default)]
+struct Enrolled {
+    one_way: bool,
+    /// What the installer changed on the device, and what is left to do there.
+    notes: Vec<String>,
 }
-fn add_via_mode(target: &str, via: Option<&Device>, minimal: bool) -> Result<()> {
+fn add_via(target: &str, via: Option<&Device>, one_way: bool) -> Result<Enrolled> {
+    add_via_mode(target, via, true, one_way)
+}
+fn add_via_mode(
+    target: &str,
+    via: Option<&Device>,
+    minimal: bool,
+    one_way: bool,
+) -> Result<Enrolled> {
     if !transport::valid_target(target) {
         bail!("invalid SSH target")
     };
@@ -1504,7 +1523,7 @@ fn add_via_mode(target: &str, via: Option<&Device>, minimal: bool) -> Result<()>
     );
     edges::check_route(target, &next)?;
     store::set_route(target, &next)?;
-    let result = enroll_target(target, minimal);
+    let result = enroll_target(target, minimal, one_way);
     if result.is_err() {
         store::set_route(target, &previous)?;
     }
@@ -1580,7 +1599,59 @@ mod robot_target_tests {
         );
     }
 }
+/// One line of another program's output, fit to show: no control or bidirectional
+/// characters, single spaces, at most `limit` characters.
+pub(crate) fn plain_line(text: &str, limit: usize) -> String {
+    let shown: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        })
+        .collect();
+    let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    if shown.chars().count() <= limit {
+        return shown;
+    }
+    let cut: String = shown.chars().take(limit.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+/// What the enrollment scripts said on stderr: their notes (`cx: note: ...`, something they
+/// changed) and why they refused (`cx: ...`). Every other line, such as what a login shell
+/// prints there, is left out: it is not cx's and may hold anything.
+pub(crate) fn installer_words(stderr: &[u8]) -> (Vec<String>, Option<String>) {
+    let (mut notes, mut reason) = (Vec::new(), None);
+    for line in String::from_utf8_lossy(stderr).lines() {
+        let Some(line) = line.strip_prefix("cx: ") else {
+            continue;
+        };
+        match line.strip_prefix("note: ") {
+            Some(note) if notes.len() < 4 => notes.push(plain_line(note, 400)),
+            Some(_) => {}
+            None => reason = Some(plain_line(line, 400)),
+        }
+    }
+    (notes, reason)
+}
+/// Why an enrollment step failed: the script's own reason, else ssh's last words when ssh
+/// itself failed (exit 255), else the exit status.
+fn enrollment_failure(out: &std::process::Output) -> String {
+    if let Some(reason) = installer_words(&out.stderr).1 {
+        return reason;
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    let last = text.lines().rev().find(|line| !line.trim().is_empty());
+    match (out.status.code(), last) {
+        (Some(255), Some(line)) => plain_line(line, 200),
+        (Some(255), None) => "the SSH connection failed or closed".into(),
+        (Some(code), _) => format!("it stopped with exit status {code} and gave no reason"),
+        (None, _) => "it was stopped by a signal".into(),
+    }
+}
 // Bound enrollment I/O even if a remote host stops consuming the binary.
+// A child that failed is returned with its status and stderr, whatever became of the input:
+// an installer that refuses leaves the binary unread, and that broken pipe is not the reason.
 fn enrollment_command(
     mut command: Command,
     bytes: Option<Vec<u8>>,
@@ -1597,8 +1668,26 @@ fn enrollment_command(
     command
         .process_group(0)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = command.spawn()?;
+    // The reader keeps the first 64 KiB and drains the rest. It is never joined: an SSH
+    // master the command left behind may hold the pipe open.
+    let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (errors_done, errors_read) = std::sync::mpsc::channel::<()>();
+    {
+        let mut stderr = child.stderr.take().context("enrollment errors")?;
+        let errors = errors.clone();
+        thread::spawn(move || {
+            let _done = errors_done;
+            let mut buffer = [0; 4096];
+            while let Ok(n @ 1..) = stderr.read(&mut buffer) {
+                if let Ok(mut kept) = errors.lock() {
+                    let room = 65536usize.saturating_sub(kept.len());
+                    kept.extend_from_slice(&buffer[..n.min(room)]);
+                }
+            }
+        });
+    }
     let mut stdout = child.stdout.take().context("enrollment output")?;
     let reader = thread::spawn(move || {
         let mut output = Vec::new();
@@ -1638,26 +1727,35 @@ fn enrollment_command(
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     if let Some(writer) = writer {
-        writer
+        let written = writer
             .join()
-            .map_err(|_| anyhow::anyhow!("installer input failed"))??;
+            .map_err(|_| anyhow::anyhow!("installer input failed"))?;
+        if status.success() {
+            written.context("the installer ended before it read the whole cx binary")?;
+        }
     }
     let stdout = reader
         .join()
         .map_err(|_| anyhow::anyhow!("enrollment output failed"))?;
+    // (Ends at once when the pipe closed; the channel carries nothing.)
+    let _ = errors_read.recv_timeout(Duration::from_secs(1));
+    let stderr = errors.lock().map(|kept| kept.clone()).unwrap_or_default();
     Ok(std::process::Output {
         status,
         stdout,
-        stderr: Vec::new(),
+        stderr,
     })
 }
 
-fn enroll_target(target: &str, _minimal: bool) -> Result<()> {
+fn enroll_target(target: &str, _minimal: bool, one_way: bool) -> Result<Enrolled> {
     let mut c = transport::ssh(target, true)?;
     c.arg("uname -sm; id -un");
     let out = enrollment_command(c, None)?;
     if !out.status.success() {
-        bail!("SSH access failed; verify or unlock this host with ssh {target}")
+        bail!(
+            "SSH access failed: {}. Check that this works first: ssh {target}",
+            enrollment_failure(&out).trim_end_matches('.')
+        )
     };
     let facts = String::from_utf8(out.stdout)?;
     let lines: Vec<_> = facts.lines().collect();
@@ -1686,12 +1784,14 @@ fn enroll_target(target: &str, _minimal: bool) -> Result<()> {
     let script = include_str!("../scripts/enroll-helper.sh").replace('\'', "'\"'\"'");
     c.arg(format!("CX_ENROLL_MINIMAL=1 sh -c '{script}'"))
         .stdin(Stdio::piped());
-    if auth::active() {
-        c.stdout(Stdio::null()).stderr(Stdio::null());
-    }
-    if !enrollment_command(c, Some(bytes))?.status.success() {
-        bail!("helper installation failed")
+    let installed = enrollment_command(c, Some(bytes))?;
+    if !installed.status.success() {
+        bail!(
+            "not installed on {target}: {}",
+            enrollment_failure(&installed)
+        )
     };
+    let mut notes = installer_words(&installed.stderr).0;
     // Existing system or user tmux is retained; provision only when absent.
     let mut probe = transport::ssh(target, true)?;
     probe.arg("PATH=\"$HOME/.local/bin:$PATH\"; export PATH; if command -v tmux >/dev/null 2>&1; then timeout 10 tmux -V; else exit 77; fi");
@@ -1709,12 +1809,14 @@ fn enroll_target(target: &str, _minimal: bool) -> Result<()> {
         install
             .arg(format!("sh -c '{script}'"))
             .stdin(Stdio::piped());
-        if !enrollment_command(install, Some(std::fs::read(tool.path())?))?
-            .status
-            .success()
-        {
-            bail!("Helper installed, but tmux installation failed; existing tools were preserved. Retry adding this device")
+        let installed = enrollment_command(install, Some(std::fs::read(tool.path())?))?;
+        if !installed.status.success() {
+            bail!(
+                "Helper installed, but tmux installation failed; existing tools were preserved: {}. Then add this device again",
+                enrollment_failure(&installed)
+            )
         }
+        notes.extend(installer_words(&installed.stderr).0);
     } else if !available.status.success() || !available.stdout.starts_with(b"tmux ") {
         bail!("Helper installed, but the existing remote tmux could not run; repair it and retry adding this device")
     }
@@ -1742,46 +1844,101 @@ fn enroll_target(target: &str, _minimal: bool) -> Result<()> {
     );
     d.status = "reachable".into();
     d.observed_at = transport::now();
-    let enrollment_guard = store::device_guard()?;
-    let mut ds = store::devices()?;
-    let existing = ds
-        .iter()
-        .find(|entry| entry.id == d.id)
-        .map(|entry| store::policy(entry))
-        .transpose()?
-        .is_some_and(|policy| policy.access == store::AccessMode::Directed);
-    if let Some(old) = ds
-        .iter_mut()
-        .find(|o| o.id == d.id || (o.host == d.host && o.account == d.account))
-    {
-        *old = d.clone()
-    } else {
-        ds.push(d.clone())
-    };
-    store::allow_explicit_enrollment(&d.id)?;
-    store::save_devices(&ds)?;
-    // Core enrollment automatically reconciles verified SSH access. Users can demote
-    // them later with `cx device demote` or the device-panel toggle.
-    if !existing {
-        let _ = store::set_access(&d, store::AccessMode::Core)?;
-    }
-    drop(enrollment_guard);
-    let setup = peers::sync();
-    if !auth::active() {
-        match setup {
-            Ok(report) if report["state"] == "ready" => {
-                eprintln!("Core device connections verified")
+    let asked = one_way;
+    let (one_way, before) = record_enrolled(&d, one_way)?;
+    let cli = !auth::active();
+    if cli {
+        println!("Added {} · {}@{} · {}", d.name, d.account, d.host, {
+            if one_way {
+                "one-way"
+            } else {
+                "core (both ways)"
             }
-            _ => eprintln!("Device enrolled; core setup is pending and will retry in CX"),
+        });
+        for note in &notes {
+            println!("  On {}: {note}", d.name);
         }
     }
-    if !auth::active() {
-        println!(
-            "Added {} · {}@{} · {}",
-            d.name, d.account, d.host, value["capabilities"]
-        );
+    if one_way {
+        if cli {
+            println!("  You can log in to it; cx gives it no key to this device or your others.");
+            if !asked {
+                println!(
+                    "  It was one-way before and stays so. For both ways: cx device promote {}",
+                    d.name
+                );
+            }
+        }
+        // The device is saved: what fails from here on is said, not a failed enrollment.
+        let left = peers::withdraw(&d, before.as_ref()).unwrap_or_else(|error| {
+            vec![format!(
+                "Its old keys could not be taken back: {}. Add it again with --one-way to retry.",
+                plain_line(&format!("{error:#}"), 200)
+            )]
+        });
+        if cli {
+            for line in &left {
+                println!("  {line}");
+            }
+        }
+        notes.extend(left);
+        // Nothing to set up: core sync leaves a one-way device out.
+        return Ok(Enrolled { one_way, notes });
     }
-    Ok(())
+    if cli {
+        println!(
+            "  It and your other core devices can log in to each other, with keys cx sets up now."
+        );
+        println!("  If it is a robot or a shared machine, add it again with --one-way.");
+    }
+    let setup = peers::sync();
+    if cli {
+        for line in peers::describe(&setup) {
+            println!("  {line}");
+        }
+    }
+    Ok(Enrolled { one_way, notes })
+}
+/// Save an enrolled device with its posture: one-way when asked, or when it already was
+/// (also under an id from before a reinstall), else core. A one-way posture is written before
+/// the device is listed, and both under the inventory lock, so no other cx process, such as
+/// a core sync, ever sees a new device as core. Returns whether it is one-way, and the
+/// record it replaced when that one was core.
+fn record_enrolled(d: &Device, one_way: bool) -> Result<(bool, Option<Device>)> {
+    let _guard = store::device_guard()?;
+    let mut ds = store::devices()?;
+    let remote = |o: &Device| o.target.is_some();
+    let at = ds
+        .iter()
+        .position(|o| remote(o) && o.id == d.id)
+        .or_else(|| {
+            ds.iter()
+                .position(|o| remote(o) && o.host == d.host && o.account == d.account)
+        });
+    let before = match at {
+        Some(i) => Some((ds[i].clone(), store::policy(&ds[i])?.access)),
+        None => None,
+    };
+    let one_way = one_way
+        || before
+            .as_ref()
+            .is_some_and(|(_, access)| *access == store::AccessMode::Directed);
+    if one_way {
+        store::set_access(d, store::AccessMode::Directed)?;
+    }
+    match at {
+        Some(i) => ds[i] = d.clone(),
+        None => ds.push(d.clone()),
+    }
+    store::allow_explicit_enrollment(&d.id)?;
+    store::save_devices(&ds)?;
+    if !one_way {
+        // Core enrollment automatically reconciles verified SSH access. Users can demote
+        // them later with `cx device demote` or the device-panel toggle.
+        store::set_access(d, store::AccessMode::Core)?;
+    }
+    let core = before.filter(|(_, access)| *access == store::AccessMode::Core);
+    Ok((one_way, core.map(|(device, _)| device)))
 }
 fn run() -> Result<()> {
     match Cli::parse().command {
@@ -2184,9 +2341,10 @@ fn run() -> Result<()> {
             target,
             via,
             minimal,
+            one_way,
         }) => {
             let gateway = via.map(|name| device(Some(name))).transpose()?;
-            add_via_mode(&target, gateway.as_ref(), minimal)
+            add_via_mode(&target, gateway.as_ref(), minimal, one_way).map(|_| ())
         }
         Some(Cmd::LaunchShell { shell, device: d }) => {
             println!(
@@ -2681,6 +2839,96 @@ mod enrollment_tests {
         let result = enrollment_command(command, Some(vec![0u8; 1024 * 1024]));
         assert!(result.is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+    #[test]
+    fn a_refusal_wins_over_the_broken_pipe_it_causes() {
+        let failure = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).stdin(Stdio::piped());
+            let out = enrollment_command(command, Some(vec![0u8; 1024 * 1024])).unwrap();
+            assert!(!out.status.success());
+            enrollment_failure(&out)
+        };
+        assert_eq!(
+            failure("echo 'TOKEN=secret' >&2; printf 'cx: note: fixed\\ncx: \\033[1m/a is\\tbad\\n' >&2; exit 1"),
+            "[1m/a is bad"
+        );
+        let silent = failure("echo TOKEN=secret >&2; exit 3");
+        assert!(
+            silent.contains("status 3") && !silent.contains("TOKEN"),
+            "{silent}"
+        );
+        assert_eq!(
+            failure("echo 'Connection refused' >&2; exit 255"),
+            "Connection refused"
+        );
+        // More than a pipe and more than is kept: drained, and still bounded.
+        let long = failure("printf 'cx: ' >&2; head -c 300000 /dev/zero | tr '\\0' x >&2; exit 1");
+        assert_eq!(long.chars().count(), 400);
+    }
+    #[test]
+    fn a_process_left_holding_stderr_does_not_hold_up_enrollment() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "setsid sleep 20 >/dev/null </dev/null & echo 'cx: why' >&2; exit 1",
+        ]);
+        let started = std::time::Instant::now();
+        let out = enrollment_command(command, None).unwrap();
+        assert_eq!(enrollment_failure(&out), "why");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+    #[test]
+    fn both_enrollment_scripts_check_directories_alike() {
+        let check = |script: &'static str| {
+            let (_, rest) = script.split_once("# -- directory check").unwrap();
+            rest.split_once("# -- end of the directory check --")
+                .unwrap()
+                .0
+        };
+        assert_eq!(
+            check(include_str!("../scripts/enroll-helper.sh")),
+            check(include_str!("../scripts/enroll-tmux.sh"))
+        );
+    }
+    #[test]
+    fn a_one_way_device_stays_so_when_added_again_or_reinstalled() {
+        store::isolate_test_state();
+        let device = |id: &str, host: &str, account: &str| Device {
+            id: format!("{id}:{account}"),
+            name: host.into(),
+            target: Some(format!("{account}@{host}.example")),
+            account: account.into(),
+            host: host.into(),
+            status: "reachable".into(),
+            observed_at: 0,
+        };
+        let access = |d: &Device| store::policy(d).unwrap().access;
+        let robot = device("m1", "robot", "r");
+        let (one_way, before) = record_enrolled(&robot, true).unwrap();
+        assert!(one_way && before.is_none());
+        assert!(record_enrolled(&robot, false).unwrap().0);
+        // A new machine id after a reinstall: the same host and account.
+        let reinstalled = device("m2", "robot", "r");
+        assert!(record_enrolled(&reinstalled, false).unwrap().0);
+        assert_eq!(access(&reinstalled), store::AccessMode::Directed);
+        assert_eq!(
+            store::devices().unwrap().len(),
+            2,
+            "this device and the robot"
+        );
+        // Core stays the default; its record is handed back when it becomes one-way.
+        let laptop = device("m3", "laptop", "u");
+        assert!(!record_enrolled(&laptop, false).unwrap().0);
+        assert_eq!(access(&laptop), store::AccessMode::Core);
+        let (one_way, before) = record_enrolled(&laptop, true).unwrap();
+        assert!(one_way && before.unwrap().id == laptop.id);
+        assert_eq!(access(&laptop), store::AccessMode::Directed);
+        // A device with this one's host name and account is another device, not a replacement.
+        let local = store::local_device();
+        let twin = device("m4", &local.host, &local.account);
+        record_enrolled(&twin, false).unwrap();
+        assert!(store::devices().unwrap().iter().any(|d| d.target.is_none()));
     }
 }
 

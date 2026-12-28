@@ -4,12 +4,17 @@
 Real helpers create managed keys and persist configuration under separate HOME
 and state roots. The SSH executable is a deterministic, framed transport fixture;
 no network, installed helper, personal trust or configuration is touched.
+Also: `cx add` one-way and core beside running syncs, what it says is still pending, and
+the addresses other devices are given while an SSH config picks NAME.local at home.
 """
+import concurrent.futures
+import fcntl
 import json
 import os
 import pathlib
 import pty
 import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -31,6 +36,8 @@ PEERS = {
     "thistledown": ("bob", "thistledown.example"),
     "robot": ("robot", "robot.example"),
 }
+# Each device's own address on the mesh; "" for a device on none (the default here).
+MESH = {"ironbridge": "100.96.0.1", "concerto": "100.96.0.2", "thistledown": "100.96.0.3"}
 
 
 SSH_WRAPPER = r'''#!/usr/bin/env python3
@@ -38,29 +45,46 @@ import base64,json,os,pathlib,subprocess,sys,time
 root=pathlib.Path(os.environ['CX_MESH_FIXTURE'])
 peers=json.loads(os.environ['CX_MESH_PEERS'])
 args=sys.argv[1:]
+mesh=json.loads(os.environ['CX_MESH_ADDRESSES'])
+def names(name):
+    """Every target that reaches this device: alias, resolved, at home, by its mesh address."""
+    account,host=peers[name]
+    return [name]+[account+'@'+h for h in (host,name+'.local',name+'.mesh.example',mesh.get(name) or host)]
+if '-G' in args and os.environ['CX_MESH_SSH_CONFIG']:
+    os.execv(os.environ['CX_MESH_REAL_SSH'],['ssh','-F',os.environ['CX_MESH_SSH_CONFIG'],*args])
 if '-G' in args:
     target=args[-1]
     for name,(account,host) in peers.items():
         if target in (name,account+'@'+host):
             print('hostname '+host+'\nuser '+account+'\nport 22');sys.exit(0)
     raise AssertionError('unknown fixture resolver target')
-assert args[-1]=='exec ~/.local/bin/cx helper','fixed helper command required'
 assert 'ForwardAgent=no' in args,'credentials must never be forwarded'
+if args[-1]!='exec ~/.local/bin/cx helper':
+    # `cx add` installs: the platform check, the enrollment script, the tmux check. The shared
+    # connection it starts (-N) is refused, so every step comes here by itself.
+    if '-N' in args or args[-1] in ('exit 0','true') or '-O' in args:sys.exit(255)
+    name=next(name for name in peers if args[-2] in names(name))
+    if args[-1]=='uname -sm; id -un':print('Linux '+os.uname().machine);print(peers[name][0]);sys.exit(0)
+    assert 'CX_ENROLL_MINIMAL=1' in args[-1] or 'tmux -V' in args[-1],args[-1]
+    env=dict(os.environ,HOME=str(root/name/'home'))
+    sys.exit(subprocess.call(['/bin/sh','-c',args[-1]],env=env))
 assert 'BatchMode=yes' in args,'core sync must never prompt for SSH authentication'
 target=args[-2]
 endpoint=None
-for name,(account,host) in peers.items():
-    if target in (name,account+'@'+host):endpoint=name;break
+for name in peers:
+    if target in names(name):endpoint=name;break
 assert endpoint is not None,'unknown fixture SSH endpoint'
 with (root/'connections.jsonl').open('a') as log:
     log.write(json.dumps(dict(source=os.environ['CX_MESH_ORIGIN'],target=endpoint,args=args,pid=os.getpid()))+'\n')
 if target=='ironbridge' and os.environ['CX_MESH_ORIGIN']!='ironbridge' and os.environ['CX_MESH_MODE']=='stale-alias':
     sys.stderr.write('Could not resolve hostname ironbridge\n');sys.exit(255)
+if '@100.' in target and os.environ['CX_MESH_MODE']=='mesh-down':
+    sys.stderr.write('Connection timed out\n');sys.exit(255)
 if endpoint=='thistledown' and os.environ['CX_MESH_MODE']=='offline':
     sys.stderr.write('No route to host\n');sys.exit(255)
 account=peers[endpoint][0]
 env=dict(os.environ,HOME=str(root/endpoint/'home'),XDG_STATE_HOME=str(root/endpoint/'state'),
-         USER=account,CX_MESH_ORIGIN=endpoint,
+         USER=account,CX_MESH_ORIGIN=endpoint,CX_TEST_MESH_ADDRESS=mesh.get(endpoint,''),
          SSH_CONNECTION=peers['ironbridge'][1]+' 40000 '+peers['ironbridge'][1]+' 22')
 child=subprocess.Popen([os.environ['CX_MESH_BINARY'],'helper'],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,umask=0o002)
 def read(stream):
@@ -79,12 +103,12 @@ try:
         if request is None:break
         with (root/'requests.jsonl').open('a') as log:
             log.write(json.dumps(dict(source=os.environ['CX_MESH_ORIGIN'],target=endpoint,op=request['op']['op'],pid=os.getpid()))+'\n')
-        if request['op']['op'] not in ('info','peer_identity','peer_configure','peer_enroll'):
+        if request['op']['op'] not in ('info','peer_identity','peer_configure','peer_enroll','peer_authorize'):
             # UI observers are outside bootstrap scope. Return empty metadata
             # without asking real helpers to inspect unrelated host sessions.
             write(sys.stdout.buffer,dict(version=1,id=request['id'],result=[],error=None))
             continue
-        if endpoint=='robot':
+        if endpoint=='robot' and request['op']['op']!='info':
             raise AssertionError('Directed device received bootstrap mutation')
         if (os.environ['CX_MESH_MODE']=='reverse-barrier' and endpoint=='ironbridge'
                 and os.environ['CX_MESH_ORIGIN']=='concerto' and request['op']['op']=='info'):
@@ -119,6 +143,8 @@ def device(name, local=False):
 class Fixture:
     def __init__(self, root):
         self.root = root
+        self.mesh = {}
+        self.ssh_config = ""
         tools = root / "tools"
         tools.mkdir()
         wrapper = tools / "ssh"
@@ -156,7 +182,49 @@ class Fixture:
                     XDG_STATE_HOME=str(self.root / "ironbridge/state"), USER="tester",
                     PATH=str(self.root / "tools") + os.pathsep + os.environ["PATH"],
                     CX_MESH_FIXTURE=str(self.root), CX_MESH_PEERS=json.dumps(PEERS),
-                    CX_MESH_BINARY=BINARY, CX_MESH_ORIGIN="ironbridge", CX_MESH_MODE=mode)
+                    CX_MESH_BINARY=BINARY, CX_MESH_ORIGIN="ironbridge", CX_MESH_MODE=mode,
+                    CX_MESH_ADDRESSES=json.dumps(self.mesh), CX_MESH_SSH_CONFIG=self.ssh_config,
+                    CX_MESH_REAL_SSH=shutil.which("ssh"),
+                    CX_TEST_MESH_ADDRESS=self.mesh.get("ironbridge", ""))
+
+    def add(self, *args, mode="success"):
+        """`cx add` as typed in a shell on ironbridge; returns what it showed."""
+        result = subprocess.run([BINARY, "add", *args], env=self.env(mode), umask=0o022,
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout + result.stderr
+
+    def key(self, endpoint):
+        return " ".join((self.state(endpoint) / "peer-ssh/id_ed25519.pub").read_text().split()[:2])
+
+    def authorized(self, endpoint):
+        return (self.root / endpoint / "home/.ssh/authorized_keys").read_text()
+
+    def access(self, name):
+        policies = self.read("ironbridge", "device-policies.json")["devices"]
+        return policies[f"{MACHINE}:{PEERS[name][0]}"]["access"]
+
+    def at_home(self):
+        """The user's SSH config: NAME.local while this file exists, else the mesh name."""
+        marker = self.root / "at-home"
+        marker.touch()
+        config = self.root / "ssh_config"
+        hosts = "".join(f"""Match originalhost {name},{name}.mesh.example exec "test -e {marker}"
+  HostName {name}.local
+Match originalhost {name}
+  HostName {name}.mesh.example
+Host {name} {name}.mesh.example
+  User {account}
+""" for name, (account, _) in PEERS.items())
+        config.write_text(hosts)
+        config.chmod(0o600)
+        self.ssh_config = str(config)
+
+    def given(self):
+        """The addresses each device was given for the others (never this viewer's own list)."""
+        names = {f"{MACHINE}:{account}": name for name, (account, _) in PEERS.items()}
+        return {holder: {names[d["id"]]: d["target"] for d in self.read(holder, "devices.json") if d["target"]}
+                for holder in ("concerto", "thistledown")}
 
     def sync(self, mode="success"):
         return subprocess.run([BINARY, "device", "sync"], env=self.env(mode), umask=0o002,
@@ -418,7 +486,140 @@ with tempfile.TemporaryDirectory(prefix="cx-edge-") as temporary:
     assert key("ironbridge") in authorized("concerto") and key("concerto") in authorized("ironbridge")
     fixture.security_invariants()
 
-print(json.dumps(dict(result="PASS", real_helpers=True, three_core_devices=True, one_way_core_edge=True,
+# The enrollment script refuses a home below a directory all users share, such as /tmp.
+CACHE = pathlib.Path.home() / ".cache"
+CACHE.mkdir(exist_ok=True)
+
+with tempfile.TemporaryDirectory(prefix="cx-one-way-", dir=CACHE, ignore_cleanup_errors=True) as temporary:
+    fixture = Fixture(pathlib.Path(temporary))
+    fixture.write("ironbridge", "devices.json",
+                  [d for d in fixture.read("ironbridge", "devices.json") if d["name"] != "robot"])
+    robot = f"{MACHINE}:robot"
+
+    def untouched():
+        """No key of the robot anywhere, none on it, and only this viewer lists it."""
+        assert fixture.access("robot") == "directed"
+        assert not (fixture.state("robot") / "peer-ssh").exists(), "the robot was asked for a key"
+        for name in ("ironbridge", "concerto", "thistledown"):
+            pins = fixture.state(name) / "peer-ssh/peers.json"
+            assert not pins.exists() or robot not in pins.read_text(), name
+            assert name == "ironbridge" or all(d["id"] != robot for d in fixture.read(name, "devices.json"))
+        fixture.security_invariants()
+
+    # Other cx processes sync without a pause while the robot is added.
+    running = True
+
+    def syncing():
+        while running:
+            result = fixture.sync()
+            assert result.returncode == 0, result.stderr
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        loops = [pool.submit(syncing) for _ in range(3)]
+        try:
+            shown = fixture.add("--one-way", "robot@robot.example")
+            assert fixture.access("robot") == "directed"
+            time.sleep(2)
+        finally:
+            running = False
+        for loop in loops:
+            loop.result()
+    assert "one-way" in shown and "no key" in shown, shown
+    result = fixture.sync()
+    assert json.loads(result.stdout)["state"] == "ready", result.stdout
+    fixture.assert_mesh()
+    untouched()
+    # Added again without the option it stays one-way, and says so.
+    again = fixture.add("robot@robot.example")
+    assert "one-way" in again, again
+    fixture.sync()
+    untouched()
+
+    # A core device added again as one-way loses the keys cx installed for it, here and on the
+    # other core devices; keys of others and the user's own lines stay.
+    concerto = fixture.key("concerto")
+    assert concerto in fixture.authorized("ironbridge") and concerto in fixture.authorized("thistledown")
+    shown = fixture.add("--one-way", "concerto")
+    assert fixture.access("concerto") == "directed"
+    assert "thistledown" in shown and "cx device demote concerto" in shown, shown
+    for _ in range(2):
+        for name in ("ironbridge", "thistledown"):
+            assert concerto not in fixture.authorized(name), (name, "still lets concerto in", shown)
+        assert fixture.key("thistledown") in fixture.authorized("ironbridge")
+        assert fixture.key("ironbridge") in fixture.authorized("thistledown")
+        fixture.sync()
+    fixture.security_invariants()
+
+with tempfile.TemporaryDirectory(prefix="cx-pending-", dir=CACHE, ignore_cleanup_errors=True) as temporary:
+    fixture = Fixture(pathlib.Path(temporary))
+    # What is not connected yet is named with its reason, for a device that does not answer...
+    shown = fixture.add("concerto", mode="offline")
+    assert "both ways" in shown and "--one-way" in shown, shown
+    pending = next(line for line in shown.splitlines() if line.strip().startswith("thistledown:"))
+    assert "No route" in pending, shown
+    assert "cx device sync" in shown, shown
+    # ...and another process at it is no fault.
+    with (fixture.state("ironbridge") / "peer-sync.lock").open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        shown = fixture.add("concerto")
+        assert "another cx process" in shown and "pending" not in shown, shown
+        busy = json.loads(fixture.sync().stdout)
+        assert busy["state"] == "busy" and "another cx process" in busy["reason"], busy
+    assert "verified" in fixture.add("concerto")
+    fixture.assert_mesh()
+
+with tempfile.TemporaryDirectory(prefix="cx-away-") as temporary:
+    fixture = Fixture(pathlib.Path(temporary))
+    fixture.at_home()
+
+    def synced(mode="success"):
+        result = fixture.sync(mode)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    # No device is on a mesh: the address at home is all there is, as before.
+    assert synced()["state"] == "ready"
+    lan = {"concerto": {"ironbridge": f"tester@{LOCAL_ADDRESS}", "thistledown": "bob@thistledown.local"},
+           "thistledown": {"ironbridge": f"tester@{LOCAL_ADDRESS}", "concerto": "carol@concerto.local"}}
+    assert fixture.given() == lan, fixture.given()
+    # Two of them joined one: each gets the other's mesh address in place of the one that core
+    # sync wrote; thistledown, on no mesh, keeps and gives what works at home.
+    fixture.mesh = {name: MESH[name] for name in ("ironbridge", "concerto")}
+    assert synced()["state"] == "ready"
+    joined = json.loads(json.dumps(lan))
+    joined["concerto"]["ironbridge"] = "tester@100.96.0.1"
+    assert fixture.given() == joined, fixture.given()
+    fixture.mesh = MESH
+    assert synced()["state"] == "ready"
+    away = {"concerto": {"ironbridge": "tester@100.96.0.1", "thistledown": "bob@100.96.0.3"},
+            "thistledown": {"ironbridge": "tester@100.96.0.1", "concerto": "carol@100.96.0.2"}}
+    assert fixture.given() == away, fixture.given()
+    # The mesh is down and this viewer knows only its address at home: the stored one stays.
+    fixture.mesh = {}
+    report = synced("mesh-down")
+    assert fixture.given() == away, fixture.given()
+    assert any("keeps tester@100.96.0.1" in p["reason"] for p in report["pending"]), report
+    fixture.security_invariants()
+
+with tempfile.TemporaryDirectory(prefix="cx-given-") as temporary:
+    fixture = Fixture(pathlib.Path(temporary))
+    fixture.at_home()
+    # The user gave a full name: others get it, not what the SSH config makes of it at home.
+    devices = fixture.read("ironbridge", "devices.json")
+    next(d for d in devices if d["name"] == "concerto")["target"] = "carol@concerto.mesh.example"
+    fixture.write("ironbridge", "devices.json", devices)
+    # What cx saw earlier of a device's own addresses counts too.
+    fixture.write("ironbridge", "addresses.json", {"thistledown": {"overlay": "100.96.0.3"}})
+    fixture.mesh = {"concerto": MESH["concerto"], "thistledown": MESH["thistledown"]}
+    result = fixture.sync()
+    assert json.loads(result.stdout)["state"] == "ready", result.stdout
+    assert fixture.given()["thistledown"]["concerto"] == "carol@concerto.mesh.example", fixture.given()
+    assert fixture.given()["concerto"]["thistledown"] == "bob@100.96.0.3", fixture.given()
+    fixture.security_invariants()
+
+print(json.dumps(dict(result="PASS", real_helpers=True, one_way_add_beside_running_syncs=True,
+                      one_way_takes_core_keys_back=True, pending_and_busy_in_words=True,
+                      mesh_addresses_exported_at_home=True, stored_mesh_address_kept=True, three_core_devices=True, one_way_core_edge=True,
                       normal_ui_startup_bootstraps=True, stored_gateway_route_not_exported=True,
                       stale_core_alias_adopts_verified_portable_endpoint=True,
                       removal_and_demotion_win_during_reverse_probe=True,

@@ -172,7 +172,7 @@ impl App {
 /// WARP (100.96/12) and Tailscale (100.64/10) addresses share the CGNAT range.
 fn overlay_ip(ip: &str) -> bool {
     ip.parse::<std::net::Ipv4Addr>()
-        .is_ok_and(|ip| ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+        .is_ok_and(|ip| crate::mesh::ranges::overlay_ip(&ip.into()))
 }
 
 /// A device's own overlay and LAN addresses from its metrics sample's interfaces

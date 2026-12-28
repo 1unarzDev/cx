@@ -2277,12 +2277,21 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
             cleanup_native_preview(&mut screen, &mut native_preview)?;
             let via = app.pending_add_via.take();
             let owned_target = target.clone();
+            let one_way = std::mem::take(&mut app.add_one_way);
+            let done = std::sync::Arc::new(std::sync::Mutex::new(crate::Enrolled::default()));
+            let outcome = done.clone();
             app.set_notice(format!("Connecting to {}", safe_label(&target)));
             screen
                 .terminal
                 .draw(|frame| render_with_native(frame, &app, None))?;
             let result = crate::auth::with_broker(
-                move || crate::add_via(&owned_target, via.as_ref()),
+                move || {
+                    let enrolled = crate::add_via(&owned_target, via.as_ref(), one_way)?;
+                    if let Ok(mut outcome) = outcome.lock() {
+                        *outcome = enrolled;
+                    }
+                    Ok(())
+                },
                 |prompt| authentication_modal(&mut screen, prompt),
             );
             match result {
@@ -2318,16 +2327,25 @@ fn run_with(restore: Option<&str>, returned: Option<Returned>) -> Result<()> {
                         .iter()
                         .map(|device| store::policy(device).unwrap_or_default())
                         .collect();
-                    app.set_notice_as(
-                        NoticeKind::Success,
-                        format!("Added {}", safe_label(&target)),
-                    );
+                    let enrolled = done.lock().map(|e| e.clone()).unwrap_or_default();
+                    let access = if enrolled.one_way {
+                        "one-way: it can't log in to yours"
+                    } else {
+                        "both ways"
+                    };
+                    let mut words = vec![format!("Added {} · {access}", safe_label(&target))];
+                    words.extend(enrolled.notes);
+                    app.set_notice_as(NoticeKind::Success, safe_text(&words.join(" · ")));
                     app.refresh_work();
                 }
-                Err(e) => app.set_notice_as(
-                    NoticeKind::Error,
-                    safe_text(&format!("Enrollment failed: {e:#}")),
-                ),
+                Err(e) => {
+                    // The next try starts from the same choice.
+                    app.add_one_way = one_way;
+                    app.set_notice_as(
+                        NoticeKind::Error,
+                        safe_text(&format!("Enrollment failed: {e:#}")),
+                    )
+                }
             }
             dirty = true;
         }

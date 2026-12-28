@@ -728,6 +728,8 @@ struct App {
     /// When each device (by id) last answered, kept across restarts in the navigation cache.
     seen: HashMap<String, u64>,
     pending_add_via: Option<Device>,
+    /// The device being added gets no key to the user's machines (Tab in its prompt).
+    add_one_way: bool,
     pending_edit: Option<usize>,
     clipboard: Option<Clipboard>,
     rename_target: Option<(usize, Entry)>,
@@ -1018,6 +1020,7 @@ impl App {
             meshes: Vec::new(),
             seen: HashMap::new(),
             pending_add_via: None,
+            add_one_way: false,
             pending_edit: None,
             clipboard: None,
             rename_target: None,
